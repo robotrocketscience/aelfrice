@@ -588,6 +588,7 @@ _FEEDBACK_WRITERS: dict[tuple[str, str], tuple[str, ...]] = {
         "audit: wonder_gc, prune_noise, scheduled_prompt or claude_memory"
         ":retire, 0",
     ),
+    ("store.py", "MemoryStore.soft_delete_belief"): ("audit: lock:retire, 0",),
     ("store.py", "MemoryStore.sweep_expired_locks"): ("audit: lock:expire, 0",),
     ("store_split.py", "_write"): ("copy: the copied row's source",),
 }

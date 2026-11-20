@@ -366,6 +366,13 @@ FEEDBACK_SOURCE_REASSERT_REVIVE: Final[str] = "reassert:revive"
 # is the automatic sibling of: an expiry says nothing about whether the
 # belief is true, only that its injection privilege ran out.
 FEEDBACK_SOURCE_LOCK_EXPIRE: Final[str] = "lock:expire"
+# #1945: written once per lock that a soft-delete clears. Retiring a
+# locked belief ends its lock, and this row records that the belief was
+# at lock level `user` when it was retired, the only level a lock can
+# have, so `aelf feed` shows the lock ended there. The one-time open
+# migration writes the same row for retired rows that older releases
+# left locked. Valence 0.0, like `lock:expire`.
+FEEDBACK_SOURCE_LOCK_RETIRE: Final[str] = "lock:retire"
 # #2019: written once per belief that an automatic pass retires, in the
 # same transaction as the retirement, so the log records when and why the
 # belief left retrieval. Valence 0.0: a retirement says nothing about
