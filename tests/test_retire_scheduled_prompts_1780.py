@@ -584,6 +584,9 @@ _FEEDBACK_WRITERS: dict[tuple[str, str], tuple[str, ...]] = {
     ("store.py", "MemoryStore.insert_or_corroborate"): (
         "audit: reassert:revive, 0",
     ),
+    ("store.py", "MemoryStore._maybe_clear_retired_locks"): (
+        "audit: lock:retire, 0",
+    ),
     ("store.py", "MemoryStore.retire_belief_with_feedback"): (
         "audit: wonder_gc, prune_noise, scheduled_prompt or claude_memory"
         ":retire, 0",
