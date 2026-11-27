@@ -1,5 +1,7 @@
 # Feature spec: a deterministic SUPPORTS writer for conversation (#1653)
 
+> Superseded in part by [ADR 0016](../adr/0016-commits-store-no-beliefs-or-edges.md), under which a commit gets no belief and no SUPPORTS edge, and by [ADR 0017](../adr/0017-unproven-relations-live-in-a-log.md), under which a reworded restatement is logged and not applied until its precision gate passes and a further decision is made.
+
 **Status:** spec. No code yet. The decisions below were made with the operator on 2026-09-30.
 **Issue:** [#1653](https://github.com/robotrocketscience/aelfrice/issues/1653). Its consumer is [#1650](https://github.com/robotrocketscience/aelfrice/issues/1650), phantom promotion.
 **Substrate prereqs:**
