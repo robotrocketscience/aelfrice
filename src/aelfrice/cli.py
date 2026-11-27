@@ -9092,11 +9092,17 @@ def _cmd_doctor_retire_mirror_versions(
     )
 
     apply = bool(getattr(args, "apply", False))
+    memory_dir = derive_memory_dir(os.getcwd())
+    if not memory_dir.is_dir():
+        print(
+            "no claude-memory directory for this project: run from the "
+            "project root, where the host keeps its memory files.",
+            file=out,  # type: ignore[arg-type]
+        )
+        return 1
     store = _open_store()
     try:
-        report = retire_mirror_versions(
-            store, derive_memory_dir(os.getcwd()), dry_run=not apply,
-        )
+        report = retire_mirror_versions(store, memory_dir, dry_run=not apply)
     finally:
         store.close()
     print(format_mirror_version_report(report), file=out)  # type: ignore[arg-type]

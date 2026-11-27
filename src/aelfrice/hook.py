@@ -2133,7 +2133,7 @@ def _dedup_by_rendered_text(hits: list[Belief]) -> list[Belief]:
     Keyed on the content `_belief_element_line` emits, after
     `_cap_belief_content`, so two stored beliefs that share their first
     `BELIEF_CONTENT_CHAR_CAP` characters emit one element. The first in
-    pack order is kept. A user lock is never dropped, as locks are never
+    retrieval order, the higher-ranked hit, is kept. A user lock is never dropped, as locks are never
     trimmed (#379), but its text still drops a later unlocked repeat.
     """
     seen: set[str] = set()

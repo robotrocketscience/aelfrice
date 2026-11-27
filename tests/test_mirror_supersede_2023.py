@@ -316,3 +316,56 @@ def test_repair_keeps_a_version_whose_first_line_matches_two_files(env: Env) -> 
     assert applied.returncode == 0, applied.stderr
     assert f"more than one fact file, kept: 1\n  {ids[0]}" in applied.stdout
     assert ids[0] in {bid for bid, _ in env.active()}
+
+
+def test_a_fact_file_body_another_source_stored_is_never_retired(env: Env) -> None:
+    v1 = "The quokka ledger is reconciled nightly."
+    v2 = "The quokka ledger is reconciled hourly."
+    assert env.run("aelf", "lock", v1).returncode == 0
+    [(foreign, _)] = env.active()
+    assert env.run("aelf", "unlock", foreign).returncode == 0
+    path = env.write_fact("ledger.md", v1)
+    assert [bid for bid, _ in env.active()] == [foreign]
+    path.write_text(_FRONTMATTER + v2, encoding="utf-8")
+    env.mirror(path)
+    assert sorted(c for _, c in env.active()) == [v2, v1]
+    assert env.sql("SELECT COUNT(*) FROM feedback_history WHERE source = "
+                   "'claude_memory:retire'") == [(0,)]
+
+
+def test_repair_retires_a_shared_version_after_both_files_changed(env: Env) -> None:
+    shared = _ledger(2)
+    f = env.write_fact("a.md", shared)
+    g = env.write_fact("b.md", shared)
+    [(x, _)] = env.active()
+    f.write_text(_FRONTMATTER + _ledger(3), encoding="utf-8")
+    g.write_text(_FRONTMATTER + _ledger(4), encoding="utf-8")
+    dry = env.run("aelf", "doctor", "--retire-mirror-versions")
+    assert dry.returncode == 0, dry.stderr
+    assert f"a.md, b.md: would retire {x}" in dry.stdout
+    applied = env.run("aelf", "doctor", "--retire-mirror-versions", "--apply")
+    assert applied.returncode == 0, applied.stderr
+    assert "retired 1 belief(s)." in applied.stdout
+    assert sorted(c for _, c in env.active()) == sorted(
+        [_ledger(3).strip(), _ledger(4).strip()],
+    )
+
+
+def test_repair_keeps_the_only_version_of_a_file_it_does_not_read(env: Env) -> None:
+    shared = _ledger(2)
+    f = env.write_fact("a.md", shared)
+    env.write_fact("b.md", shared).unlink()
+    [(x, _)] = env.active()
+    f.write_text(_FRONTMATTER + _ledger(3), encoding="utf-8")
+    applied = env.run("aelf", "doctor", "--retire-mirror-versions", "--apply")
+    assert applied.returncode == 0, applied.stderr
+    assert f"fact file this directory doesn't hold, kept: 1\n  a.md: {x}" in applied.stdout
+    assert "retired 0 belief(s)." in applied.stdout
+    assert sorted(c for _, c in env.active()) == sorted([shared.strip(), _ledger(3).strip()])
+
+
+def test_repair_fails_when_the_project_has_no_memory_directory(env: Env) -> None:
+    env.memory.rmdir()
+    proc = env.run("aelf", "doctor", "--retire-mirror-versions")
+    assert proc.returncode == 1
+    assert "no claude-memory directory" in proc.stdout + proc.stderr

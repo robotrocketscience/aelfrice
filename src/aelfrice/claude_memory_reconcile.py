@@ -37,6 +37,7 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
+from collections.abc import Container
 from typing import TYPE_CHECKING, Final
 
 from aelfrice.classification_core import (
@@ -159,7 +160,8 @@ def ingest_memory_text(
     id, else ``None`` (see :func:`derive_memory_belief`).
 
     With ``source_path``, the file the text was read from, the belief
-    becomes that file's one active version (:func:`keep_one_version`).
+    becomes that file's one active version (:func:`store_current_version`,
+    then :func:`retire_other_versions`).
 
     The caller owns ``store`` (the sweep opens one and loops; the hook opens
     one per write) so this function neither opens nor closes it.
@@ -168,31 +170,37 @@ def ingest_memory_text(
     if belief is None:
         return None
     with store.transaction(immediate=True):
-        belief_id, _ = store.insert_or_corroborate(
-            belief,
-            source_type=CORROBORATION_SOURCE_CLAUDE_MEMORY,
-        )
-        if source_path is not None:
-            keep_one_version(store, belief_id, mirror_source_uri(source_path))
+        if source_path is None:
+            belief_id, _ = store.insert_or_corroborate(
+                belief, source_type=CORROBORATION_SOURCE_CLAUDE_MEMORY,
+            )
+            return belief_id
+        source_uri = mirror_source_uri(source_path)
+        belief_id = store_current_version(store, belief, source_uri)
+        retire_other_versions(store, belief_id, source_uri)
     return belief_id
 
 
-def keep_one_version(
-    store: "MemoryStore", belief_id: str, source_uri: str,
-) -> list[str]:
-    """Make ``belief_id`` the one active belief anchored to ``source_uri``.
+def store_current_version(
+    store: "MemoryStore", belief: Belief, source_uri: str, *,
+    restore: bool = True,
+) -> str:
+    """Store ``belief`` as the current version of the file at ``source_uri``.
 
-    Anchors ``belief_id`` to the file, then retires each other active
-    belief anchored to it, as :meth:`MemoryStore.retire_belief_with_feedback`
-    does, under ``claude_memory:retire`` (#2023). Two beliefs are kept: a
-    locked one, and one that is still the only active version of another
-    fact file with the same body. When ``belief_id`` itself is a version
-    this mirror retired, because the file went back to that text, it is
-    restored first under ``claude_memory:restore``. A version that a person
-    or another pass retired stays retired. Returns the retired ids.
+    ``insert_or_corroborate`` it, then anchor it to the file when the mirror
+    minted it (#2023). A belief that another source stored with the same
+    text is corroborated and never anchored, so no edit of the file retires
+    it. With ``restore``, a version this mirror retired, because the file
+    went back to that text, is restored under ``claude_memory:restore``. A
+    version that a person or another pass retired stays retired. Returns
+    the stored id.
     """
-    current = store.get_belief(belief_id, include_retired=True)
-    if current is not None and current.valid_to is not None:
+    belief_id, _ = store.insert_or_corroborate(
+        belief, source_type=CORROBORATION_SOURCE_CLAUDE_MEMORY,
+    )
+    if belief_id != belief.id:
+        return belief_id
+    if restore:
         last = store.list_feedback_events(belief_id, limit=1)
         if (
             last and last[0].source == FEEDBACK_SOURCE_CLAUDE_MEMORY_RETIRE
@@ -206,14 +214,24 @@ def keep_one_version(
         belief_id=belief_id, doc_uri=source_uri,
         anchor_type=ANCHOR_INGEST, position_hint=None,
     )
+    return belief_id
+
+
+def retire_other_versions(
+    store: "MemoryStore", belief_id: str, source_uri: str,
+) -> list[str]:
+    """Retire each active belief anchored to ``source_uri`` but ``belief_id``.
+
+    Retires as :meth:`MemoryStore.retire_belief_with_feedback` does, under
+    ``claude_memory:retire`` (#2023), and keeps what
+    :func:`_kept_reason` keeps. Returns the retired ids.
+    """
     retired: list[str] = []
     for old_id in store.list_active_belief_ids_for_document(source_uri):
         if old_id == belief_id:
             continue
         old = store.get_belief(old_id)
-        if old is None or old.lock_level == LOCK_USER:
-            continue
-        if _only_version_elsewhere(store, old_id, source_uri):
+        if old is None or _kept_reason(store, old, {source_uri}):
             continue
         if store.retire_belief_with_feedback(
             old_id, FEEDBACK_SOURCE_CLAUDE_MEMORY_RETIRE,
@@ -222,23 +240,31 @@ def keep_one_version(
     return retired
 
 
-def _only_version_elsewhere(
-    store: "MemoryStore", belief_id: str, source_uri: str,
-) -> bool:
-    """True when ``belief_id`` is the only active version of another file."""
-    return any(
-        a.doc_uri != source_uri
+def _kept_reason(
+    store: "MemoryStore", belief: Belief, read_uris: Container[str],
+) -> str | None:
+    """Why an earlier version stays active, or ``None`` to retire it.
+
+    ``"locked"`` for a user lock. ``"elsewhere"`` when it is still the only
+    active version of a fact file whose URI is not in ``read_uris``.
+    """
+    if belief.lock_level == LOCK_USER:
+        return "locked"
+    if any(
+        a.doc_uri not in read_uris
         and a.doc_uri.startswith(MIRROR_SOURCE_URI_PREFIX)
-        and store.list_active_belief_ids_for_document(a.doc_uri) == [belief_id]
-        for a in store.get_doc_anchors(belief_id)
-    )
+        and store.list_active_belief_ids_for_document(a.doc_uri) == [belief.id]
+        for a in store.get_doc_anchors(belief.id)
+    ):
+        return "elsewhere"
+    return None
 
 
 @dataclass
 class MirrorVersionReport:
     """Outcome of :func:`retire_mirror_versions` (#2023).
 
-    Each list entry pairs a fact file's name with a belief id. ``current``
+    Each list entry pairs fact file names with a belief id. ``current``
     holds ``None`` for a file whose belief isn't stored yet.
     """
 
@@ -250,7 +276,12 @@ class MirrorVersionReport:
     candidates: list[tuple[str, str]] = field(
         default_factory=list[tuple[str, str]],
     )
-    locked: list[tuple[str, str]] = field(default_factory=list[tuple[str, str]])
+    locked: list[tuple[str, str]] = field(
+        default_factory=list[tuple[str, str]],
+    )
+    elsewhere: list[tuple[str, str]] = field(
+        default_factory=list[tuple[str, str]],
+    )
     unattributed: list[str] = field(default_factory=list[str])
     ambiguous: list[str] = field(default_factory=list[str])
     retired: int = 0
@@ -287,33 +318,37 @@ def retire_mirror_versions(
     source anchor or, for a belief stored before anchors existed, when
     the mirror minted it and its first line matches the first line of
     exactly one fact file's current body. A mirrored belief that matches
-    no file, or more than one, is listed and kept, and so is a locked one.
+    no file, or more than one, is listed and kept, and so is one that
+    :func:`_kept_reason` keeps, with ``memory_dir``'s files as the files
+    read.
 
-    With ``dry_run=False`` it stores and anchors each file's current
-    version, as the mirror does, then retires the candidates under
+    With ``dry_run=False`` it stores each file's current version as
+    :func:`store_current_version` does, without the restore, then retires
+    exactly the candidates the dry run lists, under
     ``claude_memory:retire``. ``aelf restore <id>`` undoes one. The dry
     run writes nothing.
     """
     report = MirrorVersionReport(dry_run=dry_run)
     files = _fact_files(memory_dir) if memory_dir.is_dir() else []
     report.files_read = len(files)
+    name_by_uri = {mirror_source_uri(path): path.name for path, _ in files}
     current_ids: set[str] = set()
-    anchored_to: dict[str, list[str]] = {}
+    anchored_ids: set[str] = set()
     by_first_line: dict[str, list[str]] = {}
+    derived: list[tuple[str, Belief]] = []
     for path, text in files:
         belief = derive_memory_belief(text)
         if belief is None:
             continue
+        source_uri = mirror_source_uri(path)
+        derived.append((source_uri, belief))
         stored = store.get_belief_by_content_hash(
             belief.content_hash, include_retired=True,
         )
         report.current.append((path.name, stored.id if stored else None))
         if stored is not None:
             current_ids.add(stored.id)
-        for bid in store.list_active_belief_ids_for_document(
-            mirror_source_uri(path),
-        ):
-            anchored_to.setdefault(bid, []).append(path.name)
+        anchored_ids.update(store.list_active_belief_ids_for_document(source_uri))
         by_first_line.setdefault(_first_line(belief.content), []).append(
             path.name,
         )
@@ -322,41 +357,48 @@ def retire_mirror_versions(
         bid: content for bid, content in store.list_beliefs_for_indexing()
         if is_claude_memory_id(bid, content)
     }
-    pool = sorted((set(mirrored) | set(anchored_to)) - current_ids)
-    anchors = store.get_doc_anchors_batch(
-        [bid for bid in pool if bid not in anchored_to],
-    )
+    pool = sorted((set(mirrored) | anchored_ids) - current_ids)
+    anchors = store.get_doc_anchors_batch(pool)
     for bid in pool:
-        owners = sorted(anchored_to.get(bid, []))
-        if not owners and not any(
-            a.doc_uri.startswith(MIRROR_SOURCE_URI_PREFIX)
-            for a in anchors.get(bid, [])
-        ):
-            owners = by_first_line.get(_first_line(mirrored[bid]), [])
-        if not owners:
-            report.unattributed.append(bid)
-        elif len(owners) > 1:
-            report.ambiguous.append(bid)
+        mirror_uris = [
+            a.doc_uri for a in anchors.get(bid, [])
+            if a.doc_uri.startswith(MIRROR_SOURCE_URI_PREFIX)
+        ]
+        if mirror_uris:
+            owners = sorted(
+                name_by_uri[uri] for uri in mirror_uris if uri in name_by_uri
+            )
         else:
-            belief = store.get_belief(bid)
-            if belief is not None and belief.lock_level == LOCK_USER:
-                report.locked.append((owners[0], bid))
-            else:
-                report.candidates.append((owners[0], bid))
+            # Stored before #2023: attribute by the first line, and only
+            # to one file.
+            owners = by_first_line.get(_first_line(mirrored[bid]), [])
+            if len(owners) > 1:
+                report.ambiguous.append(bid)
+                continue
+        belief = store.get_belief(bid)
+        if not owners or belief is None:
+            report.unattributed.append(bid)
+            continue
+        entry = (", ".join(owners), bid)
+        reason = _kept_reason(store, belief, name_by_uri)
+        if reason == "locked":
+            report.locked.append(entry)
+        elif reason == "elsewhere":
+            report.elsewhere.append(entry)
+        else:
+            report.candidates.append(entry)
     if dry_run:
         return report
 
     with store.transaction(immediate=True):
-        for path, text in files:
-            ingest_memory_text(store, text, path)
-        for _, bid in report.candidates:
+        for source_uri, belief in derived:
+            store_current_version(store, belief, source_uri, restore=False)
+        report.retired = sum(
             store.retire_belief_with_feedback(
                 bid, FEEDBACK_SOURCE_CLAUDE_MEMORY_RETIRE,
             )
-    report.retired = sum(
-        1 for _, bid in report.candidates
-        if store.get_belief(bid) is None
-    )
+            for _, bid in report.candidates
+        )
     return report
 
 
@@ -377,6 +419,8 @@ def format_mirror_version_report(report: MirrorVersionReport) -> str:
         lines.append(f"  {name}: {verb} {bid}")
     groups = (
         ("locked, kept", [f"{name}: {bid}" for name, bid in report.locked]),
+        ("still the only version of a fact file this directory doesn't "
+         "hold, kept", [f"{name}: {bid}" for name, bid in report.elsewhere]),
         ("mirrored beliefs no fact file accounts for, kept",
          report.unattributed),
         ("mirrored beliefs whose first line matches more than one fact "

@@ -545,7 +545,7 @@ def test_automatic_sources_match_their_writers() -> None:
 # `--retire-scheduled-prompts` reads its rows as the user's (#1782).
 _FEEDBACK_WRITERS: dict[tuple[str, str], tuple[str, ...]] = {
     ("clamp_ghosts.py", "clamp_ghost_alphas"): ("automatic: clamp_ghosts",),
-    ("claude_memory_reconcile.py", "keep_one_version"): (
+    ("claude_memory_reconcile.py", "store_current_version"): (
         "audit: claude_memory:restore, 0",
     ),
     ("cli.py", "_apply_scope_change"): ("audit: scope:<old>-><new>, 0",),
