@@ -1234,8 +1234,8 @@ def open_store_for_read(
     degraded semantics on every user whose store is perfectly writable.
     The failed attempt writes nothing — it failed *because* it could not.
 
-    Raises `StoreNotFound` when the selected path holds no database,
-    before anything is opened, so a reporting command creates neither
+    Raises `StoreNotFound` when the selected path holds no database or a
+    0-byte file, before anything is opened, so a reporting command creates neither
     the file nor its folder (#2025). The writable attempt opens `mode=rw`,
     so a store deleted between that check and the open is not recreated:
     the failed open checks again and raises `StoreNotFound`, or reads the
@@ -1303,7 +1303,8 @@ def open_store_for_read(
             raise ReadOnlyStoreUnavailable(
                 f"cannot check for a store at {p}: {exc.strerror}",
             ) from exc
-        if size is None:
+        # A 0-byte file holds no store, and opening it would write one.
+        if not size:
             raise StoreNotFound(selection)
 
     if not in_memory:
