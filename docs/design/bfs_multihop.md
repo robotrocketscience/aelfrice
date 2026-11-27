@@ -1,5 +1,7 @@
 # BFS multi-hop graph traversal
 
+> Superseded in part by [ADR 0016](../adr/0016-commits-store-no-beliefs-or-edges.md), under which commit ingest writes no edges and IMPLEMENTS and TESTS leave the edge schema (#2051), and by [ADR 0017](../adr/0017-unproven-relations-live-in-a-log.md), under which CITES is recorded in a log and not applied as a weighted edge (#2027).
+
 **Status:** shipped opt-in. Implementation wired in `src/aelfrice/retrieval.py` (`bfs_enabled` flag, default `False`). Default-on flip is gated on benchmark uplift; per-edge ship-gate notes for #383–#388 (RELATES_TO, IMPLEMENTS, TESTS, TEMPORAL_NEXT, DERIVED_FROM weights) live in this doc's body.
 **Shipped at milestone:** v1.3.0.
 **Tracking issue:** [#144](https://github.com/robotrocketscience/aelfrice/issues/144).
