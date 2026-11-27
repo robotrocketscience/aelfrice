@@ -1,5 +1,7 @@
 # Feature spec: Type-aware compression (#434)
 
+> **Superseded by [ADR 0026](../adr/0026-shortening-memories-by-kind.md).** On the hook path this flag changes only what the packer charges for a belief, and the hook renders every belief in full. The replacement shortens memories by kind behind a flag that stays off until its gain is shown.
+
 **Status:** default-ON since #769 (A2 + A4 bench gates cleared on the lab-side `compression_a*` corpora — A2 mean recall@k uplift +0.3267 / n=25 / 0 regressions; A4 mean fidelity delta +0.0085 / n=15 / 0 regressions). Composes with `use_intentional_clustering` since #878.
 **Issue:** #434
 **Recovery-inventory line:** [`docs/concepts/ROADMAP.md`](../concepts/ROADMAP.md) — *"Type-aware compression | v2.0.0"*
