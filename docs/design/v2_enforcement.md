@@ -1,5 +1,7 @@
 # v2.0 evaluation: enforcement triad
 
+> **Superseded in part by [ADR 0022](../adr/0022-lock-delivery-relevance-on-overflow-blocking-and-triggers.md):** when locks overflow the payload bound, the locks closest to the prompt stay and a general rule can drop, and a before-action hook can block an action a lock forbids. Until [#2041](https://github.com/robotrocketscience/aelfrice/issues/2041) ships, the hook still cuts overflowing locks in render order and no hook blocks an action for a lock.
+
 Spec for issue [#199](https://github.com/robotrocketscience/aelfrice/issues/199). Substrate-cascade addendum to [`substrate_decision.md`](historical/substrate_decision.md) (#196 ratified Option B).
 
 Status: H3 reframed and superseded by [#379](https://github.com/robotrocketscience/aelfrice/issues/379) (locked beliefs are the always-injected pool — see § Downstream impact below); H1 split + deferred + bench-gated ([#374](https://github.com/robotrocketscience/aelfrice/issues/374)); H2 dropped per § H2 below.
