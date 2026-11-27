@@ -20,8 +20,9 @@ and the allowlist:
 - A row reads `known failure, #N` exactly when its test carries
   `unmet(issue=N)`, and `met` exactly when it carries none.
 - Every unmet spec test has an allowlist entry, with a comment line naming
-  `#N` directly above it, and no allowlist entry names a spec test that has
-  no `unmet`.
+  `#N` directly above it. No allowlist entry names a spec test that has no
+  `unmet`, and no entry in a spec test module names a test that is gone.
+- No row id appears twice on the page.
 
 The rules are pure functions of the sources, so each one is also run on a
 small input that breaks it, which shows it can fail.
@@ -134,7 +135,7 @@ def _check_specs(rel: str, tree: ast.Module, scan: Scan) -> None:
     def visit(body: list[ast.stmt], cls: str | None) -> None:
         for node in body:
             if isinstance(node, ast.ClassDef):
-                visit(node.body, node.name)
+                visit(node.body, f"{cls}::{node.name}" if cls else node.name)
             if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 continue
             where = f"{rel}:{node.lineno}"
@@ -179,21 +180,25 @@ def scan_sources(sources: dict[str, str]) -> Scan:
     return scan
 
 
-def page_rows(page: str) -> dict[str, tuple[str, str]]:
-    """Each row id, mapped to its (Test, Status) cells."""
-    rows: dict[str, tuple[str, str]] = {}
+def page_rows(page: str) -> list[tuple[str, str, str]]:
+    """Each row's (ID, Test, Status) cells, in page order."""
+    rows = []
     for line in page.splitlines():
         match = _ROW.match(line)
         if match is None:
             continue
         cells = [c.strip() for c in line.strip().strip("|").split("|")]
-        rows[match.group(1)] = (cells[-2].strip("`").split("`")[0], cells[-1])
+        rows.append((match.group(1), cells[-2].strip("`").split("`")[0], cells[-1]))
     return rows
 
 
 def check_page(specs: list[SpecTest], page: str) -> list[str]:
-    rows = page_rows(page)
+    rows: dict[str, tuple[str, str]] = {}
     problems = []
+    for row, test_cell, status in page_rows(page):
+        if row in rows:
+            problems.append(f"{row}: the row appears twice on the page")
+        rows[row] = (test_cell, status)
     by_row: dict[str, list[SpecTest]] = {}
     for test in specs:
         by_row.setdefault(test.row, []).append(test)
@@ -225,6 +230,12 @@ def check_allowlist(specs: list[SpecTest], allowlist: str) -> list[str]:
         if line.strip() and not line.lstrip().startswith("#")
     }
     problems = []
+    modules = {test.outcome_id.split("::")[0] for test in specs}
+    for entry in entries:
+        if entry.split("::")[0] in modules and not any(
+            allowlist_regex(entry).fullmatch(test.outcome_id) for test in specs
+        ):
+            problems.append(f"allowlist entry {entry} names no spec test")
     for test in specs:
         if test.issue is None:
             hits = [e for e in entries if allowlist_regex(e).fullmatch(test.outcome_id)]
@@ -321,8 +332,9 @@ def test_a_marker_that_breaks_a_rule_is_reported(source: str, needle: str) -> No
     (_PAGE_SRC.replace("known failure, #5", "met"), "marker says"),
     (_PAGE_SRC + "| IB-03 | b | c | `tests/t.py::test_c` | met |\n", "has 0 tests"),
     (_PAGE_SRC.replace("`tests/t.py::test_a`", "`scripts/a.py`"), "checked outside pytest"),
+    (_PAGE_SRC + "| IB-01 | b | c | `tests/t.py::test_a` | met |\n", "appears twice"),
 ], ids=["unknown-row", "wrong-test", "wrong-issue", "unmet-read-as-met", "row-without-test",
-        "script-row-with-test"])
+        "script-row-with-test", "duplicate-row"])
 def test_a_page_that_disagrees_with_the_markers_is_reported(page: str, needle: str) -> None:
     scan = scan_sources({"tests/t.py": _SPEC_SRC})
     assert any(needle in p for p in check_page(scan.specs, page))
@@ -333,9 +345,22 @@ def test_a_page_that_disagrees_with_the_markers_is_reported(page: str, needle: s
     ("# known failure, IB-02\ntests.t::test_b\n", "doesn't name #5"),
     (_ALLOW_SRC + "# #1\ntests.t::test_a\n", "names met spec test"),
     (_ALLOW_SRC + "# #1\ntests.t::*\n", "names met spec test"),
-], ids=["missing", "comment-without-issue", "met-entry", "met-by-glob"])
+    (_ALLOW_SRC + "# #5\ntests.t::test_renamed\n", "names no spec test"),
+], ids=["missing", "comment-without-issue", "met-entry", "met-by-glob", "stale-entry"])
 def test_an_allowlist_that_disagrees_with_the_markers_is_reported(
     allowlist: str, needle: str,
 ) -> None:
     scan = scan_sources({"tests/t.py": _SPEC_SRC})
     assert any(needle in p for p in check_allowlist(scan.specs, allowlist))
+
+
+def test_a_spec_test_in_a_nested_class_keeps_every_class_in_its_ids() -> None:
+    source = (
+        "from tests.spec_marks import spec\n"
+        "class TestOuter:\n    class TestInner:\n"
+        "        @spec('IB-01')\n        def test_y(self): pass\n"
+    )
+    (test,) = scan_sources({"tests/t.py": source}).specs
+    assert (test.node, test.outcome_id) == (
+        "tests/t.py::TestOuter::TestInner::test_y", "tests.t.TestOuter.TestInner::test_y",
+    )
