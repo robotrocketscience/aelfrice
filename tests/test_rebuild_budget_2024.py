@@ -196,7 +196,7 @@ def test_the_lock_lane_stays_within_the_rebuild_budget(
     sandbox.fire_compact()
     summary = sandbox.pack_summary()
     assert summary["total_chars_packed"] <= 16_000
-    assert summary["n_packed"] == 16_000 // 303  # 76 tokens each: 52 locks
+    assert summary["n_packed"] == 4000 // -(-303 // 4)  # 76 tokens a lock: 52
     assert summary["n_dropped_by_budget"] == 60 - summary["n_packed"]
 
 
