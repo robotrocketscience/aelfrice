@@ -19,6 +19,7 @@ import os
 import re
 import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -145,6 +146,17 @@ def _belief_lines(block: str) -> list[str]:
     return [line for line in block.split("\n") if line.startswith("    <belief ")]
 
 
+def _kept_lock_ids(block: str) -> list[str]:
+    return [
+        m.group(1) for line in _belief_lines(block)
+        if (m := _LOCKED_ID_RE.match(line))
+    ]
+
+
+def _naming_lines(block: str) -> list[str]:
+    return [line for line in block.split("\n") if "aelf locked" in line]
+
+
 def test_budget_used_counts_the_belief_lines_the_hook_emits(
     sandbox: _Sandbox,
 ) -> None:
@@ -201,13 +213,39 @@ def test_the_block_names_the_locks_the_budget_left_out(
     _seed_locks(sandbox, 10)
     order = sandbox.locked_ids_in_render_order()
     block = sandbox.fire_compact()
-    kept = [
-        m.group(1) for line in _belief_lines(block)
-        if (m := _LOCKED_ID_RE.match(line))
-    ]
+    kept = _kept_lock_ids(block)
     assert kept == order[:6]  # ceil(303 / 4) = 76 tokens a lock, 6 * 76 <= 500
-    named = [line for line in block.split("\n") if "aelf locked" in line]
+    named = _naming_lines(block)
     assert len(named) == 1, block
     assert "4 user lock(s)" in named[0]
     assert all(lock_id in named[0] for lock_id in order[6:])
     assert not any(lock_id in named[0] for lock_id in kept)
+
+
+def test_a_later_lock_that_fits_still_packs(sandbox: _Sandbox) -> None:
+    """A lock too large for what is left doesn't shut out a smaller one.
+
+    The baseline's #1639 trim keeps every lock the room holds, in render
+    order, and cuts the rest; the rebuild lock lane does the same. Budget
+    100 tokens: the first lock (76) fits, the second (76) doesn't, and the
+    third (8) does. `locked_at` sets the render order, newest first.
+    """
+    (sandbox.cwd / ".aelfrice.toml").write_text(
+        "[rebuilder]\ntoken_budget = 100\n", encoding="utf-8",
+    )
+    first, second, third = (
+        replace(b, locked_at=f"2026-01-01T0{hour}:00:00+00:00")
+        for b, hour in (
+            (_belief(_lock_text(0), locked=True, session_id=None), 3),
+            (_belief(_lock_text(1), locked=True, session_id=None), 2),
+            (_belief("Short lock: tag releases.", locked=True, session_id=None), 1),
+        )
+    )
+    sandbox.seed([first, second, third])
+    assert sandbox.locked_ids_in_render_order() == [first.id, second.id, third.id]
+    block = sandbox.fire_compact()
+    kept = _kept_lock_ids(block)
+    assert kept == [first.id, third.id]
+    named = _naming_lines(block)
+    assert len(named) == 1, block
+    assert "1 user lock(s)" in named[0] and second.id in named[0]

@@ -309,8 +309,8 @@ def rebuild_v14(
     reads the user lock store; `()` keeps L0 to the repository's locks,
     which a measurement over a fixed corpus passes.
 
-    `bound_locks` (#2024) holds L0 to `token_budget` as well: locks pack
-    in render order while they fit, and the block names the rest in one
+    `bound_locks` (#2024) holds L0 to `token_budget` as well: each lock,
+    in render order, packs if it still fits, and the block names the rest in one
     line that points to `aelf locked`. Off by default, so L0 packs whole;
     the post-compaction `SessionStart` caller turns it on.
     """
@@ -372,39 +372,31 @@ def rebuild_v14(
             bm25_raw,
         )
 
-    # Pack, accounting tokens. L0 always survives.
+    # Pack, accounting tokens. L0 survives whole unless `bound_locks`.
     # Output-level content_hash dedup (#281): different belief_ids can
     # share a content_hash (re-ingest before #219, multi-source ingest,
     # or any future dedup gap). Without this, the rebuild block can
     # surface 10+ identical lines. Locked wins (it's prepended whole);
     # subsequent tiers skip any hash already packed.
-    # #2024: with `bound_locks`, L0 is the longest render-order prefix
-    # that fits the budget.
-    used = 0
-    n_kept = 0
-    for b in locked:
-        cost = _estimate_belief_tokens(b, compress_on=compress_on)
-        if bound_locks and used + cost > token_budget:
-            break
-        used += cost
-        n_kept += 1
-    out: list[Belief] = locked[:n_kept]
-    omitted_lock_ids: list[str] = [b.id for b in locked[n_kept:]]
-    seen_hashes: set[str] = {b.content_hash for b in out}
-    hash_to_packed_id: dict[str, str] = {b.content_hash: b.id for b in out}
-
+    #
     # #288 phase-1a: track per-candidate decision metadata so the
     # rebuild_log records every belief the rebuilder considered, not
     # just those it packed. Order: L0, then session-scoped, then L2.5/L1.
+    #
+    # #2024: with `bound_locks`, L0 keeps each lock, in render order, that
+    # still fits the budget, and names the rest.
     log_candidates: list[dict[str, object]] = []
-    n_dropped_by_dedup = 0
-    n_dropped_by_budget = 0
-    n_dropped_by_floor = 0
-    budget_exceeded_session = False
-    budget_exceeded_non_locked = False
-
-    for i, b in enumerate(locked):
-        dropped = i >= n_kept
+    used = 0
+    out: list[Belief] = []
+    omitted_lock_ids: list[str] = []
+    for b in locked:
+        cost = _estimate_belief_tokens(b, compress_on=compress_on)
+        dropped = bound_locks and used + cost > token_budget
+        if dropped:
+            omitted_lock_ids.append(b.id)
+        else:
+            out.append(b)
+            used += cost
         log_candidates.append(
             {
                 "belief_id": b.id,
@@ -415,7 +407,13 @@ def rebuild_v14(
                 "reason": "budget_exceeded" if dropped else None,
             }
         )
-    n_dropped_by_budget += len(omitted_lock_ids)
+    seen_hashes: set[str] = {b.content_hash for b in out}
+    hash_to_packed_id: dict[str, str] = {b.content_hash: b.id for b in out}
+    n_dropped_by_dedup = 0
+    n_dropped_by_budget = len(omitted_lock_ids)
+    n_dropped_by_floor = 0
+    budget_exceeded_session = False
+    budget_exceeded_non_locked = False
 
     for b in session_hits:
         decision: str
@@ -890,9 +888,9 @@ def _format_block(
         lines.append("  </retrieved-beliefs>")
     if omitted_lock_ids:
         # #2024: the locks `rebuild_v14(bound_locks=True)` left out.
-        lines.append("  " + lock_overflow_line(
+        lines.append("  " + _xml_escape(lock_overflow_line(
             omitted_lock_ids, limit="the rebuild budget",
-        ).strip("\n"))
+        ).strip("\n")))
     lines.append("  <continue/>")
     lines.append(CLOSE_TAG)
     lines.append("")
