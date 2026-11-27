@@ -139,7 +139,10 @@ several ids.
 - **Source identity.** Each ingest anchors the belief to its fact file in
   `belief_documents`, under the URI `claude-memory:<hash>`. The hash covers the
   project directory name and the file name, so the hook's path and the sweep's
-  path give one file the same URI, and the anchor holds no local path.
+  path give one file the same URI, and the anchor holds no local path. When
+  another source already stored the body's exact text, such as a typed prompt,
+  the ingest corroborates that belief and doesn't anchor it, so no later edit of
+  the file retires it.
 - **Retire.** The ingest then retires each other active belief anchored to the
   file, with the soft-delete `aelf retire` uses, so the evidence trail stays.
   Each retired belief gets one `feedback_history` row of valence 0 under
@@ -149,17 +152,21 @@ several ids.
 - **Revert.** When a file goes back to a version the mirror retired, the ingest
   restores that version and writes a valence 0 row under
   `claude_memory:restore`. A version that you or another pass retired stays
-  retired.
+  retired, and the edit still retires the other versions, so the file can end
+  with no active belief.
 - **Repair.** A store written before #2023 has no anchors.
   `aelf doctor --retire-mirror-versions` lists each fact file's current belief
   and its earlier versions, and `--apply` anchors the current version and
   retires the earlier ones. A belief without an anchor counts as a file's
   version when the mirror minted it and its first line matches exactly one fact
   file's current first line. A mirrored belief that matches no file, or more
-  than one, is listed and kept.
+  than one, is listed and kept, and so is a belief that is still the only
+  version of a fact file outside the directory the pass reads. `--apply`
+  retires exactly the beliefs the dry run lists.
 
-The prompt hook also drops a belief whose capped text repeats an earlier
-belief's, so two beliefs that differ only past the cap emit one element.
+The prompt hook also drops a belief whose capped text repeats the text of a
+higher-ranked hit, so two beliefs that differ only past the cap emit one
+element. This runs whatever `collapse_duplicate_hashes` is set to.
 
 `SUPERSEDES` edges are still out of scope.
 
