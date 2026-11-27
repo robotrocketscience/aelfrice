@@ -12,8 +12,11 @@ Usage:
     pinned.py run --root DIR [--name N] [--tree TREE] [--cwd PATH] [--keep VAR]...
                   [--write | --dry-run] [--json] -- CMD...
 
-Exit 0 on success, 1 when the child exits non-zero, 2 on a wrong command
-line or a refused path.
+Output shows the pinned values and PATH, and only the names of the
+variables passed through from the caller, so no caller secret is printed.
+
+Exit 0 on success, 1 when the child exits non-zero or can't start, 2 on a
+wrong command line, a refused path, or a Python older than 3.12.
 """
 from __future__ import annotations
 
@@ -24,7 +27,11 @@ import subprocess
 import sys
 from pathlib import Path
 
-from _lib import cli, env, paths
+if sys.version_info < (3, 12):  # noqa: UP036 (the shebang can find an older python3)
+    print("pinned: needs Python 3.12 or newer; run it with the repo's .venv/bin/python", file=sys.stderr)
+    sys.exit(2)
+
+from _lib import cli, env, paths  # noqa: E402
 
 
 def _build(args: argparse.Namespace) -> env.Pinned:
@@ -41,7 +48,7 @@ def _text(pinned: env.Pinned) -> str:
 
 def _env(args: argparse.Namespace) -> int:
     pinned = _build(args)
-    cli.emit({"env": pinned.env, "cwd": str(pinned.cwd), "pins": sorted(pinned.pins)}, args.json, _text(pinned))
+    cli.emit(env.report(pinned), args.json, _text(pinned))
     return cli.EXIT_OK
 
 
@@ -54,13 +61,17 @@ def _run(args: argparse.Namespace) -> int:
     pinned = _build(args)
     if not args.write:
         cli.emit(
-            {"env": pinned.env, "cwd": str(pinned.cwd), "command": command, "write": False},
+            {**env.report(pinned), "command": command, "write": False},
             args.json,
             f"{_text(pinned)}\nwould run: {shlex.join(command)}",
         )
         return cli.EXIT_OK
-    env.make_folders(pinned)
-    code = subprocess.run(command, env=pinned.env, cwd=pinned.cwd, check=False).returncode
+    try:
+        env.make_folders(pinned)
+        code = subprocess.run(command, env=pinned.env, cwd=pinned.cwd, check=False).returncode
+    except OSError as exc:
+        print(f"pinned: could not start the command ({type(exc).__name__})", file=sys.stderr)
+        return cli.EXIT_FAIL
     print(f"pinned: child exited {code}", file=sys.stderr)
     return cli.EXIT_OK if code == 0 else cli.EXIT_FAIL
 

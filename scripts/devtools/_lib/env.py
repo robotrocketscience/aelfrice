@@ -126,8 +126,8 @@ def build(
     """The child's environment and working folder for `ROOT/NAME/`."""
     if not _NAME.fullmatch(name):
         raise UsageError("--name must be one folder name of letters, digits, '.', '_', or '-'")
-    base = paths.resolve_under(root, name)
-    home = base / "home"
+    paths.resolve_under(root, name)
+    home = paths.resolve_under(root, os.path.join(name, "home"))
     pins = _pins(root, home, caller)
     for var in keep:
         if var in pins or _git_removed(var):
@@ -137,8 +137,14 @@ def build(
         del env[k]
     env.update(pins)
     env["PATH"] = _path(caller, tree)
-    work = paths.resolve_under(root, cwd) if cwd is not None else base / "work"
+    work = paths.resolve_under(root, cwd if cwd is not None else os.path.join(name, "work"))
     return Pinned(env=env, pins=pins, home=home, cwd=work)
+
+
+def report(pinned: Pinned) -> dict[str, object]:
+    """What `pinned` shows: pinned values and PATH, and only the names of passed-through variables."""
+    shown = {**pinned.pins, "PATH": pinned.env["PATH"]}
+    return {"env": shown, "kept": sorted(set(pinned.env) - set(shown)), "cwd": str(pinned.cwd)}
 
 
 def make_folders(pinned: Pinned) -> None:

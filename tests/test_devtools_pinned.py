@@ -277,6 +277,44 @@ def test_pinned_root_from_environment(root: Path, tmp_path: Path, caller_cwd: Pa
     shown: dict[str, Any] = json.loads(done.stdout)
     assert shown["env"]["HOME"] == str(root / "default" / "home")
     assert "AELF_TOOLS_ROOT" not in shown["env"]
+    assert "AELF_TOOLS_ROOT" not in shown["kept"]
+
+
+@pytest.mark.parametrize("command", ["env", "env-json", "dry-run", "dry-run-json"])
+def test_pinned_output_names_but_never_prints_caller_values(
+    root: Path, tmp_path: Path, caller_cwd: Path, command: str
+) -> None:
+    marker = "caller-value-marker-0451"
+    args = ["env", "--root", str(root)] if command.startswith("env") else ["run", "--root", str(root)]
+    if command.endswith("json"):
+        args.append("--json")
+    if command.startswith("dry-run"):
+        args += ["--", "true"]
+    done = _pinned(args, _caller(tmp_path, SOME_TOKEN=marker), caller_cwd)
+    assert done.returncode == 0, done.stderr
+    assert marker not in done.stdout
+    if command.endswith("json"):
+        assert "SOME_TOKEN" in json.loads(done.stdout)["kept"]
+
+
+@pytest.mark.parametrize("sub", ["home", "work"])
+def test_pinned_symlinked_subfolder_refused(root: Path, tmp_path: Path, caller_cwd: Path, sub: str) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (root / "default").mkdir()
+    (root / "default" / sub).symlink_to(outside, target_is_directory=True)
+    done = _pinned(["run", "--root", str(root), "--write", "--", sys.executable, "-c", "pass"], _caller(tmp_path), caller_cwd)
+    assert done.returncode == 2
+    assert "outside the allowed root" in done.stderr
+    assert list(outside.iterdir()) == []
+
+
+def test_pinned_missing_command_exits_1(root: Path, tmp_path: Path, caller_cwd: Path) -> None:
+    missing = str(tmp_path / "no-such-command")
+    done = _pinned(["run", "--root", str(root), "--write", "--", missing], _caller(tmp_path), caller_cwd)
+    assert done.returncode == 1
+    assert "could not start the command (FileNotFoundError)" in done.stderr
+    assert "Traceback" not in done.stderr
 
 
 def test_pinned_env_text_lists_the_pins(root: Path, tmp_path: Path, caller_cwd: Path) -> None:
@@ -348,11 +386,13 @@ def test_pinned_matches_conftest(root: Path, tmp_path: Path, caller_cwd: Path, k
     caller = _caller(tmp_path, kill_switches, **{name: "decoy" for name in cleared})
     done = _pinned(["env", "--root", str(root), "--json"], caller, caller_cwd)
     assert done.returncode == 0, done.stderr
-    child: dict[str, str] = json.loads(done.stdout)["env"]
+    shown: dict[str, Any] = json.loads(done.stdout)
+    child: dict[str, str] = shown["env"]
+    kept: list[str] = shown["kept"]
     for name, literal in sorted(set_names.items()):
         assert name in child, f"conftest sets {name}; pinned leaves it unset"
         if literal is not None:
             assert child[name] == literal, f"conftest sets {name}={literal}; pinned gives {child[name]}"
     for name in sorted(cleared - _CLEARED_BUT_SET):
-        assert name not in child, f"conftest clears {name}; pinned keeps it"
+        assert name not in child and name not in kept, f"conftest clears {name}; pinned keeps it"
     assert child["GIT_CEILING_DIRECTORIES"] == str(root)

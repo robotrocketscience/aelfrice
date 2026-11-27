@@ -253,22 +253,71 @@
       "break": "computation",
       "kind": "anchor",
       "file": "scripts/devtools/_lib/env.py",
-      "old": "else base / \"work\"\n",
-      "new": "else Path.cwd()\n",
+      "old": "    work = paths.resolve_under(root, cwd if cwd is not None else os.path.join(name, \"work\"))\n",
+      "new": "    work = paths.resolve_under(root, cwd) if cwd is not None else Path.cwd()\n",
       "tests": [
         "tests/test_devtools_pinned.py::test_pinned_child_cwd_under_root"
       ]
     },
     {
       "id": "cwd-guard-deleted",
-      "row": "--cwd skips the destination guard",
+      "row": "--cwd and the work folder skip the destination guard",
       "break": "call site",
       "kind": "anchor",
       "file": "scripts/devtools/_lib/env.py",
-      "old": "    work = paths.resolve_under(root, cwd) if",
-      "new": "    work = Path(cwd) if",
+      "old": "    work = paths.resolve_under(root, cwd if cwd is not None else os.path.join(name, \"work\"))\n",
+      "new": "    work = Path(cwd) if cwd is not None else root / name / \"work\"\n",
       "tests": [
-        "tests/test_devtools_pinned.py::test_pinned_cwd_outside_root_refused"
+        "tests/test_devtools_pinned.py::test_pinned_cwd_outside_root_refused",
+        "tests/test_devtools_pinned.py::test_pinned_symlinked_subfolder_refused[work]"
+      ]
+    },
+    {
+      "id": "home-guard-deleted",
+      "row": "the home folder skips the destination guard",
+      "break": "call site",
+      "kind": "anchor",
+      "file": "scripts/devtools/_lib/env.py",
+      "old": "    home = paths.resolve_under(root, os.path.join(name, \"home\"))\n",
+      "new": "    home = root / name / \"home\"\n",
+      "tests": [
+        "tests/test_devtools_pinned.py::test_pinned_symlinked_subfolder_refused[home]"
+      ]
+    },
+    {
+      "id": "report-call-prints-env",
+      "row": "print a caller's value",
+      "break": "call site",
+      "kind": "anchor",
+      "file": "scripts/devtools/pinned.py",
+      "old": "    cli.emit(env.report(pinned), args.json, _text(pinned))\n",
+      "new": "    cli.emit({\"env\": pinned.env, \"kept\": []}, args.json, _text(pinned))\n",
+      "tests": [
+        "tests/test_devtools_pinned.py::test_pinned_output_names_but_never_prints_caller_values[env-json]"
+      ]
+    },
+    {
+      "id": "report-returns-env",
+      "row": "print a caller's value",
+      "break": "computation",
+      "kind": "anchor",
+      "file": "scripts/devtools/_lib/env.py",
+      "old": "    shown = {**pinned.pins, \"PATH\": pinned.env[\"PATH\"]}\n",
+      "new": "    shown = dict(pinned.env)\n",
+      "tests": [
+        "tests/test_devtools_pinned.py::test_pinned_output_names_but_never_prints_caller_values"
+      ]
+    },
+    {
+      "id": "start-error-uncaught",
+      "row": "a command that can't start prints a traceback",
+      "break": "call site",
+      "kind": "anchor",
+      "file": "scripts/devtools/pinned.py",
+      "old": "    except OSError as exc:\n",
+      "new": "    except ZeroDivisionError as exc:\n",
+      "tests": [
+        "tests/test_devtools_pinned.py::test_pinned_missing_command_exits_1"
       ]
     },
     {
@@ -361,7 +410,7 @@
       "break": "call site",
       "kind": "anchor",
       "file": "scripts/devtools/pinned.py",
-      "old": "    if not args.write:\n        cli.emit(\n            {\"env\": pinned.env, \"cwd\": str(pinned.cwd), \"command\": command, \"write\": False},\n            args.json,\n            f\"{_text(pinned)}\\nwould run: {shlex.join(command)}\",\n        )\n        return cli.EXIT_OK\n",
+      "old": "    if not args.write:\n        cli.emit(\n            {**env.report(pinned), \"command\": command, \"write\": False},\n            args.json,\n            f\"{_text(pinned)}\\nwould run: {shlex.join(command)}\",\n        )\n        return cli.EXIT_OK\n",
       "new": "",
       "tests": [
         "tests/test_devtools_pinned.py::test_pinned_run_without_write_starts_no_process"
