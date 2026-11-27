@@ -80,12 +80,13 @@ class Sandbox:
         for d in (self.work, self.home, root / "xdg", root / "transcripts"):
             d.mkdir(parents=True)
         (self.home / ".gitconfig").write_text("", encoding="utf-8")
+        self.user_store = root / "user" / "memory.db"
         exports = {
             "HOME": self.home,
             "USERPROFILE": self.home,
             "XDG_CONFIG_HOME": root / "xdg",
             "XDG_CACHE_HOME": root / "cache",
-            "AELFRICE_USER_DB": root / "user" / "memory.db",
+            "AELFRICE_USER_DB": self.user_store,
             "AELFRICE_TRANSCRIPTS_DIR": root / "transcripts",
             "AELFRICE_KNOWLEDGE_DEPS": root / "knowledge_deps.json",
             "AELFRICE_MCP_CONFIG": root / "mcp.json",
@@ -173,7 +174,7 @@ def test_read_command_creates_no_store(
 def test_an_empty_store_folder_gets_no_store(
     sandbox: Sandbox, argv: tuple[str, ...],
 ) -> None:
-    """With the folder there, only the check stops the open creating a file."""
+    """With the folder there, a plain open would create the file."""
     sandbox.store.parent.mkdir(parents=True)
     proc = sandbox.aelf(*argv)
     assert proc.returncode == 0, proc.stdout + proc.stderr
@@ -281,58 +282,72 @@ def test_search_still_returns_a_peer_hit(sandbox: Sandbox) -> None:
     assert not sandbox.store.parent.exists()
 
 
-# Runs the CLI with the store changed after the presence check passes
-# and before the open, the window a concurrent delete or write hits.
-# argv[2] is what happens there: "file" removes the store file and its
-# sidecars, "rmdir" removes its folder, and "back" removes the folder,
-# then has a writer put the store back as the open rechecks for it.
+# Runs the CLI with the store at argv[1] changed while a reporting command
+# opens it. The store open is wrapped, so each change is keyed to what the
+# open does, not to how often anything is called. argv[2] is the change:
+#   file   the store file and its sidecars go before the writable open
+#   rmdir  the store's folder goes before the writable open
+#   back   the folder goes before the writable open, and a writer puts
+#          the store back as soon as an open of it fails
+#   flap   the writable open is refused for lack of write access, and the
+#          folder goes before the read-only open
+#   shrink the store is cut to 0 bytes as the writable open is refused
+#          for lack of write access
 _RACE = """\
-import shutil, sys
+import shutil, sqlite3, sys
 from pathlib import Path
 from aelfrice import cli, db_paths
-from aelfrice.store import MemoryStore
 store, mode = Path(sys.argv[1]), sys.argv[2]
-real_identity = db_paths.store_identity
-real_size = db_paths.store_file_size
-checks = []
-def racy_identity(selection):
-    ident = real_identity(selection)
-    if mode == "file":
-        for suffix in ("", "-wal", "-shm"):
-            Path(f"{store}{suffix}").unlink(missing_ok=True)
-    else:
+real_open = db_paths.MemoryStore
+def racy_open(path, *args, **kwargs):
+    if Path(path) != store:
+        return real_open(path, *args, **kwargs)
+    read_only = kwargs.get("read_only", False)
+    if not read_only:
+        if mode == "file":
+            for suffix in ("", "-wal", "-shm"):
+                Path(f"{store}{suffix}").unlink(missing_ok=True)
+        elif mode in ("rmdir", "back"):
+            shutil.rmtree(store.parent)
+        elif mode in ("flap", "shrink"):
+            if mode == "shrink":
+                for suffix in ("-wal", "-shm"):
+                    Path(f"{store}{suffix}").unlink(missing_ok=True)
+                store.write_bytes(b"")
+            raise sqlite3.OperationalError("attempt to write a readonly database")
+    elif mode == "flap":
         shutil.rmtree(store.parent)
-    return ident
-def racy_size(path):
-    if Path(path) == store:
-        checks.append(path)
-        if mode == "back" and len(checks) == 2:
-            store.parent.mkdir()
-            MemoryStore(str(store)).close()
-    return real_size(path)
-db_paths.store_identity = racy_identity
-db_paths.store_file_size = racy_size
+    try:
+        return real_open(path, *args, **kwargs)
+    except sqlite3.DatabaseError:
+        if mode == "back" and not store.exists():
+            store.parent.mkdir(exist_ok=True)
+            real_open(str(store)).close()
+        raise
+db_paths.MemoryStore = racy_open
 sys.exit(cli.main(sys.argv[3:]))
 """
 
 
 def _race(
-    sandbox: Sandbox, mode: str, argv: tuple[str, ...],
+    sandbox: Sandbox, mode: str, argv: tuple[str, ...], *, store: Path | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    sandbox.store.parent.mkdir(parents=True)
-    MemoryStore(str(sandbox.store)).close()
-    return sandbox.run("-c", _RACE, str(sandbox.store), mode, *argv)
+    target = sandbox.store if store is None else store
+    target.parent.mkdir(parents=True)
+    MemoryStore(str(target)).close()
+    return sandbox.run("-c", _RACE, str(target), mode, *argv)
 
 
-@pytest.mark.parametrize("mode", ["file", "rmdir"])
+@pytest.mark.parametrize("mode", ["file", "rmdir", "flap"])
 @pytest.mark.parametrize("case", _READ_COMMANDS, ids=_command_id)
-def test_a_store_deleted_before_the_open_reads_as_missing(
+def test_a_store_deleted_during_the_open_reads_as_missing(
     sandbox: Sandbox, case: tuple[tuple[str, ...], int], mode: str,
 ) -> None:
     argv, expected_rc = case
     proc = _race(sandbox, mode, argv)
     assert proc.returncode == expected_rc, proc.stdout + proc.stderr
     assert "Traceback" not in proc.stderr, proc.stderr
+    assert "cannot open the store" not in proc.stderr, proc.stderr
     assert f"{_NO_STORE} {sandbox.store}" in proc.stdout + proc.stderr
     assert not sandbox.store.exists()
     if mode == "file":
@@ -342,7 +357,19 @@ def test_a_store_deleted_before_the_open_reads_as_missing(
 
 
 @pytest.mark.parametrize("case", _READ_COMMANDS, ids=_command_id)
-def test_a_store_put_back_before_the_recheck_is_read(
+def test_a_store_emptied_during_the_open_reads_as_no_store(
+    sandbox: Sandbox, case: tuple[tuple[str, ...], int],
+) -> None:
+    argv, expected_rc = case
+    proc = _race(sandbox, "shrink", argv)
+    assert proc.returncode == expected_rc, proc.stdout + proc.stderr
+    assert "Traceback" not in proc.stderr, proc.stderr
+    assert f"{_NO_STORE} {sandbox.store}" in proc.stdout + proc.stderr
+    assert sandbox.store.stat().st_size == 0
+
+
+@pytest.mark.parametrize("case", _READ_COMMANDS, ids=_command_id)
+def test_a_store_put_back_after_a_failed_open_is_read(
     sandbox: Sandbox, case: tuple[tuple[str, ...], int],
 ) -> None:
     argv, expected_rc = case
@@ -353,6 +380,33 @@ def test_a_store_put_back_before_the_recheck_is_read(
     assert "cannot open the store" not in proc.stderr, proc.stderr
     assert _NO_STORE not in proc.stdout + proc.stderr
     assert sandbox.store.is_file()
+
+
+_USER_STORE_WARNING = "cannot read the user lock store"
+
+
+def test_locked_reads_an_empty_user_store_as_none(sandbox: Sandbox) -> None:
+    """A 0-byte user store holds no locks, and `locked` writes none into it."""
+    sandbox.user_store.parent.mkdir(parents=True)
+    sandbox.user_store.write_bytes(b"")
+    proc = sandbox.aelf("locked", "--json")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert json.loads(proc.stdout) == []
+    assert _USER_STORE_WARNING not in proc.stderr, proc.stderr
+    assert sandbox.user_store.stat().st_size == 0
+    assert sorted(f.name for f in sandbox.user_store.parent.iterdir()) == ["memory.db"]
+
+
+@pytest.mark.parametrize("mode", ["file", "rmdir", "flap"])
+def test_locked_never_recreates_a_user_store_deleted_during_the_open(
+    sandbox: Sandbox, mode: str,
+) -> None:
+    proc = _race(sandbox, mode, ("locked", "--json"), store=sandbox.user_store)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "Traceback" not in proc.stderr, proc.stderr
+    assert json.loads(proc.stdout) == []
+    assert _USER_STORE_WARNING not in proc.stderr, proc.stderr
+    assert not sandbox.user_store.exists()
 
 
 @pytest.mark.skipif(
