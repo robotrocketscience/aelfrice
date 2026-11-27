@@ -2065,7 +2065,8 @@ def _cmd_rebuild(args: argparse.Namespace, out: object) -> int:
     The block it prints is not the one a compaction injects (#2024):
     the post-compaction `SessionStart` hook holds the locks to the
     budget, skips the ones its baseline block showed, and cuts the block
-    to the hook's output limit. This command packs every lock whole.
+    to the hook's output limit. This command packs every lock, whatever
+    the budget.
     """
     from aelfrice.context_rebuilder import (
         find_aelfrice_log,
