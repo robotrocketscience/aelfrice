@@ -217,3 +217,15 @@ def test_a_locked_earlier_version_stays_active(env: Env) -> None:
         "The quokka ledger is reconciled hourly.", v1,
     ]
 
+
+
+def test_reconcile_sweep_retires_the_earlier_version_too(env: Env) -> None:
+    path = env.memory / "ledger.md"
+    path.write_text(_FRONTMATTER + _ledger(2), encoding="utf-8")
+    for n in (2, 3):
+        path.write_text(_FRONTMATTER + _ledger(n), encoding="utf-8")
+        proc = env.run("aelf", "reconcile-claude-memory", "--force")
+        assert proc.returncode == 0, proc.stderr
+    rows = env.rows()
+    assert len(rows) == 2
+    assert env.active() == [(rows[1][0], _ledger(3).strip())]
