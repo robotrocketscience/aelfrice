@@ -165,13 +165,15 @@ def _seed(db: Path, *, n_locks: int = _LOCKS) -> None:
             store.insert_belief(
                 _mk(
                     f"C{i:031d}",
-                    "coreword unrelated material " + "w" * 200,
+                    f"{i:03d} coreword unrelated material " + "w" * 200,
                     alpha=4.0,
                 )
             )
+        # #2023: distinct text per belief, as the hook drops a hit whose
+        # rendered text repeats an earlier one.
         for i in range(_HITS):
             store.insert_belief(
-                _mk(f"H{i:031d}", f"{_WORD} fact " + "z" * 400)
+                _mk(f"H{i:031d}", f"{i:03d} {_WORD} fact " + "z" * 400)
             )
     finally:
         store.close()

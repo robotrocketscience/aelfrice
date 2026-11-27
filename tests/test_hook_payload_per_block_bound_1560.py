@@ -165,7 +165,11 @@ def _seed(db: Path, *, n_locks: int, n_hits: int) -> None:
                 _mk(f"L{i:031d}", "lockword " + "q" * 150, locked=True)
             )
         for i in range(n_hits):
-            store.insert_belief(_mk(f"H{i:031d}", f"{_WORD} fact " + "z" * 400))
+            # #2023: a distinct prefix per hit, as the hook drops a hit
+            # whose rendered text repeats an earlier one.
+            store.insert_belief(
+                _mk(f"H{i:031d}", f"{i:03d} {_WORD} fact " + "z" * 400)
+            )
     finally:
         store.close()
 

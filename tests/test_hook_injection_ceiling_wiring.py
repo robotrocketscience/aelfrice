@@ -177,7 +177,11 @@ def _seed(
             core_ids.append(bid)
         for i in range(n_hits):
             bid = f"H{i:031d}"
-            store.insert_belief(_mk(bid, f"{_WORD} fact " + "z" * hit_chars))
+            # #2023: a distinct prefix per hit, as the hook drops a hit
+            # whose rendered text repeats an earlier one.
+            store.insert_belief(
+                _mk(bid, f"{i:03d} {_WORD} fact " + "z" * hit_chars)
+            )
             hit_ids.append(bid)
         for i in range(n_long):
             bid = f"B{i:031d}"

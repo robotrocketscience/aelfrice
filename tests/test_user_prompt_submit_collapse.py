@@ -2,7 +2,8 @@
 
 Coverage:
 - Default config has collapse OFF.
-- When OFF, duplicate content hashes are NOT deduped.
+- When OFF, an exact duplicate still emits once: the hook drops a hit
+  whose rendered text repeats an earlier one (#2023).
 - When ON, duplicate content hashes are deduped (first occurrence wins).
 - Order of unique hits preserved after collapse.
 - Telemetry n_returned records pre-collapse count.
@@ -173,10 +174,10 @@ def test_load_config_walks_up_to_parent(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_collapse_off_keeps_duplicates_in_output(
+def test_collapse_off_still_emits_one_element_per_rendered_text(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """With collapse OFF, duplicates pass through to formatted output."""
+    """With collapse OFF, the rendered-text dedup still drops the repeat."""
     from aelfrice.hook import user_prompt_submit
     from aelfrice.models import LOCK_USER
 
@@ -200,8 +201,8 @@ def test_collapse_off_keeps_duplicates_in_output(
     user_prompt_submit(stdin=sin, stdout=sout, stderr=StringIO())
 
     output = sout.getvalue()
-    # All 3 should appear in the output (duplicates NOT removed).
-    assert output.count("duplicate text") == 2
+    # #2023: the repeat renders as the same element, so it is dropped.
+    assert output.count("duplicate text") == 1
 
     records = read_user_prompt_submit_telemetry(tel)
     assert records[0]["n_returned"] == 3

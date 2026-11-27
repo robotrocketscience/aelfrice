@@ -724,6 +724,16 @@ def _cap_belief_content(content: str, *, locked: bool = False) -> str:
     return content[:BELIEF_CONTENT_CHAR_CAP] + " […truncated]"
 
 
+def _rendered_content(h: Belief) -> str:
+    """The content one `<belief>` element carries, before escaping.
+
+    `_cap_belief_content` with the user-lock exemption. The renderer, the
+    injected-size sum, and the rendered-text dedup (#2023) all read it, so
+    they can't disagree on what an element holds.
+    """
+    return _cap_belief_content(h.content, locked=_is_user_locked(h))
+
+
 def resolve_block_ceiling(
     env: Mapping[str, str] | None = None,
     *,
@@ -2113,6 +2123,25 @@ def _dedup_by_content_hash(hits: list[Belief]) -> list[Belief]:
         digest = hashlib.sha1(h.content.encode()).hexdigest()
         if digest not in seen_hashes:
             seen_hashes.add(digest)
+            result.append(h)
+    return result
+
+
+def _dedup_by_rendered_text(hits: list[Belief]) -> list[Belief]:
+    """Drop each hit whose rendered text repeats an earlier hit's (#2023).
+
+    Keyed on the content `_belief_element_line` emits, after
+    `_cap_belief_content`, so two stored beliefs that share their first
+    `BELIEF_CONTENT_CHAR_CAP` characters emit one element. The first in
+    pack order is kept. A user lock is never dropped, as locks are never
+    trimmed (#379), but its text still drops a later unlocked repeat.
+    """
+    seen: set[str] = set()
+    result: list[Belief] = []
+    for h in hits:
+        rendered = _rendered_content(h)
+        if _is_user_locked(h) or rendered not in seen:
+            seen.add(rendered)
             result.append(h)
     return result
 
@@ -3563,6 +3592,9 @@ def user_prompt_submit(
             # AC6: optional dedup before formatting.
             if config.collapse_duplicate_hashes:
                 hits = _dedup_by_content_hash(hits)
+            # #2023: two beliefs whose text differs only past the cap
+            # render as the same element, so drop by the rendered text.
+            hits = _dedup_by_rendered_text(hits)
             # #1279: the exploration slot substitutes a never-injected
             # belief into the non-locked tail. Placed here, upstream of
             # both the rebuild log and `_record_injection_events`, so the
@@ -3769,10 +3801,7 @@ def user_prompt_submit(
                 # exactly at the over-ceiling boundary where the tail of
                 # the distribution is.
                 total_chars = sum(
-                    len(_cap_belief_content(
-                        h.content, locked=_is_user_locked(h)
-                    ))
-                    for h in emitted_hits
+                    len(_rendered_content(h)) for h in emitted_hits
                 )
                 # #1954: the host's prompt id when the payload carries a
                 # valid one, so these rows join the logger's turn line
@@ -4964,9 +4993,7 @@ def _belief_element_line(h: Belief) -> str:
     lock_attr = "user" if _is_user_locked(h) else "none"
     # #1551: the per-belief cap, exempting user-locked content. See
     # `BELIEF_CONTENT_CHAR_CAP` for why the bounds stop at a lock.
-    content = _escape_for_hook_block(
-        _cap_belief_content(h.content, locked=_is_user_locked(h))
-    )
+    content = _escape_for_hook_block(_rendered_content(h))
     # #1171: a wonder-synthesised phantom rendered byte-identically to a
     # belief the user actually said, so machine conjecture reached the
     # agent as ordinary retrieved context. The attribute is a fixed

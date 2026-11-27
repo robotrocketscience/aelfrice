@@ -229,3 +229,16 @@ def test_reconcile_sweep_retires_the_earlier_version_too(env: Env) -> None:
     rows = env.rows()
     assert len(rows) == 2
     assert env.active() == [(rows[1][0], _ledger(3).strip())]
+
+
+def test_prompt_hook_emits_one_element_for_two_beliefs_sharing_the_capped_text(
+    env: Env,
+) -> None:
+    shared = _ledger(30)
+    assert len(shared) > _CAP
+    env.write_fact("a.md", shared + "The quokka ledger keeps a weekly summary.\n")
+    env.write_fact("b.md", shared + "The quokka ledger keeps a monthly summary.\n")
+    assert len(env.active()) == 2
+    elements = env.prompt("what must the quokka ledger record before the nightly reconcile")
+    assert len(elements) == 1
+    assert elements[0][1] == shared[:_CAP] + " […truncated]"
