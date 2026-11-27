@@ -18,7 +18,9 @@ telemetry reader (`read_user_prompt_submit_telemetry`). `aelf doctor`
 reads both, and importing them from `aelfrice.hook` closed the cycle
 `hook -> cli -> doctor -> hook`. `hook.py` still binds both names, so
 existing callers keep working. Check the cycles with
-`scripts/import_cycles.py`.
+`scripts/import_cycles.py`. The telemetry file's path
+(`user_prompt_submit_telemetry_path`) moved here for the same reason
+(#2055), so the hook and doctor derive it with one function.
 """
 from __future__ import annotations
 
@@ -702,8 +704,18 @@ def memory_block_enabled(
 
 
 # ---------------------------------------------------------------------------
-# UserPromptSubmit telemetry reader
+# UserPromptSubmit telemetry path and reader
 # ---------------------------------------------------------------------------
+
+
+def user_prompt_submit_telemetry_path(db_path_val: Path) -> Path:
+    """Return the UserPromptSubmit telemetry file beside the store at `db_path_val`.
+
+    The hook writes here and `aelf doctor` reads here (#2055), both from
+    the store in use, so a store chosen by `AELFRICE_DB` or a marker keeps
+    its telemetry next to it.
+    """
+    return db_path_val.parent / "telemetry" / "user_prompt_submit.jsonl"
 
 
 def read_user_prompt_submit_telemetry(

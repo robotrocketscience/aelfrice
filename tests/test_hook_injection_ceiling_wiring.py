@@ -57,7 +57,7 @@ from aelfrice.hook import (
     _audit_path_for_db,
     _audit_tokens_from_block,
     _cap_belief_content,
-    _telemetry_path_for_db,
+    user_prompt_submit_telemetry_path,
     read_hook_audit,
     read_user_prompt_submit_telemetry,
     session_start,
@@ -890,7 +890,7 @@ def test_ups_total_chars_stays_in_one_unit_across_the_ceiling(
     out, err = _fire_ups(tmp_path, db, monkeypatch)
     assert "dropped" in err
 
-    tel = read_user_prompt_submit_telemetry(_telemetry_path_for_db(db))
+    tel = read_user_prompt_submit_telemetry(user_prompt_submit_telemetry_path(db))
     assert len(tel) == 1
     total_chars = tel[0]["total_chars"]
 
@@ -968,7 +968,7 @@ def test_ups_total_chars_sums_the_beliefs_the_ceiling_left_in_the_block(
     out, err = _fire_ups(tmp_path, db, monkeypatch, session_id=session_id)
     assert "dropped" in err, err
 
-    tel = read_user_prompt_submit_telemetry(_telemetry_path_for_db(db))
+    tel = read_user_prompt_submit_telemetry(user_prompt_submit_telemetry_path(db))
     assert len(tel) == 1
     total_chars = tel[0]["total_chars"]
 

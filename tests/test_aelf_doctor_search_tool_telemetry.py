@@ -221,17 +221,13 @@ def test_format_report_includes_telemetry_file_path(tmp_path: Path) -> None:
     assert str(tel) in text
 
 
-def test_format_report_no_tel_path_no_section(tmp_path: Path) -> None:
-    """When search_tool_telemetry_path is None and project root has no git,
-    the telemetry section is absent from the report."""
+def test_format_report_renders_with_tel_path_from_store(tmp_path: Path) -> None:
+    """When search_tool_telemetry_path is None, doctor derives it from the
+    store in use (#2055) and the report still renders."""
     report = diagnose(
         user_settings=tmp_path / "no-user.json",
         project_root=tmp_path / "no-proj",
         search_tool_telemetry_path=None,
     )
     text = format_report(report)
-    # No section header when no path could be derived.
-    # (_derive_telemetry_path fails for a non-git tmp dir)
-    # We can't assert the section is absent because the project may be
-    # inside a git repo (the test runner's cwd). Just assert no crash.
     assert isinstance(text, str)

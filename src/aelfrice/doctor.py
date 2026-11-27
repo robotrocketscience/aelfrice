@@ -59,10 +59,6 @@ if TYPE_CHECKING:
 # Search-tool telemetry section (v1.5.0 #155 AC8)
 # ---------------------------------------------------------------------------
 
-SEARCH_TOOL_TELEMETRY_SUBPATH: Final[str] = (
-    "aelfrice/telemetry/search_tool_hook.jsonl"
-)
-
 
 @dataclass(frozen=True)
 class SearchToolTelemetryStats:
@@ -487,10 +483,6 @@ def diagnose_reworded_support_log(
 # UserPromptSubmit telemetry section (#218 AC4)
 # ---------------------------------------------------------------------------
 
-USER_PROMPT_SUBMIT_TELEMETRY_SUBPATH: Final[str] = (
-    "aelfrice/telemetry/user_prompt_submit.jsonl"
-)
-
 
 @dataclass(frozen=True)
 class UserPromptSubmitTelemetryStats:
@@ -859,9 +851,10 @@ def diagnose(
     `known_cli_subcommands` is provided, doctor additionally checks
     the slash-commands directory (default `~/.claude/commands/aelf/`)
     for files naming subcommands the running CLI does not implement
-    (issue #115). When `search_tool_telemetry_path` is provided (or
-    derivable from the project root's git-common-dir), the
-    search_tool_hook telemetry section is populated. Similarly for
+    (issue #115). The search_tool_hook telemetry section reads
+    `search_tool_telemetry_path`, which defaults to the file beside the
+    store in use (`store_path`, else `db_path(project_root)`), where
+    the hook writes it (#2055). Similarly for
     `user_prompt_submit_telemetry_path` (#218 AC4).
     `aelfrice_projects_dir` overrides the default scan root for
     per-project DBs (`~/.aelfrice/projects`); useful in tests (#589).
@@ -975,12 +968,14 @@ def diagnose(
             slash_dir, known_cli_subcommands,
         )
     # v1.5.0 #155 AC8: populate search_tool_hook telemetry section.
+    # #2055: each telemetry file sits beside the store in use, found with
+    # the function its hook writes through.
+    telemetry_store = _telemetry_store(store_path, project_root)
     tel_path = search_tool_telemetry_path
-    if tel_path is None:
-        resolved_root = project_root if project_root is not None else Path.cwd()
-        tel_path = _derive_telemetry_path(
-            resolved_root, SEARCH_TOOL_TELEMETRY_SUBPATH,
-        )
+    if tel_path is None and telemetry_store is not None:
+        from aelfrice.hook_search_tool import telemetry_path_for_db  # noqa: PLC0415
+
+        tel_path = telemetry_path_for_db(telemetry_store)
     if tel_path is not None:
         report.search_tool_telemetry_path = tel_path
         try:
@@ -1020,10 +1015,11 @@ def diagnose(
         report.mirror_consent_missing = False
     # #218 AC4: populate user_prompt_submit_hook telemetry section.
     ups_tel_path = user_prompt_submit_telemetry_path
-    if ups_tel_path is None:
-        resolved_root = project_root if project_root is not None else Path.cwd()
-        ups_tel_path = _derive_telemetry_path(
-            resolved_root, USER_PROMPT_SUBMIT_TELEMETRY_SUBPATH,
+    if ups_tel_path is None and telemetry_store is not None:
+        from aelfrice import hook_audit  # noqa: PLC0415
+
+        ups_tel_path = hook_audit.user_prompt_submit_telemetry_path(
+            telemetry_store,
         )
     if ups_tel_path is not None:
         report.user_prompt_submit_telemetry_path = ups_tel_path
@@ -1109,29 +1105,22 @@ def _diagnose_hrr_persist(
     return state
 
 
-def _derive_telemetry_path(
-    project_root: Path,
-    subpath: str = SEARCH_TOOL_TELEMETRY_SUBPATH,
+def _telemetry_store(
+    store_path: str | None, project_root: Path | None,
 ) -> Path | None:
-    """Best-effort: locate a telemetry file under the project's git-common-dir.
+    """Return the store whose folder holds the hooks' telemetry (#2055).
 
-    `subpath` is appended to the git-common-dir (e.g.
-    `aelfrice/telemetry/search_tool_hook.jsonl`). Falls back to None if
-    the git invocation fails or the project is not in a git repo.
+    That is `store_path` when given, else the store `db_path()` resolves
+    from `project_root` (the cwd when None), as the hooks resolve it from
+    theirs. None when the store cannot be resolved.
     """
+    if store_path is not None:
+        return Path(store_path)
     try:
-        import subprocess  # noqa: PLC0415
-        result = subprocess.run(
-            ["git", "-C", str(project_root),
-             "rev-parse", "--path-format=absolute", "--git-common-dir"],
-            capture_output=True, text=True, check=False, timeout=5,
-            encoding="utf-8", errors="replace",
-        )
-        if result.returncode != 0 or not result.stdout.strip():
-            return None
-        git_common = Path(result.stdout.strip()).resolve()
-        return git_common / subpath
-    except Exception:
+        from aelfrice.db_paths import db_path  # noqa: PLC0415
+
+        return db_path(project_root)
+    except Exception:  # noqa: BLE001 - fail-soft section
         return None
 
 

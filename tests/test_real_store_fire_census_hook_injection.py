@@ -218,8 +218,9 @@ def test_constants_match_aelfrice() -> None:
     assert ph.FEED_FILENAME == feed_log.FEED_FILENAME
     assert ph.TRANSCRIPTS_DIRNAME == transcript_logger.TRANSCRIPTS_SUBDIR
     assert ph.TURNS_FILENAME == transcript_logger.TURNS_FILENAME
-    assert hook.TELEMETRY_SUBPATH.endswith("/".join(ph.UPS_TELEMETRY))
-    assert hook_search_tool.TELEMETRY_SUBPATH.endswith("/".join(ph.SEARCH_TELEMETRY))
+    store_db = Path("store") / "memory.db"
+    assert hook.user_prompt_submit_telemetry_path(store_db) == Path("store", *ph.UPS_TELEMETRY)
+    assert hook_search_tool.telemetry_path_for_db(store_db) == Path("store", *ph.SEARCH_TELEMETRY)
     assert ph.OPEN_TAG == hook.OPEN_TAG
     assert ph.CLOSE_TAG == hook.CLOSE_TAG
     assert ph.BASELINE_OPEN_TAG == hook.SESSION_START_OPEN_TAG

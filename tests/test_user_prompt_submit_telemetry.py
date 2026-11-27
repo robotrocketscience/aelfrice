@@ -192,7 +192,7 @@ def test_user_prompt_submit_writes_telemetry_record(
 
     monkeypatch.setattr("aelfrice.hook._retrieve", lambda prompt, budget, **_: hits)
     monkeypatch.setattr(
-        "aelfrice.hook._telemetry_path_for_db", lambda p: tel
+        "aelfrice.hook.user_prompt_submit_telemetry_path", lambda p: tel
     )
     monkeypatch.setattr("aelfrice.hook.db_path", lambda: tmp_path / "memory.db")
     monkeypatch.setattr(
@@ -227,7 +227,7 @@ def test_user_prompt_submit_no_telemetry_when_empty_hits(
 
     monkeypatch.setattr("aelfrice.hook._retrieve", lambda prompt, budget, **_: [])
     monkeypatch.setattr(
-        "aelfrice.hook._telemetry_path_for_db", lambda p: tel
+        "aelfrice.hook.user_prompt_submit_telemetry_path", lambda p: tel
     )
     monkeypatch.setattr("aelfrice.hook.db_path", lambda: tmp_path / "memory.db")
     monkeypatch.setattr(
@@ -254,7 +254,7 @@ def test_telemetry_query_capped_at_500_chars(
     hits = [_make_belief("some content")]
 
     monkeypatch.setattr("aelfrice.hook._retrieve", lambda prompt, budget, **_: hits)
-    monkeypatch.setattr("aelfrice.hook._telemetry_path_for_db", lambda p: tel)
+    monkeypatch.setattr("aelfrice.hook.user_prompt_submit_telemetry_path", lambda p: tel)
     monkeypatch.setattr("aelfrice.hook.db_path", lambda: tmp_path / "memory.db")
     monkeypatch.setattr(
         "aelfrice.hook.load_user_prompt_submit_config",

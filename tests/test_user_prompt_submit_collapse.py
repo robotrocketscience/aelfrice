@@ -188,7 +188,7 @@ def test_collapse_off_keeps_duplicates_in_output(
     ]
 
     monkeypatch.setattr("aelfrice.hook._retrieve", lambda p, b, **_: hits)
-    monkeypatch.setattr("aelfrice.hook._telemetry_path_for_db", lambda p: tel)
+    monkeypatch.setattr("aelfrice.hook.user_prompt_submit_telemetry_path", lambda p: tel)
     monkeypatch.setattr("aelfrice.hook.db_path", lambda: tmp_path / "memory.db")
     monkeypatch.setattr(
         "aelfrice.hook.load_user_prompt_submit_config",
@@ -222,7 +222,7 @@ def test_collapse_on_deduplicates_before_output(
     ]
 
     monkeypatch.setattr("aelfrice.hook._retrieve", lambda p, b, **_: hits)
-    monkeypatch.setattr("aelfrice.hook._telemetry_path_for_db", lambda p: tel)
+    monkeypatch.setattr("aelfrice.hook.user_prompt_submit_telemetry_path", lambda p: tel)
     monkeypatch.setattr("aelfrice.hook.db_path", lambda: tmp_path / "memory.db")
     monkeypatch.setattr(
         "aelfrice.hook.load_user_prompt_submit_config",
@@ -255,7 +255,7 @@ def test_telemetry_n_returned_is_pre_collapse(
     ]
 
     monkeypatch.setattr("aelfrice.hook._retrieve", lambda p, b, **_: hits)
-    monkeypatch.setattr("aelfrice.hook._telemetry_path_for_db", lambda p: tel)
+    monkeypatch.setattr("aelfrice.hook.user_prompt_submit_telemetry_path", lambda p: tel)
     monkeypatch.setattr("aelfrice.hook.db_path", lambda: tmp_path / "memory.db")
     monkeypatch.setattr(
         "aelfrice.hook.load_user_prompt_submit_config",

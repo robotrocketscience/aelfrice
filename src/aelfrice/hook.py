@@ -89,6 +89,10 @@ from aelfrice.hook_audit import memory_block_enabled as memory_block_enabled
 from aelfrice.hook_audit import (
     read_user_prompt_submit_telemetry as read_user_prompt_submit_telemetry,
 )
+# #2055: `aelf doctor` finds the telemetry file through the same function.
+from aelfrice.hook_audit import (
+    user_prompt_submit_telemetry_path as user_prompt_submit_telemetry_path,
+)
 from aelfrice.stream_encoding import ensure_utf8_streams, read_payload_text
 
 try:
@@ -2211,22 +2215,8 @@ def _should_skip_bm25(prompt: str) -> tuple[bool, str | None]:
 TELEMETRY_RING_CAP: Final[int] = 1000
 """Maximum entries retained in the UserPromptSubmit telemetry JSONL."""
 
-TELEMETRY_SUBPATH: Final[str] = (
-    "aelfrice/telemetry/user_prompt_submit.jsonl"
-)
-"""Path fragment appended to the git-common-dir to form the telemetry path."""
-
 _QUERY_TELEMETRY_CAP: Final[int] = 500
 """Maximum characters of the prompt stored in the telemetry record."""
-
-
-def _telemetry_path_for_db(db_path_val: Path) -> Path:
-    """Derive the UserPromptSubmit telemetry path from the DB path.
-
-    The DB lives at `<git-common-dir>/aelfrice/memory.db`. The telemetry
-    file lives at `<git-common-dir>/aelfrice/telemetry/user_prompt_submit.jsonl`.
-    """
-    return db_path_val.parent / "telemetry" / "user_prompt_submit.jsonl"
 
 
 def _append_telemetry(
@@ -4651,7 +4641,7 @@ def _write_telemetry(
     """Build and append a telemetry record. Fail-soft."""
     try:
         p = db_path()
-        tel_path = _telemetry_path_for_db(p)
+        tel_path = user_prompt_submit_telemetry_path(p)
     except Exception:
         return
     record: dict[str, object] = {

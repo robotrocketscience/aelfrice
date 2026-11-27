@@ -461,18 +461,12 @@ def _record_bash_fire(session_id: str | None) -> None:
 TELEMETRY_RING_CAP: Final[int] = 1000
 """Maximum entries retained in the JSONL ring buffer."""
 
-TELEMETRY_SUBPATH: Final[str] = "aelfrice/telemetry/search_tool_hook.jsonl"
-"""Path fragment appended to the git-common-dir to get the telemetry file.
-Lives next to the DB and inherits its gitignore boundary."""
+def telemetry_path_for_db(db_path: Path) -> Path:
+    """Return the search-tool telemetry file beside the store at `db_path`.
 
-
-def _telemetry_path_for_db(db_path: Path) -> Path:
-    """Derive the telemetry file path from the DB path.
-
-    The DB lives at `<git-common-dir>/aelfrice/memory.db` (or
-    ~/.aelfrice/memory.db for non-git dirs). The telemetry file lives at
-    `<git-common-dir>/aelfrice/telemetry/search_tool_hook.jsonl`,
-    adjacent to the DB.
+    The hook writes here and `aelf doctor` reads here (#2055), both from
+    the store in use, so a store chosen by `AELFRICE_DB` or a marker keeps
+    its telemetry next to it.
     """
     return db_path.parent / "telemetry" / "search_tool_hook.jsonl"
 
@@ -1010,7 +1004,7 @@ def _do_search(
         ))
         if bash_source is not None and t0 is not None:
             latency_ms = (time.perf_counter() - t0) * 1000.0
-            tel_path = _telemetry_path_for_db(p)
+            tel_path = telemetry_path_for_db(p)
             _append_telemetry(
                 tel_path,
                 session_id=session_id,
@@ -1115,7 +1109,7 @@ def _do_search(
         # cut to fit the host's limit was not injected.
         n_l0 = sum(1 for bid in shown_ids if bid in locked_ids)
         n_l1 = len(shown_ids) - n_l0
-        tel_path = _telemetry_path_for_db(p)
+        tel_path = telemetry_path_for_db(p)
         _append_telemetry(
             tel_path,
             session_id=session_id,

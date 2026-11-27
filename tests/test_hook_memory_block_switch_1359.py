@@ -40,7 +40,7 @@ from aelfrice.hook import (
     OPEN_TAG,
     SESSION_START_SUBBLOCK_OPEN,
     _audit_path_for_db,
-    _telemetry_path_for_db,
+    user_prompt_submit_telemetry_path,
     memory_block_enabled,
     read_hook_audit,
     read_user_prompt_submit_telemetry,
@@ -651,7 +651,7 @@ def test_suppressed_fire_reports_zero_injected_chars(
     ) == 0
     assert OPEN_TAG in sout.getvalue()
     on_rec = read_user_prompt_submit_telemetry(
-        _telemetry_path_for_db(on_db),
+        user_prompt_submit_telemetry_path(on_db),
     )[-1]
     assert on_rec["n_returned"] == 1
     assert on_rec["total_chars"] == len("banana is a yellow fruit")
@@ -669,7 +669,7 @@ def test_suppressed_fire_reports_zero_injected_chars(
         stderr=io.StringIO(),
     ) == 0
     assert sout_off.getvalue() == ""
-    off_tel = _telemetry_path_for_db(off_db)
+    off_tel = user_prompt_submit_telemetry_path(off_db)
     off_rec = read_user_prompt_submit_telemetry(off_tel)[-1]
     # The fire is still on the record — only the injected size is zeroed.
     assert off_rec["n_returned"] == 1

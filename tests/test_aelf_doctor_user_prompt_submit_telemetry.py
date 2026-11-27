@@ -239,9 +239,9 @@ def test_format_report_includes_telemetry_file_path(tmp_path: Path) -> None:
     assert str(tel) in text
 
 
-def test_format_report_no_ups_tel_path_no_section(tmp_path: Path) -> None:
-    """When user_prompt_submit_telemetry_path is None and no git root,
-    the section is absent from the report (no crash)."""
+def test_format_report_renders_with_ups_tel_path_from_store(tmp_path: Path) -> None:
+    """When user_prompt_submit_telemetry_path is None, doctor derives it
+    from the store in use (#2055) and the report still renders."""
     report = diagnose(
         user_settings=tmp_path / "no-user.json",
         project_root=tmp_path / "no-proj",
