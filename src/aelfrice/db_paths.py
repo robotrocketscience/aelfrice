@@ -25,10 +25,13 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from typing import Any, Final, cast
+from typing import TYPE_CHECKING, Any, Final, cast
 
 from aelfrice.config_discovery import WORKTREE_MARKER, discover_config
 from aelfrice.store import MemoryStore
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 # #970 repo-store on-disk layout: db_path() places the store at
 # <git-common-dir>/aelfrice/memory.db, so the parent dir name is this.
@@ -842,32 +845,77 @@ def open_user_store_if_present() -> MemoryStore | None:
     it. It never creates the file or its directory: a missing store
     returns None before anything is opened. A path that can't be
     checked, such as one under a directory without search permission,
-    raises its `OSError` (`store_file_present`), so the
-    caller reports the store as unreadable rather than as absent.
+    raises its `OSError` (`store_file_size`), so the caller reports the
+    store as unreadable rather than as absent.
 
     An existing store is opened the way `open_store_for_read()` opens
-    the repository store: the writable open first, so expired locks are
-    swept and migrations run, then `mode=ro` only when that open is
-    refused for lack of write access.
+    the repository store, through `_open_existing_store`: a 0-byte file
+    counts as no store, the writable open (which sweeps expired locks and
+    runs migrations) can't recreate a store deleted after the check, and
+    `mode=ro` is taken only when that open is refused for lack of write
+    access (#2025). A store that won't open raises
+    `ReadOnlyStoreUnavailable`.
+    """
+    p = user_db_path()
+    if str(p) == ":memory:":
+        return None
+    return _open_existing_store(p)
 
-    The existence check and the open are two steps. A store deleted
-    between them is recreated empty by the writable open; nothing in
-    aelfrice deletes the user store, so only an outside `rm` racing this
-    call can reach that.
+
+def _open_existing_store(
+    p: Path,
+    identity: Callable[[], str] | None = None,
+    unreadable: Callable[[OSError], Exception] | None = None,
+) -> MemoryStore | None:
+    """Open the store at `p` without creating it, or return None (#2025).
+
+    None when no store is there: no file, or a 0-byte one, which holds no
+    store and which an open would write one into. The writable attempt
+    opens `mode=rw` (`create=False`), so a store deleted after the check
+    fails the open instead of being recreated. Each failed open checks
+    again: a store that went away returns None, and one a writer put
+    back is opened `mode=ro`. `identity` gives the store's
+    `project_context_default`, and runs only once a store is found.
+
+    A path that can't be checked, such as under a folder without search
+    permission, raises its `OSError`, or what `unreadable` makes of it.
+    A store that is there but won't open raises
+    `ReadOnlyStoreUnavailable`. A store truncated to 0 bytes after the
+    check is still opened, and the open writes the schema into it.
     """
     import sqlite3
 
-    from aelfrice.store import is_readonly_open_failure
+    from aelfrice.store import ReadOnlyStoreUnavailable, is_readonly_open_failure
 
-    p = user_db_path()
-    if str(p) == ":memory:" or not store_file_present(p):
+    def present() -> bool:
+        try:
+            size = store_file_size(p)
+        except OSError as exc:
+            # The store may be there, so it is unreadable, not absent.
+            if unreadable is None:
+                raise
+            raise unreadable(exc) from exc
+        return bool(size)
+
+    if not present():
         return None
+    ident = identity() if identity is not None else ""
     try:
-        return MemoryStore(str(p), project_context_default="")
+        return MemoryStore(str(p), project_context_default=ident, create=False)
     except sqlite3.DatabaseError as exc:
         if not is_readonly_open_failure(exc):
             raise
-    return MemoryStore(str(p), project_context_default="", read_only=True)
+    # The store may have gone since the check, or a writer put it back.
+    if not present():
+        return None
+    try:
+        return MemoryStore(str(p), project_context_default=ident, read_only=True)
+    except sqlite3.OperationalError as exc:
+        if not present():
+            return None
+        raise ReadOnlyStoreUnavailable(
+            f"cannot open the store at {p}: {exc}",
+        ) from exc
 
 
 def _identity_from_git_common_dir(git_dir: Path) -> str:
@@ -1235,16 +1283,14 @@ def open_store_for_read(
     The failed attempt writes nothing — it failed *because* it could not.
 
     Raises `StoreNotFound` when the selected path holds no database or a
-    0-byte file, before anything is opened, so a reporting command creates neither
-    the file nor its folder (#2025). The writable attempt opens `mode=rw`,
-    so a store deleted between that check and the open is not recreated:
-    the failed open checks again and raises `StoreNotFound`, or reads the
-    store a writer has put back by then.
+    0-byte file, so a reporting command creates neither the file nor its
+    folder (#2025). The open is `_open_existing_store`'s: a store deleted
+    while it opens reads as missing and is not recreated.
 
     Raises `ReadOnlyStoreUnavailable` when the path can't be checked, such
-    as under a folder without search permission, or when the fallback
-    cannot be opened either; callers turn that into a message rather
-    than a traceback.
+    as under a folder without search permission, or when a store is there
+    but won't open; callers turn that into a message rather than a
+    traceback.
 
     `selection` opens that store instead of resolving again, for a
     caller that reports which store it chose, so a marker that changes
@@ -1286,49 +1332,26 @@ def open_store_for_read(
     cost of a writability probe on a hot path, and nobody has measured
     what that costs.
     """
-    import sqlite3
-
-    from aelfrice.store import ReadOnlyStoreUnavailable, is_readonly_open_failure
+    from aelfrice.store import ReadOnlyStoreUnavailable
 
     if selection is None:
         selection = resolve_store()
     p = selection.path
-    in_memory = str(p) == ":memory:"
-
-    def require_store() -> None:
-        try:
-            size = store_file_size(p)
-        except OSError as exc:
-            # The store may be there, so it is unreadable, not absent.
-            raise ReadOnlyStoreUnavailable(
-                f"cannot check for a store at {p}: {exc.strerror}",
-            ) from exc
-        # A 0-byte file holds no store, and opening it would write one.
-        if not size:
-            raise StoreNotFound(selection)
-
-    if not in_memory:
-        require_store()
-    # Deliberately no `create=True`: this function exists for the case
-    # where `.git/` is not writable, and an observational command has no
-    # business seeding an identity sidecar there (#1415).
-    ident = store_identity(selection)
-    try:
-        # `create=False` opens `mode=rw`: a store deleted since the check
-        # fails here instead of being recreated empty.
-        return MemoryStore(str(p), project_context_default=ident, create=False)
-    except sqlite3.DatabaseError as exc:
-        if in_memory or not is_readonly_open_failure(exc):
-            raise
-    # The store may have gone since the check, or a writer put it back.
-    require_store()
-    try:
-        return MemoryStore(str(p), project_context_default=ident, read_only=True)
-    except sqlite3.OperationalError as exc:
-        require_store()
-        raise ReadOnlyStoreUnavailable(
-            f"cannot open the store at {p}: {exc}",
-        ) from exc
+    # Deliberately no `create=True` for the identity: this function exists
+    # for the case where `.git/` is not writable, and an observational
+    # command has no business seeding an identity sidecar there (#1415).
+    if str(p) == ":memory:":
+        return MemoryStore(str(p), project_context_default=store_identity(selection))
+    store = _open_existing_store(
+        p,
+        lambda: store_identity(selection),
+        lambda exc: ReadOnlyStoreUnavailable(
+            f"cannot check for a store at {p}: {exc.strerror}",
+        ),
+    )
+    if store is None:
+        raise StoreNotFound(selection)
+    return store
 
 
 # v3.2 #858 active project context resolver.
