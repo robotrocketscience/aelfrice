@@ -11,7 +11,9 @@ commands on temp data. A test reads the store it built only to observe
 the result, through a read-only connection. A setup step that fails raises
 `SetupError`, so a broken test fails the run instead of passing as an
 expected failure; only the final assertion of an unmet test is the known
-failure.
+failure. A part of an unmet row that the shipped code already meets is
+checked with `_held`, which raises `HeldPartBroke`, so a regression in that
+part fails the run too.
 """
 from __future__ import annotations
 
@@ -54,6 +56,15 @@ _LINKED_TURNS = [
 
 class SetupError(RuntimeError):
     """A setup step failed, so the test can't observe the behavior."""
+
+
+class HeldPartBroke(RuntimeError):
+    """A part of an unmet row that the shipped code already meets stopped holding."""
+
+
+def _held(ok: bool, what: str) -> None:
+    if not ok:
+        raise HeldPartBroke(what)
 
 
 def _script(name: str) -> str:
@@ -815,13 +826,12 @@ def test_the_pack_keeps_decisions_whole_and_shrinks_looser_kinds(tmp_path: Path)
     })
     out = _prompt(env, "spec-pack", "How is the billing ledger stored and exported?")
     first, rest = zip(*(note.split(". ", 1) for note in notes))
-    assert (
-        decision in out,
-        preference in out,
-        all(f in out for f in first),
-        any(r in out for r in rest),
-        all(ids[n] in out for n in notes),
-    ) == (True, True, True, False, True)
+    _held(
+        decision in out and preference in out
+        and all(f in out for f in first) and all(ids[n] in out for n in notes),
+        "the pack lost a whole decision or preference, a note's first sentence, or its id",
+    )
+    assert not any(r in out for r in rest)
 
 
 @spec("IB-25")
@@ -884,9 +894,8 @@ def test_memories_that_stop_helping_fade_and_locked_rules_never_do(tmp_path: Pat
     _ok(_run(env, "aelf", "feedback", ids[kept], "used"))
     _stop(env, "spec-two")
     after = ranking()
-    assert (after.index(faded) > after.index(kept), after.index(rule) == before.index(rule)) == (
-        True, True,
-    )
+    _held(after.index(rule) == before.index(rule), "the locked rule changed rank")
+    assert after.index(faded) > after.index(kept)
 
 
 @spec("IB-27")
@@ -908,6 +917,7 @@ def test_lock_overflow_keeps_the_closest_rules_a_hook_can_block_and_nothing_auto
     pack = _prompt(env, "spec-overflow", "I need to edit the billing ledger schema today.")
     if all(text in pack for text in filler):
         raise SetupError("every lock fit, so the pack never overflowed")
+    _held(near in pack, "lock overflow dropped the rule that matches the prompt")
     action = _run(env, "aelf-search-tool-hook", stdin=json.dumps({
         "hook_event_name": "PreToolUse", "session_id": "spec-overflow", "cwd": env["HOME"],
         "tool_name": "Bash",
@@ -921,7 +931,7 @@ def test_lock_overflow_keeps_the_closest_rules_a_hook_can_block_and_nothing_auto
     _log_prompt(auto, "spec-auto", correction)
     _stop(auto, "spec-auto")
     auto_locks = _rows(auto, "SELECT COUNT(*) FROM beliefs WHERE lock_level = 'user'")[0][0]
-    assert (near in pack, blocked, auto_locks) == (True, True, 0)
+    assert (blocked, auto_locks) == (True, 0)
 
 
 @spec("IB-28")
