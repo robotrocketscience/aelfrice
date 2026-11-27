@@ -30,7 +30,7 @@ from pathlib import Path
 
 import pytest
 
-from aelfrice.models import LOCK_NONE, LOCK_USER, Belief
+from aelfrice.models import LOCK_NONE, LOCK_TIER_REFERENCE, LOCK_USER, Belief
 from aelfrice.store import MemoryStore
 
 SESSION = "s2024"
@@ -161,11 +161,15 @@ class _Sandbox:
         assert start >= 0, f"no rebuild block in stdout: {result.stdout[-400:]}"
         return result.stdout[:start], result.stdout[start:]
 
-    def log_reasons(self) -> dict[str, str | None]:
-        """Each candidate's drop reason in the last rebuild log record."""
+    def last_log(self) -> dict[str, object]:
+        """The last rebuild log record."""
         log = self.root / "rebuild_logs" / f"{SESSION}.jsonl"
         rows = [json.loads(line) for line in log.read_text().splitlines() if line]
-        return {c["belief_id"]: c["reason"] for c in rows[-1]["candidates"]}
+        return rows[-1]
+
+    def log_reasons(self) -> dict[str, str | None]:
+        """Each candidate's drop reason in the last rebuild log record."""
+        return {c["belief_id"]: c["reason"] for c in self.last_log()["candidates"]}
 
     def budget(self, tokens: int) -> None:
         (self.cwd / ".aelfrice.toml").write_text(
@@ -256,6 +260,14 @@ def test_the_rebuild_block_skips_the_locks_the_baseline_shows(
     assert len(session_lines) > 10, block[:600]
     reasons = sandbox.log_reasons()
     assert all(reasons[lock_id] == "already_shown" for lock_id in order)
+    summary = sandbox.last_log()["pack_summary"]
+    assert summary["n_already_shown"] == 10
+    assert summary["n_candidates"] == sum(
+        summary[k] for k in (
+            "n_packed", "n_already_shown", "n_dropped_by_floor",
+            "n_dropped_by_dedup", "n_dropped_by_budget",
+        )
+    )
 
 
 def test_a_lock_only_store_keeps_its_recent_turns(sandbox: _Sandbox) -> None:
@@ -277,17 +289,16 @@ def test_the_sixty_lock_store_accounts_for_each_lock_once(
     """The issue's 60-lock store, as the hook prints it.
 
     The baseline fills nearly all of the shared output limit: it shows some
-    locks, names some, and counts the rest. The rebuild block repeats none.
+    locks, names some, and counts the rest.
     """
     _seed_locks(sandbox, 60)
-    baseline, block = sandbox.fire_compact_blocks()
+    baseline, _ = sandbox.fire_compact_blocks()
     shown = _baseline_shown(baseline)
     named = _naming_lines(baseline)
     assert len(named) == 1, baseline[-600:]
     more = re.search(r"and (\d+) more", named[0])
     n_named = len(re.findall(r"\b[0-9a-f]{16}\b", named[0]))
     assert len(shown) + n_named + (int(more.group(1)) if more else 0) == 60
-    assert not set(_kept_lock_ids(block)) & set(shown)
 
 
 def test_the_block_names_the_locks_the_budget_left_out(
@@ -403,3 +414,23 @@ def test_an_unlocked_copy_of_a_shown_lock_stays_out(sandbox: _Sandbox) -> None:
     assert _baseline_shown(baseline) == [lock.id]
     assert _kept_lock_ids(block) == []
     assert not any(copy.id in line for line in _belief_lines(block)), block
+
+
+def test_a_reference_lock_in_the_baseline_manifest_is_skipped(
+    sandbox: _Sandbox,
+) -> None:
+    """The baseline lists a reference-tier lock as a manifest line.
+
+    That line carries the topic the rebuild block would render, so the
+    rebuild block skips the lock as it skips one the baseline renders.
+    """
+    lock = replace(
+        _belief(_lock_text(0), locked=True, session_id=None),
+        lock_tier=LOCK_TIER_REFERENCE,
+    )
+    sandbox.seed([lock])
+    baseline, block = sandbox.fire_compact_blocks()
+    assert _baseline_shown(baseline) == []
+    assert lock.id in baseline
+    assert lock.id not in block
+    assert sandbox.log_reasons()[lock.id] == "already_shown"

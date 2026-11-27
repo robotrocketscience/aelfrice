@@ -545,6 +545,12 @@ def rebuild_v14(
             "n_dropped_by_floor": n_dropped_by_floor,
             "n_dropped_by_dedup": n_dropped_by_dedup,
             "n_dropped_by_budget": n_dropped_by_budget,
+            # #2024: the locks skipped because the context already holds
+            # them, so n_packed, the drop counts, and this one sum to
+            # n_candidates.
+            "n_already_shown": sum(
+                1 for c in log_candidates if c["reason"] == "already_shown"
+            ),
             "total_chars_packed": total_chars_packed,
         }
         record = _build_rebuild_log_record(
