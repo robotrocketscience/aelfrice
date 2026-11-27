@@ -1,5 +1,7 @@
 # Edge-type-keyed rerank consumer (#421)
 
+> Superseded in part by [ADR 0017](../adr/0017-unproven-relations-live-in-a-log.md), under which POTENTIALLY_STALE moves out of the edge table into a log that the stale demotion reads (#2027).
+
 `aelfrice.edge_rerank.apply_edge_type_rerank` is a post-BFS rescore
 pass that demotes surfaced beliefs based on the **edge types of their
 incoming edges**. It is the demotion-half of the retrieval pipeline,
