@@ -293,6 +293,19 @@ def read_only_uri(path: str) -> str:
     return _file_uri(path, "ro")
 
 
+def _is_unc_path(path: str, *, windows: bool | None = None) -> bool:
+    """Whether `path` is a Windows UNC path, `\\\\server\\share\\...`.
+
+    `windows` defaults to whether this is Windows; tests pass it to check
+    either answer on any platform.
+    """
+    from pathlib import PureWindowsPath
+
+    if windows is None:
+        windows = os.name == "nt"
+    return windows and PureWindowsPath(path).drive.startswith("\\\\")
+
+
 def _file_uri(path: str, mode: str) -> str:
     """The percent-encoded `file:` URI opening `path` in `mode`.
 
@@ -1843,7 +1856,9 @@ class MemoryStore:
                     f"access to the database and its directory, run any "
                     f"aelfrice command, then retry."
                 )
-        elif create or path == ":memory:":
+        elif create or path == ":memory:" or _is_unc_path(path):
+            # A UNC path keeps the plain open: its file URI would carry the
+            # server as a host part, which SQLite is not known to accept.
             self._conn = sqlite3.connect(path, timeout=busy_timeout_ms / 1000.0)
         else:
             self._conn = sqlite3.connect(
