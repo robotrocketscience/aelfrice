@@ -14,6 +14,7 @@ Each architecture decision record (ADR) documents one technical decision: the co
 - [0008 — Model labeling runs through the host, never an API key](0008-model-labeling-runs-through-the-host-never-an-api-key.md)
 - [0009 — Public claims are backed by tests, and removed features leave no claims](0009-public-claims-are-backed-by-tests-and-removed-features-leave-no-claims.md)
 - [0010 — A status command shows each feature's state and use](0010-a-status-command-shows-each-features-state-and-use.md)
+- [0011 — Onboarding scope, estimate, and resume](0011-onboarding-scope-estimate-and-resume.md)
 - [0021 — Locks are written only by the user](0021-locks-are-written-only-by-the-user.md)
 - [0022 — Lock delivery: relevance on overflow, blocking, and triggers](0022-lock-delivery-relevance-on-overflow-blocking-and-triggers.md)
 - [0023 — User-scope locks](0023-user-scope-locks.md)
