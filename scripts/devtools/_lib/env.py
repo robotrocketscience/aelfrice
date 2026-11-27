@@ -1,0 +1,147 @@
+"""The pinned environment: the suite's pins from `tests/conftest.py`, for a child.
+
+`build` takes the caller's environment and returns the child's. Every path it
+sets is under `ROOT/NAME/`, in conftest's layout:
+
+  * HOME, the three store variables, the uv tool install targets, the host
+    config folders, and the XDG folders, all under `ROOT/NAME/home`;
+  * git's global config under that home, no system config, and
+    `GIT_CEILING_DIRECTORIES` at the root;
+  * the four kill switches conftest sets, with conftest's values.
+
+It removes git's location and config variables and every other `AELFRICE_*`,
+`AELF_*`, and `CLAUDE_CODE_*` variable unless `keep` names it. PATH starts
+with `TREE/.venv/bin` when a tree is given, and loses every entry that is the
+real home's `.local/bin`. `UV_CACHE_DIR` keeps the cache the caller uses.
+`tests/test_devtools_pinned.py::test_pinned_matches_conftest` fails when
+conftest's `_sandbox_real_home` or `_no_background_labeler` sets a name this
+module leaves unset, or `GIT_LOCATION_VARS` or `GIT_CONFIG_CLEARED_VARS`
+names one it keeps.
+"""
+from __future__ import annotations
+
+import os
+import re
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+
+from . import paths
+from .cli import UsageError
+
+#: conftest's `GIT_LOCATION_VARS` and `GIT_CONFIG_CLEARED_VARS`.
+GIT_LOCATION_VARS = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_CEILING_DIRECTORIES",
+    "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+)
+GIT_CONFIG_CLEARED_VARS = ("GIT_CONFIG_SYSTEM", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS", "GIT_TEMPLATE_DIR")
+
+KILL_SWITCHES = {
+    "AELF_NO_UPDATE_CHECK": "1",
+    "AELF_NO_SIDECAR_WARM": "1",
+    "AELF_NO_GIT_HOOK_INSTALL": "1",
+    "AELFRICE_CORE_GATE_BACKGROUND": "0",
+}
+STRIP_PREFIXES = ("AELFRICE_", "AELF_", "CLAUDE_CODE_")
+DEFAULT_NAME = "default"
+_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+
+
+@dataclass(frozen=True)
+class Pinned:
+    env: dict[str, str]
+    pins: dict[str, str]
+    home: Path
+    cwd: Path
+
+
+def _git_removed(name: str) -> bool:
+    return name in GIT_LOCATION_VARS or name in GIT_CONFIG_CLEARED_VARS or name.startswith("GIT_CONFIG_")
+
+
+def _uv_cache(caller: Mapping[str, str]) -> str:
+    """The cache uv would use for the caller: UV_CACHE_DIR, else the XDG or HOME default."""
+    if caller.get("UV_CACHE_DIR"):
+        return caller["UV_CACHE_DIR"]
+    base = caller.get("XDG_CACHE_HOME") or os.path.join(caller.get("HOME") or str(paths.real_home()), ".cache")
+    return os.path.join(base, "uv")
+
+
+def _same_dir(entry: str, target: Path) -> bool:
+    if os.path.realpath(entry) == os.path.realpath(target):
+        return True
+    try:
+        return os.path.samefile(entry, target)
+    except OSError:
+        return False
+
+
+def _path(caller: Mapping[str, str], tree: Path | None) -> str:
+    local_bin = paths.real_home() / ".local" / "bin"
+    entries = [e for e in caller.get("PATH", os.defpath).split(os.pathsep) if e and not _same_dir(e, local_bin)]
+    if tree is not None:
+        venv_bin = tree / ".venv" / "bin"
+        if not venv_bin.is_dir():
+            raise UsageError("the tree has no .venv/bin")
+        entries.insert(0, str(venv_bin))
+    return os.pathsep.join(entries)
+
+
+def _pins(root: Path, home: Path, caller: Mapping[str, str]) -> dict[str, str]:
+    return {
+        "HOME": str(home),
+        "AELFRICE_DB": str(home / "memory.db"),
+        "AELFRICE_USER_DB": str(home / "user" / "memory.db"),
+        "AELFRICE_TRANSCRIPTS_DIR": str(home / "transcripts"),
+        "UV_TOOL_DIR": str(home / ".local" / "share" / "uv" / "tools"),
+        "UV_TOOL_BIN_DIR": str(home / ".local" / "bin"),
+        "UV_CACHE_DIR": _uv_cache(caller),
+        "CODEX_HOME": str(home / ".codex"),
+        "CLAUDE_CONFIG_DIR": str(home / ".claude"),
+        "XDG_DATA_HOME": str(home / ".local" / "share"),
+        "XDG_CONFIG_HOME": str(home / ".config"),
+        "XDG_CACHE_HOME": str(home / ".cache"),
+        "XDG_STATE_HOME": str(home / ".local" / "state"),
+        "GIT_CONFIG_GLOBAL": str(home / ".gitconfig"),
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CEILING_DIRECTORIES": str(root),
+        **KILL_SWITCHES,
+    }
+
+
+def build(
+    root: Path,
+    name: str,
+    caller: Mapping[str, str],
+    *,
+    tree: Path | None = None,
+    cwd: str | None = None,
+    keep: Sequence[str] = (),
+) -> Pinned:
+    """The child's environment and working folder for `ROOT/NAME/`."""
+    if not _NAME.fullmatch(name):
+        raise UsageError("--name must be one folder name of letters, digits, '.', '_', or '-'")
+    base = paths.resolve_under(root, name)
+    home = base / "home"
+    pins = _pins(root, home, caller)
+    for var in keep:
+        if var in pins or _git_removed(var):
+            raise UsageError(f"--keep can't name {var}: pinned sets or removes it")
+    env = {k: v for k, v in caller.items() if not _git_removed(k)}
+    for k in [k for k in env if k.startswith(STRIP_PREFIXES) and k not in keep]:
+        del env[k]
+    env.update(pins)
+    env["PATH"] = _path(caller, tree)
+    work = paths.resolve_under(root, cwd) if cwd is not None else base / "work"
+    return Pinned(env=env, pins=pins, home=home, cwd=work)
+
+
+def make_folders(pinned: Pinned) -> None:
+    """Create the home, the store folders, and the working folder."""
+    for folder in (pinned.home / "user", pinned.home / "transcripts", pinned.cwd):
+        folder.mkdir(parents=True, exist_ok=True)
