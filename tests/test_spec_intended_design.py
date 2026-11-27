@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import itertools
 import json
 import os
 import random
@@ -566,17 +567,17 @@ def _released_sections(text: str) -> dict[str, str]:
     lines = text.splitlines(keepends=True)
     while lines and (not lines[-1].strip() or _LINK_LINE.match(lines[-1])):
         lines.pop()
-    sections: dict[str, str] = {}
+    sections: dict[str, list[str]] = {}
     version = None
     for line in lines:
         if line.startswith("## "):
             match = _RELEASE_HEADING.match(line)
             version = match.group(1) if match else None
             if version is not None:
-                sections[version] = ""
+                sections[version] = []
         if version is not None:
-            sections[version] += line
-    return sections
+            sections[version].append(line)
+    return {v: "".join(body) for v, body in sections.items()}
 
 
 @spec("IB-23")
@@ -589,25 +590,17 @@ def test_released_changelog_text_stays_byte_identical() -> None:
         ).splitlines()
         if line.strip()
     )
-    changed: dict[str, str | None] = {}
-    unrecorded: list[str] = []
+    actual: dict[str, str] = {}
     for major in range(6):
         rel = f"CHANGELOG/v{major}.md"
         text = (_REPO / rel).read_text(encoding="utf-8")  # path-filter: CHANGELOG/v0.md CHANGELOG/v1.md CHANGELOG/v2.md CHANGELOG/v3.md CHANGELOG/v4.md CHANGELOG/v5.md
-        below_a_recorded_one = False
-        for version, section in _released_sections(text).items():
-            key = f"{rel}#{version}"
-            if key not in recorded:
-                # A release newer than every recorded one isn't frozen yet.
-                if below_a_recorded_one:
-                    unrecorded.append(key)
-                continue
-            below_a_recorded_one = True
-            digest = hashlib.sha256(section.encode("utf-8")).hexdigest()
-            if digest != recorded.pop(key):
-                changed[key] = digest
-    changed.update(dict.fromkeys(recorded))  # recorded sections no file holds
-    assert (changed, unrecorded) == ({}, [])
+        pairs = [
+            (f"{rel}#{version}", hashlib.sha256(section.encode("utf-8")).hexdigest())
+            for version, section in _released_sections(text).items()
+        ]
+        # Releases newer than every recorded one aren't frozen yet.
+        actual.update(itertools.dropwhile(lambda pair: pair[0] not in recorded, pairs))
+    assert actual == recorded
 
 
 @spec("IB-30")
