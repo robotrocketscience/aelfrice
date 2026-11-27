@@ -1,0 +1,52 @@
+{
+  "description": "Bayesian memory that learns from feedback for LLM agents",
+  "hasDiscussionsEnabled": true,
+  "hasIssuesEnabled": true,
+  "hasProjectsEnabled": true,
+  "hasWikiEnabled": true,
+  "homepageUrl": "https://pypi.org/project/aelfrice/",
+  "repositoryTopics": [
+    {
+      "name": "agent-memory"
+    },
+    {
+      "name": "ai-agents"
+    },
+    {
+      "name": "bayesian"
+    },
+    {
+      "name": "claude-code"
+    },
+    {
+      "name": "llm"
+    },
+    {
+      "name": "mcp"
+    },
+    {
+      "name": "memory"
+    },
+    {
+      "name": "python"
+    },
+    {
+      "name": "bayesian-inference"
+    },
+    {
+      "name": "fts5"
+    },
+    {
+      "name": "mcp-server"
+    },
+    {
+      "name": "retrieval"
+    },
+    {
+      "name": "semantic-memory"
+    },
+    {
+      "name": "sqlite"
+    }
+  ]
+}
