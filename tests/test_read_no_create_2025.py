@@ -65,6 +65,10 @@ _READ_COMMANDS: tuple[tuple[tuple[str, ...], int], ...] = (
 
 _NO_STORE = "no store exists at"
 
+# Routed commands that open the store on every run, for the cases that
+# set the store up before the run.
+_STORE_READERS = (("status",), ("search", "needle"), ("locked",))
+
 
 class Sandbox:
     """One temp tree, a launcher script, and the store it selects."""
@@ -165,6 +169,18 @@ def test_read_command_creates_no_store(
     )
 
 
+@pytest.mark.parametrize("argv", _STORE_READERS, ids=" ".join)
+def test_an_empty_store_folder_gets_no_store(
+    sandbox: Sandbox, argv: tuple[str, ...],
+) -> None:
+    """With the folder there, only the check stops the open creating a file."""
+    sandbox.store.parent.mkdir(parents=True)
+    proc = sandbox.aelf(*argv)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert f"{_NO_STORE} {sandbox.store}" in proc.stdout + proc.stderr
+    assert list(sandbox.store.parent.iterdir()) == []
+
+
 def test_status_reports_the_store_and_its_rule(sandbox: Sandbox) -> None:
     proc = sandbox.aelf("status")
     assert proc.returncode == 0, proc.stderr
@@ -246,6 +262,36 @@ def test_search_still_returns_a_peer_hit(sandbox: Sandbox) -> None:
     assert "[scope:peerA]" in proc.stdout, proc.stdout
     assert "peer2025belief" in proc.stdout, proc.stdout
     assert _NO_STORE in proc.stderr, proc.stderr
+    assert not sandbox.store.parent.exists()
+
+
+# Runs the CLI with the store and its folder removed after the presence
+# check passes and before the open, the window a concurrent delete hits.
+_RACE = """\
+import shutil, sys
+from pathlib import Path
+from aelfrice import cli, db_paths
+store = Path(sys.argv[1])
+real = db_paths.store_identity
+def racy(selection):
+    ident = real(selection)
+    shutil.rmtree(store.parent)
+    return ident
+db_paths.store_identity = racy
+sys.exit(cli.main(sys.argv[2:]))
+"""
+
+
+@pytest.mark.parametrize("argv", _STORE_READERS, ids=" ".join)
+def test_a_store_deleted_before_the_open_reads_as_missing(
+    sandbox: Sandbox, argv: tuple[str, ...],
+) -> None:
+    sandbox.store.parent.mkdir(parents=True)
+    MemoryStore(str(sandbox.store)).close()
+    proc = sandbox.run("-c", _RACE, str(sandbox.store), *argv)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "Traceback" not in proc.stderr, proc.stderr
+    assert f"{_NO_STORE} {sandbox.store}" in proc.stdout + proc.stderr
     assert not sandbox.store.parent.exists()
 
 
