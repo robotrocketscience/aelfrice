@@ -42,3 +42,39 @@ tests.test_real_store_fire_census_runner::test_open_ro_reads_the_file_it_checked
 
 # Skips by design while CHANGELOG/unreleased and the [Unreleased] block are both empty, which every release cut leaves until the next entry lands.
 tests.test_collate_changelog::test_the_committed_v4_changelog_collates_without_loss
+
+# Strict expected failures for the unmet rows of docs/design/intended_behavior.md.
+# Each fails on its own assertion until its issue lands; the fixing PR removes the
+# marker and the entry.
+# #1596: known failure, IB-08
+tests.test_spec_intended_design::test_a_belief_type_does_not_change_search_ranking
+# #2029: known failure, IB-02
+tests.test_spec_intended_design::test_the_api_key_classifier_routes_are_gone
+# #2030: known failure, IB-04c
+tests.test_spec_intended_design::test_onboarding_reads_past_transcripts_in_the_folder
+# #2031: known failure, IB-07
+tests.test_spec_intended_design::test_a_backfill_relabels_a_random_batch_and_never_a_locked_belief
+# #2032: known failure, IB-13
+tests.test_spec_intended_design::test_a_store_upgrade_works_on_a_copy_and_swaps_only_after_confirmation
+# #2033: known failure, IB-14
+tests.test_spec_intended_design::test_every_public_claim_links_to_a_test_that_passes
+# #2034: known failure, IB-15
+tests.test_spec_intended_design::test_status_shows_each_feature_state_and_its_fires_over_seven_days
+# #2035: known failure, IB-16
+tests.test_spec_intended_design::test_pr_bodies_and_changelog_entries_state_the_fixed_lines
+# #2000: known failure, IB-17
+tests.test_spec_intended_design::test_the_turn_logger_keeps_a_turn_whose_prompt_id_differs
+# #2037: known failure, IB-22
+tests.test_spec_intended_design::test_session_start_carries_locked_rules_then_the_most_trusted_memories
+# #2038: known failure, IB-24
+tests.test_spec_intended_design::test_the_pack_keeps_decisions_whole_and_shrinks_looser_kinds
+# #2039: known failure, IB-25
+tests.test_spec_intended_design::test_every_compaction_restores_locked_rules_then_core_beliefs
+# #2040: known failure, IB-26
+tests.test_spec_intended_design::test_memories_that_stop_helping_fade_and_locked_rules_never_do
+# #2041: known failure, IB-27
+tests.test_spec_intended_design::test_lock_overflow_keeps_the_closest_rules_a_hook_can_block_and_nothing_autolocks
+# #2042: known failure, IB-28
+tests.test_spec_intended_design::test_unseen_memories_are_tried_only_after_confidence_moves
+# #2043: known failure, IB-29
+tests.test_spec_intended_design::test_a_lock_trigger_fires_on_its_prompt_words_and_prints_once
