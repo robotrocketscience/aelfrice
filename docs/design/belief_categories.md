@@ -1,5 +1,7 @@
 # Belief categories — keyword-triggered rule grouping (#1126)
 
+> **Superseded in part by [ADR 0022](../adr/0022-lock-delivery-relevance-on-overflow-blocking-and-triggers.md):** the locks closest to the prompt stay when locks overflow, a before-action hook can block an action a lock forbids, and categories become lock triggers instead of tables apart from locks. Until [#2041](https://github.com/robotrocketscience/aelfrice/issues/2041) and [#2043](https://github.com/robotrocketscience/aelfrice/issues/2043) ship, the v1 design below is what the code does.
+
 Umbrella: [#1126](https://github.com/robotrocketscience/aelfrice/issues/1126). Status: v1 shipped (soft `UserPromptSubmit` injection lane).
 
 ## Problem
