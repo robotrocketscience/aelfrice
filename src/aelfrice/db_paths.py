@@ -1231,7 +1231,7 @@ def open_store_for_read(
     before anything is opened, so a reporting command creates neither
     the file nor its folder (#2025). A store deleted between that check
     and the open is recreated empty if its folder is still there; if the
-    folder is gone too, the open fails.
+    folder is gone too, the failed open also raises `StoreNotFound`.
 
     Raises `ReadOnlyStoreUnavailable` when the path can't be checked, such
     as under a folder without search permission, or when the fallback
@@ -1285,7 +1285,9 @@ def open_store_for_read(
     if selection is None:
         selection = resolve_store()
     p = selection.path
-    if str(p) != ":memory:":
+    in_memory = str(p) == ":memory:"
+
+    def require_store() -> None:
         try:
             present = store_file_present(p)
         except OSError as exc:
@@ -1295,6 +1297,9 @@ def open_store_for_read(
             ) from exc
         if not present:
             raise StoreNotFound(selection)
+
+    if not in_memory:
+        require_store()
     # Deliberately no `create=True`: this function exists for the case
     # where `.git/` is not writable, and an observational command has no
     # business seeding an identity sidecar there (#1415).
@@ -1304,7 +1309,13 @@ def open_store_for_read(
     except sqlite3.DatabaseError as exc:
         if not is_readonly_open_failure(exc):
             raise
-    return MemoryStore(str(p), project_context_default=ident, read_only=True)
+    try:
+        return MemoryStore(str(p), project_context_default=ident, read_only=True)
+    except sqlite3.OperationalError:
+        if not in_memory:
+            # The store and its folder may have gone since the check.
+            require_store()
+        raise
 
 
 # v3.2 #858 active project context resolver.
