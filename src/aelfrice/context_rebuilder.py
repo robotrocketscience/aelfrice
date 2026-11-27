@@ -376,8 +376,9 @@ def rebuild_v14(
     # Output-level content_hash dedup (#281): different belief_ids can
     # share a content_hash (re-ingest before #219, multi-source ingest,
     # or any future dedup gap). Without this, the rebuild block can
-    # surface 10+ identical lines. Locked wins (it's prepended whole);
-    # subsequent tiers skip any hash already packed.
+    # surface 10+ identical lines. Every lock claims its hash, packed or
+    # left out by `bound_locks`, and later tiers skip any claimed hash: an
+    # unlocked copy of a lock left out would show its text unframed.
     #
     # #288 phase-1a: track per-candidate decision metadata so the
     # rebuild_log records every belief the rebuilder considered, not
@@ -407,8 +408,8 @@ def rebuild_v14(
                 "reason": "budget_exceeded" if dropped else None,
             }
         )
-    seen_hashes: set[str] = {b.content_hash for b in out}
-    hash_to_packed_id: dict[str, str] = {b.content_hash: b.id for b in out}
+    seen_hashes: set[str] = {b.content_hash for b in locked}
+    hash_owner_id: dict[str, str] = {b.content_hash: b.id for b in locked}
     n_dropped_by_dedup = 0
     n_dropped_by_budget = len(omitted_lock_ids)
     n_dropped_by_floor = 0
@@ -422,7 +423,7 @@ def rebuild_v14(
         if b.content_hash in seen_hashes:
             decision = "dropped"
             reason = (
-                f"content_hash_collision_with:{hash_to_packed_id[b.content_hash]}"
+                f"content_hash_collision_with:{hash_owner_id[b.content_hash]}"
             )
             n_dropped_by_dedup += 1
         elif composite < floor_session:
@@ -446,7 +447,7 @@ def rebuild_v14(
                 out.append(b)
                 used += cost
                 seen_hashes.add(b.content_hash)
-                hash_to_packed_id[b.content_hash] = b.id
+                hash_owner_id[b.content_hash] = b.id
                 decision = "packed"
                 reason = None
         log_candidates.append(
@@ -474,7 +475,7 @@ def rebuild_v14(
         if b.content_hash in seen_hashes:
             decision2 = "dropped"
             reason2 = (
-                f"content_hash_collision_with:{hash_to_packed_id[b.content_hash]}"
+                f"content_hash_collision_with:{hash_owner_id[b.content_hash]}"
             )
             n_dropped_by_dedup += 1
         elif composite2 < floor_l1:
@@ -496,7 +497,7 @@ def rebuild_v14(
                 out.append(b)
                 used += cost
                 seen_hashes.add(b.content_hash)
-                hash_to_packed_id[b.content_hash] = b.id
+                hash_owner_id[b.content_hash] = b.id
                 decision2 = "packed"
                 reason2 = None
         log_candidates.append(

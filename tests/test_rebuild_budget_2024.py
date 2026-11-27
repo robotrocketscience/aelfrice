@@ -63,6 +63,7 @@ class _Sandbox:
         self.root = root.resolve()
         self.home = self.root / "home"
         self.db = self.root / "memory.db"
+        self.user_db = self.home / "user.db"
         self.cwd = self.root / "cwd"
         self.transcripts = self.root / "transcripts"
         for d in (self.home, self.cwd, self.transcripts):
@@ -81,8 +82,8 @@ class _Sandbox:
             encoding="utf-8",
         )
 
-    def seed(self, beliefs: list[Belief]) -> None:
-        store = MemoryStore(str(self.db))
+    def seed(self, beliefs: list[Belief], *, db: Path | None = None) -> None:
+        store = MemoryStore(str(db or self.db))
         try:
             with store.transaction():
                 for b in beliefs:
@@ -104,7 +105,7 @@ class _Sandbox:
         env.update(
             HOME=str(self.home),
             AELFRICE_DB=str(self.db),
-            AELFRICE_USER_DB=str(self.home / "user.db"),
+            AELFRICE_USER_DB=str(self.user_db),
             AELFRICE_TRANSCRIPTS_DIR=str(self.transcripts),
             AELFRICE_NO_AUTO_INSTALL="1",
         )
@@ -249,3 +250,37 @@ def test_a_later_lock_that_fits_still_packs(sandbox: _Sandbox) -> None:
     named = _naming_lines(block)
     assert len(named) == 1, block
     assert "1 user lock(s)" in named[0] and second.id in named[0]
+
+
+def test_an_unlocked_copy_of_a_dropped_lock_stays_out(sandbox: _Sandbox) -> None:
+    """A lock the budget drops still claims its content hash (#281).
+
+    The second lock lives in the user lock store, so the repository store
+    can hold an unlocked copy with the same hash. The copy is a snapshot:
+    type-aware compression charges it its first sentence, so it would fit
+    where the lock didn't, and show the lock's text as an ordinary belief
+    while the naming line says the lock is absent. Budget 100 tokens: the
+    repository lock (76) fits, the user lock (76) doesn't. The copy shares
+    no word with the turns, so the relevance floor admits it.
+    """
+    (sandbox.cwd / ".aelfrice.toml").write_text(
+        "[rebuilder]\ntoken_budget = 100\n", encoding="utf-8",
+    )
+    first = replace(
+        _belief(_lock_text(0), locked=True, session_id=None),
+        locked_at="2026-01-01T03:00:00+00:00",
+    )
+    second = _belief(
+        ("Rule two holds. " + "paint quay cranes blue " * 14)[:303],
+        locked=True, session_id=None,
+    )
+    copy = replace(
+        _belief(second.content, locked=False, session_id=SESSION),
+        id="c0pyc0pyc0pyc0py", retention_class="snapshot",
+    )
+    sandbox.seed([first, copy])
+    sandbox.seed([second], db=sandbox.user_db)
+    block = sandbox.fire_compact()
+    assert _kept_lock_ids(block) == [first.id]
+    assert second.id in _naming_lines(block)[0]
+    assert not any(copy.id in line for line in _belief_lines(block)), block
