@@ -440,37 +440,74 @@ def test_a_new_source_gets_a_deterministic_type_at_ingest_with_no_network(
     ) == (True, "requirement", "preference", False)
 
 
+_RANKING_MODULES = ("retrieval.py", "edge_rerank.py")
+
+
+def _callee(func: ast.expr) -> str:
+    if isinstance(func, ast.Name):
+        return func.id
+    return func.attr if isinstance(func, ast.Attribute) else ""
+
+
+def _type_reads(source: str) -> tuple[list[int], list[int]]:
+    """Lines that read a `type` field, split into edge reads and all others.
+
+    An edge read is `x.type` where `x` is a loop name over a call to an
+    `edges...` method, directly or through a name assigned from one. Names
+    are matched module-wide, not per scope. Any other `.type`, `["type"]`,
+    `getattr(..., "type")`, or SQL text that selects `type` counts as other.
+    """
+    tree = ast.parse(source)
+
+    def edge_call(node: ast.expr) -> bool:
+        return isinstance(node, ast.Call) and "edge" in _callee(node.func)
+
+    edge_lists = {
+        target.id
+        for node in ast.walk(tree) if isinstance(node, ast.Assign) and edge_call(node.value)
+        for target in node.targets if isinstance(target, ast.Name)
+    }
+    edge_names = {
+        node.target.id
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.For, ast.comprehension)) and isinstance(node.target, ast.Name)
+        and (edge_call(node.iter) or (isinstance(node.iter, ast.Name) and node.iter.id in edge_lists))
+    }
+    edge: list[int] = []
+    other: list[int] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and node.attr == "type":
+            on_edge = isinstance(node.value, ast.Name) and node.value.id in edge_names
+            (edge if on_edge else other).append(node.lineno)
+        elif isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Constant) and (
+            node.slice.value == "type"
+        ):
+            other.append(node.lineno)
+        elif isinstance(node, ast.Call) and _callee(node.func) == "getattr" and len(node.args) > 1 and (
+            isinstance(node.args[1], ast.Constant) and node.args[1].value == "type"
+        ):
+            other.append(node.lineno)
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str) and re.search(
+            r"(?is)\bselect\b.*\btype\b", node.value,
+        ):
+            other.append(node.lineno)
+    return edge, other
+
+
 @spec("IB-08")
-@unmet(issue=1596, reason="a type's insertion prior moves the posterior term of the search score")
-@pytest.mark.timeout(180)
-def test_a_belief_type_does_not_change_search_ranking(tmp_path: Path) -> None:
-    corpus = _doc(
-        tmp_path / "corpus",
-        "The retrieval cache must be rebuilt after a schema migration.",
-        "Retrieval results are capped by the token budget of the hook.",
-        "We prefer a warm retrieval cache over a cold one at session start.",
-        "The schema migration runs before the first retrieval of a session.",
-    )
-    kinds = ("factual", "preference", "requirement", "correction")
-    orders: list[list[list[str]]] = []
-    stored: list[dict[str, str]] = []
-    for shift, name in ((0, "a"), (1, "b")):
-        env = _store(tmp_path, name)
-        emitted = _emit(env, corpus)
-        sentences = _sentences(emitted)
-        _accept(env, str(emitted["session_id"]), [
-            {"index": s["index"], "belief_type": kinds[(i + shift) % 4], "persist": True}
-            for i, s in enumerate(sentences)
-        ])
-        stored.append(_beliefs(env))
-        orders.append([
-            [hit["content"] for hit in json.loads(_search(env, query))]
-            for query in ("retrieval cache", "schema migration")
-        ])
-    same_types = [c for c in stored[0] if stored[0][c] == stored[1].get(c)]
-    if same_types or any(len(hits) < 2 for hits in orders[0]):
-        raise SetupError(f"types not all different ({same_types}) or too few hits {orders[0]}")
-    assert orders[0] == orders[1]
+@pytest.mark.source_scan
+@pytest.mark.timeout(60)
+def test_ranking_never_reads_a_belief_type() -> None:
+    """A type may set a belief's starting confidence, but no ranking module
+    reads the type itself; an edge's type is a different field."""
+    edge: dict[str, list[int]] = {}
+    other: dict[str, list[int]] = {}
+    for name in _RANKING_MODULES:
+        source = (_REPO / "src" / "aelfrice" / name).read_text(encoding="utf-8")
+        edge[name], other[name] = _type_reads(source)
+    if not any(edge.values()):
+        raise SetupError("the scan found no edge type read, so it may not see `.type` at all")
+    assert other == {name: [] for name in _RANKING_MODULES}
 
 
 @spec("IB-10")

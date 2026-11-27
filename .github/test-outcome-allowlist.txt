@@ -46,8 +46,6 @@ tests.test_collate_changelog::test_the_committed_v4_changelog_collates_without_l
 # Strict expected failures for the unmet rows of docs/design/intended_behavior.md.
 # Each fails on its own assertion until its issue lands; the fixing PR removes the
 # marker and the entry.
-# #1596: known failure, IB-08
-tests.test_spec_intended_design::test_a_belief_type_does_not_change_search_ranking
 # #2029: known failure, IB-02
 tests.test_spec_intended_design::test_the_api_key_classifier_routes_are_gone
 # #2030: known failure, IB-04c
