@@ -262,6 +262,7 @@ def rebuild_v14(
     use_type_aware_compression: bool | None = None,
     user_locks: Sequence[Belief] | None = None,
     bound_locks: bool = False,
+    shown_lock_ids: frozenset[str] = frozenset(),
 ) -> str:
     """v1.4 rebuild: L0 + session-scoped + L2.5/L1 via `retrieve()`.
 
@@ -272,7 +273,8 @@ def rebuild_v14(
     matches the latest turn's session above the L2.5/L1 tail.
 
     Pack order:
-      1. L0 locked (full, never trimmed, unless `bound_locks`).
+      1. L0 locked (full, never trimmed, unless `bound_locks`), less
+         `shown_lock_ids`.
       2. Session-scoped beliefs whose `session_id` matches the
          latest recent_turn's `session_id` (if any).
       3. L2.5 + L1 hits from `retrieve()`, in retrieve()'s native
@@ -313,6 +315,12 @@ def rebuild_v14(
     in render order, packs if it still fits, and the block names the rest in one
     line that points to `aelf locked`. Off by default, so L0 packs whole;
     the post-compaction `SessionStart` caller turns it on.
+
+    `shown_lock_ids` (#2024) are locks the context already holds: the
+    post-compaction `SessionStart` caller passes the ones its baseline
+    block showed. L0 skips them, so they are neither charged, rendered,
+    nor named, and their content hashes stay claimed. The block still
+    prints when they were all L0 had, so the recent turns survive.
     """
     # #798: resolve compression flag once, thread through pack accounting
     # so rebuild_v14's trim matches retrieve()'s trim under the same flag.
@@ -384,28 +392,33 @@ def rebuild_v14(
     # rebuild_log records every belief the rebuilder considered, not
     # just those it packed. Order: L0, then session-scoped, then L2.5/L1.
     #
-    # #2024: with `bound_locks`, L0 keeps each lock, in render order, that
-    # still fits the budget, and names the rest.
+    # #2024: L0 skips the locks in `shown_lock_ids`; with `bound_locks`, it
+    # keeps each other lock, in render order, that still fits the budget,
+    # and names the rest.
     log_candidates: list[dict[str, object]] = []
     used = 0
     out: list[Belief] = []
     omitted_lock_ids: list[str] = []
     for b in locked:
-        cost = _estimate_belief_tokens(b, compress_on=compress_on)
-        dropped = bound_locks and used + cost > token_budget
-        if dropped:
-            omitted_lock_ids.append(b.id)
+        lock_reason: str | None = None
+        if b.id in shown_lock_ids:
+            lock_reason = "already_shown"
         else:
-            out.append(b)
-            used += cost
+            cost = _estimate_belief_tokens(b, compress_on=compress_on)
+            if bound_locks and used + cost > token_budget:
+                omitted_lock_ids.append(b.id)
+                lock_reason = "budget_exceeded"
+            else:
+                out.append(b)
+                used += cost
         log_candidates.append(
             {
                 "belief_id": b.id,
                 "rank": len(log_candidates) + 1,
                 "scores": _empty_scores(),
                 "lock_level": _belief_lock_level_for_log(b),
-                "decision": "dropped" if dropped else "packed",
-                "reason": "budget_exceeded" if dropped else None,
+                "decision": "dropped" if lock_reason else "packed",
+                "reason": lock_reason,
             }
         )
     seen_hashes: set[str] = {b.content_hash for b in locked}
@@ -557,7 +570,11 @@ def rebuild_v14(
     # hits but working-state has content, still emit — the rebuild
     # block becomes "no beliefs to surface, here's where you were."
     has_working_state = working_state is not None and not working_state.is_empty()
-    if not out and not has_working_state and not omitted_lock_ids:
+    #
+    # #2024: any lock keeps the block, packed or not, so it names the ones
+    # the budget left out and carries the recent turns when the baseline
+    # showed them all.
+    if not (out or locked or has_working_state):
         return ""
 
     return _format_block(

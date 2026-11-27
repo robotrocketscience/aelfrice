@@ -81,6 +81,14 @@ def _tokens(b: Belief) -> int:
     return -(-len(b.content) // 4)
 
 
+def _snapshot_copy(lock: Belief) -> Belief:
+    """An unlocked session belief with `lock`'s text and content hash."""
+    return replace(
+        _belief(lock.content, locked=False, session_id=SESSION),
+        id="c0pyc0pyc0pyc0py", retention_class="snapshot",
+    )
+
+
 class _Sandbox:
     def __init__(self, root: Path) -> None:
         self.root = root.resolve()
@@ -220,6 +228,49 @@ def test_budget_used_counts_the_belief_lines_the_hook_emits(
     assert numerator <= denominator
 
 
+def test_the_rebuild_block_skips_the_locks_the_baseline_shows(
+    sandbox: _Sandbox,
+) -> None:
+    """Ten locks and 300 session beliefs, at the default budget.
+
+    The baseline shows all ten locks, so the rebuild block repeats none of
+    them and spends the room on session beliefs instead.
+    """
+    _seed_locks(sandbox, 10)
+    sandbox.seed([
+        _belief(
+            f"Harbor crane slot {i} moved north yesterday.",
+            locked=False, session_id=SESSION,
+        )
+        for i in range(300)
+    ])
+    order = sandbox.locked_ids_in_render_order()
+    baseline, block = sandbox.fire_compact_blocks()
+    assert _baseline_shown(baseline) == order
+    assert _kept_lock_ids(block) == []
+    assert not _naming_lines(block)
+    session_lines = [
+        line for line in _belief_lines(block) if 'locked="false"' in line
+    ]
+    # Ten 303-character locks rendered again would leave room for two.
+    assert len(session_lines) > 10, block[:600]
+    reasons = sandbox.log_reasons()
+    assert all(reasons[lock_id] == "already_shown" for lock_id in order)
+
+
+def test_a_lock_only_store_keeps_its_recent_turns(sandbox: _Sandbox) -> None:
+    """Ten locks and nothing else, at the default budget.
+
+    With every lock in the baseline the rebuild block holds no belief, and
+    still carries the recent turns.
+    """
+    _seed_locks(sandbox, 10)
+    baseline, block = sandbox.fire_compact_blocks()
+    assert len(_baseline_shown(baseline)) == 10
+    assert _belief_lines(block) == []
+    assert "Each ledger reconcile step writes an audit row." in block
+
+
 def test_the_sixty_lock_store_accounts_for_each_lock_once(
     sandbox: _Sandbox,
 ) -> None:
@@ -325,14 +376,30 @@ def test_an_unlocked_copy_of_a_dropped_lock_stays_out(sandbox: _Sandbox) -> None
     """
     first = _giant("g", hour=3)
     second = _giant("h", hour=1, word="paint")
-    copy = replace(
-        _belief(second.content, locked=False, session_id=SESSION),
-        id="c0pyc0pyc0pyc0py", retention_class="snapshot",
-    )
+    copy = _snapshot_copy(second)
     sandbox.budget(_tokens(first) + 100)  # room for the copy, not the lock
     sandbox.seed([first, copy])
     sandbox.seed([second], db=sandbox.user_db)
     block = sandbox.fire_compact()
     assert _kept_lock_ids(block) == [first.id]
     assert second.id in _naming_lines(block)[0]
+    assert not any(copy.id in line for line in _belief_lines(block)), block
+
+
+def test_an_unlocked_copy_of_a_shown_lock_stays_out(sandbox: _Sandbox) -> None:
+    """A lock the baseline shows claims its content hash too.
+
+    Same kind of copy as above, of a lock short enough for the baseline to
+    show. Skipping the lock in the rebuild block must not let its copy in.
+    """
+    lock = _belief(
+        ("Rule two holds. " + "paint quay cranes blue " * 14)[:303],
+        locked=True, session_id=None,
+    )
+    copy = _snapshot_copy(lock)
+    sandbox.seed([copy])
+    sandbox.seed([lock], db=sandbox.user_db)
+    baseline, block = sandbox.fire_compact_blocks()
+    assert _baseline_shown(baseline) == [lock.id]
+    assert _kept_lock_ids(block) == []
     assert not any(copy.id in line for line in _belief_lines(block)), block

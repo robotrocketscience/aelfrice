@@ -146,14 +146,19 @@ def _rebuild_block(stdout_value: str) -> str | None:
     return stdout_value[start:end]
 
 
-def _start_compact_block(cwd: Path) -> str | None:
-    """Fire SessionStart with source=="compact"; return the rebuild block."""
+def _start_compact_stdout(cwd: Path) -> str:
+    """Fire SessionStart with source=="compact"; return all of stdout."""
     sin = io.StringIO(_payload(cwd, source="compact", event="SessionStart"))
     sout = io.StringIO()
     serr = io.StringIO()
     rc = session_start(stdin=sin, stdout=sout, stderr=serr)
     assert rc == 0
-    return _rebuild_block(sout.getvalue())
+    return sout.getvalue()
+
+
+def _start_compact_block(cwd: Path) -> str | None:
+    """Fire SessionStart with source=="compact"; return the rebuild block."""
+    return _rebuild_block(_start_compact_stdout(cwd))
 
 
 def _write_config(cwd: Path, body: str) -> None:
@@ -289,10 +294,13 @@ def test_tm2_threshold_mode_session_start_compact_emits_rebuild(
     rc = pre_compact(stdin=sin, stdout=sout, stderr=serr)
     assert rc == 0
     assert sout.getvalue() == ""
-    # SessionStart:compact emits the rebuild block with the hit.
-    block = _start_compact_block(cwd)
+    # SessionStart:compact emits the rebuild block. The baseline ahead
+    # of it shows the lock, so the rebuild block skips it (#2024).
+    out = _start_compact_stdout(cwd)
+    block = _rebuild_block(out)
     assert block is not None
-    assert 'id="Lk"' in block
+    assert 'id="Lk" lock="user"' in out[: out.index(REBUILD_OPEN_TAG)]
+    assert 'id="Lk"' not in block
 
 
 def test_tm2_threshold_mode_non_compact_session_start_no_rebuild(

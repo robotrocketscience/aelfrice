@@ -179,17 +179,18 @@ def _start_compact(
 # --- AC1: ordering --------------------------------------------------------
 
 
-def test_ac1_envelope_carries_locked_session_scoped_and_l1(
+def test_ac1_envelope_carries_session_scoped_after_the_baseline_lock(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """SessionStart:compact emits a rebuild block with all three tiers.
+    """SessionStart:compact carries the lock and the session-scoped belief.
 
     Seeds a store with one locked belief, one session-scoped belief
     matching the live session, and one general belief surfaced by
-    the recent-turn query. Verifies the rebuild block contains all
-    three and that the locked belief precedes the session-scoped
-    belief which precedes the L1 hit in document order. The injection
-    rides the post-compaction SessionStart hook (#1031).
+    the recent-turn query. The baseline block shows the lock, so the
+    rebuild block after it skips the lock (#2024) and carries the
+    session-scoped belief. The injection rides the post-compaction
+    SessionStart hook (#1031). The pure-function test below pins the
+    tier order with the lock in it.
     """
     db = tmp_path / "memory.db"
     _seed_db(db, [
@@ -221,18 +222,13 @@ def test_ac1_envelope_carries_locked_session_scoped_and_l1(
             "session_id": "s1",
         },
     ])
-    ctx = _rebuild_block(_start_compact(cwd=cwd))
+    out = _start_compact(cwd=cwd)
+    ctx = _rebuild_block(out)
     assert ctx is not None
-    # All three tiers surface in the rebuild block.
-    assert 'id="L1lock"' in ctx
-    assert 'id="S1sess"' in ctx
-    # Locked precedes session-scoped precedes L1 hit (the F1gen
-    # belief — surfaced via L1 BM25 on the recent-turn query).
-    locked_idx = ctx.index('id="L1lock"')
-    session_idx = ctx.index('id="S1sess"')
-    assert locked_idx < session_idx
-    # Locked belief carries `locked="true"`.
-    assert 'id="L1lock" locked="true"' in ctx
+    # The baseline before the rebuild block shows the lock; the rebuild
+    # block does not repeat it (#2024).
+    assert 'id="L1lock" lock="user"' in out[: out.index(REBUILD_OPEN_TAG)]
+    assert 'id="L1lock"' not in ctx
     # Session-scoped belief carries `session_scoped="true"`.
     assert 'id="S1sess" locked="false" session_scoped="true"' in ctx
 
