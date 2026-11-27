@@ -25,6 +25,7 @@ on:
       - 'tests/test_stdin_encoding_1426.py'
       - 'tests/test_lock_gaps_platform_1622.py'
       - 'tests/test_core_gate_background_windows_1761.py'
+      - 'tests/test_store_unc_open_2025.py'
       - '.github/workflows/windows-smoke.yml'
       - 'pyproject.toml'
       # #1493 — the wheel job packages the tree, so a lock change can move
@@ -113,6 +114,13 @@ jobs:
       # No login and no network; a console window can't be observed here.
       - name: background labeling suite
         run: uv run pytest tests/test_core_gate_background_windows_1761.py -q
+
+      # #2025. A reporting open of a UNC store path keeps the plain open,
+      # because its file URI carries the server as a host. Here the UNC
+      # check runs against the real `os.name`; no share is mounted, so
+      # this does not show the plain open works against one.
+      - name: UNC store open suite
+        run: uv run pytest tests/test_store_unc_open_2025.py -q
 
       # #1412 AC1. Those suites drive the Windows branch through the
       # `windows=` seam, which is exactly as good as the seam's fidelity to
