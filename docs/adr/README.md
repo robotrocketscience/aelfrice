@@ -9,6 +9,7 @@ Each architecture decision record (ADR) documents one technical decision: the co
 - [0003 — `project_context` holds repo identity](0003-project-context-repo-identity-convention.md)
 - [0021 — Locks are written only by the user](0021-locks-are-written-only-by-the-user.md)
 - [0022 — Lock delivery: relevance on overflow, blocking, and triggers](0022-lock-delivery-relevance-on-overflow-blocking-and-triggers.md)
+- [0023 — User-scope locks](0023-user-scope-locks.md)
 
 ## Format
 
