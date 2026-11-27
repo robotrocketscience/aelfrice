@@ -161,6 +161,7 @@ jobs:
               - 'docs/concepts/ROADMAP.md'
               - 'docs/design/budget_discriminability_k0_result.md'
               - 'docs/design/derived_figure_markers.md'
+              - 'docs/design/intended_behavior.md'
               - 'docs/design/testing-strategy.md'
               - 'docs/user/COMMANDS.md'
               - 'docs/user/CONFIG.md'
