@@ -230,15 +230,16 @@ def check_allowlist(specs: list[SpecTest], allowlist: str) -> list[str]:
         if line.strip() and not line.lstrip().startswith("#")
     }
     problems = []
+    patterns = {entry: allowlist_regex(entry) for entry in entries}
     modules = {test.outcome_id.split("::")[0] for test in specs}
-    for entry in entries:
+    for entry, pattern in patterns.items():
         if entry.split("::")[0] in modules and not any(
-            allowlist_regex(entry).fullmatch(test.outcome_id) for test in specs
+            pattern.fullmatch(test.outcome_id) for test in specs
         ):
             problems.append(f"allowlist entry {entry} names no spec test")
     for test in specs:
         if test.issue is None:
-            hits = [e for e in entries if allowlist_regex(e).fullmatch(test.outcome_id)]
+            hits = [e for e, pattern in patterns.items() if pattern.fullmatch(test.outcome_id)]
             problems.extend(f"allowlist entry {e} names met spec test {test.node}" for e in hits)
             continue
         above = entries.get(test.outcome_id)
