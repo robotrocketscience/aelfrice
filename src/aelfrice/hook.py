@@ -6893,6 +6893,7 @@ def _rebuild_and_format(
     floor_session: float = 0.0,
     floor_l1: float = 0.0,
     query_strategy: str = DEFAULT_STRATEGY,
+    bound_locks: bool = False,
 ) -> str:
     """Open the store and run the v1.4 rebuild.
 
@@ -6924,6 +6925,7 @@ def _rebuild_and_format(
             floor_session=floor_session,
             floor_l1=floor_l1,
             query_strategy=query_strategy,
+            bound_locks=bound_locks,
         ))
     finally:
         store.close()
@@ -6963,6 +6965,8 @@ def _build_rebuild_block_from_payload(payload: dict[str, object]) -> str:
         floor_session=config.floor_session,
         floor_l1=config.floor_l1,
         query_strategy=config.query_strategy,
+        # #2024: hold the locks to the budget and name the rest.
+        bound_locks=True,
     )
 
 

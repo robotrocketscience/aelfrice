@@ -8,6 +8,8 @@ store.
 
 * `budget_used` describes the block the hook emits, after `_fit_to_room`
   cut it to the hook's output limit.
+* The lock lane stays within `[rebuilder] token_budget`, and the block names
+  every lock the budget left out in one line that points to `aelf locked`.
 """
 from __future__ import annotations
 
@@ -26,6 +28,7 @@ from aelfrice.store import MemoryStore
 
 SESSION = "s2024"
 _BUDGET_RE = re.compile(r'<retrieved-beliefs budget_used="(\d+)/(\d+)">')
+_LOCKED_ID_RE = re.compile(r'^    <belief id="([^"]+)" locked="true"')
 
 
 def _hook() -> Path:
@@ -48,6 +51,10 @@ def _belief(text: str, *, locked: bool, session_id: str | None) -> Belief:
         origin="user_stated" if locked else "agent_inferred",
         retention_class="fact",
     )
+
+
+def _lock_text(i: int) -> str:
+    return (f"Lock rule {i:02d}: " + "keep the quay ledger tidy " * 12)[:303]
 
 
 class _Sandbox:
@@ -82,6 +89,13 @@ class _Sandbox:
         finally:
             store.close()
 
+    def locked_ids_in_render_order(self) -> list[str]:
+        store = MemoryStore(str(self.db))
+        try:
+            return [b.id for b in store.list_locked_beliefs()]
+        finally:
+            store.close()
+
     def env(self) -> dict[str, str]:
         env = {
             k: v for k, v in os.environ.items() if not k.startswith("AELFRICE_")
@@ -110,10 +124,21 @@ class _Sandbox:
         assert start >= 0, f"no rebuild block in stdout: {result.stdout[-400:]}"
         return result.stdout[start:]
 
+    def pack_summary(self) -> dict[str, int]:
+        log = self.root / "rebuild_logs" / f"{SESSION}.jsonl"
+        rows = [json.loads(line) for line in log.read_text().splitlines() if line]
+        return rows[-1]["pack_summary"]
+
 
 @pytest.fixture()
 def sandbox(tmp_path: Path) -> _Sandbox:
     return _Sandbox(tmp_path)
+
+
+def _seed_locks(sandbox: _Sandbox, n: int) -> None:
+    sandbox.seed([
+        _belief(_lock_text(i), locked=True, session_id=None) for i in range(n)
+    ])
 
 
 def _belief_lines(block: str) -> list[str]:
@@ -143,3 +168,46 @@ def test_budget_used_counts_the_belief_lines_the_hook_emits(
     assert lines, "the cut left no belief to count"
     assert numerator == sum(len(line) + 1 for line in lines)
     assert numerator <= denominator
+
+
+def test_the_lock_lane_stays_within_the_rebuild_budget(
+    sandbox: _Sandbox,
+) -> None:
+    """The issue's 60-lock store: 18,180 characters of lock content.
+
+    The default budget is 4,000 tokens, 16,000 characters. The pack keeps
+    locks in render order while they fit and records the rest as dropped
+    by budget.
+    """
+    _seed_locks(sandbox, 60)
+    sandbox.fire_compact()
+    summary = sandbox.pack_summary()
+    assert summary["total_chars_packed"] <= 16_000
+    assert summary["n_packed"] == 16_000 // 303  # 76 tokens each: 52 locks
+    assert summary["n_dropped_by_budget"] == 60 - summary["n_packed"]
+
+
+def test_the_block_names_the_locks_the_budget_left_out(
+    sandbox: _Sandbox,
+) -> None:
+    """Ten locks against a 500-token budget: six fit, four are named.
+
+    The budget is set low so the hook's output limit, which the baseline
+    above the rebuild block shares, cuts nothing from the rebuild block.
+    """
+    (sandbox.cwd / ".aelfrice.toml").write_text(
+        "[rebuilder]\ntoken_budget = 500\n", encoding="utf-8",
+    )
+    _seed_locks(sandbox, 10)
+    order = sandbox.locked_ids_in_render_order()
+    block = sandbox.fire_compact()
+    kept = [
+        m.group(1) for line in _belief_lines(block)
+        if (m := _LOCKED_ID_RE.match(line))
+    ]
+    assert kept == order[:6]  # ceil(303 / 4) = 76 tokens a lock, 6 * 76 <= 500
+    named = [line for line in block.split("\n") if "aelf locked" in line]
+    assert len(named) == 1, block
+    assert "4 user lock(s)" in named[0]
+    assert all(lock_id in named[0] for lock_id in order[6:])
+    assert not any(lock_id in named[0] for lock_id in kept)

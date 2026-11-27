@@ -90,6 +90,7 @@ from aelfrice.retrieval import (
 )
 from aelfrice.scoring import posterior_mean
 from aelfrice.store import MemoryStore
+from aelfrice.hook_payload import lock_overflow_line
 from aelfrice.user_locks import (
     is_user_scope_lock,
     merge_lock_sets,
@@ -260,6 +261,7 @@ def rebuild_v14(
     working_state: "WorkingState | None" = None,
     use_type_aware_compression: bool | None = None,
     user_locks: Sequence[Belief] | None = None,
+    bound_locks: bool = False,
 ) -> str:
     """v1.4 rebuild: L0 + session-scoped + L2.5/L1 via `retrieve()`.
 
@@ -270,7 +272,7 @@ def rebuild_v14(
     matches the latest turn's session above the L2.5/L1 tail.
 
     Pack order:
-      1. L0 locked (full, never trimmed).
+      1. L0 locked (full, never trimmed, unless `bound_locks`).
       2. Session-scoped beliefs whose `session_id` matches the
          latest recent_turn's `session_id` (if any).
       3. L2.5 + L1 hits from `retrieve()`, in retrieve()'s native
@@ -306,6 +308,11 @@ def rebuild_v14(
     `user_locks` (#1681) is the same parameter `retrieve()` takes: `None`
     reads the user lock store; `()` keeps L0 to the repository's locks,
     which a measurement over a fixed corpus passes.
+
+    `bound_locks` (#2024) holds L0 to `token_budget` as well: locks pack
+    in render order while they fit, and the block names the rest in one
+    line that points to `aelf locked`. Off by default, so L0 packs whole;
+    the post-compaction `SessionStart` caller turns it on.
     """
     # #798: resolve compression flag once, thread through pack accounting
     # so rebuild_v14's trim matches retrieve()'s trim under the same flag.
@@ -371,12 +378,20 @@ def rebuild_v14(
     # or any future dedup gap). Without this, the rebuild block can
     # surface 10+ identical lines. Locked wins (it's prepended whole);
     # subsequent tiers skip any hash already packed.
-    used: int = sum(
-        _estimate_belief_tokens(b, compress_on=compress_on) for b in locked
-    )
-    out: list[Belief] = list(locked)
-    seen_hashes: set[str] = {b.content_hash for b in locked}
-    hash_to_packed_id: dict[str, str] = {b.content_hash: b.id for b in locked}
+    # #2024: with `bound_locks`, L0 is the longest render-order prefix
+    # that fits the budget.
+    used = 0
+    n_kept = 0
+    for b in locked:
+        cost = _estimate_belief_tokens(b, compress_on=compress_on)
+        if bound_locks and used + cost > token_budget:
+            break
+        used += cost
+        n_kept += 1
+    out: list[Belief] = locked[:n_kept]
+    omitted_lock_ids: list[str] = [b.id for b in locked[n_kept:]]
+    seen_hashes: set[str] = {b.content_hash for b in out}
+    hash_to_packed_id: dict[str, str] = {b.content_hash: b.id for b in out}
 
     # #288 phase-1a: track per-candidate decision metadata so the
     # rebuild_log records every belief the rebuilder considered, not
@@ -388,17 +403,19 @@ def rebuild_v14(
     budget_exceeded_session = False
     budget_exceeded_non_locked = False
 
-    for b in locked:
+    for i, b in enumerate(locked):
+        dropped = i >= n_kept
         log_candidates.append(
             {
                 "belief_id": b.id,
                 "rank": len(log_candidates) + 1,
                 "scores": _empty_scores(),
                 "lock_level": _belief_lock_level_for_log(b),
-                "decision": "packed",
-                "reason": None,
+                "decision": "dropped" if dropped else "packed",
+                "reason": "budget_exceeded" if dropped else None,
             }
         )
+    n_dropped_by_budget += len(omitted_lock_ids)
 
     for b in session_hits:
         decision: str
@@ -541,7 +558,7 @@ def rebuild_v14(
     # hits but working-state has content, still emit — the rebuild
     # block becomes "no beliefs to surface, here's where you were."
     has_working_state = working_state is not None and not working_state.is_empty()
-    if not out and not has_working_state:
+    if not out and not has_working_state and not omitted_lock_ids:
         return ""
 
     return _format_block(
@@ -550,6 +567,7 @@ def rebuild_v14(
         session_ids,
         token_budget=token_budget,
         working_state=working_state,
+        omitted_lock_ids=omitted_lock_ids,
     )
 
 
@@ -781,6 +799,7 @@ def _format_block(
     *,
     token_budget: int,
     working_state: "WorkingState | None" = None,
+    omitted_lock_ids: list[str] | None = None,
 ) -> str:
     lines: list[str] = [OPEN_TAG]
     if recent_turns:
@@ -869,6 +888,11 @@ def _format_block(
         )
         lines.extend(belief_lines)
         lines.append("  </retrieved-beliefs>")
+    if omitted_lock_ids:
+        # #2024: the locks `rebuild_v14(bound_locks=True)` left out.
+        lines.append("  " + lock_overflow_line(
+            omitted_lock_ids, limit="the rebuild budget",
+        ).strip("\n"))
     lines.append("  <continue/>")
     lines.append(CLOSE_TAG)
     lines.append("")
