@@ -461,6 +461,7 @@ def _record_bash_fire(session_id: str | None) -> None:
 TELEMETRY_RING_CAP: Final[int] = 1000
 """Maximum entries retained in the JSONL ring buffer."""
 
+
 def telemetry_path_for_db(db_path: Path) -> Path:
     """Return the search-tool telemetry file beside the store at `db_path`.
 

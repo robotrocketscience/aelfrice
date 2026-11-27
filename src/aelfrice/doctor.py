@@ -853,8 +853,7 @@ def diagnose(
     for files naming subcommands the running CLI does not implement
     (issue #115). The search_tool_hook telemetry section reads
     `search_tool_telemetry_path`, which defaults to the file beside the
-    store in use (`store_path`, else `db_path(project_root)`), where
-    the hook writes it (#2055). Similarly for
+    store the hooks write to (`_telemetry_store`, #2055). Similarly for
     `user_prompt_submit_telemetry_path` (#218 AC4).
     `aelfrice_projects_dir` overrides the default scan root for
     per-project DBs (`~/.aelfrice/projects`); useful in tests (#589).
@@ -970,8 +969,13 @@ def diagnose(
     # v1.5.0 #155 AC8: populate search_tool_hook telemetry section.
     # #2055: each telemetry file sits beside the store in use, found with
     # the function its hook writes through.
-    telemetry_store = _telemetry_store(store_path, project_root)
     tel_path = search_tool_telemetry_path
+    ups_tel_path = user_prompt_submit_telemetry_path
+    telemetry_store = (
+        _telemetry_store(store_path, project_root)
+        if tel_path is None or ups_tel_path is None
+        else None
+    )
     if tel_path is None and telemetry_store is not None:
         from aelfrice.hook_search_tool import telemetry_path_for_db  # noqa: PLC0415
 
@@ -1014,7 +1018,6 @@ def diagnose(
     except Exception:  # noqa: BLE001 - fail-soft section
         report.mirror_consent_missing = False
     # #218 AC4: populate user_prompt_submit_hook telemetry section.
-    ups_tel_path = user_prompt_submit_telemetry_path
     if ups_tel_path is None and telemetry_store is not None:
         from aelfrice import hook_audit  # noqa: PLC0415
 
@@ -1110,18 +1113,21 @@ def _telemetry_store(
 ) -> Path | None:
     """Return the store whose folder holds the hooks' telemetry (#2055).
 
-    That is `store_path` when given, else the store `db_path()` resolves
-    from `project_root` (the cwd when None), as the hooks resolve it from
-    theirs. None when the store cannot be resolved.
+    With `project_root`, that is the store `db_path()` resolves from there,
+    where a hook fired in that project writes. Without it, `store_path`,
+    else the store resolved from the cwd. None for an in-memory store,
+    which has no folder, and when the store cannot be resolved.
     """
-    if store_path is not None:
-        return Path(store_path)
-    try:
-        from aelfrice.db_paths import db_path  # noqa: PLC0415
+    if project_root is None and store_path is not None:
+        store = Path(store_path)
+    else:
+        try:
+            from aelfrice.db_paths import db_path  # noqa: PLC0415
 
-        return db_path(project_root)
-    except Exception:  # noqa: BLE001 - fail-soft section
-        return None
+            store = db_path(project_root)
+        except Exception:  # noqa: BLE001 - fail-soft section
+            return None
+    return None if str(store) == ":memory:" else store
 
 
 def _tail_log(path: Path, n: int) -> tuple[str, ...]:
