@@ -3,15 +3,18 @@
 # sync-repo-settings.sh — apply the canonical GitHub repo settings for aelfrice.
 #
 # Usage:
-#   scripts/sync-repo-settings.sh           # dry-run: print the diff
-#   scripts/sync-repo-settings.sh --apply   # actually write the settings
+#   scripts/sync-repo-settings.sh             # dry-run: print the diff and API calls
+#   scripts/sync-repo-settings.sh --dry-run   # the same
+#   scripts/sync-repo-settings.sh --apply     # actually write the settings
 #
 # Idempotent. Re-running with --apply is a no-op when state already matches.
 #
-# Surface: this script does NOT touch branch protection, secrets, codeowners,
-# webhooks, deploy keys, or any irreversible permission. It only manages the
-# About blurb, topics, and the four "feature toggles" surfaced under
-# Settings → General → Features (Wiki, Issues, Projects, Discussions).
+# Surface: the About blurb, topics, the four "feature toggles" under
+# Settings -> General -> Features (Wiki, Issues, Projects, Discussions), and
+# the required status checks in the ruleset that guards main. It does NOT
+# touch the ruleset's other rules or its bypass list, secrets, codeowners,
+# webhooks, deploy keys, or any irreversible permission. The dry-run needs
+# read access only. --apply needs an admin token to write the ruleset.
 #
 # Desired state is the source of truth — adjust the variables below and re-run.
 
@@ -32,10 +35,20 @@ DESIRED_TOPICS=(
   claude-code fts5 llm memory python retrieval
   semantic-memory sqlite
 )
+# Required status checks on main, in ruleset "Default". Append a name only
+# after its throwaway-branch proof.
+RULESET_ID="${RULESET_ID:-15575532}"
+DESIRED_REQUIRED_CHECKS=(
+  secrets-scan pattern-scan history-scan "pytest (3.12)" "pytest (3.13)" test-outcomes
+)
 # ----------------------------------------------------------------------------
 
 APPLY=0
-[ "${1:-}" = "--apply" ] && APPLY=1
+case "$#:${1:-}" in
+  0: | 1:--dry-run) ;;
+  1:--apply) APPLY=1 ;;
+  *) echo "usage: $0 [--dry-run | --apply], got: $*" >&2; exit 2 ;;
+esac
 
 bold() { printf '\033[1m%s\033[0m\n' "$1"; }
 diff_line() {
@@ -68,12 +81,66 @@ diff_line "projects"     "$cur_proj"  "$DESIRED_PROJECTS"
 diff_line "discussions"  "$cur_disc"  "$DESIRED_DISCUSSIONS"
 diff_line "topics"       "$cur_topics" "$desired_topics"
 
+# The rules on main need only read access, so the dry-run reads those.
+# Each entry names the ruleset it comes from.
+desired_names=$(printf '%s\n' "${DESIRED_REQUIRED_CHECKS[@]}" | jq -Rn '[inputs]')
+# want_checks ENTRIES: the desired list as ruleset entries. A name that
+# stays keeps its current entry, and with it any integration_id.
+want_checks() {
+  jq -c --argjson names "$desired_names" \
+    '. as $cur | $names | map(. as $n | first(($cur[] | select(.context == $n)), {context: $n}))' <<<"$1"
+}
+# matches_desired ENTRIES: true when the entries name exactly the desired checks.
+matches_desired() {
+  jq --argjson names "$desired_names" 'map(.context) | sort == ($names | sort)' <<<"$1"
+}
+rules=$(gh api "repos/$REPO/rules/branches/main")
+cur_checks=$(jq -c --argjson id "$RULESET_ID" \
+  '[.[] | select(.type == "required_status_checks" and .ruleset_id == $id) | .parameters.required_status_checks[]]' <<<"$rules")
+checks_match=$(matches_desired "$cur_checks")
+ruleset_path="repos/$REPO/rulesets/$RULESET_ID"
+
+echo ""
+bold "Required status checks on main (ruleset $RULESET_ID):"
+jq -rn --argjson cur "$cur_checks" --argjson names "$desired_names" '
+  ($cur | map(.context)) as $c
+  | ($names[] | (if IN($c[]) then "    " else "  + " end) + .),
+    ($c[] | select(IN($names[]) | not) | "  - " + .)'
+if [ "$checks_match" = true ]; then
+  echo "API calls --apply makes for the required checks: none, they match."
+else
+  echo "API calls --apply makes for the required checks:"
+  echo "  gh api $ruleset_path"
+  echo "  gh api -X PUT $ruleset_path --input -"
+  echo "    body: the GET's name, target, enforcement, conditions, bypass_actors, and rules,"
+  echo "    with the required_status_checks rule's list set to:"
+  echo "    $(want_checks "$cur_checks")"
+  echo "  gh api $ruleset_path"
+fi
+
 if [ "$APPLY" -ne 1 ]; then
   bold "\nDry-run only. Re-run with --apply to write."
   exit 0
 fi
 
 bold "\nApplying..."
+
+# Read the ruleset before any write, so a token that can't write it stops
+# the run here. A token without admin rights gets no bypass_actors, and a
+# PUT built from that response would drop the bypass list. The write
+# decision then comes from this read, the one the PUT body is built from.
+checks_rule='[.rules[] | select(.type == "required_status_checks")]'
+checks_list="$checks_rule | .[0].parameters.required_status_checks"
+if [ "$checks_match" != true ]; then
+  ruleset=$(gh api "$ruleset_path")
+  if ! jq -e "(.bypass_actors | type == \"array\") and ($checks_rule | length == 1)" >/dev/null <<<"$ruleset"; then
+    echo "error: ruleset $RULESET_ID came back without bypass_actors or without exactly one" >&2
+    echo "  required_status_checks rule. --apply needs an admin token to write it." >&2
+    exit 1
+  fi
+  ruleset_checks=$(jq -c "$checks_list" <<<"$ruleset")
+  checks_match=$(matches_desired "$ruleset_checks")
+fi
 
 # About blurb + homepage + features in one call.
 gh repo edit "$REPO" \
@@ -103,10 +170,28 @@ if [ -n "$to_add" ]; then
   done <<<"$to_add"
 fi
 
+# Required checks: PUT the ruleset read above with only the check list
+# changed, then read it back and compare.
+if [ "$checks_match" != true ]; then
+  jq --argjson want "$(want_checks "$ruleset_checks")" \
+    '{name, target, enforcement, conditions, bypass_actors,
+      rules: (.rules | map(if .type == "required_status_checks"
+        then .parameters.required_status_checks = $want else . end))}' <<<"$ruleset" \
+    | gh api -X PUT "$ruleset_path" --input - >/dev/null
+  after=$(gh api "$ruleset_path")
+  after_checks=$(jq -c "$checks_list" <<<"$after")
+  if [ "$(matches_desired "$after_checks")" != true ] \
+    || ! jq -e --argjson bypass "$(jq -c '.bypass_actors' <<<"$ruleset")" \
+      '.bypass_actors == $bypass' >/dev/null <<<"$after"; then
+    echo "error: ruleset $RULESET_ID after the PUT has required checks $after_checks" >&2
+    echo "  or a changed bypass_actors. Read it with: gh api $ruleset_path" >&2
+    exit 1
+  fi
+fi
+
 bold "Done."
 echo ""
 echo "Things this script does NOT touch (do them in the GitHub web UI):"
 echo "  - Social preview image (Settings -> General -> Social preview)."
 echo "    Suggested source: a 1280x640 crop of an image in docs/assets/."
 echo "  - Pinned issues (repo home -> Customize your pins)."
-echo "  - Branch protection rules (deferred per CLAUDE.md until public flip)."
