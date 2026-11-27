@@ -1858,7 +1858,8 @@ class MemoryStore:
                 )
         elif create or path == ":memory:" or _is_unc_path(path):
             # A UNC path keeps the plain open: its file URI would carry the
-            # server as a host part, which SQLite is not known to accept.
+            # server as a host part, which SQLite refuses off Windows
+            # ("invalid uri authority"); on Windows it is untested.
             self._conn = sqlite3.connect(path, timeout=busy_timeout_ms / 1000.0)
         else:
             self._conn = sqlite3.connect(
