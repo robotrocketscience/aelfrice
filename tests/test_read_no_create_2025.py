@@ -242,3 +242,24 @@ def test_capture_hook_still_creates_the_store(sandbox: Sandbox) -> None:
     assert proc.returncode == 0, proc.stderr
     assert sandbox.store.is_file()
 
+
+@pytest.mark.skipif(
+    getattr(os, "geteuid", lambda: -1)() == 0,
+    reason="root reads a folder whatever its mode",
+)
+@pytest.mark.parametrize("argv", [("status",), ("search", "needle")])
+def test_an_unsearchable_store_folder_is_one_line(
+    sandbox: Sandbox, argv: tuple[str, ...],
+) -> None:
+    """A path that can't be checked is reported, not traced back."""
+    folder = sandbox.store.parent
+    folder.mkdir(parents=True)
+    folder.chmod(0)
+    try:
+        proc = sandbox.aelf(*argv)
+    finally:
+        folder.chmod(0o755)
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert "Traceback" not in proc.stderr, proc.stderr
+    assert f"cannot check for a store at {sandbox.store}" in proc.stderr, proc.stderr
+    assert list(folder.iterdir()) == []

@@ -1233,8 +1233,10 @@ def open_store_for_read(
     and the open is recreated empty if its folder is still there; if the
     folder is gone too, the open fails.
 
-    Raises `ReadOnlyStoreUnavailable` when the fallback cannot be opened
-    either; callers turn that into a message rather than a traceback.
+    Raises `ReadOnlyStoreUnavailable` when the path can't be checked, such
+    as under a folder without search permission, or when the fallback
+    cannot be opened either; callers turn that into a message rather
+    than a traceback.
 
     `selection` opens that store instead of resolving again, for a
     caller that reports which store it chose, so a marker that changes
@@ -1278,13 +1280,21 @@ def open_store_for_read(
     """
     import sqlite3
 
-    from aelfrice.store import is_readonly_open_failure
+    from aelfrice.store import ReadOnlyStoreUnavailable, is_readonly_open_failure
 
     if selection is None:
         selection = resolve_store()
     p = selection.path
-    if str(p) != ":memory:" and not store_file_present(p):
-        raise StoreNotFound(selection)
+    if str(p) != ":memory:":
+        try:
+            present = store_file_present(p)
+        except OSError as exc:
+            # The store may be there, so it is unreadable, not absent.
+            raise ReadOnlyStoreUnavailable(
+                f"cannot check for a store at {p}: {exc.strerror}",
+            ) from exc
+        if not present:
+            raise StoreNotFound(selection)
     # Deliberately no `create=True`: this function exists for the case
     # where `.git/` is not writable, and an observational command has no
     # business seeding an identity sidecar there (#1415).
