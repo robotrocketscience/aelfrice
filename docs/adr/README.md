@@ -20,6 +20,7 @@ Each architecture decision record (ADR) documents one technical decision: the co
 - [0014 — Supersession lives only in SUPERSEDES](0014-supersession-lives-only-in-supersedes.md)
 - [0015 — Trust lives in origin](0015-trust-lives-in-origin.md)
 - [0016 — Commits store no beliefs or edges](0016-commits-store-no-beliefs-or-edges.md)
+- [0017 — Unproven relations live in a log](0017-unproven-relations-live-in-a-log.md)
 - [0021 — Locks are written only by the user](0021-locks-are-written-only-by-the-user.md)
 - [0022 — Lock delivery: relevance on overflow, blocking, and triggers](0022-lock-delivery-relevance-on-overflow-blocking-and-triggers.md)
 - [0023 — User-scope locks](0023-user-scope-locks.md)
