@@ -31,6 +31,7 @@ Each architecture decision record (ADR) documents one technical decision: the co
 - [0025 — Per-prompt memory block: one bound, no repeats, an off switch](0025-per-prompt-memory-block-one-bound-no-repeats-an-off-switch.md)
 - [0026 — Shortening memories by kind](0026-shortening-memories-by-kind.md)
 - [0027 — Session start and compaction restore](0027-session-start-and-compaction-restore.md)
+- [0028 — Confidence is earned through use](0028-confidence-is-earned-through-use.md)
 
 ## Format
 
