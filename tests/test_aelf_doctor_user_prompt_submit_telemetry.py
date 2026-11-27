@@ -239,13 +239,17 @@ def test_format_report_includes_telemetry_file_path(tmp_path: Path) -> None:
     assert str(tel) in text
 
 
-def test_format_report_renders_with_ups_tel_path_from_store(tmp_path: Path) -> None:
-    """When user_prompt_submit_telemetry_path is None, doctor derives it
-    from the store in use (#2055) and the report still renders."""
+def test_diagnose_derives_ups_tel_path_beside_the_store(tmp_path: Path) -> None:
+    """When user_prompt_submit_telemetry_path is None, doctor reads the file
+    beside `store_path`, where the hook writes it (#2055)."""
+    store = tmp_path / "store" / "memory.db"
     report = diagnose(
         user_settings=tmp_path / "no-user.json",
-        project_root=tmp_path / "no-proj",
+        hook_failures_log=tmp_path / "none.log",
+        aelfrice_projects_dir=tmp_path / "none",
+        store_path=str(store),
         user_prompt_submit_telemetry_path=None,
     )
-    text = format_report(report)
-    assert isinstance(text, str)
+    want = store.parent / "telemetry" / "user_prompt_submit.jsonl"
+    assert report.user_prompt_submit_telemetry_path == want
+    assert f"file: {want}" in format_report(report)

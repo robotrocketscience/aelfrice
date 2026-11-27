@@ -2,14 +2,14 @@
 
 The UserPromptSubmit hook and the search-tool hook write their telemetry
 next to the store they resolve, `<store folder>/telemetry/`. Doctor used
-to look under the project's git folder instead, so with `AELFRICE_DB`
-pointing outside the repository it reported `no fires recorded` for a
-store that had them.
+to look under the project's git folder instead, so with `AELFRICE_DB` or
+a `[store]` marker pointing outside the repository it reported
+`no fires recorded` for a store that had them.
 
 Every command here is a shipped entry point run as a subprocess from a
-git work folder, with HOME, AELFRICE_DB, AELFRICE_USER_DB and
-AELFRICE_TRANSCRIPTS_DIR under `tmp_path` and the store outside the work
-folder.
+git work folder, with HOME, AELFRICE_DB (or a marker), AELFRICE_USER_DB
+and AELFRICE_TRANSCRIPTS_DIR under `tmp_path` and the store outside the
+work folder.
 """
 from __future__ import annotations
 
@@ -20,6 +20,9 @@ import sys
 from pathlib import Path
 
 import pytest
+
+from aelfrice.config_discovery import CONFIG_FILENAME
+from aelfrice.doctor import diagnose
 
 pytestmark = pytest.mark.timeout(240)
 
@@ -59,16 +62,22 @@ def _section(report: str, header: str) -> list[str]:
     return body
 
 
-@pytest.fixture
-def doctor_report(tmp_path: Path) -> tuple[str, Path]:
+def _fired_case(
+    tmp_path: Path, *, marker: bool,
+) -> tuple[dict[str, str], Path, Path]:
+    """Seed a store outside a git work folder and fire both hooks there.
+
+    The store is chosen by `AELFRICE_DB`, or with `marker` by a `[store]`
+    marker in the work folder and no `AELFRICE_DB`. Returns the env, the
+    work folder, and the telemetry folder the hooks wrote to.
+    """
     work = tmp_path / "work"
     work.mkdir()
     store = tmp_path / "store" / "memory.db"
-    env = dict(os.environ)
+    env = {k: v for k, v in os.environ.items() if k != "AELFRICE_DB"}
     env.update({
         "HOME": str(tmp_path / "home"),
         "USERPROFILE": str(tmp_path / "home"),
-        "AELFRICE_DB": str(store),
         "AELFRICE_USER_DB": str(tmp_path / "user" / "memory.db"),
         "AELFRICE_TRANSCRIPTS_DIR": str(tmp_path / "transcripts"),
         "AELF_NO_UPDATE_CHECK": "1",
@@ -76,6 +85,12 @@ def doctor_report(tmp_path: Path) -> tuple[str, Path]:
         "AELF_NO_GIT_HOOK_INSTALL": "1",
         "PATH": f"{BIN}{os.pathsep}{os.environ.get('PATH', '')}",
     })
+    if marker:
+        (work / CONFIG_FILENAME).write_text(
+            f'[store]\npath = "{store.parent.as_posix()}"\n', encoding="utf-8",
+        )
+    else:
+        env["AELFRICE_DB"] = str(store)
     subprocess.run(
         ["git", "init", "-q"], cwd=work, env=env, check=True,
         capture_output=True, timeout=30,
@@ -107,22 +122,77 @@ def doctor_report(tmp_path: Path) -> tuple[str, Path]:
     search_rows = (tel / "search_tool_hook.jsonl").read_text("utf-8")
     assert len(ups_rows.splitlines()) == _UPS_FIRES
     assert len(search_rows.splitlines()) == _SEARCH_FIRES
+    return env, work, tel
+
+
+def _assert_both_sections(report: str, tel: Path) -> None:
+    ups = _section(report, "user_prompt_submit_hook telemetry:")
+    assert ups[0] == f"file: {tel / 'user_prompt_submit.jsonl'}", report
+    assert f"fires: {_UPS_FIRES}" in ups, report
+    search = _section(report, "search_tool_hook telemetry:")
+    assert search[0] == f"file: {tel / 'search_tool_hook.jsonl'}", report
+    assert f"fires: {_SEARCH_FIRES}" in search, report
+
+
+@pytest.fixture
+def env_db_case(tmp_path: Path) -> tuple[str, Path]:
+    env, work, tel = _fired_case(tmp_path, marker=False)
     return _run([_bin("aelf"), "doctor"], env, work), tel
 
 
 def test_doctor_reads_user_prompt_submit_telemetry_beside_the_store(
-    doctor_report: tuple[str, Path],
+    env_db_case: tuple[str, Path],
 ) -> None:
-    report, tel = doctor_report
+    report, tel = env_db_case
     body = _section(report, "user_prompt_submit_hook telemetry:")
     assert body[0] == f"file: {tel / 'user_prompt_submit.jsonl'}", report
     assert f"fires: {_UPS_FIRES}" in body, report
 
 
 def test_doctor_reads_search_tool_telemetry_beside_the_store(
-    doctor_report: tuple[str, Path],
+    env_db_case: tuple[str, Path],
 ) -> None:
-    report, tel = doctor_report
+    report, tel = env_db_case
     body = _section(report, "search_tool_hook telemetry:")
     assert body[0] == f"file: {tel / 'search_tool_hook.jsonl'}", report
     assert f"fires: {_SEARCH_FIRES}" in body, report
+
+
+def test_doctor_reads_telemetry_beside_a_marker_store(tmp_path: Path) -> None:
+    env, work, tel = _fired_case(tmp_path, marker=True)
+    _assert_both_sections(_run([_bin("aelf"), "doctor"], env, work), tel)
+
+
+def test_doctor_project_root_reads_that_projects_store(tmp_path: Path) -> None:
+    """`--project-root` from another folder reads the telemetry beside the
+    store a hook fired in that project writes to."""
+    env, work, tel = _fired_case(tmp_path, marker=True)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    report = _run(
+        [_bin("aelf"), "doctor", "--project-root", str(work)], env, elsewhere,
+    )
+    _assert_both_sections(report, tel)
+
+
+def test_an_in_memory_store_has_no_telemetry_sections(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An in-memory store has no folder, so doctor reads no telemetry file,
+    even from inside a git repository."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(
+        ["git", "init", "-q"], cwd=repo, check=True, capture_output=True,
+        timeout=30,
+    )
+    monkeypatch.setenv("AELFRICE_DB", ":memory:")
+    report = diagnose(
+        user_settings=tmp_path / "no-user.json",
+        project_root=repo,
+        hook_failures_log=tmp_path / "none.log",
+        aelfrice_projects_dir=tmp_path / "none",
+        store_path=":memory:",
+    )
+    assert report.search_tool_telemetry_path is None
+    assert report.user_prompt_submit_telemetry_path is None
