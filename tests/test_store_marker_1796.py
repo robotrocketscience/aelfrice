@@ -577,8 +577,13 @@ def test_a_read_only_open_seeds_no_sidecar(
     monorepo: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.chdir(monorepo / "project-a")
+    # #2025: a read opens only a store that exists, so plant one the way
+    # no aelfrice writer would: without its identity sidecar.
+    path = resolve_store().path
+    path.parent.mkdir(parents=True)
+    MemoryStore(str(path)).close()
     db_paths.open_store_for_read().close()
-    assert not (resolve_store().path.parent / "identity").exists()
+    assert not (path.parent / "identity").exists()
 
 
 @pytest.fixture()

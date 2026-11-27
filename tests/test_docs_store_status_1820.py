@@ -29,6 +29,7 @@ import pytest
 from aelfrice import cli, db_paths
 from aelfrice.config_discovery import CONFIG_FILENAME
 from aelfrice.db_paths import STORE_RULE_GIT, STORE_RULE_MARKER, resolve_store
+from aelfrice.store import MemoryStore
 
 REPO = Path(__file__).resolve().parents[1]
 LIMITATIONS = REPO / "docs" / "user" / "LIMITATIONS.md"
@@ -129,7 +130,11 @@ def test_quickstart_status_sample_has_the_labels_status_prints(
     sandbox: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The sample's labels, in order, are the ones `aelf status` prints."""
-    monkeypatch.setenv("AELFRICE_DB", str(sandbox / "store" / "memory.db"))
+    store = sandbox / "store" / "memory.db"
+    monkeypatch.setenv("AELFRICE_DB", str(store))
+    # #2025: `aelf status` prints counts only for a store that exists.
+    store.parent.mkdir()
+    MemoryStore(str(store)).close()
     buf = io.StringIO()
     assert cli._cmd_stats(argparse.Namespace(), buf) == 0
     printed = _labels(buf.getvalue().splitlines())

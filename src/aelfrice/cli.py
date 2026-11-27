@@ -210,6 +210,7 @@ from aelfrice.db_paths import (
     GIT_STATE_WORK_TREE,
     STORE_RULE_MARKER,
     StoreMarkerError,
+    StoreNotFound,
     _ensure_parent_dir,
     _git_common_dir,
     _open_store,
@@ -702,9 +703,24 @@ def _run_regex_onboard(args: argparse.Namespace, out: object) -> int:
     return 0
 
 
+def _open_store_for_report(cmd: str) -> MemoryStore:
+    """`open_store_for_read()`, or an empty store when none exists (#2025).
+
+    A missing repository store is reported on stderr, with its path and
+    the rule that chose it, and is read as empty. Nothing is created, the
+    command still reads the user store and federated peers, and its
+    output and exit code are those of an existing empty store.
+    """
+    try:
+        return open_store_for_read()
+    except StoreNotFound as exc:
+        print(f"aelf {cmd}: {exc}; reading it as empty", file=sys.stderr)
+        return MemoryStore(":memory:")
+
+
 def _cmd_search(args: argparse.Namespace, out: object) -> int:
     show_conflicts = os.environ.get("AELF_SHOW_CONFLICTS", "0") == "1"
-    store = open_store_for_read()
+    store = _open_store_for_report("search")
     try:
         hits = retrieve(store, args.query, token_budget=args.budget)
         # #655 read-only federation overlay: surface peer FTS5 hits
@@ -1229,7 +1245,7 @@ def _cmd_graph(args: argparse.Namespace, out: object) -> int:
     from aelfrice.models import EDGE_TYPES
     import json as _json
 
-    store = open_store_for_read()
+    store = _open_store_for_report("graph")
     try:
         seeds: list = []
         seed_scopes: dict[str, str | None] = {}
@@ -2753,7 +2769,7 @@ def _list_user_locks() -> list[Belief]:
 def _cmd_locked(args: argparse.Namespace, out: object) -> int:
     from aelfrice.lock_expiry import format_remaining
 
-    store = open_store_for_read()
+    store = _open_store_for_report("locked")
     try:
         locked = store.list_locked_beliefs()
     finally:
@@ -3253,7 +3269,7 @@ def _cmd_show(args: argparse.Namespace, out: object) -> int:
     ambiguous; an exact id found in both prints both records.
     """
     belief_id: str = args.belief_id
-    store = open_store_for_read()
+    store = _open_store_for_report("show")
     try:
         # #1681: both stores. An injected user lock lives in the user
         # store, and the same text can also be a repository row with the
@@ -3382,7 +3398,7 @@ def _cmd_stale(args: argparse.Namespace, out: object) -> int:
     params.append(limit)
     sql = " ".join(sql_parts)
 
-    store = open_store_for_read()
+    store = _open_store_for_report("stale")
     try:
         rows = list(store._conn.execute(sql, params).fetchall())
     finally:
@@ -3599,7 +3615,7 @@ def _cmd_speculative(args: argparse.Namespace, out: object) -> int:
     by origin tag. Use ``--origin TAG`` to restrict to a single origin;
     use ``--json`` for machine-readable JSONL output.
     """
-    store = open_store_for_read()
+    store = _open_store_for_report("speculative")
     try:
         origin_filter: str | None = getattr(args, "origin", None) or None
         limit: int | None = getattr(args, "limit", None)
@@ -4472,7 +4488,7 @@ def _cmd_introspect(args: argparse.Namespace, out: object) -> int:
     from aelfrice.introspect import build_report
 
     limit = None if args.limit == 0 else args.limit
-    store = open_store_for_read()
+    store = _open_store_for_report("introspect")
     try:
         report = build_report(
             store,
@@ -4757,7 +4773,7 @@ def _cmd_core(args: argparse.Namespace, out: object) -> int:
     """
     from aelfrice.user_locks import FALLBACK_LIST, l0_lock_set
 
-    store = open_store_for_read()
+    store = _open_store_for_report("core")
     try:
         # #1681: the user locks too, read-only and never created, after
         # the repository's, minus any a repository lock near-duplicates:
@@ -4905,7 +4921,19 @@ def _cmd_stats(args: argparse.Namespace, out: object) -> int:
     # #1834: resolve once, so the store and rule lines name the store
     # the counts and the HRR line come from.
     selection = resolve_store()
-    store = open_store_for_read(selection)
+    # #1796: which store this is, and the rule that chose it.
+    header = (
+        f"version:           {_aelf_version}",
+        f"store:             {selection.path}",
+        f"store rule:        {selection.describe()}",
+    )
+    try:
+        store = open_store_for_read(selection)
+    except StoreNotFound as exc:
+        # #2025: no counts, which would read as those of a store that is
+        # not there.
+        print("\n".join((*header, str(exc))), file=out)  # type: ignore[arg-type]
+        return 0
     try:
         n_beliefs = store.count_beliefs()
         n_threads = store.count_edges()
@@ -4914,10 +4942,7 @@ def _cmd_stats(args: argparse.Namespace, out: object) -> int:
         phantoms = store.count_phantom_lifecycle()
     finally:
         store.close()
-    print(f"version:           {_aelf_version}", file=out)  # type: ignore[arg-type]
-    # #1796: which store this is, and the rule that chose it.
-    print(f"store:             {selection.path}", file=out)  # type: ignore[arg-type]
-    print(f"store rule:        {selection.describe()}", file=out)  # type: ignore[arg-type]
+    print("\n".join(header), file=out)  # type: ignore[arg-type]
     print(f"beliefs:           {n_beliefs}", file=out)  # type: ignore[arg-type]
     # v1.1.0 user-facing rename: "edges" -> "threads". Internal schema
     # keeps `edges`.

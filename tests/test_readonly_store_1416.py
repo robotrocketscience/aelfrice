@@ -341,10 +341,15 @@ def test_only_the_sanctioned_commands_take_the_read_only_path() -> None:
     kept it green through a full revert of all four call sites.
     """
     calls = _calls_by_enclosing_function()
+    # #2025: all but `status` reach it through `_open_store_for_report`,
+    # which reads a missing store as empty; the helper itself must still
+    # route through `open_store_for_read`.
+    assert "open_store_for_read" in calls["_open_store_for_report"]
+    read_opens = {"open_store_for_read", "_open_store_for_report"}
     routed = {
         name
         for name, called in calls.items()
-        if name.startswith("_cmd_") and "open_store_for_read" in called
+        if name.startswith("_cmd_") and read_opens & called
     }
     assert routed == {
         "_cmd_search", "_cmd_stats", "_cmd_locked", "_cmd_speculative",
@@ -354,7 +359,7 @@ def test_only_the_sanctioned_commands_take_the_read_only_path() -> None:
     # The adjacent writers, named so a future edit that lands one line
     # off is caught here rather than in a user's store.
     for writer in ("_cmd_confirm", "_cmd_resolve"):
-        assert "open_store_for_read" not in calls[writer]
+        assert not read_opens & calls[writer]
         assert "_open_store" in calls[writer]
 
 

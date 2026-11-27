@@ -549,6 +549,7 @@ def test_search_json_no_slot_conflict_field_when_env_off(
 
 
 def test_stats_on_empty_db_shows_zeros(isolated_db: Path) -> None:
+    MemoryStore(str(isolated_db)).close()  # #2025: status counts need a store
     code, out = _run("stats")
     assert code == 0
     assert "beliefs:" in out
@@ -597,6 +598,7 @@ def test_status_now_aliases_stats(isolated_db: Path) -> None:
     `aelf doctor graph` (hidden from --help via argparse.SUPPRESS); it
     is not removed.
     """
+    MemoryStore(str(isolated_db)).close()  # #2025: status counts need a store
     code_st, out_st = _run("stats")
     code_status, out_status = _run("status")
     assert code_st == code_status == 0

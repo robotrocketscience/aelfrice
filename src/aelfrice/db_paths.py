@@ -346,6 +346,22 @@ class StoreSelection:
         return self.rule
 
 
+class StoreNotFound(LookupError):
+    """The selected store path holds no database (#2025).
+
+    Raised by `open_store_for_read()` before anything is opened, so a
+    reporting command never creates the store or its folder. The CLI
+    reports it and reads the store as empty: no store is a state, not a
+    failure.
+    """
+
+    def __init__(self, selection: StoreSelection) -> None:
+        super().__init__(
+            f"no store exists at {selection.path} "
+            f"(store rule: {selection.describe()})",
+        )
+
+
 def _declares_store_table(raw: str) -> bool:
     """True when the text of an unparsable config declares a `store`
     table: a header anywhere, or a top-level dotted or inline key.
@@ -1211,6 +1227,12 @@ def open_store_for_read(
     degraded semantics on every user whose store is perfectly writable.
     The failed attempt writes nothing — it failed *because* it could not.
 
+    Raises `StoreNotFound` when the selected path holds no database,
+    before anything is opened, so a reporting command creates neither
+    the file nor its folder (#2025). A store deleted between that check
+    and the open is recreated empty if its folder is still there; if the
+    folder is gone too, the open fails.
+
     Raises `ReadOnlyStoreUnavailable` when the fallback cannot be opened
     either; callers turn that into a message rather than a traceback.
 
@@ -1261,17 +1283,12 @@ def open_store_for_read(
     if selection is None:
         selection = resolve_store()
     p = selection.path
+    if str(p) != ":memory:" and not store_file_present(p):
+        raise StoreNotFound(selection)
     # Deliberately no `create=True`: this function exists for the case
     # where `.git/` is not writable, and an observational command has no
     # business seeding an identity sidecar there (#1415).
     ident = store_identity(selection)
-    if str(p) != ":memory:":
-        try:
-            _ensure_parent_dir(p)
-        except OSError:
-            # A non-writable parent-of-parent is itself the condition this
-            # function exists for; let the open decide.
-            pass
     try:
         return MemoryStore(str(p), project_context_default=ident)
     except sqlite3.DatabaseError as exc:
