@@ -2,13 +2,15 @@
 
 The reporting open passes `create=False`, which opens the store through a
 `mode=rw` file URI so a deleted store is not recreated. `Path.as_uri()`
-gives a UNC path a host part, `file://server/share/...`, and SQLite's URI
-parser is not known to accept one, so a UNC path keeps the plain open it
-had before #2025. These tests pin that decision on every platform; a
-Windows run is still needed to show the plain open works there.
+gives a UNC path a host part, `file://server/share/...`, which SQLite
+refuses off Windows ("invalid uri authority") and is untested on it, so a
+UNC path keeps the plain open it had before #2025. These tests pin that
+decision on every platform, and the Windows smoke job runs them there. No
+share is mounted, so the plain open against a real share stays unproven.
 """
 from __future__ import annotations
 
+import os
 import sqlite3
 from pathlib import Path, PureWindowsPath
 
@@ -23,6 +25,16 @@ _UNC = r"\\server\share\dir\memory.db"
 def test_a_unc_path_gets_a_host_part_in_its_file_uri() -> None:
     # The reason for the fallback: the URI carries the server as its host.
     assert PureWindowsPath(_UNC).as_uri() == "file://server/share/dir/memory.db"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="unknown on Windows; the point at issue")
+def test_sqlite_refuses_a_uri_host_here() -> None:
+    with pytest.raises(sqlite3.OperationalError, match="authority"):
+        sqlite3.connect("file://server/share/dir/memory.db?mode=rw", uri=True)
+
+
+def test_is_unc_path_on_this_host() -> None:
+    assert store_mod._is_unc_path(_UNC) is (os.name == "nt")
 
 
 @pytest.mark.parametrize(
