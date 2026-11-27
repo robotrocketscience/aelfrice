@@ -8,8 +8,14 @@ store.
 
 * `budget_used` describes the block the hook emits, after `_fit_to_room`
   cut it to the hook's output limit.
-* The lock lane stays within `[rebuilder] token_budget`, and the block names
-  every lock the budget left out in one line that points to `aelf locked`.
+* The rebuild block skips every lock the baseline above it shows. The rest
+  stay within `[rebuilder] token_budget`, and the block names the ones the
+  budget left out in one line that points to `aelf locked`.
+
+A lock reaches the rebuild lock lane only when the baseline left it out, and
+the baseline leaves a lock out only when the hook's output limit can't hold
+it. Lane tests therefore seed locks over that limit (`_GIANT`), which the
+baseline names and the rebuild block renders cut to 500 characters.
 """
 from __future__ import annotations
 
@@ -30,6 +36,8 @@ from aelfrice.store import MemoryStore
 SESSION = "s2024"
 _BUDGET_RE = re.compile(r'<retrieved-beliefs budget_used="(\d+)/(\d+)">')
 _LOCKED_ID_RE = re.compile(r'^    <belief id="([^"]+)" locked="true"')
+_BASELINE_LOCK_RE = re.compile(r'<belief id="([^"]+)" lock="user"')
+_GIANT = 12_000  # characters: over the hook's 9,500-character output limit
 
 
 def _hook() -> Path:
@@ -56,6 +64,21 @@ def _belief(text: str, *, locked: bool, session_id: str | None) -> Belief:
 
 def _lock_text(i: int) -> str:
     return (f"Lock rule {i:02d}: " + "keep the quay ledger tidy " * 12)[:303]
+
+
+def _giant(
+    tag: str, *, hour: int, chars: int = _GIANT, word: str = "ledger",
+) -> Belief:
+    """A lock too long for the output limit; a later `hour` renders first."""
+    text = (f"Giant rule {tag}. " + f"{word}{tag} " * chars)[:chars]
+    return replace(
+        _belief(text, locked=True, session_id=None),
+        locked_at=f"2026-01-01T{hour:02d}:00:00+00:00",
+    )
+
+
+def _tokens(b: Belief) -> int:
+    return -(-len(b.content) // 4)
 
 
 class _Sandbox:
@@ -113,6 +136,10 @@ class _Sandbox:
 
     def fire_compact(self) -> str:
         """The rebuild block the hook writes after its baseline."""
+        return self.fire_compact_blocks()[1]
+
+    def fire_compact_blocks(self) -> tuple[str, str]:
+        """The baseline and the rebuild block, as the hook writes them."""
         payload = json.dumps({
             "hook_event_name": "SessionStart", "source": "compact",
             "session_id": SESSION, "cwd": str(self.cwd),
@@ -124,12 +151,18 @@ class _Sandbox:
         assert result.returncode == 0, result.stderr
         start = result.stdout.find("<aelfrice-rebuild")
         assert start >= 0, f"no rebuild block in stdout: {result.stdout[-400:]}"
-        return result.stdout[start:]
+        return result.stdout[:start], result.stdout[start:]
 
-    def pack_summary(self) -> dict[str, int]:
+    def log_reasons(self) -> dict[str, str | None]:
+        """Each candidate's drop reason in the last rebuild log record."""
         log = self.root / "rebuild_logs" / f"{SESSION}.jsonl"
         rows = [json.loads(line) for line in log.read_text().splitlines() if line]
-        return rows[-1]["pack_summary"]
+        return {c["belief_id"]: c["reason"] for c in rows[-1]["candidates"]}
+
+    def budget(self, tokens: int) -> None:
+        (self.cwd / ".aelfrice.toml").write_text(
+            f"[rebuilder]\ntoken_budget = {tokens}\n", encoding="utf-8",
+        )
 
 
 @pytest.fixture()
@@ -158,6 +191,10 @@ def _naming_lines(block: str) -> list[str]:
     return [line for line in block.split("\n") if "aelf locked" in line]
 
 
+def _baseline_shown(baseline: str) -> list[str]:
+    return _BASELINE_LOCK_RE.findall(baseline)
+
+
 def test_budget_used_counts_the_belief_lines_the_hook_emits(
     sandbox: _Sandbox,
 ) -> None:
@@ -183,73 +220,96 @@ def test_budget_used_counts_the_belief_lines_the_hook_emits(
     assert numerator <= denominator
 
 
-def test_the_lock_lane_stays_within_the_rebuild_budget(
+def test_the_sixty_lock_store_accounts_for_each_lock_once(
     sandbox: _Sandbox,
 ) -> None:
-    """The issue's 60-lock store: 18,180 characters of lock content.
+    """The issue's 60-lock store, as the hook prints it.
 
-    The default budget is 4,000 tokens, 16,000 characters. The pack keeps
-    locks in render order while they fit and records the rest as dropped
-    by budget.
+    The baseline fills nearly all of the shared output limit: it shows some
+    locks, names some, and counts the rest. The rebuild block repeats none.
     """
     _seed_locks(sandbox, 60)
-    sandbox.fire_compact()
-    summary = sandbox.pack_summary()
-    assert summary["total_chars_packed"] <= 16_000
-    assert summary["n_packed"] == 4000 // -(-303 // 4)  # 76 tokens a lock: 52
-    assert summary["n_dropped_by_budget"] == 60 - summary["n_packed"]
+    baseline, block = sandbox.fire_compact_blocks()
+    shown = _baseline_shown(baseline)
+    named = _naming_lines(baseline)
+    assert len(named) == 1, baseline[-600:]
+    more = re.search(r"and (\d+) more", named[0])
+    n_named = len(re.findall(r"\b[0-9a-f]{16}\b", named[0]))
+    assert len(shown) + n_named + (int(more.group(1)) if more else 0) == 60
+    assert not set(_kept_lock_ids(block)) & set(shown)
 
 
 def test_the_block_names_the_locks_the_budget_left_out(
     sandbox: _Sandbox,
 ) -> None:
-    """Ten locks against a 500-token budget: six fit, four are named.
+    """Two giant locks the baseline names, against a 500-token budget.
 
-    The budget is set low so the hook's output limit, which the baseline
-    above the rebuild block shares, cuts nothing from the rebuild block.
+    Neither fits, so the rebuild block keeps none, names both in render
+    order, and still prints, though it holds no belief.
     """
-    (sandbox.cwd / ".aelfrice.toml").write_text(
-        "[rebuilder]\ntoken_budget = 500\n", encoding="utf-8",
-    )
-    _seed_locks(sandbox, 10)
-    order = sandbox.locked_ids_in_render_order()
+    sandbox.budget(500)
+    first, second = _giant("a", hour=2), _giant("b", hour=1)
+    sandbox.seed([first, second])
+    baseline, block = sandbox.fire_compact_blocks()
+    assert _baseline_shown(baseline) == []
+    assert _kept_lock_ids(block) == []
+    assert _naming_lines(block) == [(
+        f"  aelfrice: 2 user lock(s) did not fit the rebuild budget and are "
+        f"not shown in full here: {first.id}, {second.id}. Run `aelf locked` to read "
+        "every lock."
+    )]
+    reasons = sandbox.log_reasons()
+    assert reasons[first.id] == reasons[second.id] == "budget_exceeded"
+
+
+def test_the_naming_line_escapes_lock_ids(sandbox: _Sandbox) -> None:
+    """A lock id with markup in it can't open an element in the block."""
+    sandbox.budget(500)
+    odd = replace(_giant("c", hour=1), id="lock<&>id")
+    sandbox.seed([odd])
     block = sandbox.fire_compact()
-    kept = _kept_lock_ids(block)
-    assert kept == order[:6]  # ceil(303 / 4) = 76 tokens a lock, 6 * 76 <= 500
     named = _naming_lines(block)
     assert len(named) == 1, block
-    assert "4 user lock(s)" in named[0]
-    assert all(lock_id in named[0] for lock_id in order[6:])
-    assert not any(lock_id in named[0] for lock_id in kept)
+    assert "lock&lt;&amp;&gt;id" in named[0]
+    assert "<&>" not in named[0]
+
+
+@pytest.mark.parametrize("word", ["ledger", "台帳"])
+def test_a_lock_whose_charge_equals_the_budget_packs(
+    sandbox: _Sandbox, word: str,
+) -> None:
+    """At `used + cost == budget` the lock packs; one token less, it's named.
+
+    The charge counts characters, so a CJK lock costs what an ASCII lock of
+    the same length does.
+    """
+    lock = _giant("d", hour=1, word=word)
+    sandbox.seed([lock])
+    sandbox.budget(_tokens(lock))
+    assert _kept_lock_ids(sandbox.fire_compact()) == [lock.id]
+    sandbox.budget(_tokens(lock) - 1)
+    block = sandbox.fire_compact()
+    assert _kept_lock_ids(block) == []
+    assert lock.id in _naming_lines(block)[0]
 
 
 def test_a_later_lock_that_fits_still_packs(sandbox: _Sandbox) -> None:
     """A lock too large for what is left doesn't shut out a smaller one.
 
     The baseline's #1639 trim keeps every lock the room holds, in render
-    order, and cuts the rest; the rebuild lock lane does the same. Budget
-    100 tokens: the first lock (76) fits, the second (76) doesn't, and the
-    third (8) does. `locked_at` sets the render order, newest first.
+    order, and cuts the rest; the rebuild lock lane does the same. At the
+    default 4,000 tokens the first giant (5,000) doesn't fit and the second
+    (3,000) does. `locked_at` sets the render order, newest first.
     """
-    (sandbox.cwd / ".aelfrice.toml").write_text(
-        "[rebuilder]\ntoken_budget = 100\n", encoding="utf-8",
-    )
-    first, second, third = (
-        replace(b, locked_at=f"2026-01-01T0{hour}:00:00+00:00")
-        for b, hour in (
-            (_belief(_lock_text(0), locked=True, session_id=None), 3),
-            (_belief(_lock_text(1), locked=True, session_id=None), 2),
-            (_belief("Short lock: tag releases.", locked=True, session_id=None), 1),
-        )
-    )
-    sandbox.seed([first, second, third])
-    assert sandbox.locked_ids_in_render_order() == [first.id, second.id, third.id]
+    first = _giant("e", hour=2, chars=20_000)
+    second = _giant("f", hour=1)
+    sandbox.seed([first, second])
+    assert sandbox.locked_ids_in_render_order() == [first.id, second.id]
     block = sandbox.fire_compact()
-    kept = _kept_lock_ids(block)
-    assert kept == [first.id, third.id]
+    assert _kept_lock_ids(block) == [second.id]
     named = _naming_lines(block)
     assert len(named) == 1, block
-    assert "1 user lock(s)" in named[0] and second.id in named[0]
+    assert "1 user lock(s)" in named[0] and first.id in named[0]
 
 
 def test_an_unlocked_copy_of_a_dropped_lock_stays_out(sandbox: _Sandbox) -> None:
@@ -259,25 +319,17 @@ def test_an_unlocked_copy_of_a_dropped_lock_stays_out(sandbox: _Sandbox) -> None
     can hold an unlocked copy with the same hash. The copy is a snapshot:
     type-aware compression charges it its first sentence, so it would fit
     where the lock didn't, and show the lock's text as an ordinary belief
-    while the naming line says the lock is absent. Budget 100 tokens: the
-    repository lock (76) fits, the user lock (76) doesn't. The copy shares
-    no word with the turns, so the relevance floor admits it.
+    while the naming line says the lock is absent. The budget holds the
+    repository lock and not the user lock. The copy shares no word with
+    the turns, so the relevance floor admits it.
     """
-    (sandbox.cwd / ".aelfrice.toml").write_text(
-        "[rebuilder]\ntoken_budget = 100\n", encoding="utf-8",
-    )
-    first = replace(
-        _belief(_lock_text(0), locked=True, session_id=None),
-        locked_at="2026-01-01T03:00:00+00:00",
-    )
-    second = _belief(
-        ("Rule two holds. " + "paint quay cranes blue " * 14)[:303],
-        locked=True, session_id=None,
-    )
+    first = _giant("g", hour=3)
+    second = _giant("h", hour=1, word="paint")
     copy = replace(
         _belief(second.content, locked=False, session_id=SESSION),
         id="c0pyc0pyc0pyc0py", retention_class="snapshot",
     )
+    sandbox.budget(_tokens(first) + 100)  # room for the copy, not the lock
     sandbox.seed([first, copy])
     sandbox.seed([second], db=sandbox.user_db)
     block = sandbox.fire_compact()
