@@ -28,6 +28,7 @@ Each architecture decision record (ADR) documents one technical decision: the co
 - [0022 — Lock delivery: relevance on overflow, blocking, and triggers](0022-lock-delivery-relevance-on-overflow-blocking-and-triggers.md)
 - [0023 — User-scope locks](0023-user-scope-locks.md)
 - [0024 — Store selection by folder marker](0024-store-selection-by-folder-marker.md) (amends [0003](0003-project-context-repo-identity-convention.md))
+- [0025 — Per-prompt memory block: one bound, no repeats, an off switch](0025-per-prompt-memory-block-one-bound-no-repeats-an-off-switch.md)
 
 ## Format
 
