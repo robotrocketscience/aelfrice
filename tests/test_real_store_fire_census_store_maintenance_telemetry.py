@@ -251,9 +251,9 @@ def test_ups_hook_fires_audit_telemetry_and_rebuild_log(ps: PlantedStore) -> Non
     # The rows exist, but the hook wrote them: doctor leaves no trace of a read.
     assert t.status == "untraceable" and t.count is None, t
     assert t.detail["ups_rows"] >= 1 and t.detail["doctor_reads"] == 1
-    # Doctor never reads the telemetry of a store outside the repo layout.
+    # Doctor reads the telemetry beside any store, not only the repo layout (#2055).
     n = run("A280", store_ctx(ps, "named"))
-    assert n.status == "untraceable" and n.count is None and n.detail["doctor_reads"] == 0
+    assert n.status == "untraceable" and n.count is None and n.detail["doctor_reads"] == 1
 
 
 # --- A283 aelf migrate -------------------------------------------------------

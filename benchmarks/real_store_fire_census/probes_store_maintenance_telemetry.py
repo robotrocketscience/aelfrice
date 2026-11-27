@@ -153,10 +153,8 @@ def _a273(ctx: cc.Ctx) -> cc.Result:
 # hooks write at db_path().parent/telemetry/: search_tool_hook.jsonl
 # (hook_search_tool._append_telemetry, Bash branch only) and
 # user_prompt_submit.jsonl (hook._write_telemetry, every UPS fire that emits
-# a block). Doctor derives the path as <git-common-dir>/aelfrice/telemetry/
-# (doctor._derive_telemetry_path), which equals the writer path for a
-# repository store only. Named, legacy, global and user stores write
-# beside their own db, which doctor never reads. Doctor itself writes no
+# a block). Doctor reads both files beside the store in use, through the
+# hooks' own path functions (#2055). Doctor itself writes no
 # row when it prints these sections, so the probe is untraceable on every
 # store; the detail counts the rows a doctor run would have read.
 
@@ -177,10 +175,7 @@ def _a280(ctx: cc.Ctx) -> cc.Result:
         st, lambda r: _int_field(r, "injected_l0") == 0 and _int_field(r, "injected_l1") == 0)
     d["st_at_cap"] = 1 if d["st_rows"] >= _TELEMETRY_CAP else 0
     d["ups_at_cap"] = 1 if d["ups_rows"] >= _TELEMETRY_CAP else 0
-    is_repo = ctx.layout == "repo"
-    d["doctor_reads"] = 1 if is_repo else 0
-    if not is_repo:
-        return cc.Result("untraceable", None, d, "doctor never reads this store telemetry")
+    d["doctor_reads"] = 1
     return cc.Result("untraceable", None, d,
                      "doctor only reads these rows; the hooks wrote them, not doctor")
 

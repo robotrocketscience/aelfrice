@@ -55,8 +55,8 @@ LEDGER_FILENAME = "session_injection_ledger.json"       # injection_ledger
 RING_FILENAME = "session_injected_ids.json"             # session_ring.SESSION_RING_FILENAME
 RECAP_LAST_TS_FILENAME = "sessionstart_last.txt"        # hook._RECAP_LAST_TS_FILENAME
 FEED_FILENAME = "feed.jsonl"                            # feed_log.FEED_FILENAME
-UPS_TELEMETRY = ("telemetry", "user_prompt_submit.jsonl")   # hook._telemetry_path_for_db
-SEARCH_TELEMETRY = ("telemetry", "search_tool_hook.jsonl")  # hook_search_tool
+UPS_TELEMETRY = ("telemetry", "user_prompt_submit.jsonl")   # hook_audit.user_prompt_submit_telemetry_path
+SEARCH_TELEMETRY = ("telemetry", "search_tool_hook.jsonl")  # hook_search_tool.telemetry_path_for_db
 TRANSCRIPTS_DIRNAME = "transcripts"                     # transcript_logger.TRANSCRIPTS_SUBDIR
 TURNS_FILENAME = "turns.jsonl"                          # transcript_logger.TURNS_FILENAME
 
