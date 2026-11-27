@@ -181,6 +181,22 @@ def test_an_empty_store_folder_gets_no_store(
     assert list(sandbox.store.parent.iterdir()) == []
 
 
+@pytest.mark.parametrize("case", _READ_COMMANDS, ids=_command_id)
+def test_an_empty_store_file_reads_as_no_store(
+    sandbox: Sandbox, case: tuple[tuple[str, ...], int],
+) -> None:
+    """A 0-byte file holds no store, and a reporting command writes none."""
+    argv, expected_rc = case
+    sandbox.store.parent.mkdir(parents=True)
+    sandbox.store.write_bytes(b"")
+    proc = sandbox.aelf(*argv)
+    assert proc.returncode == expected_rc, proc.stdout + proc.stderr
+    assert "Traceback" not in proc.stderr, proc.stderr
+    assert f"{_NO_STORE} {sandbox.store}" in proc.stdout + proc.stderr
+    assert sandbox.store.stat().st_size == 0
+    assert sorted(f.name for f in sandbox.store.parent.iterdir()) == [sandbox.store.name]
+
+
 def test_status_reports_the_store_and_its_rule(sandbox: Sandbox) -> None:
     proc = sandbox.aelf("status")
     assert proc.returncode == 0, proc.stderr
@@ -265,34 +281,99 @@ def test_search_still_returns_a_peer_hit(sandbox: Sandbox) -> None:
     assert not sandbox.store.parent.exists()
 
 
-# Runs the CLI with the store and its folder removed after the presence
-# check passes and before the open, the window a concurrent delete hits.
+# Runs the CLI with the store changed after the presence check passes
+# and before the open, the window a concurrent delete or write hits.
+# argv[2] is what happens there: "file" removes the store file and its
+# sidecars, "rmdir" removes its folder, and "back" removes the folder,
+# then has a writer put the store back as the open rechecks for it.
 _RACE = """\
 import shutil, sys
 from pathlib import Path
 from aelfrice import cli, db_paths
-store = Path(sys.argv[1])
-real = db_paths.store_identity
-def racy(selection):
-    ident = real(selection)
-    shutil.rmtree(store.parent)
+from aelfrice.store import MemoryStore
+store, mode = Path(sys.argv[1]), sys.argv[2]
+real_identity = db_paths.store_identity
+real_size = db_paths.store_file_size
+checks = []
+def racy_identity(selection):
+    ident = real_identity(selection)
+    if mode == "file":
+        for suffix in ("", "-wal", "-shm"):
+            Path(f"{store}{suffix}").unlink(missing_ok=True)
+    else:
+        shutil.rmtree(store.parent)
     return ident
-db_paths.store_identity = racy
-sys.exit(cli.main(sys.argv[2:]))
+def racy_size(path):
+    if Path(path) == store:
+        checks.append(path)
+        if mode == "back" and len(checks) == 2:
+            store.parent.mkdir()
+            MemoryStore(str(store)).close()
+    return real_size(path)
+db_paths.store_identity = racy_identity
+db_paths.store_file_size = racy_size
+sys.exit(cli.main(sys.argv[3:]))
 """
 
 
-@pytest.mark.parametrize("argv", _STORE_READERS, ids=" ".join)
+def _race(
+    sandbox: Sandbox, mode: str, argv: tuple[str, ...],
+) -> subprocess.CompletedProcess[str]:
+    sandbox.store.parent.mkdir(parents=True)
+    MemoryStore(str(sandbox.store)).close()
+    return sandbox.run("-c", _RACE, str(sandbox.store), mode, *argv)
+
+
+@pytest.mark.parametrize("mode", ["file", "rmdir"])
+@pytest.mark.parametrize("case", _READ_COMMANDS, ids=_command_id)
 def test_a_store_deleted_before_the_open_reads_as_missing(
+    sandbox: Sandbox, case: tuple[tuple[str, ...], int], mode: str,
+) -> None:
+    argv, expected_rc = case
+    proc = _race(sandbox, mode, argv)
+    assert proc.returncode == expected_rc, proc.stdout + proc.stderr
+    assert "Traceback" not in proc.stderr, proc.stderr
+    assert f"{_NO_STORE} {sandbox.store}" in proc.stdout + proc.stderr
+    assert not sandbox.store.exists()
+    if mode == "file":
+        assert list(sandbox.store.parent.iterdir()) == []
+    else:
+        assert not sandbox.store.parent.exists()
+
+
+@pytest.mark.parametrize("case", _READ_COMMANDS, ids=_command_id)
+def test_a_store_put_back_before_the_recheck_is_read(
+    sandbox: Sandbox, case: tuple[tuple[str, ...], int],
+) -> None:
+    argv, expected_rc = case
+    proc = _race(sandbox, "back", argv)
+    assert proc.returncode == expected_rc, proc.stdout + proc.stderr
+    # `show`'s exit 1 is "not found", which the open error would also give.
+    assert "Traceback" not in proc.stderr, proc.stderr
+    assert "cannot open the store" not in proc.stderr, proc.stderr
+    assert _NO_STORE not in proc.stdout + proc.stderr
+    assert sandbox.store.is_file()
+
+
+@pytest.mark.skipif(
+    getattr(os, "geteuid", lambda: -1)() == 0,
+    reason="root opens a file whatever its mode",
+)
+@pytest.mark.parametrize("argv", _STORE_READERS, ids=" ".join)
+def test_an_unopenable_store_is_one_line(
     sandbox: Sandbox, argv: tuple[str, ...],
 ) -> None:
     sandbox.store.parent.mkdir(parents=True)
     MemoryStore(str(sandbox.store)).close()
-    proc = sandbox.run("-c", _RACE, str(sandbox.store), *argv)
-    assert proc.returncode == 0, proc.stdout + proc.stderr
+    sandbox.store.chmod(0)
+    try:
+        proc = sandbox.aelf(*argv)
+    finally:
+        sandbox.store.chmod(0o644)
+    assert proc.returncode == 1, proc.stdout + proc.stderr
     assert "Traceback" not in proc.stderr, proc.stderr
-    assert f"{_NO_STORE} {sandbox.store}" in proc.stdout + proc.stderr
-    assert not sandbox.store.parent.exists()
+    prefix = f"aelf {argv[0]}: cannot open the store at {sandbox.store}: "
+    assert any(ln.startswith(prefix) for ln in proc.stderr.splitlines()), proc.stderr
 
 
 def test_lock_still_creates_the_store(sandbox: Sandbox) -> None:
