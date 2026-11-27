@@ -161,7 +161,7 @@ def test_a_conflict_resolved_to_new_content_is_dated_to_the_merge(
 
 @pytest.mark.xfail(
     strict=True,
-    reason="known limit: a side edit the merge discarded is still seen, "
+    reason="#2044: known limit: a side edit the merge discarded is still seen, "
     "because only a pathspec lets git prune it (see the docstring)",
 )
 @pytest.mark.timeout(60)

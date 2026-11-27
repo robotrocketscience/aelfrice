@@ -90,7 +90,7 @@ def _build_param_list(category: str) -> list:
         marks = []
         if case.get("status") == "known_failure":
             marks.append(pytest.mark.xfail(
-                reason=f"{case['class_id']}: {case.get('rationale', '')[:80]}",
+                reason=f"#2045: {case['class_id']}: {case.get('rationale', '')[:80]}",
                 # strict=True so a case the rule starts handling FAILS
                 # rather than reporting XPASS. Under strict=False the
                 # marker cannot tell anyone it has gone stale: XPASS is a
