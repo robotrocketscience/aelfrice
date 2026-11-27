@@ -299,11 +299,11 @@ def _is_unc_path(path: str, *, windows: bool | None = None) -> bool:
     `windows` defaults to whether this is Windows; tests pass it to check
     either answer on any platform.
     """
+    if not (os.name == "nt" if windows is None else windows):
+        return False
     from pathlib import PureWindowsPath
 
-    if windows is None:
-        windows = os.name == "nt"
-    return windows and PureWindowsPath(path).drive.startswith("\\\\")
+    return PureWindowsPath(path).drive.startswith("\\\\")
 
 
 def _file_uri(path: str, mode: str) -> str:
