@@ -542,13 +542,35 @@ def test_praise_spreads_along_edges_as_criticism_does(tmp_path: Path) -> None:
     assert (moved["used"] > 0, moved["harmful"] < 0) == (True, True)
 
 
+_RELEASE_HEADING = re.compile(r"^## \[([^\]]+)\] - \d{4}-\d\d-\d\d")
+_LINK_LINE = re.compile(r"^\[[^\]]+\]: \S+$")
+
+
+def _released_sections(text: str) -> dict[str, str]:
+    """Each dated release section of a changelog, by version, newest first.
+
+    A section runs from its heading to the next `## ` heading. The compare-link
+    lines at the end of the file are left out, since each release adds one.
+    """
+    lines = text.splitlines(keepends=True)
+    while lines and (not lines[-1].strip() or _LINK_LINE.match(lines[-1])):
+        lines.pop()
+    sections: dict[str, str] = {}
+    version = None
+    for line in lines:
+        if line.startswith("## "):
+            match = _RELEASE_HEADING.match(line)
+            version = match.group(1) if match else None
+            if version is not None:
+                sections[version] = ""
+        if version is not None:
+            sections[version] += line
+    return sections
+
+
 @spec("IB-23")
 @pytest.mark.timeout(30)
 def test_released_changelog_text_stays_byte_identical() -> None:
-    released = (
-        "CHANGELOG/v0.md", "CHANGELOG/v1.md", "CHANGELOG/v2.md",
-        "CHANGELOG/v3.md", "CHANGELOG/v4.md", "CHANGELOG/v5.md",
-    )
     recorded = dict(
         reversed(line.split(maxsplit=1))
         for line in (_REPO / "CHANGELOG" / "RELEASED.sha256").read_text(
@@ -556,11 +578,25 @@ def test_released_changelog_text_stays_byte_identical() -> None:
         ).splitlines()
         if line.strip()
     )
-    actual = {
-        rel: hashlib.sha256((_REPO / rel).read_bytes()).hexdigest()  # path-filter: CHANGELOG/v0.md CHANGELOG/v1.md CHANGELOG/v2.md CHANGELOG/v3.md CHANGELOG/v4.md CHANGELOG/v5.md
-        for rel in released
-    }
-    assert recorded == actual
+    changed: dict[str, str | None] = {}
+    unrecorded: list[str] = []
+    for major in range(6):
+        rel = f"CHANGELOG/v{major}.md"
+        text = (_REPO / rel).read_text(encoding="utf-8")  # path-filter: CHANGELOG/v0.md CHANGELOG/v1.md CHANGELOG/v2.md CHANGELOG/v3.md CHANGELOG/v4.md CHANGELOG/v5.md
+        below_a_recorded_one = False
+        for version, section in _released_sections(text).items():
+            key = f"{rel}#{version}"
+            if key not in recorded:
+                # A release newer than every recorded one isn't frozen yet.
+                if below_a_recorded_one:
+                    unrecorded.append(key)
+                continue
+            below_a_recorded_one = True
+            digest = hashlib.sha256(section.encode("utf-8")).hexdigest()
+            if digest != recorded.pop(key):
+                changed[key] = digest
+    changed.update(dict.fromkeys(recorded))  # recorded sections no file holds
+    assert (changed, unrecorded) == ({}, [])
 
 
 @spec("IB-30")
