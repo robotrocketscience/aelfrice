@@ -49,6 +49,9 @@ case "$#:${1:-}" in
   1:--apply) APPLY=1 ;;
   *) echo "usage: $0 [--dry-run | --apply], got: $*" >&2; exit 2 ;;
 esac
+case "$RULESET_ID" in
+  *[!0-9]*) echo "RULESET_ID must be a number, got: $RULESET_ID" >&2; exit 2 ;;
+esac
 
 bold() { printf '\033[1m%s\033[0m\n' "$1"; }
 diff_line() {
@@ -94,10 +97,15 @@ want_checks() {
 matches_desired() {
   jq --argjson names "$desired_names" 'map(.context) | sort == ($names | sort)' <<<"$1"
 }
-rules=$(gh api "repos/$REPO/rules/branches/main")
-cur_checks=$(jq -c --argjson id "$RULESET_ID" \
-  '[.[] | select(.type == "required_status_checks" and .ruleset_id == $id) | .parameters.required_status_checks[]]' <<<"$rules")
+# --paginate prints one array per page; jq -s joins them.
+rules=$(gh api "repos/$REPO/rules/branches/main" --paginate)
+cur_checks=$(jq -cs --argjson id "$RULESET_ID" \
+  '[.[][] | select(.type == "required_status_checks" and .ruleset_id == $id) | .parameters.required_status_checks[]]' <<<"$rules")
 checks_match=$(matches_desired "$cur_checks")
+if [ "$cur_checks" = "[]" ]; then
+  echo "warning: no required checks from ruleset $RULESET_ID apply to main. It may be" >&2
+  echo "  disabled or in evaluate mode, or have no required_status_checks rule." >&2
+fi
 ruleset_path="repos/$REPO/rulesets/$RULESET_ID"
 
 echo ""
@@ -133,9 +141,14 @@ checks_rule='[.rules[] | select(.type == "required_status_checks")]'
 checks_list="$checks_rule | .[0].parameters.required_status_checks"
 if [ "$checks_match" != true ]; then
   ruleset=$(gh api "$ruleset_path")
-  if ! jq -e "(.bypass_actors | type == \"array\") and ($checks_rule | length == 1)" >/dev/null <<<"$ruleset"; then
-    echo "error: ruleset $RULESET_ID came back without bypass_actors or without exactly one" >&2
-    echo "  required_status_checks rule. --apply needs an admin token to write it." >&2
+  if ! jq -e '.bypass_actors | type == "array"' >/dev/null <<<"$ruleset"; then
+    echo "error: ruleset $RULESET_ID came back without bypass_actors." >&2
+    echo "  --apply needs an admin token to write it." >&2
+    exit 1
+  fi
+  if ! jq -e "$checks_rule | length == 1" >/dev/null <<<"$ruleset"; then
+    echo "error: ruleset $RULESET_ID has no required_status_checks rule, or more than one." >&2
+    echo "  This script only edits an existing rule; add it in the web UI first." >&2
     exit 1
   fi
   ruleset_checks=$(jq -c "$checks_list" <<<"$ruleset")
@@ -181,8 +194,8 @@ if [ "$checks_match" != true ]; then
   after=$(gh api "$ruleset_path")
   after_checks=$(jq -c "$checks_list" <<<"$after")
   if [ "$(matches_desired "$after_checks")" != true ] \
-    || ! jq -e --argjson bypass "$(jq -c '.bypass_actors' <<<"$ruleset")" \
-      '.bypass_actors == $bypass' >/dev/null <<<"$after"; then
+    || ! jq -en --argjson a "$ruleset" --argjson b "$after" \
+      '($a.bypass_actors | sort) == ($b.bypass_actors | sort)' >/dev/null; then
     echo "error: ruleset $RULESET_ID after the PUT has required checks $after_checks" >&2
     echo "  or a changed bypass_actors. Read it with: gh api $ruleset_path" >&2
     exit 1

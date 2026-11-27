@@ -25,7 +25,7 @@ import pytest
 from tests.merge_train_fake_gh import CLI_TIMEOUT
 
 pytestmark = [
-    pytest.mark.timeout(60),
+    pytest.mark.timeout(CLI_TIMEOUT + 30),
     pytest.mark.skipif(shutil.which("jq") is None, reason="the script needs jq"),
 ]
 
@@ -33,7 +33,8 @@ _REPO = Path(__file__).resolve().parents[1]
 _SCRIPT = _REPO / "scripts" / "sync-repo-settings.sh"
 _FIXTURES = _REPO / "tests" / "fixtures" / "sync_repo_settings"
 _SLUG = "robotrocketscience/aelfrice"
-_RULESET = f"repos/{_SLUG}/rulesets/15575532"
+_RULESET_ID = "15575532"
+_RULESET = f"repos/{_SLUG}/rulesets/{_RULESET_ID}"
 # The first two arguments of each call a dry-run makes: both are reads.
 _READS = [["repo", "view"], ["api", f"repos/{_SLUG}/rules/branches/main"]]
 _DESIRED = [
@@ -75,7 +76,9 @@ def _stage(tmp_path: Path, rules: list[dict[str, object]] | None = None) -> Path
     return answers
 
 
-def _run(tmp_path: Path, answers: Path, *args: str) -> tuple[subprocess.CompletedProcess[str], list[list[str]]]:
+def _run(
+    tmp_path: Path, answers: Path, *args: str, ruleset_id: str | None = None
+) -> tuple[subprocess.CompletedProcess[str], list[list[str]]]:
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     gh = bin_dir / "gh"
@@ -91,6 +94,8 @@ def _run(tmp_path: Path, answers: Path, *args: str) -> tuple[subprocess.Complete
         "FAKE_GH_DIR": str(answers),
         "FAKE_GH_LOG": str(log),
     }
+    if ruleset_id is not None:
+        env["RULESET_ID"] = ruleset_id
     proc = subprocess.run(
         ["bash", str(_SCRIPT), *args],
         capture_output=True,
@@ -132,7 +137,7 @@ def test_dry_run_on_the_recorded_ruleset_shows_no_change(tmp_path: Path, flags: 
     assert proc.returncode == 0, proc
     assert calls == _READS
     assert _checks_section(proc.stdout) == [
-        "Required status checks on main (ruleset 15575532):",
+        f"Required status checks on main (ruleset {_RULESET_ID}):",
         *(f"    {name}" for name in _DESIRED),
         "API calls --apply makes for the required checks: none, they match.",
     ]
@@ -145,7 +150,7 @@ def test_dry_run_prints_the_diff_and_the_exact_calls(tmp_path: Path) -> None:
     assert calls == _READS
     want = json.dumps([{"context": c} for c in _DESIRED], separators=(",", ":"))
     assert _checks_section(proc.stdout) == [
-        "Required status checks on main (ruleset 15575532):",
+        f"Required status checks on main (ruleset {_RULESET_ID}):",
         "    secrets-scan",
         "    pattern-scan",
         "    history-scan",
@@ -192,3 +197,21 @@ def test_unknown_argument_exits_2_before_any_call(tmp_path: Path) -> None:
     assert proc.returncode == 2, proc
     assert calls == []
     assert "--write" in proc.stderr
+
+
+def test_dry_run_warns_when_the_ruleset_reports_no_checks_on_main(tmp_path: Path) -> None:
+    rules = [r for r in _recorded_rules() if r["type"] != "required_status_checks"]
+    proc, _ = _run(tmp_path, _stage(tmp_path, rules), "--dry-run")
+    assert proc.returncode == 0, proc
+    assert f"warning: no required checks from ruleset {_RULESET_ID} apply to main" in proc.stderr
+    assert all(f"  + {name}" in proc.stdout.splitlines() for name in _DESIRED)
+
+
+@pytest.mark.parametrize("ruleset_id", ["15575532x", "-1"])
+def test_a_ruleset_id_that_is_not_a_number_exits_2_before_any_call(
+    tmp_path: Path, ruleset_id: str
+) -> None:
+    proc, calls = _run(tmp_path, _stage(tmp_path), "--dry-run", ruleset_id=ruleset_id)
+    assert proc.returncode == 2, proc
+    assert calls == []
+    assert "RULESET_ID" in proc.stderr
