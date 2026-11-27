@@ -31,6 +31,8 @@ from pathlib import Path
 import pytest
 
 from aelfrice.config_discovery import CONFIG_FILENAME
+from aelfrice.models import BELIEF_FACTUAL, LOCK_NONE, Belief
+from aelfrice.store import MemoryStore
 
 pytestmark = [
     # Each case starts one or more interpreters that import the CLI.
@@ -217,6 +219,33 @@ def test_show_still_finds_a_user_lock(sandbox: Sandbox) -> None:
     assert f"belief: {bid}" in proc.stdout.splitlines(), proc.stdout
     assert "user scope rule shown for 2025" in proc.stdout
     assert _NO_STORE in proc.stderr
+    assert not sandbox.store.parent.exists()
+
+
+def test_search_still_returns_a_peer_hit(sandbox: Sandbox) -> None:
+    """A federated peer is read even when the repository store is missing."""
+    peer = sandbox.root / "peer" / "memory.db"
+    peer.parent.mkdir()
+    store = MemoryStore(str(peer))
+    try:
+        store.insert_belief(Belief(
+            id="peer2025belief", content="the cat sat on the mat",
+            content_hash="peer2025belief-hash", alpha=1.0, beta=1.0,
+            type=BELIEF_FACTUAL, lock_level=LOCK_NONE, locked_at=None,
+            created_at="2026-11-26T00:00:00+00:00", last_retrieved_at=None,
+            scope="global",
+        ))
+    finally:
+        store.close()
+    deps = {"version": 1, "deps": [{"name": "peerA", "path": str(peer)}]}
+    (sandbox.root / "knowledge_deps.json").write_text(
+        json.dumps(deps), encoding="utf-8",
+    )
+    proc = sandbox.aelf("search", "cat mat")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "[scope:peerA]" in proc.stdout, proc.stdout
+    assert "peer2025belief" in proc.stdout, proc.stdout
+    assert _NO_STORE in proc.stderr, proc.stderr
     assert not sandbox.store.parent.exists()
 
 
