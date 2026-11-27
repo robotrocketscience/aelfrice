@@ -1,5 +1,7 @@
 # V2 re-entry queue
 
+> **Superseded in part by [ADR 0022](../adr/0022-lock-delivery-relevance-on-overflow-blocking-and-triggers.md):** the H3 note below says locks are the always-injected pool with no top-K selection. ADR 0022 keeps the locks closest to the prompt when locks overflow the payload bound. [#2041](https://github.com/robotrocketscience/aelfrice/issues/2041) builds it.
+
 Index of v2.0-deferred capabilities and the evidence required to reopen each. Referenced by `docs/v2_*.md` spec memos as the durable home for "deferred, bench-gated" decisions.
 
 This file records what was deferred, why, and what evidence reopens the decision. It does not promise re-entry. A capability stays out until its row's gate is met *and* a fresh ratification ships.
