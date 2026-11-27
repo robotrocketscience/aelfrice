@@ -821,11 +821,18 @@ def store_file_present(path: Path | str) -> bool:
     for this, because Python 3.14 returns False for those errors and
     3.12 and 3.13 raise them.
     """
+    return store_file_size(path) is not None
+
+
+def store_file_size(path: Path | str) -> int | None:
+    """The size of the file at `path`, or None when it is missing.
+
+    Missing and raised errors are as in `store_file_present`.
+    """
     try:
-        os.stat(path)
+        return os.stat(path).st_size
     except (FileNotFoundError, NotADirectoryError):
-        return False
-    return True
+        return None
 
 
 def open_user_store_if_present() -> MemoryStore | None:
@@ -1229,9 +1236,10 @@ def open_store_for_read(
 
     Raises `StoreNotFound` when the selected path holds no database,
     before anything is opened, so a reporting command creates neither
-    the file nor its folder (#2025). A store deleted between that check
-    and the open is recreated empty if its folder is still there; if the
-    folder is gone too, the failed open also raises `StoreNotFound`.
+    the file nor its folder (#2025). The writable attempt opens `mode=rw`,
+    so a store deleted between that check and the open is not recreated:
+    the failed open checks again and raises `StoreNotFound`, or reads the
+    store a writer has put back by then.
 
     Raises `ReadOnlyStoreUnavailable` when the path can't be checked, such
     as under a folder without search permission, or when the fallback
@@ -1289,13 +1297,13 @@ def open_store_for_read(
 
     def require_store() -> None:
         try:
-            present = store_file_present(p)
+            size = store_file_size(p)
         except OSError as exc:
             # The store may be there, so it is unreadable, not absent.
             raise ReadOnlyStoreUnavailable(
                 f"cannot check for a store at {p}: {exc.strerror}",
             ) from exc
-        if not present:
+        if size is None:
             raise StoreNotFound(selection)
 
     if not in_memory:
@@ -1305,17 +1313,21 @@ def open_store_for_read(
     # business seeding an identity sidecar there (#1415).
     ident = store_identity(selection)
     try:
-        return MemoryStore(str(p), project_context_default=ident)
+        # `create=False` opens `mode=rw`: a store deleted since the check
+        # fails here instead of being recreated empty.
+        return MemoryStore(str(p), project_context_default=ident, create=False)
     except sqlite3.DatabaseError as exc:
-        if not is_readonly_open_failure(exc):
+        if in_memory or not is_readonly_open_failure(exc):
             raise
+    # The store may have gone since the check, or a writer put it back.
+    require_store()
     try:
         return MemoryStore(str(p), project_context_default=ident, read_only=True)
-    except sqlite3.OperationalError:
-        if not in_memory:
-            # The store and its folder may have gone since the check.
-            require_store()
-        raise
+    except sqlite3.OperationalError as exc:
+        require_store()
+        raise ReadOnlyStoreUnavailable(
+            f"cannot open the store at {p}: {exc}",
+        ) from exc
 
 
 # v3.2 #858 active project context resolver.

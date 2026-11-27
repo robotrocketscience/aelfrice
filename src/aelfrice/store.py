@@ -290,9 +290,17 @@ def read_only_uri(path: str) -> str:
     `absolute()` percent-encodes identically through `as_uri()` and
     leaves `..` for the OS, exactly where the old string form left it.
     """
+    return _file_uri(path, "ro")
+
+
+def _file_uri(path: str, mode: str) -> str:
+    """The percent-encoded `file:` URI opening `path` in `mode`.
+
+    See `read_only_uri` for why the path is absolutised this way.
+    """
     from pathlib import Path
 
-    return Path(path).absolute().as_uri() + "?mode=ro"
+    return Path(path).absolute().as_uri() + f"?mode={mode}"
 
 
 def _is_write_log_authoritative_inline() -> bool:
@@ -1723,6 +1731,7 @@ class MemoryStore:
         project_context_default: str = "",
         read_only: bool = False,
         busy_timeout_ms: int = 5000,
+        create: bool = True,
     ) -> None:
         """Open the store. `read_only=True` opens a diagnostic-safe handle.
 
@@ -1752,6 +1761,11 @@ class MemoryStore:
         is the one every store has used (#89). A reader that must not
         stall, such as a hook reading the user-scope store (#1681), passes
         a short one and treats a timeout as an unreadable store.
+
+        `create=False` opens a writable handle `mode=rw`, which fails with
+        `SQLITE_CANTOPEN` instead of creating a missing file. A reporting
+        command passes it so a store deleted after its presence check is
+        not recreated (#2025). Writers keep the default.
         """
         # #970: repo identity stamped on new project-scope, non-user-locked
         # beliefs whose project_context is ''. Empty (the default) disables
@@ -1829,8 +1843,13 @@ class MemoryStore:
                     f"access to the database and its directory, run any "
                     f"aelfrice command, then retry."
                 )
-        else:
+        elif create or path == ":memory:":
             self._conn = sqlite3.connect(path, timeout=busy_timeout_ms / 1000.0)
+        else:
+            self._conn = sqlite3.connect(
+                _file_uri(path, "rw"), uri=True,
+                timeout=busy_timeout_ms / 1000.0,
+            )
         self._conn.row_factory = sqlite3.Row
         # WAL only meaningful on-disk; harmless on :memory:.
         # The documented WAL pairing: fsync on checkpoint, not on every
