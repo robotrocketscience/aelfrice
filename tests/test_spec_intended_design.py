@@ -540,6 +540,8 @@ def test_wonder_with_no_topic_lists_related_beliefs(tmp_path: Path) -> None:
 @spec("IB-21")
 @pytest.mark.timeout(120)
 def test_praise_spreads_along_edges_as_criticism_does(tmp_path: Path) -> None:
+    """`aelf feedback <src> used` raises the linked neighbor's posterior mean,
+    and `harmful` lowers it, on a fresh store with one edge per signal."""
     moved = {}
     for signal in ("used", "harmful"):
         env = _store(tmp_path, signal)
