@@ -1,0 +1,3 @@
+### Fixed
+
+- **`aelf doctor` reads hook telemetry beside the store in use ([#2055](https://github.com/robotrocketscience/aelfrice/issues/2055)).** The UserPromptSubmit hook and the search-tool hook write their telemetry to `<store folder>/telemetry/`, but doctor read it under `<git common dir>/aelfrice/telemetry/`. The two paths matched only for the default repository store, so with `AELFRICE_DB` or a `[store]` marker pointing elsewhere, doctor reported `no fires recorded` for both sections. Doctor now finds each file from the store in use with the function its hook writes through: `hook_audit.user_prompt_submit_telemetry_path` and `hook_search_tool.telemetry_path_for_db`.
