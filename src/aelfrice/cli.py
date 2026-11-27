@@ -2049,7 +2049,7 @@ def _cmd_wonder(args: argparse.Namespace, out: object) -> int:
 
 
 def _cmd_rebuild(args: argparse.Namespace, out: object) -> int:
-    """Manual rebuild — same code path as the PreCompact hook.
+    """Manual rebuild through `rebuild_v14()`, the rebuilder's code path.
 
     Reads recent turns from the canonical aelfrice transcript log if
     present, otherwise from a the upstream auto-memory tool internal transcript path
@@ -2061,6 +2061,11 @@ def _cmd_rebuild(args: argparse.Namespace, out: object) -> int:
     PreCompact hook uses (L0 + session-scoped + L2.5/L1 via
     `retrieve()`). Defaults follow `[rebuilder]` in `.aelfrice.toml`
     when present; CLI flags override.
+
+    The block it prints is not the one a compaction injects (#2024):
+    the post-compaction `SessionStart` hook holds the locks to the
+    budget, skips the ones its baseline block showed, and cuts the block
+    to the hook's output limit. This command packs every lock whole.
     """
     from aelfrice.context_rebuilder import (
         find_aelfrice_log,
