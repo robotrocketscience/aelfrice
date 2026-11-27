@@ -37,6 +37,8 @@ if TYPE_CHECKING:
     # import store, so there is no cycle); the TYPE_CHECKING import is
     # only so the forward-ref return annotations resolve under pyright.
     from aelfrice.category import Category
+    # The #435 doc-linker anchor type, for the same reason (#2023).
+    from aelfrice.doc_linker_types import DocAnchor
 
 from aelfrice.models import (
     AUTO_WONDER_GENERATOR_FAMILY,
@@ -5934,6 +5936,21 @@ class MemoryStore:
             )
             for r in cur.fetchall()
         ]
+
+    def list_active_belief_ids_for_document(self, doc_uri: str) -> list[str]:
+        """Ids of the active beliefs anchored to `doc_uri` (#2023).
+
+        Ordered by anchor `created_at`, then id. A retired belief keeps
+        its anchor and is left out.
+        """
+        cur = self._conn.execute(
+            "SELECT d.belief_id FROM belief_documents d "
+            "JOIN beliefs b ON b.id = d.belief_id "
+            "WHERE d.doc_uri = ? AND b.valid_to IS NULL "
+            "ORDER BY d.created_at, d.belief_id",
+            (doc_uri,),
+        )
+        return [str(r[0]) for r in cur.fetchall()]
 
     def get_doc_anchors_batch(
         self,

@@ -21,14 +21,21 @@ Contract (inherited from #985): one-way and non-authoritative — aelfrice
 never writes back to the memory files. Idempotent — belief ids are
 content-derived, so a re-run corroborates rather than duplicates.
 
+Each fact file keeps one active belief (#2023). The ingest anchors the
+belief to the file's :func:`mirror_source_uri` in ``belief_documents``, and
+when the file's body changes it retires the earlier version anchored to
+the same file.
+
 The heavy derivation/store imports are module-top here (this module is not
 a hot path); the PostToolUse hook keeps its lazy-import discipline by
 importing this module only once a memory-file write is confirmed.
 """
 from __future__ import annotations
 
+import hashlib
 import time
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Final
 
@@ -39,15 +46,23 @@ from aelfrice.classification_core import (
 )
 from aelfrice.claude_memory import derive_memory_dir, parse_memory_file
 from aelfrice.derivation import DerivationInput, RouteOverrides, derive
+from aelfrice.doc_linker_types import ANCHOR_INGEST
 from aelfrice.models import (
     BELIEF_FACTUAL,
     CORROBORATION_SOURCE_CLAUDE_MEMORY,
+    FEEDBACK_SOURCE_CLAUDE_MEMORY_RESTORE,
+    FEEDBACK_SOURCE_CLAUDE_MEMORY_RETIRE,
     INGEST_SOURCE_CLAUDE_MEMORY,
+    LOCK_USER,
     ORIGIN_USER_VALIDATED,
+    Belief,
 )
 
 if TYPE_CHECKING:
     from aelfrice.store import MemoryStore
+
+# `belief_documents.doc_uri` prefix of a fact file's source anchor (#2023).
+MIRROR_SOURCE_URI_PREFIX: Final[str] = "claude-memory:"
 
 # Cap the body we ingest so a pathologically large memory file cannot blow
 # the latency budget or the belief content column (mirrors the #985 hook).
@@ -61,11 +76,25 @@ def _truncate(text: str) -> str:
     return encoded[:_BODY_BYTE_CAP].decode("utf-8", errors="ignore")
 
 
-def ingest_memory_text(store: "MemoryStore", text: str) -> str | None:
-    """Parse one memory fact-file's ``text``, derive a belief, and
-    ``insert_or_corroborate`` it into ``store``. Returns the belief id on a
-    successful ingest, else ``None`` (no frontmatter, empty body, or a
-    non-persisting classification).
+def mirror_source_uri(path: str | Path) -> str:
+    """The stable source identity of one fact file (#2023).
+
+    Keyed on the project directory name and the file name, the parts that
+    the host's write path and :func:`derive_memory_dir` share, so the hook
+    and the sweep give one file the same identity. Hashed, so the anchor
+    holds no local path.
+    """
+    p = Path(path)
+    key = f"{p.parent.parent.name}/{p.name}"
+    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
+    return MIRROR_SOURCE_URI_PREFIX + digest
+
+
+def derive_memory_belief(text: str) -> Belief | None:
+    """Parse one memory fact-file's ``text`` and derive its belief.
+
+    Returns ``None`` when there is no frontmatter, the body is empty, or
+    the classification doesn't persist. Writes nothing.
 
     This is the single home for the #985 frontmatter -> origin/prior
     mapping (ratified 2026-06-23) so the PostToolUse mirror and the #1089
@@ -79,9 +108,6 @@ def ingest_memory_text(store: "MemoryStore", text: str) -> str | None:
       lets ``derive()`` run the deterministic classifier path ->
       ``origin=agent_inferred`` with the deflated prior.
     - The mirror NEVER locks: L0 stays reserved for explicit ``aelf lock``.
-
-    The caller owns ``store`` (the sweep opens one and loops; the hook opens
-    one per write) so this function neither opens nor closes it.
     """
     parsed = parse_memory_file(text)
     if parsed is None:
@@ -108,22 +134,99 @@ def ingest_memory_text(store: "MemoryStore", text: str) -> str | None:
             beta=beta,
         )
 
-    output = derive(
+    return derive(
         DerivationInput(
             raw_text=body,
             source_kind=INGEST_SOURCE_CLAUDE_MEMORY,
             source_path=None,
             route_overrides=route_overrides,
         )
-    )
-    if output.belief is None:
-        return None
+    ).belief
 
-    store.insert_or_corroborate(
-        output.belief,
-        source_type=CORROBORATION_SOURCE_CLAUDE_MEMORY,
+
+def ingest_memory_text(
+    store: "MemoryStore",
+    text: str,
+    source_path: str | Path | None = None,
+) -> str | None:
+    """Derive one memory fact-file's belief from ``text`` and
+    ``insert_or_corroborate`` it into ``store``. Returns the stored belief
+    id, else ``None`` (see :func:`derive_memory_belief`).
+
+    With ``source_path``, the file the text was read from, the belief
+    becomes that file's one active version (:func:`keep_one_version`).
+
+    The caller owns ``store`` (the sweep opens one and loops; the hook opens
+    one per write) so this function neither opens nor closes it.
+    """
+    belief = derive_memory_belief(text)
+    if belief is None:
+        return None
+    with store.transaction(immediate=True):
+        belief_id, _ = store.insert_or_corroborate(
+            belief,
+            source_type=CORROBORATION_SOURCE_CLAUDE_MEMORY,
+        )
+        if source_path is not None:
+            keep_one_version(store, belief_id, mirror_source_uri(source_path))
+    return belief_id
+
+
+def keep_one_version(
+    store: "MemoryStore", belief_id: str, source_uri: str,
+) -> list[str]:
+    """Make ``belief_id`` the one active belief anchored to ``source_uri``.
+
+    Anchors ``belief_id`` to the file, then retires each other active
+    belief anchored to it, as :meth:`MemoryStore.retire_belief_with_feedback`
+    does, under ``claude_memory:retire`` (#2023). Two beliefs are kept: a
+    locked one, and one that is still the only active version of another
+    fact file with the same body. When ``belief_id`` itself is a version
+    this mirror retired, because the file went back to that text, it is
+    restored first under ``claude_memory:restore``. A version that a person
+    or another pass retired stays retired. Returns the retired ids.
+    """
+    current = store.get_belief(belief_id, include_retired=True)
+    if current is not None and current.valid_to is not None:
+        last = store.list_feedback_events(belief_id, limit=1)
+        if (
+            last and last[0].source == FEEDBACK_SOURCE_CLAUDE_MEMORY_RETIRE
+            and store.restore_belief(belief_id)
+        ):
+            store.insert_feedback_event(
+                belief_id, 0.0, FEEDBACK_SOURCE_CLAUDE_MEMORY_RESTORE,
+                datetime.now(timezone.utc).isoformat(),
+            )
+    store.link_belief_to_document(
+        belief_id=belief_id, doc_uri=source_uri,
+        anchor_type=ANCHOR_INGEST, position_hint=None,
     )
-    return output.belief.id
+    retired: list[str] = []
+    for old_id in store.list_active_belief_ids_for_document(source_uri):
+        if old_id == belief_id:
+            continue
+        old = store.get_belief(old_id)
+        if old is None or old.lock_level == LOCK_USER:
+            continue
+        if _only_version_elsewhere(store, old_id, source_uri):
+            continue
+        if store.retire_belief_with_feedback(
+            old_id, FEEDBACK_SOURCE_CLAUDE_MEMORY_RETIRE,
+        ):
+            retired.append(old_id)
+    return retired
+
+
+def _only_version_elsewhere(
+    store: "MemoryStore", belief_id: str, source_uri: str,
+) -> bool:
+    """True when ``belief_id`` is the only active version of another file."""
+    return any(
+        a.doc_uri != source_uri
+        and a.doc_uri.startswith(MIRROR_SOURCE_URI_PREFIX)
+        and store.list_active_belief_ids_for_document(a.doc_uri) == [belief_id]
+        for a in store.get_doc_anchors(belief_id)
+    )
 
 
 @dataclass(frozen=True)
@@ -170,7 +273,7 @@ def reconcile_claude_memory(
             text = path.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
-        if ingest_memory_text(store, text) is not None:
+        if ingest_memory_text(store, text, path) is not None:
             n_ingested += 1
 
     return ReconcileResult(

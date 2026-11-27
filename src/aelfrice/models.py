@@ -374,6 +374,11 @@ FEEDBACK_SOURCE_LOCK_EXPIRE: Final[str] = "lock:expire"
 FEEDBACK_SOURCE_WONDER_GC_RETIRE: Final[str] = "wonder_gc:retire"
 FEEDBACK_SOURCE_PRUNE_NOISE_RETIRE: Final[str] = "prune_noise:retire"
 FEEDBACK_SOURCE_SCHEDULED_PROMPT_RETIRE: Final[str] = "scheduled_prompt:retire"
+# #2023: the claude-memory mirror retires the earlier version of a fact
+# file when the file changes, and brings back a version it retired when
+# the file returns to that text. Both rows carry valence 0.0.
+FEEDBACK_SOURCE_CLAUDE_MEMORY_RETIRE: Final[str] = "claude_memory:retire"
+FEEDBACK_SOURCE_CLAUDE_MEMORY_RESTORE: Final[str] = "claude_memory:restore"
 
 # v2.0 #205 ingest_log source_kind enum. Wire-format strings; do not
 # rename without a migration. Spec: docs/design/write-log-as-truth.md.

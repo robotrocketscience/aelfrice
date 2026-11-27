@@ -47,8 +47,9 @@ Hook contract (host PostToolUse):
 Idempotency: the belief id is content-derived, so a byte-identical
 re-write corroborates the existing belief instead of inserting a
 duplicate (``insert_or_corroborate``). An edit that changes the body
-mints a new belief; supersession of the stale row is left to the
-consuming agent, consistent with the narrow-surface PHILOSOPHY (#605).
+mints a new belief and retires the file's earlier version (#2023): the
+ingest anchors each belief to the file it came from, so the file keeps
+one active belief. ``aelf restore`` brings a retired version back.
 
 Local-only: brain-graph writes never cross any network boundary.
 """
@@ -164,7 +165,7 @@ def _do_mirror(
 
     store = MemoryStore(str(p))
     try:
-        ingest_memory_text(store, text)
+        ingest_memory_text(store, text, path)
     finally:
         store.close()
 

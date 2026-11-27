@@ -545,6 +545,9 @@ def test_automatic_sources_match_their_writers() -> None:
 # `--retire-scheduled-prompts` reads its rows as the user's (#1782).
 _FEEDBACK_WRITERS: dict[tuple[str, str], tuple[str, ...]] = {
     ("clamp_ghosts.py", "clamp_ghost_alphas"): ("automatic: clamp_ghosts",),
+    ("claude_memory_reconcile.py", "keep_one_version"): (
+        "audit: claude_memory:restore, 0",
+    ),
     ("cli.py", "_apply_scope_change"): ("audit: scope:<old>-><new>, 0",),
     ("cli.py", "_cmd_confirm"): ("person: any --source label",),
     ("cli.py", "_cmd_delete"): ("person: user_deleted, negative",),
@@ -582,7 +585,8 @@ _FEEDBACK_WRITERS: dict[tuple[str, str], tuple[str, ...]] = {
         "audit: reassert:revive, 0",
     ),
     ("store.py", "MemoryStore.retire_belief_with_feedback"): (
-        "audit: wonder_gc, prune_noise, or scheduled_prompt:retire, 0",
+        "audit: wonder_gc, prune_noise, scheduled_prompt or claude_memory"
+        ":retire, 0",
     ),
     ("store.py", "MemoryStore.sweep_expired_locks"): ("audit: lock:expire, 0",),
     ("store_split.py", "_write"): ("copy: the copied row's source",),
