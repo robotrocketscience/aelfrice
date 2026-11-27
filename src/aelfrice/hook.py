@@ -7165,6 +7165,12 @@ def session_start(
                     rebuild_block,
                     max(0, payload_room - len(body) - len(sep)),
                 )
+                # #2024: the cut leaves `budget_used` counting beliefs it
+                # removed; count the ones the block still holds.
+                from aelfrice.context_rebuilder import (  # noqa: PLC0415
+                    restate_budget_used,
+                )
+                rebuild_block = restate_budget_used(rebuild_block)
                 if rebuild_block:
                     if sep:
                         sout.write(sep)

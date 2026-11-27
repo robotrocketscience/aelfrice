@@ -71,6 +71,7 @@ thing `lock="user"` and accepts both (#1570).
 from __future__ import annotations
 
 import json
+import re
 import sys
 from pathlib import Path
 from collections.abc import Sequence
@@ -195,6 +196,11 @@ pasted log)."""
 
 OPEN_TAG: Final[str] = "<aelfrice-rebuild>"
 CLOSE_TAG: Final[str] = "</aelfrice-rebuild>"
+
+_BELIEF_LINE_PREFIX: Final[str] = "    <belief "
+_BUDGET_USED_RE: Final[re.Pattern[str]] = re.compile(
+    r'(?<=<retrieved-beliefs budget_used=")\d+(?=/\d+">)'
+)
 
 
 # --- Hook envelope --------------------------------------------------------
@@ -809,7 +815,8 @@ def _format_block(
             if is_ref:
                 attrs.append('tier="reference"')
             belief_lines.append(
-                f'    <belief {" ".join(attrs)}>{_xml_escape(content)}</belief>'
+                f'{_BELIEF_LINE_PREFIX}{" ".join(attrs)}>'
+                f'{_xml_escape(content)}</belief>'
             )
         # #1526: the numerator is what this section actually emits — the
         # rendered lines, each with the newline the join puts after it —
@@ -853,9 +860,12 @@ def _format_block(
         # content-character currency, cutting their rebuild block without a
         # word. Correcting it means a migration or a currency marker on the
         # key, not a constant edit, and that is a separate decision.
-        used_chars = sum(len(line) + 1 for line in belief_lines)
+        #
+        # A caller that cuts this block afterwards restates the numerator
+        # with `restate_budget_used` (#2024).
         lines.append(
-            f'  <retrieved-beliefs budget_used="{used_chars}/{token_budget * 4}">'
+            f'  <retrieved-beliefs budget_used='
+            f'"{_belief_line_chars(belief_lines)}/{token_budget * 4}">'
         )
         lines.extend(belief_lines)
         lines.append("  </retrieved-beliefs>")
@@ -863,6 +873,26 @@ def _format_block(
     lines.append(CLOSE_TAG)
     lines.append("")
     return "\n".join(lines)
+
+
+def _belief_line_chars(lines: Sequence[str]) -> int:
+    """The `budget_used` numerator: each `<belief>` line and its newline."""
+    return sum(len(line) + 1 for line in lines)
+
+
+def restate_budget_used(block: str) -> str:
+    """Rewrite `budget_used` to count the `<belief>` lines `block` holds.
+
+    For a block that was cut after `_format_block` wrote it (#2024). The
+    cut only removes lines, so the numerator never grows and the block
+    never gets longer. A block with no `<retrieved-beliefs>` header comes
+    back unchanged.
+    """
+    used = _belief_line_chars([
+        line for line in block.split("\n")
+        if line.startswith(_BELIEF_LINE_PREFIX)
+    ])
+    return _BUDGET_USED_RE.sub(str(used), block, count=1)
 
 
 def _format_working_state(ws: "WorkingState") -> list[str]:
