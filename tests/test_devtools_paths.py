@@ -9,10 +9,13 @@ two rules of its own: no folder between the destination and the root holds
 a `.git` entry, and nothing under the real home's host config folders.
 
 Each refusal test asserts the reason, so a test passes only when the guard
-it names did the refusing.
+it names did the refusing. `tests/fixtures/devtools/<tool>_guards.json` lists
+each guard's mutants and the tests that kill them.
 """
 from __future__ import annotations
 
+import ast
+import json
 import os
 import pwd
 import sys
@@ -230,3 +233,34 @@ def test_census_imports() -> None:
     assert callable(census.guard.live_reason)
     assert callable(census.copy_store.copy_store)
     assert callable(census.copy_token.load)
+
+
+_TABLES = _REPO / "tests" / "fixtures" / "devtools"
+
+
+def _test_names(test_file: Path) -> set[str]:
+    tree = ast.parse(test_file.read_text(encoding="utf-8"))
+    return {n.name for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name.startswith("test_")}
+
+
+@pytest.mark.parametrize("tool", ["paths", "pinned"])
+def test_guard_table_anchors_occur_once(tool: str) -> None:
+    """Each mutant's anchor occurs once and each test it names exists, so a stale table fails."""
+    table: dict[str, Any] = json.loads((_TABLES / f"{tool}_guards.json").read_text(encoding="utf-8"))
+    assert table["tool"] == tool
+    mutants: list[dict[str, Any]] = table["mutants"]
+    assert mutants
+    assert len({m["id"] for m in mutants}) == len(mutants)
+    files = {m["file"] for m in mutants}
+    texts = {f: (_REPO / f).read_text(encoding="utf-8") for f in files}  # path-filter: scripts/**
+    modules = {t.partition("::")[0] for m in mutants for t in m["tests"]}
+    names = {module: _test_names(_REPO / module) for module in modules}  # path-filter: tests/**
+    for m in mutants:
+        assert texts[m["file"]].count(m["old"]) == 1, m["id"]
+        assert m["old"] != m["new"], m["id"]
+        assert m["kind"] == "anchor", m["id"]
+        assert m["break"] in {"call site", "computation"}, m["id"]
+        assert m["tests"], m["id"]
+        for test_id in m["tests"]:
+            module, _, name = test_id.partition("::")
+            assert name.split("[")[0] in names[module], (m["id"], test_id)

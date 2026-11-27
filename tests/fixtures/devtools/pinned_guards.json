@@ -1,0 +1,395 @@
+{
+  "tool": "pinned",
+  "mutants": [
+    {
+      "id": "home-deleted",
+      "row": "drop the HOME assignment",
+      "break": "call site",
+      "kind": "anchor",
+      "file": "scripts/devtools/_lib/env.py",
+      "old": "        \"HOME\": str(home),\n",
+      "new": "",
+      "tests": [
+        "tests/test_devtools_pinned.py::test_pinned_child_home_under_root"
+      ]
+    },
+    {
+      "id": "home-from-caller",
+      "row": "drop the HOME assignment",
+      "break": "computation",
+      "kind": "anchor",
+      "file": "scripts/devtools/_lib/env.py",
+      "old": "        \"HOME\": str(home),\n",
+      "new": "        \"HOME\": caller[\"HOME\"],\n",
+      "tests": [
+        "tests/test_devtools_pinned.py::test_pinned_child_home_under_root"
+      ]
+    },
+    {
+      "id": "strip-loop-deleted",
+      "row": "skip the AELF* strip loop",
+      "break": "call site",
+      "kind": "anchor",
+      "file": "scripts/devtools/_lib/env.py",
+      "old": "    for k in [k for k in env if k.startswith(STRIP_PREFIXES) and k not in keep]:\n        del env[k]\n",
+      "new": "",
+      "tests": [
+        "tests/test_devtools_pinned.py::test_pinned_stray_aelf_var_removed"
+      ]
+    },
+    {
+      "id": "strip-prefixes-empty",
+      "row": "skip the AELF* strip loop",
+      "break": "computation",
+      "kind": "anchor",
+      "file": "scripts/devtools/_lib/env.py",
+      "old": "STRIP_PREFIXES = (\"AELFRICE_\", \"AELF_\", \"CLAUDE_CODE_\")\n",
+      "new": "STRIP_PREFIXES = ()\n",
+      "tests": [
+        "tests/test_devtools_pinned.py::test_pinned_stray_aelf_var_removed"
+      ]
+    },
+    {
+      "id": "kill-switch-unset-aelf_no_update_check",
+      "row": "strip a kill switch, or leave one unset",
+      "break": "call site",
+      "kind": "anchor",
+      "file": "scripts/devtools/_lib/env.py",
+      "old": "    \"AELF_NO_UPDATE_CHECK\": \"1\",\n",
+      "new": "",
+      "tests": [
+        "tests/test_devtools_pinned.py::test_pinned_kill_switches_set",
+        "tests/test_devtools_pinned.py::test_pinned_matches_conftest"
+      ]
+    },
+    {
+      "id": "kill-switch-unset-aelf_no_sidecar_warm",
+      "row": "strip a kill switch, or leave one unset",
+      "break": "call site",
+      "kind": "anchor",
+      "file": "scripts/devtools/_lib/env.py",
+      "old": "    \"AELF_NO_SIDECAR_WARM\": \"1\",\n",
+      "new": "",
+      "tests": [
+        "tests/test_devtools_pinned.py::test_pinned_kill_switches_set",
+        "tests/test_devtools_pinned.py::test_pinned_matches_conftest"
+      ]
+    },
+    {
+      "id": "kill-switch-unset-aelf_no_git_hook_install",
+      "row": "strip a kill switch, or leave one unset",
+      "break": "call site",
+      "kind": "anchor",
+      "file": "scripts/devtools/_lib/env.py",
+      "old": "    \"AELF_NO_GIT_HOOK_INSTALL\": \"1\",\n",
+      "new": "",
+      "tests": [
+        "tests/test_devtools_pinned.py::test_pinned_kill_switches_set",
+        "tests/test_devtools_pinned.py::test_pinned_matches_conftest"
+      ]
+    },
+    {
+      "id": "kill-switch-unset-aelfrice_core_gate_background",
+      "row": "strip a kill switch, or leave one unset",
+      "break": "call site",
+      "kind": "anchor",
+      "file": "scripts/devtools/_lib/env.py",
+      "old": "    \"AELFRICE_CORE_GATE_BACKGROUND\": \"0\",\n",
+      "new": "",
+      "tests": [
+        "tests/test_devtools_pinned.py::test_pinned_kill_switches_set",
+        "tests/test_devtools_pinned.py::test_pinned_matches_conftest"
+      ]
+    },
+    {
+      "id": "kill-switches-from-caller",
+      "row": "strip a kill switch, or leave one unset",
+      "break": "computation",
+      "kind": "anchor",
+      "file": "scripts/devtools/_lib/env.py",
+      "old": "        **KILL_SWITCHES,\n",
+      "new": "        **{k: caller[k] for k in KILL_SWITCHES if k in caller},\n",
+      "tests": [
+        "tests/test_devtools_pinned.py::test_pinned_kill_switches_set",
+        "tests/test_devtools_pinned.py::test_pinned_matches_conftest"
+      ]
+    },
+    {
+      "id": "kill-switch-stripped",
+      "row": "strip a kill switch, or leave one unset",
+      "break": "call site",
+      "kind": "anchor",
+      "file": "scripts/devtools/_lib/env.py",
+      "old": "    env.update(pins)\n",
+      "new": "    env.update(pins)\n    del env[\"AELF_NO_SIDECAR_WARM\"]\n",
+      "tests": [
+        "tests/test_devtools_pinned.py::test_pinned_kill_switches_set",
+        "tests/test_devtools_pinned.py::test_pinned_matches_conftest"
+      ]
+    },
+    {
+      "id": "git-strip-deleted",
+      "row": "skip the git variable strip",
+      "break": "call site",
+      "kind": "anchor",
+      "file": "scripts/devtools/_lib/env.py",
+      "old": "    env = {k: v for k, v in caller.items() if not _git_removed(k)}\n",
+      "new": "    env = dict(caller)\n",
+      "tests": [
+        "tests/test_devtools_pinned.py::test_pinned_git_location_vars_removed"
+      ]
+    },
+    {
+      "id": "git-removed-false",
+      "row": "skip the git variable strip",
+      "break": "computation",
+      "kind": "anchor",
+      "file": "scripts/devtools/_lib/env.py",
+      "old": "def _git_removed(name: str) -> bool:\n",
+      "new": "def _git_removed(name: str) -> bool:\n    return False\n",
+      "tests": [
+        "tests/test_devtools_pinned.py::test_pinned_git_location_vars_removed"
+      ]
+    },
+    {
+      "id": "host-dir-unpinned-codex_home",
+      "row": "leave CODEX_HOME, CLAUDE_CONFIG_DIR, or an XDG_* unpinned",
+      "break": "call site",
+      "kind": "anchor",
+      "file": "scripts/devtools/_lib/env.py",
+      "old": "        \"CODEX_HOME\": str(home / \".codex\"),\n",
+      "new": "",
+      "tests": [
+        "tests/test_devtools_pinned.py::test_pinned_host_dirs_under_root[CODEX_HOME]"
+      ]
+    },
+    {
+      "id": "host-dir-unpinned-claude_config_dir",
+      "row": "leave CODEX_HOME, CLAUDE_CONFIG_DIR, or an XDG_* unpinned",
+      "break": "call site",
+      "kind": "anchor",
+      "file": "scripts/devtools/_lib/env.py",
+      "old": "        \"CLAUDE_CONFIG_DIR\": str(home / \".claude\"),\n",
+      "new": "",
+      "tests": [
+        "tests/test_devtools_pinned.py::test_pinned_host_dirs_under_root[CLAUDE_CONFIG_DIR]"
+      ]
+    },
+    {
+      "id": "host-dir-unpinned-xdg_data_home",
+      "row": "leave CODEX_HOME, CLAUDE_CONFIG_DIR, or an XDG_* unpinned",
+      "break": "call site",
+      "kind": "anchor",
+      "file": "scripts/devtools/_lib/env.py",
+      "old": "        \"XDG_DATA_HOME\": str(home / \".local\" / \"share\"),\n",
+      "new": "",
+      "tests": [
+        "tests/test_devtools_pinned.py::test_pinned_host_dirs_under_root[XDG_DATA_HOME]"
+      ]
+    },
+    {
+      "id": "host-dir-unpinned-xdg_config_home",
+      "row": "leave CODEX_HOME, CLAUDE_CONFIG_DIR, or an XDG_* unpinned",
+      "break": "call site",
+      "kind": "anchor",
+      "file": "scripts/devtools/_lib/env.py",
+      "old": "        \"XDG_CONFIG_HOME\": str(home / \".config\"),\n",
+      "new": "",
+      "tests": [
+        "tests/test_devtools_pinned.py::test_pinned_host_dirs_under_root[XDG_CONFIG_HOME]"
+      ]
+    },
+    {
+      "id": "host-dir-unpinned-xdg_cache_home",
+      "row": "leave CODEX_HOME, CLAUDE_CONFIG_DIR, or an XDG_* unpinned",
+      "break": "call site",
+      "kind": "anchor",
+      "file": "scripts/devtools/_lib/env.py",
+      "old": "        \"XDG_CACHE_HOME\": str(home / \".cache\"),\n",
+      "new": "",
+      "tests": [
+        "tests/test_devtools_pinned.py::test_pinned_host_dirs_under_root[XDG_CACHE_HOME]"
+      ]
+    },
+    {
+      "id": "host-dir-unpinned-xdg_state_home",
+      "row": "leave CODEX_HOME, CLAUDE_CONFIG_DIR, or an XDG_* unpinned",
+      "break": "call site",
+      "kind": "anchor",
+      "file": "scripts/devtools/_lib/env.py",
+      "old": "        \"XDG_STATE_HOME\": str(home / \".local\" / \"state\"),\n",
+      "new": "",
+      "tests": [
+        "tests/test_devtools_pinned.py::test_pinned_host_dirs_under_root[XDG_STATE_HOME]"
+      ]
+    },
+    {
+      "id": "host-dirs-from-caller",
+      "row": "leave CODEX_HOME, CLAUDE_CONFIG_DIR, or an XDG_* unpinned",
+      "break": "computation",
+      "kind": "anchor",
+      "file": "scripts/devtools/_lib/env.py",
+      "old": "        \"CODEX_HOME\": str(home / \".codex\"),\n        \"CLAUDE_CONFIG_DIR\": str(home / \".claude\"),\n        \"XDG_DATA_HOME\": str(home / \".local\" / \"share\"),\n        \"XDG_CONFIG_HOME\": str(home / \".config\"),\n        \"XDG_CACHE_HOME\": str(home / \".cache\"),\n        \"XDG_STATE_HOME\": str(home / \".local\" / \"state\"),\n",
+      "new": "        **{k: caller[k] for k in (\"CODEX_HOME\", \"CLAUDE_CONFIG_DIR\", \"XDG_DATA_HOME\", \"XDG_CONFIG_HOME\", \"XDG_CACHE_HOME\", \"XDG_STATE_HOME\") if k in caller},\n",
+      "tests": [
+        "tests/test_devtools_pinned.py::test_pinned_host_dirs_under_root"
+      ]
+    },
+    {
+      "id": "cwd-caller",
+      "row": "keep the caller's working folder",
+      "break": "call site",
+      "kind": "anchor",
+      "file": "scripts/devtools/pinned.py",
+      "old": "cwd=pinned.cwd, check=False",
+      "new": "cwd=None, check=False",
+      "tests": [
+        "tests/test_devtools_pinned.py::test_pinned_child_cwd_under_root"
+      ]
+    },
+    {
+      "id": "cwd-default-is-caller",
+      "row": "keep the caller's working folder",
+      "break": "computation",
+      "kind": "anchor",
+      "file": "scripts/devtools/_lib/env.py",
+      "old": "else base / \"work\"\n",
+      "new": "else Path.cwd()\n",
+      "tests": [
+        "tests/test_devtools_pinned.py::test_pinned_child_cwd_under_root"
+      ]
+    },
+    {
+      "id": "cwd-guard-deleted",
+      "row": "--cwd skips the destination guard",
+      "break": "call site",
+      "kind": "anchor",
+      "file": "scripts/devtools/_lib/env.py",
+      "old": "    work = paths.resolve_under(root, cwd) if",
+      "new": "    work = Path(cwd) if",
+      "tests": [
+        "tests/test_devtools_pinned.py::test_pinned_cwd_outside_root_refused"
+      ]
+    },
+    {
+      "id": "path-strip-deleted",
+      "row": "skip the PATH strip",
+      "break": "call site",
+      "kind": "anchor",
+      "file": "scripts/devtools/_lib/env.py",
+      "old": "    env[\"PATH\"] = _path(caller, tree)\n",
+      "new": "",
+      "tests": [
+        "tests/test_devtools_pinned.py::test_pinned_real_local_bin_dropped"
+      ]
+    },
+    {
+      "id": "same-dir-false",
+      "row": "skip the PATH strip",
+      "break": "computation",
+      "kind": "anchor",
+      "file": "scripts/devtools/_lib/env.py",
+      "old": "def _same_dir(entry: str, target: Path) -> bool:\n",
+      "new": "def _same_dir(entry: str, target: Path) -> bool:\n    return False\n",
+      "tests": [
+        "tests/test_devtools_pinned.py::test_pinned_real_local_bin_dropped"
+      ]
+    },
+    {
+      "id": "uv-tool-dir-unset",
+      "row": "leave UV_TOOL_DIR or UV_TOOL_BIN_DIR unset",
+      "break": "call site",
+      "kind": "anchor",
+      "file": "scripts/devtools/_lib/env.py",
+      "old": "        \"UV_TOOL_DIR\": str(home / \".local\" / \"share\" / \"uv\" / \"tools\"),\n",
+      "new": "",
+      "tests": [
+        "tests/test_devtools_pinned.py::test_pinned_uv_tool_dirs_under_root[UV_TOOL_DIR]"
+      ]
+    },
+    {
+      "id": "uv-tool-bin-dir-unset",
+      "row": "leave UV_TOOL_DIR or UV_TOOL_BIN_DIR unset",
+      "break": "call site",
+      "kind": "anchor",
+      "file": "scripts/devtools/_lib/env.py",
+      "old": "        \"UV_TOOL_BIN_DIR\": str(home / \".local\" / \"bin\"),\n",
+      "new": "",
+      "tests": [
+        "tests/test_devtools_pinned.py::test_pinned_uv_tool_dirs_under_root[UV_TOOL_BIN_DIR]"
+      ]
+    },
+    {
+      "id": "uv-tool-dirs-from-caller",
+      "row": "leave UV_TOOL_DIR or UV_TOOL_BIN_DIR unset",
+      "break": "computation",
+      "kind": "anchor",
+      "file": "scripts/devtools/_lib/env.py",
+      "old": "        \"UV_TOOL_DIR\": str(home / \".local\" / \"share\" / \"uv\" / \"tools\"),\n        \"UV_TOOL_BIN_DIR\": str(home / \".local\" / \"bin\"),\n",
+      "new": "        **{k: caller[k] for k in (\"UV_TOOL_DIR\", \"UV_TOOL_BIN_DIR\") if k in caller},\n",
+      "tests": [
+        "tests/test_devtools_pinned.py::test_pinned_uv_tool_dirs_under_root"
+      ]
+    },
+    {
+      "id": "keep-check-deleted",
+      "row": "--keep accepts a pinned name",
+      "break": "call site",
+      "kind": "anchor",
+      "file": "scripts/devtools/_lib/env.py",
+      "old": "        if var in pins or _git_removed(var):\n            raise UsageError(f\"--keep can't name {var}: pinned sets or removes it\")\n",
+      "new": "        pass\n",
+      "tests": [
+        "tests/test_devtools_pinned.py::test_pinned_keep_refuses_pinned_name"
+      ]
+    },
+    {
+      "id": "keep-check-false",
+      "row": "--keep accepts a pinned name",
+      "break": "computation",
+      "kind": "anchor",
+      "file": "scripts/devtools/_lib/env.py",
+      "old": "        if var in pins or _git_removed(var):\n",
+      "new": "        if False:\n",
+      "tests": [
+        "tests/test_devtools_pinned.py::test_pinned_keep_refuses_pinned_name"
+      ]
+    },
+    {
+      "id": "dry-run-deleted",
+      "row": "run without --write",
+      "break": "call site",
+      "kind": "anchor",
+      "file": "scripts/devtools/pinned.py",
+      "old": "    if not args.write:\n        cli.emit(\n            {\"env\": pinned.env, \"cwd\": str(pinned.cwd), \"command\": command, \"write\": False},\n            args.json,\n            f\"{_text(pinned)}\\nwould run: {shlex.join(command)}\",\n        )\n        return cli.EXIT_OK\n",
+      "new": "",
+      "tests": [
+        "tests/test_devtools_pinned.py::test_pinned_run_without_write_starts_no_process"
+      ]
+    },
+    {
+      "id": "write-always-true",
+      "row": "run without --write",
+      "break": "computation",
+      "kind": "anchor",
+      "file": "scripts/devtools/pinned.py",
+      "old": "    if not args.write:\n",
+      "new": "    if not True:\n",
+      "tests": [
+        "tests/test_devtools_pinned.py::test_pinned_run_without_write_starts_no_process"
+      ]
+    },
+    {
+      "id": "root-guard-skipped",
+      "row": "pinned skips the root guard",
+      "break": "call site",
+      "kind": "anchor",
+      "file": "scripts/devtools/pinned.py",
+      "old": "    root = paths.allowed_root(args.root)\n",
+      "new": "    root = Path(args.root)\n",
+      "tests": [
+        "tests/test_devtools_pinned.py::test_pinned_root_required"
+      ]
+    }
+  ]
+}
