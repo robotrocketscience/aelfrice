@@ -67,12 +67,15 @@ itself outgrow the room it is priced into."""
 
 def lock_overflow_line(
     omitted: list[str], *, limit: str = "this hook's output limit",
+    in_full: bool = True,
 ) -> str:
     """The #1639 line that names user locks the payload bound cut.
 
     `limit` names the bound that cut them; the rebuild block passes its
-    token budget (#2024).
+    token budget (#2024), and `in_full=False`, because it shows no part of
+    those locks.
     """
+    shown = "are not shown in full here" if in_full else "are not shown here"
     named = [
         b if len(b) <= LOCK_POINTER_ID_CHARS
         else b[:LOCK_POINTER_ID_CHARS - 1] + "…"
@@ -82,7 +85,7 @@ def lock_overflow_line(
     ids = ", ".join(named) + (f", and {more} more" if more else "")
     return (
         f"\naelfrice: {len(omitted)} user lock(s) did not fit {limit} "
-        f"and are not shown in full here: {ids}. Run "
+        f"and {shown}: {ids}. Run "
         f"`aelf locked` to read "
         "every lock.\n"
     )

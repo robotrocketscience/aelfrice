@@ -306,7 +306,7 @@ def test_the_block_names_the_locks_the_budget_left_out(
     assert _kept_lock_ids(block) == []
     assert _naming_lines(block) == [(
         f"  aelfrice: 2 user lock(s) did not fit the rebuild budget and are "
-        f"not shown in full here: {first.id}, {second.id}. Run `aelf locked` to read "
+        f"not shown here: {first.id}, {second.id}. Run `aelf locked` to read "
         "every lock."
     )]
     reasons = sandbox.log_reasons()

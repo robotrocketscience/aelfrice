@@ -907,7 +907,7 @@ def _format_block(
     if omitted_lock_ids:
         # #2024: the locks `rebuild_v14(bound_locks=True)` left out.
         lines.append("  " + _xml_escape(lock_overflow_line(
-            omitted_lock_ids, limit="the rebuild budget",
+            omitted_lock_ids, limit="the rebuild budget", in_full=False,
         ).strip("\n")))
     lines.append("  <continue/>")
     lines.append(CLOSE_TAG)
