@@ -158,6 +158,13 @@ def _emit(env: dict[str, str], path: Path) -> dict[str, object]:
     return json.loads(out)
 
 
+def _sentences(emitted: dict[str, object]) -> list[dict[str, object]]:
+    sentences = emitted.get("sentences")
+    if not isinstance(sentences, list):
+        raise SetupError(f"--emit-candidates printed no sentence list: {emitted!r}")
+    return sentences
+
+
 def _accept(env: dict[str, str], session_id: str, labels: list[dict[str, object]]) -> None:
     _ok(_run(
         env, "aelf", "onboard", "--accept-classifications",
@@ -252,8 +259,7 @@ def _onboard_typed(env: dict[str, str], folder: Path, types: dict[str, str]) -> 
     Returns each stored belief's content mapped to its id.
     """
     emitted = _emit(env, folder)
-    sentences = emitted["sentences"]
-    assert isinstance(sentences, list)
+    sentences = _sentences(emitted)
     missing = set(types) - {s["text"] for s in sentences}
     if missing:
         raise SetupError(f"onboarding emitted no candidate for {sorted(missing)}")
@@ -287,11 +293,11 @@ with open(_LOG + ".loaded", "w", encoding="utf-8") as fh:
 '''
 
 
-def _guard_sockets(env: dict[str, str], tmp_path: Path) -> Path:
-    guard = tmp_path / "socket_guard"
-    guard.mkdir(exist_ok=True)
+def _guard_sockets(env: dict[str, str], root: Path) -> Path:
+    guard = root / "socket_guard"
+    guard.mkdir(parents=True, exist_ok=True)
     (guard / "sitecustomize.py").write_text(_SOCKET_GUARD, encoding="utf-8")
-    log = tmp_path / "sockets.log"
+    log = root / "sockets.log"
     env["PYTHONPATH"] = os.pathsep.join(filter(None, [str(guard), env.get("PYTHONPATH")]))
     env["AELF_SPEC_SOCKET_LOG"] = str(log)
     return log
@@ -307,8 +313,7 @@ def test_onboarding_types_beliefs_through_the_host_handshake_without_an_api_key(
 ) -> None:
     env = _store(tmp_path)
     emitted = _emit(env, _corpus_repo(tmp_path / "repo"))
-    sentences = emitted["sentences"]
-    assert isinstance(sentences, list)
+    sentences = _sentences(emitted)
     if len(sentences) < 2:
         raise SetupError(f"the corpus gave {len(sentences)} candidates")
     labels = {
@@ -367,8 +372,7 @@ def test_onboarding_shows_the_usage_estimate_before_any_subagent_runs(
     block = command.index("**Print exactly one block**")
     dispatch = steps["4"]
     env = _store(tmp_path)
-    sentences = _emit(env, _corpus_repo(tmp_path / "repo"))["sentences"]
-    assert isinstance(sentences, list)
+    sentences = _sentences(_emit(env, _corpus_repo(tmp_path / "repo")))
     assert (
         steps["3"] < estimate < block < dispatch,
         "subagent" in command[dispatch:command.index("\n", dispatch)].lower(),
@@ -382,16 +386,14 @@ def test_a_rerun_of_onboarding_sends_no_labeled_candidate_again(tmp_path: Path) 
     env = _store(tmp_path)
     repo = _corpus_repo(tmp_path / "repo")
     first = _emit(env, repo)
-    sentences = first["sentences"]
-    assert isinstance(sentences, list)
+    sentences = _sentences(first)
     if len(sentences) < 4:
         raise SetupError(f"the corpus gave {len(sentences)} candidates")
     half = sentences[: len(sentences) // 2]
     _accept(env, str(first["session_id"]), [
         {"index": s["index"], "belief_type": "factual", "persist": True} for s in half
     ])
-    second = _emit(env, repo)["sentences"]
-    assert isinstance(second, list)
+    second = _sentences(_emit(env, repo))
     assert sorted(s["text"] for s in second) == sorted(
         s["text"] for s in sentences[len(half):]
     )
@@ -410,18 +412,19 @@ def test_a_new_source_gets_a_deterministic_type_at_ingest_with_no_network(
     log = tmp_path / "turns.jsonl"
     _write_turns(log, turns)
     typed = []
+    logs = []
     for name in ("first", "second"):
         env = _store(tmp_path, name)
-        sockets = _guard_sockets(env, tmp_path)
+        logs.append(_guard_sockets(env, tmp_path / name))
         _ok(_run(env, "aelf", "ingest-transcript", str(log)))
         typed.append(_beliefs(env))
-    if not Path(f"{sockets}.loaded").exists():
-        raise SetupError("the socket guard did not load in the child")
+    if not all(Path(f"{sockets}.loaded").exists() for sockets in logs):
+        raise SetupError("the socket guard did not load in each child")
     assert (
         typed[0] == typed[1],
         typed[0].get(turns[1][1]),
         typed[0].get(turns[2][1]),
-        sockets.exists(),
+        any(sockets.exists() for sockets in logs),
     ) == (True, "requirement", "preference", False)
 
 
@@ -442,8 +445,7 @@ def test_a_belief_type_does_not_change_search_ranking(tmp_path: Path) -> None:
     for shift, name in ((0, "a"), (1, "b")):
         env = _store(tmp_path, name)
         emitted = _emit(env, corpus)
-        sentences = emitted["sentences"]
-        assert isinstance(sentences, list)
+        sentences = _sentences(emitted)
         _accept(env, str(emitted["session_id"]), [
             {"index": s["index"], "belief_type": kinds[(i + shift) % 4], "persist": True}
             for i, s in enumerate(sentences)
