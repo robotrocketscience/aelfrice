@@ -26,6 +26,7 @@ from aelfrice.extraction import holed_form
 from aelfrice.models import (
     BELIEF_FACTUAL,
     EDGE_DERIVED_FROM,
+    INGEST_SOURCE_CLAUDE_MEMORY,
     INGEST_SOURCE_CLI_REMEMBER,
     INGEST_SOURCE_GIT,
     INGEST_SOURCE_MCP_REMEMBER,
@@ -225,6 +226,16 @@ def decision_text(belief_id: str, content: str) -> str:
     """
     typed = belief_id == _belief_id(content, _TRANSCRIPT_SOURCE_LABEL)
     return holed_form(content) if typed else content
+
+
+def is_claude_memory_id(belief_id: str, content: str) -> bool:
+    """True when the claude-memory mirror minted `belief_id` for `content` (#2023).
+
+    The mirror derives each fact file's body under its own source kind,
+    so the id names the source, as `decision_text` reads it for
+    transcripts.
+    """
+    return belief_id == _belief_id(content, INGEST_SOURCE_CLAUDE_MEMORY)
 
 
 def _belief_id(text: str, source: str) -> str:

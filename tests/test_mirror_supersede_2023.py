@@ -242,3 +242,77 @@ def test_prompt_hook_emits_one_element_for_two_beliefs_sharing_the_capped_text(
     elements = env.prompt("what must the quokka ledger record before the nightly reconcile")
     assert len(elements) == 1
     assert elements[0][1] == shared[:_CAP] + " […truncated]"
+
+
+def _make_legacy(env: Env) -> None:
+    """Drop the source anchors, as a store written before #2023 has none."""
+    env.sql("DELETE FROM belief_documents")
+
+
+def _legacy_versions(env: Env, name: str, bodies: list[str]) -> list[str]:
+    path = env.memory / name
+    for body in bodies:
+        path.write_text(_FRONTMATTER + body, encoding="utf-8")
+        env.mirror(path)
+        _make_legacy(env)
+    return [bid for bid, _, _ in env.rows()]
+
+
+def test_repair_lists_then_retires_legacy_versions_only_with_apply(env: Env) -> None:
+    path = env.memory / "ledger.md"
+    ids = _legacy_versions(env, "ledger.md", [_ledger(n) for n in (2, 3, 4)])
+    # A mirrored belief that no current fact file accounts for: its file
+    # is gone, and its first line matches no other file.
+    gone = env.write_fact("gone.md", "The wombat roster is kept by hand.")
+    gone.unlink()
+    _make_legacy(env)
+    assert len(env.active()) == 4
+    ids = [bid for bid, _, _ in env.rows()]
+
+    dry = env.run("aelf", "doctor", "--retire-mirror-versions")
+    assert dry.returncode == 0, dry.stderr
+    assert len(env.active()) == 4
+    assert env.sql("SELECT COUNT(*) FROM belief_documents") == [(0,)]
+    for bid in ids[:2]:
+        assert f"would retire {bid}" in dry.stdout
+    assert f"ledger.md: current {ids[2]}" in dry.stdout
+    assert f"no fact file accounts for, kept: 1\n  {ids[3]}" in dry.stdout
+    assert "quokka" not in dry.stdout and "wombat" not in dry.stdout
+
+    applied = env.run("aelf", "doctor", "--retire-mirror-versions", "--apply")
+    assert applied.returncode == 0, applied.stderr
+    assert "retired 2 belief(s)." in applied.stdout
+    assert sorted(bid for bid, _ in env.active()) == sorted([ids[2], ids[3]])
+    audit = env.sql("SELECT belief_id, valence, source FROM feedback_history")
+    assert set(audit) == {(bid, 0.0, "claude_memory:retire") for bid in ids[:2]}
+
+    # The repair anchored the current version, so the next edit retires it.
+    path.write_text(_FRONTMATTER + _ledger(5), encoding="utf-8")
+    env.mirror(path)
+    assert sorted(c for _, c in env.active()) == sorted(
+        ["The wombat roster is kept by hand.", _ledger(5).strip()],
+    )
+
+
+def test_repair_keeps_a_locked_earlier_version(env: Env) -> None:
+    v1 = "The quokka ledger rules.\nIt is reconciled nightly."
+    ids = _legacy_versions(
+        env, "ledger.md", [v1, "The quokka ledger rules.\nIt is reconciled hourly."],
+    )
+    assert env.run("aelf", "lock", v1).returncode == 0
+    applied = env.run("aelf", "doctor", "--retire-mirror-versions", "--apply")
+    assert applied.returncode == 0, applied.stderr
+    assert f"locked, kept: 1\n  ledger.md: {ids[0]}" in applied.stdout
+    assert sorted(bid for bid, _ in env.active()) == sorted(ids)
+
+
+def test_repair_keeps_a_version_whose_first_line_matches_two_files(env: Env) -> None:
+    head = "The quokka ledger rules.\n"
+    ids = _legacy_versions(env, "a.md", [head + "Old rule."])
+    env.write_fact("a.md", head + "Rule A.")
+    _make_legacy(env)
+    env.write_fact("b.md", head + "Rule B.")
+    applied = env.run("aelf", "doctor", "--retire-mirror-versions", "--apply")
+    assert applied.returncode == 0, applied.stderr
+    assert f"more than one fact file, kept: 1\n  {ids[0]}" in applied.stdout
+    assert ids[0] in {bid for bid, _ in env.active()}

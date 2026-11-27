@@ -8352,6 +8352,7 @@ def _cmd_doctor(args: argparse.Namespace, out: object) -> int:
             ("--retire-scheduled-prompts", "retire_scheduled_prompts"),
             ("--retire-relay-rows", "retire_relay_rows"),
             ("--restore-relay-rows", "restore_relay_rows"),
+            ("--retire-mirror-versions", "retire_mirror_versions"),
         )
         if getattr(args, dest, False)
     ]
@@ -8370,6 +8371,8 @@ def _cmd_doctor(args: argparse.Namespace, out: object) -> int:
         return _cmd_doctor_relay_rows(args, out, restore=False)
     if getattr(args, "restore_relay_rows", False):
         return _cmd_doctor_relay_rows(args, out, restore=True)
+    if getattr(args, "retire_mirror_versions", False):
+        return _cmd_doctor_retire_mirror_versions(args, out)
     if getattr(args, "gc_orphan_feedback", False):
         return _cmd_doctor_gc_orphan_feedback(args, out)
     if getattr(args, "gc_filesystem_corroboration", False):
@@ -9067,6 +9070,36 @@ def _cmd_doctor_relay_rows(
     finally:
         store.close()
     print(text, file=out)  # type: ignore[arg-type]
+    return 0
+
+
+def _cmd_doctor_retire_mirror_versions(
+    args: argparse.Namespace, out: object,
+) -> int:
+    """Retire earlier versions of this project's memory fact files (#2023).
+
+    Reads the claude-memory dir for the current directory's project.
+    Default is dry-run: it lists each file's current belief and the
+    earlier versions it would retire. With `--apply`, it stores and
+    anchors each current version and retires the earlier ones. Locked
+    beliefs are never retired. Prints no belief text. Bypasses the
+    hooks/graph checks.
+    """
+    from aelfrice.claude_memory import derive_memory_dir  # noqa: PLC0415
+    from aelfrice.claude_memory_reconcile import (  # noqa: PLC0415
+        format_mirror_version_report,
+        retire_mirror_versions,
+    )
+
+    apply = bool(getattr(args, "apply", False))
+    store = _open_store()
+    try:
+        report = retire_mirror_versions(
+            store, derive_memory_dir(os.getcwd()), dry_run=not apply,
+        )
+    finally:
+        store.close()
+    print(format_mirror_version_report(report), file=out)  # type: ignore[arg-type]
     return 0
 
 
@@ -11693,6 +11726,24 @@ def build_parser(*, show_advanced: bool = False) -> argparse.ArgumentParser:
         ),
     )
     p_doctor.add_argument(
+        "--retire-mirror-versions",
+        dest="retire_mirror_versions",
+        action="store_true",
+        default=False,
+        help=(
+            "list the earlier versions of this project's claude-memory fact "
+            "files that are still active beliefs (issue #2023), with file "
+            "names and belief ids and no belief text. A belief stored before "
+            "#2023 counts as a file's version when the mirror stored it and "
+            "its first line matches exactly one fact file's current first "
+            "line. A locked belief is kept. Bypasses the hooks/graph checks. "
+            "Combine with --apply to store each file's current version and "
+            "retire the earlier ones, with one feedback_history row of "
+            "valence 0 under claude_memory:retire per belief; aelf restore "
+            "<id> brings one back. Default is dry-run."
+        ),
+    )
+    p_doctor.add_argument(
         "--apply",
         dest="apply",
         action="store_true",
@@ -11701,6 +11752,7 @@ def build_parser(*, show_advanced: bool = False) -> argparse.ArgumentParser:
             "with --gc-orphan-feedback, --gc-filesystem-corroboration, "
             "--repair-utc-created-at, --retire-scheduled-prompts, "
             "--retire-relay-rows, --restore-relay-rows, "
+            "--retire-mirror-versions, "
             "--prune-noise, or --prune-dormant: "
             "actually make the change "
             "(default: dry-run)."

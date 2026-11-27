@@ -34,7 +34,7 @@ from __future__ import annotations
 
 import hashlib
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Final
@@ -45,7 +45,12 @@ from aelfrice.classification_core import (
     get_source_adjusted_prior,
 )
 from aelfrice.claude_memory import derive_memory_dir, parse_memory_file
-from aelfrice.derivation import DerivationInput, RouteOverrides, derive
+from aelfrice.derivation import (
+    DerivationInput,
+    RouteOverrides,
+    derive,
+    is_claude_memory_id,
+)
 from aelfrice.doc_linker_types import ANCHOR_INGEST
 from aelfrice.models import (
     BELIEF_FACTUAL,
@@ -227,6 +232,170 @@ def _only_version_elsewhere(
         and store.list_active_belief_ids_for_document(a.doc_uri) == [belief_id]
         for a in store.get_doc_anchors(belief_id)
     )
+
+
+@dataclass
+class MirrorVersionReport:
+    """Outcome of :func:`retire_mirror_versions` (#2023).
+
+    Each list entry pairs a fact file's name with a belief id. ``current``
+    holds ``None`` for a file whose belief isn't stored yet.
+    """
+
+    dry_run: bool
+    files_read: int = 0
+    current: list[tuple[str, str | None]] = field(
+        default_factory=list[tuple[str, str | None]],
+    )
+    candidates: list[tuple[str, str]] = field(
+        default_factory=list[tuple[str, str]],
+    )
+    locked: list[tuple[str, str]] = field(default_factory=list[tuple[str, str]])
+    unattributed: list[str] = field(default_factory=list[str])
+    ambiguous: list[str] = field(default_factory=list[str])
+    retired: int = 0
+
+
+def _first_line(content: str) -> str:
+    return content.strip().split("\n", 1)[0].strip()
+
+
+def _fact_files(memory_dir: Path) -> list[tuple[Path, str]]:
+    """``(path, text)`` of each readable fact file, ``MEMORY.md`` skipped."""
+    files: list[tuple[Path, str]] = []
+    for path in sorted(memory_dir.glob("*.md")):
+        if path.name == "MEMORY.md" or not path.is_file():
+            continue
+        try:
+            files.append(
+                (path, path.read_text(encoding="utf-8", errors="replace")),
+            )
+        except OSError:
+            continue
+    return files
+
+
+def retire_mirror_versions(
+    store: "MemoryStore", memory_dir: Path, *, dry_run: bool = True,
+) -> MirrorVersionReport:
+    """List, and with ``dry_run=False`` retire, earlier fact file versions.
+
+    The repair for stores written before #2023. For each fact file under
+    ``memory_dir``, the current version is the belief its body derives
+    today. Every other active mirrored belief that came from the same file
+    is a candidate. A belief comes from a file when it carries that file's
+    source anchor or, for a belief stored before anchors existed, when
+    the mirror minted it and its first line matches the first line of
+    exactly one fact file's current body. A mirrored belief that matches
+    no file, or more than one, is listed and kept, and so is a locked one.
+
+    With ``dry_run=False`` it stores and anchors each file's current
+    version, as the mirror does, then retires the candidates under
+    ``claude_memory:retire``. ``aelf restore <id>`` undoes one. The dry
+    run writes nothing.
+    """
+    report = MirrorVersionReport(dry_run=dry_run)
+    files = _fact_files(memory_dir) if memory_dir.is_dir() else []
+    report.files_read = len(files)
+    current_ids: set[str] = set()
+    anchored_to: dict[str, list[str]] = {}
+    by_first_line: dict[str, list[str]] = {}
+    for path, text in files:
+        belief = derive_memory_belief(text)
+        if belief is None:
+            continue
+        stored = store.get_belief_by_content_hash(
+            belief.content_hash, include_retired=True,
+        )
+        report.current.append((path.name, stored.id if stored else None))
+        if stored is not None:
+            current_ids.add(stored.id)
+        for bid in store.list_active_belief_ids_for_document(
+            mirror_source_uri(path),
+        ):
+            anchored_to.setdefault(bid, []).append(path.name)
+        by_first_line.setdefault(_first_line(belief.content), []).append(
+            path.name,
+        )
+
+    mirrored = {
+        bid: content for bid, content in store.list_beliefs_for_indexing()
+        if is_claude_memory_id(bid, content)
+    }
+    pool = sorted((set(mirrored) | set(anchored_to)) - current_ids)
+    anchors = store.get_doc_anchors_batch(
+        [bid for bid in pool if bid not in anchored_to],
+    )
+    for bid in pool:
+        owners = sorted(anchored_to.get(bid, []))
+        if not owners and not any(
+            a.doc_uri.startswith(MIRROR_SOURCE_URI_PREFIX)
+            for a in anchors.get(bid, [])
+        ):
+            owners = by_first_line.get(_first_line(mirrored[bid]), [])
+        if not owners:
+            report.unattributed.append(bid)
+        elif len(owners) > 1:
+            report.ambiguous.append(bid)
+        else:
+            belief = store.get_belief(bid)
+            if belief is not None and belief.lock_level == LOCK_USER:
+                report.locked.append((owners[0], bid))
+            else:
+                report.candidates.append((owners[0], bid))
+    if dry_run:
+        return report
+
+    with store.transaction(immediate=True):
+        for path, text in files:
+            ingest_memory_text(store, text, path)
+        for _, bid in report.candidates:
+            store.retire_belief_with_feedback(
+                bid, FEEDBACK_SOURCE_CLAUDE_MEMORY_RETIRE,
+            )
+    report.retired = sum(
+        1 for _, bid in report.candidates
+        if store.get_belief(bid) is None
+    )
+    return report
+
+
+def format_mirror_version_report(report: MirrorVersionReport) -> str:
+    """Human-readable rendering of :func:`retire_mirror_versions`.
+
+    Prints file names and belief ids, and no belief text.
+    """
+    verb = "would retire" if report.dry_run else "retired"
+    lines = [f"claude-memory fact files read: {report.files_read}"]
+    for name, bid in report.current:
+        if bid is None:
+            lines.append(f"  {name}: current version not stored yet")
+        else:
+            lines.append(f"  {name}: current {bid}")
+    lines.append(f"earlier versions: {len(report.candidates)}")
+    for name, bid in report.candidates:
+        lines.append(f"  {name}: {verb} {bid}")
+    groups = (
+        ("locked, kept", [f"{name}: {bid}" for name, bid in report.locked]),
+        ("mirrored beliefs no fact file accounts for, kept",
+         report.unattributed),
+        ("mirrored beliefs whose first line matches more than one fact "
+         "file, kept", report.ambiguous),
+    )
+    for label, entries in groups:
+        if entries:
+            lines.append(f"{label}: {len(entries)}")
+            lines.extend(f"  {e}" for e in entries)
+    if not report.dry_run:
+        lines.append(f"retired {report.retired} belief(s).")
+    elif report.candidates or any(b is None for _, b in report.current):
+        lines.append(
+            "dry run: re-run with --apply to store each current version and "
+            "retire the earlier ones (`aelf restore <id>` undoes one)."
+        )
+    else:
+        lines.append("nothing to do.")
+    return "\n".join(lines)
 
 
 @dataclass(frozen=True)
