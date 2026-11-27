@@ -579,9 +579,11 @@ v1.2.x output for unchanged callers).
 ### Telemetry
 
 The default-on flip is gated on two metrics, captured by the
-hook to a per-project ring buffer at
-`<project>/.git/aelfrice/telemetry/search_tool_hook.jsonl`
-(append-only, capped at 1000 entries, oldest evicted):
+hook to a ring buffer beside the store in use, at
+`<store folder>/telemetry/search_tool_hook.jsonl`
+(append-only, capped at 1000 entries, oldest evicted). For the
+default repository store, that is
+`<project>/.git/aelfrice/telemetry/search_tool_hook.jsonl`:
 
 1. **Latency p95.** Per-fire wall-clock from hook entry to
    stdout flush. Budget: same 50 ms median / 200 ms p95 contract
@@ -598,7 +600,9 @@ module addition; reuse the existing per-project DB locator
 graph and inherits its gitignore boundary.
 
 `aelf doctor` gains a `search_tool_hook telemetry` section that
-prints the rolling p50 / p95 latency and the noise rate.
+prints the rolling p50 / p95 latency and the noise rate. Doctor
+finds the file beside the store in use with the function the hook
+writes through, `hook_search_tool.telemetry_path_for_db` (#2055).
 
 ### Failure modes
 
