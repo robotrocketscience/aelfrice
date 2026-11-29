@@ -539,7 +539,7 @@ def start_onboard_session(
 
     `force=True` (#801) bypasses the rejection ledger so previously
     rejected candidates are re-emitted for the host to re-classify.
-    Already-present beliefs are still filtered — `force` only opts back
+    Already-present beliefs are still filtered: `force` only opts back
     in to noise the host already saw, not to duplicate-stored content.
 
     Raises `OSError`, before it scans or writes, when a relative

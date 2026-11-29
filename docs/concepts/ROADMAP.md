@@ -135,7 +135,7 @@ The composition gate comes first; cheap retrieval improvements follow. This mino
 ### v1.5.1 — corroboration tracking + default-on host-driven onboard
 
 - **Belief corroboration tracking — sibling table + ingest recorder** ([#190](https://github.com/robotrocketscience/aelfrice/issues/190)). The new `belief_corroborations` table records each re-ingest of identical content without disturbing the existing dedup contract. This work is phantom-prereqs T1 of the #190 session-tracking story: T2 is the #191 sweeper, and T3 is the #192 session_id propagation. Both T2 and T3 ship at v1.6.0.
-- **Default-on host-driven LLM onboard classifier, no API key required** ([#238](https://github.com/robotrocketscience/aelfrice/issues/238)). The default of `[onboard.llm].enabled` flips `False → True`. The classifier runs through the host model's own Task tool, against the smallest model in the host's stack. The quality matches the v1.3.0 LLM-classifier ceiling. The cost is less than one percent of a typical weekly host-plan allowance. The direct-API path (`aelf onboard --llm-classify`) stayed as a fallback for API-key holders until its removal.
+- **Default-on host-driven LLM onboard classifier, no API key required** ([#238](https://github.com/robotrocketscience/aelfrice/issues/238)). The default of `[onboard.llm].enabled` flips from `False` to `True`. The classifier runs through the host model's own Task tool, against the smallest model in the host's stack. The quality matches the v1.3.0 LLM-classifier ceiling. The cost is less than one percent of a typical weekly host-plan allowance. The direct-API path (`aelf onboard --llm-classify`) stayed as a fallback for API-key holders until its removal.
 
 ### v1.6.0 — hardening, observability, retention
 
