@@ -48,6 +48,9 @@ from functools import cache, cached_property
 from pathlib import Path
 from typing import Any, Final, cast
 
+from aelfrice.feature_sites import BELIEF_STEPS_KEY as STEP_TAGS_KEY
+from aelfrice.feature_sites import BLOCK_STEPS_KEY as BLOCK_STEPS_KEY
+
 # ---------------------------------------------------------------------------
 # Rows, in table order, with their printed names
 # ---------------------------------------------------------------------------
@@ -144,13 +147,11 @@ HEADER: Final[tuple[str, ...]] = (
 )
 
 
-STEP_TAGS_KEY: Final[str] = "steps"
-"""Field on each `beliefs` record of a `user_prompt_submit` audit row: the
-IDs of the steps that added or moved that belief."""
-
-BLOCK_STEPS_KEY: Final[str] = "block_steps"
-"""Field on a `user_prompt_submit` audit row: the IDs of the steps that
-changed the block without leaving a belief record to tag."""
+# `STEP_TAGS_KEY` (`steps`, on each `beliefs` record of a `user_prompt_submit`
+# audit row: the steps that added or moved that belief) and `BLOCK_STEPS_KEY`
+# (`block_steps`, on the row: the steps that changed the block without leaving
+# a belief record to tag) are imported above from `feature_sites`, the one
+# definition the prompt hook writes them with.
 
 WINDOW_DAYS: Final[int] = 7
 _DAY_S: Final[int] = 86_400
