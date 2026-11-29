@@ -1382,6 +1382,22 @@ def _row_to_edge(row: sqlite3.Row) -> Edge:
 #: used until the edge study reports. `_E_EDGE_IN_USE` is the same test on
 #: an `edges e` alias.
 _EDGE_IN_USE: Final[str] = f"writer IS NOT '{EDGE_WRITER_ONBOARD}'"
+
+
+def shadow_edges_without_writer(conn: sqlite3.Connection) -> None:
+    """Let edge reads run on a read-only store from before `edges.writer`.
+
+    A read-only connection runs no migration, and edge readers select or
+    filter on `writer`. A temporary view named `edges` takes precedence
+    over `main.edges` for this connection and reads every row as
+    unmarked. It lives in the connection's temp schema, so the file is
+    not written.
+    """
+    cols = {r[1] for r in conn.execute("PRAGMA main.table_info(edges)")}
+    if cols and "writer" not in cols:
+        conn.execute(
+            "CREATE TEMP VIEW edges AS SELECT *, NULL AS writer FROM main.edges"
+        )
 _E_EDGE_IN_USE: Final[str] = f"e.{_EDGE_IN_USE}"
 
 
@@ -2297,19 +2313,7 @@ class MemoryStore:
         return self._local_scope_id
 
     def _shadow_edges_without_writer(self) -> None:
-        """Let edge reads run on a read-only store from before `edges.writer`.
-
-        A read-only open runs no migration, and the edge readers filter on
-        `writer`. A temporary view named `edges` takes precedence over
-        `main.edges` for this connection and reads every row as unmarked.
-        It lives in the connection's temp schema, so the file is not
-        written.
-        """
-        cols = {r[1] for r in self._conn.execute("PRAGMA main.table_info(edges)")}
-        if cols and "writer" not in cols:
-            self._conn.execute(
-                "CREATE TEMP VIEW edges AS SELECT *, NULL AS writer FROM main.edges"
-            )
+        shadow_edges_without_writer(self._conn)
 
     def _read_only_scope_id(self) -> str:
         """The persisted scope id, or `""` if the store has none (#1328).

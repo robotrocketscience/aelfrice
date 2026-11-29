@@ -90,7 +90,12 @@ from aelfrice.models import (
     Edge,
     SupportEvidence,
 )
-from aelfrice.store import MemoryStore, ReadOnlyStoreUnavailable, read_only_uri
+from aelfrice.store import (
+    MemoryStore,
+    ReadOnlyStoreUnavailable,
+    read_only_uri,
+    shadow_edges_without_writer,
+)
 
 #: Reasons a belief is not copied, as the report keys them.
 SKIP_NO_FILE_SOURCE: Final[str] = "no_file_source"
@@ -832,16 +837,13 @@ def _read_rows(conn: sqlite3.Connection, ids: set[str]) -> _SourceRows:
         ).fetchall()
     ]
     # A store no write-mode open has migrated yet has no writer column.
-    has_writer = any(
-        r[1] == "writer" for r in conn.execute("PRAGMA table_info(edges)")
-    )
-    writer_col = "writer" if has_writer else "NULL AS writer"
+    shadow_edges_without_writer(conn)
     edges = [
         Edge(src=str(r[0]), dst=str(r[1]), type=str(r[2]), weight=float(r[3]),
              anchor_text=None if r[4] is None else str(r[4]),
              writer=None if r[5] is None else str(r[5]))
         for r in conn.execute(
-            f"SELECT src, dst, type, weight, anchor_text, {writer_col} FROM edges "
+            "SELECT src, dst, type, weight, anchor_text, writer FROM edges "
             "WHERE src IN (SELECT value FROM json_each(?)) "
             "OR dst IN (SELECT value FROM json_each(?)) "
             "ORDER BY src, dst, type",

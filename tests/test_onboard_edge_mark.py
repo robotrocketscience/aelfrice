@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 
 from aelfrice.models import EDGE_CONTRADICTS, EDGE_SUPERSEDES, EDGE_WRITER_ONBOARD, Edge
-from aelfrice.store import MemoryStore
+from aelfrice.store import MemoryStore, read_only_uri
 from aelfrice.store_split import (
     _read_rows,  # pyright: ignore[reportPrivateUsage]
     _SourceRows,  # pyright: ignore[reportPrivateUsage]
@@ -95,8 +95,10 @@ def test_a_read_only_store_from_before_the_mark_reads_edges(tmp_path: Path) -> N
 
 
 def _split_rows(path: str, ids: set[str]) -> _SourceRows:
-    conn = sqlite3.connect(path)
+    # As `store split` opens its source: read-only, in one read transaction.
+    conn = sqlite3.connect(read_only_uri(path), uri=True, isolation_level=None)
     try:
+        conn.execute("BEGIN")
         return _read_rows(conn, ids)
     finally:
         conn.close()
