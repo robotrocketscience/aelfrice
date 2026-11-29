@@ -5,7 +5,8 @@ from commit messages. These tests drive its real entry points and read
 the store file back:
 
 1. A commit whose message holds relation phrases changes no row in the
-   store and no file beside it, and the hook exits 0.
+   store and adds no file beside it other than the stage 0 counter files,
+   and the hook exits 0.
 2. The read bank that `rebuild_log` uses keeps its patterns and types.
 3. The query that `rebuild_log` records for fixed prompts is unchanged.
 4. Controls: the same checks report a write when there is one, and the
@@ -126,6 +127,21 @@ def _files(folder: Path) -> list[str]:
     return sorted(
         p.name for p in folder.iterdir() if not p.name.endswith(("-wal", "-shm"))
     )
+
+
+#: Stage 0 counter files the hook writes beside an existing store (H11's
+#: counters line, its lock, and the trim stamp). K10 never joins the store
+#: list, so no join marker.
+_COUNTER_FILES = frozenset(
+    {"feature_counters.jsonl", "feature_counters.jsonl.lock", "feature_counters.trimmed"}
+)
+
+
+def _assert_only_counter_files_added(folder: Path, before: list[str]) -> None:
+    """The files beside the store are `before` plus some stage 0 counter files."""
+    after = _files(folder)
+    assert set(before) <= set(after), (before, after)
+    assert set(after) - set(before) <= _COUNTER_FILES, (before, after)
 
 
 def _belief(bid: str, content: str) -> Belief:
@@ -315,7 +331,7 @@ def test_a_relation_phrase_writes_nothing(
     assert _counts(seeded) == counts
     assert _changed_tables(before, _rows(seeded)) == []
     # The git hook logs a swallowed exception to a file beside the store.
-    assert _files(seeded.parent) == files
+    _assert_only_counter_files_added(seeded.parent, files)
 
 
 @pytest.mark.timeout(60)
@@ -330,7 +346,7 @@ def test_the_same_message_twice_writes_nothing(
         rev = _commit(repo, message, name)
         assert _ENTRY_POINTS[entry](repo, rev, monkeypatch) == (0, "")
     assert _changed_tables(before, _rows(seeded)) == []
-    assert _files(seeded.parent) == files
+    _assert_only_counter_files_added(seeded.parent, files)
 
 
 @pytest.mark.timeout(60)
@@ -357,7 +373,7 @@ def test_the_installed_hook_writes_nothing_on_a_real_commit(
     assert run == _HookRun(0, str(seeded), ["--git-hook", rev], "")
     assert _counts(seeded) == counts
     assert _changed_tables(before, _rows(seeded)) == []
-    assert _files(seeded.parent) == files
+    _assert_only_counter_files_added(seeded.parent, files)
 
 
 # --- 2. the read bank ----------------------------------------------------------
@@ -601,4 +617,4 @@ def test_a_plain_message_writes_nothing(
     before, files = _rows(seeded), _files(seeded.parent)
     assert _ENTRY_POINTS[entry](repo, rev, monkeypatch) == (0, "")
     assert _changed_tables(before, _rows(seeded)) == []
-    assert _files(seeded.parent) == files
+    _assert_only_counter_files_added(seeded.parent, files)
