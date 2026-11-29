@@ -54,6 +54,7 @@ import traceback
 from typing import IO, Final, cast
 
 from aelfrice import feature_sites
+from aelfrice.env_names import ENV_AGENT_CONTEXT as ENV_AGENT_CONTEXT
 from aelfrice.stream_encoding import ensure_utf8_streams, read_payload_text
 
 AGENT_TOOL_NAMES: Final[tuple[str, ...]] = ("Agent", "Task")
@@ -75,9 +76,7 @@ lane with it and with `INJECTED_L1_LIMIT`."""
 INJECTED_L1_LIMIT: Final[int] = 10
 """L1 result cap of the pre-#1949 lane; see `INJECTED_TOKEN_BUDGET`."""
 
-ENV_AGENT_CONTEXT: Final[str] = "AELFRICE_AGENT_CONTEXT"
-"""Kill switch: set to 0/false/no/off to disable injection entirely
-(byte-identical passthrough). Unset or any other value = enabled."""
+# `ENV_AGENT_CONTEXT`, the kill switch, lives in `env_names` (bound above).
 
 _DISABLED_VALUES: Final[frozenset[str]] = frozenset({"0", "false", "no", "off"})
 
