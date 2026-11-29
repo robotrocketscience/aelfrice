@@ -84,7 +84,9 @@ user's existing session. Falls back to the regex classifier on
    Respond with ONLY a JSON array, no prose, no markdown fences:
    [{"src": <src as given>, "dst": <dst as given>, "kind": "<kind>", "reason": "<only for relates_to>"}, ...]
 
-   Include one entry per input pair and copy `src` and `dst` exactly.
+   Include one entry per input pair and copy the `src` and `dst` values
+   exactly. If "supports" or "replaces" runs from dst to src, swap the
+   two values in your entry.
 
    Pairs:
    <PAIRS_JSON>

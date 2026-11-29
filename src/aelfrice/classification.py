@@ -31,7 +31,6 @@ import math
 import os
 import re
 import secrets
-import sqlite3
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -299,9 +298,10 @@ class AcceptOnboardResult:
 
     Mirrors `scanner.ScanResult` shape so callers can render either path
     uniformly. `edges_written` counts edges stored, `edges_none` pairs
-    labeled `none`, and `edges_skipped` labels whose ends name no
-    stored belief (a dropped or unclassified sentence, an unknown id, a
-    self-pair, or an edge that already exists).
+    labeled `none`, and `edges_skipped` labels not written: an unknown
+    kind, a `relates_to` with no reason, an end that names no stored
+    belief (a dropped or unclassified sentence, an unknown id), a
+    self-pair, or an edge that already exists.
     """
 
     session_id: str
@@ -332,7 +332,11 @@ def _content_hash(text: str) -> str:
 
 
 def _pair_key(text_a: str, text_b: str) -> str:
-    return ":".join(sorted((_content_hash(text_a), _content_hash(text_b))))
+    return _hash_pair_key(_content_hash(text_a), _content_hash(text_b))
+
+
+def _hash_pair_key(hash_a: str, hash_b: str) -> str:
+    return ":".join(sorted((hash_a, hash_b)))
 
 
 def _present_belief(store: "MemoryStore", text: str, bid: str) -> Belief | None:
@@ -487,7 +491,7 @@ def select_candidate_pairs(
                 if per_item[j] >= _MAX_PAIRS_PER_ITEM:
                     continue
                 a, b = items[i], items[j]
-                if hashes[i] == hashes[j] or ":".join(sorted((hashes[i], hashes[j]))) in labeled:
+                if hashes[i] == hashes[j] or _hash_pair_key(hashes[i], hashes[j]) in labeled:
                     continue
                 pairs.append(OnboardPair(a.ref, b.ref, a.text, b.text))
                 per_item[i] += 1
@@ -602,12 +606,11 @@ def check_onboard_candidates(
     )
 
 
-def _validate_edge_labels(edges: list[HostEdgeLabel]) -> None:
-    for e in edges:
-        if e.kind not in ONBOARD_EDGE_KINDS:
-            raise ValueError(f"unknown edge kind: {e.kind}")
-        if e.kind == ONBOARD_EDGE_KIND_NEEDS_REASON and not (e.reason or "").strip():
-            raise ValueError(f"a {e.kind} edge needs a reason: {e.src} -> {e.dst}")
+def _edge_label_valid(e: HostEdgeLabel) -> bool:
+    """A known kind, with the reason `relates_to` requires."""
+    if e.kind not in ONBOARD_EDGE_KINDS:
+        return False
+    return e.kind != ONBOARD_EDGE_KIND_NEEDS_REASON or bool((e.reason or "").strip())
 
 
 def _write_edge_labels(
@@ -632,32 +635,37 @@ def _write_edge_labels(
     # One transaction: one commit for the batch, not one per edge.
     with store.transaction():
         for e in edges:
+            # A bad label, or an end that was never stored, stays out of
+            # the ledger, so a re-run offers the pair again.
+            if not _edge_label_valid(e):
+                skipped += 1
+                continue
             (src_text, src_id), (dst_text, dst_id) = resolve(e.src), resolve(e.dst)
-            if src_text is not None and dst_text is not None:
-                ledger.append((_pair_key(src_text, dst_text), e.kind))
+            labeled = None if src_text is None or dst_text is None else _pair_key(src_text, dst_text)
             edge_type = ONBOARD_EDGE_KINDS[e.kind]
             if edge_type is None:
                 none += 1
+                if labeled is not None:
+                    ledger.append((labeled, e.kind))
                 continue
             if src_id is None or dst_id is None:
                 skipped += 1
                 continue
             reason = e.reason if e.kind == ONBOARD_EDGE_KIND_NEEDS_REASON else None
-            try:
-                stored = store.insert_edge(
-                    Edge(
-                        src=src_id,
-                        dst=dst_id,
-                        type=edge_type,
-                        weight=ONBOARD_EDGE_WEIGHT,
-                        anchor_text=reason,
-                        writer=EDGE_WRITER_ONBOARD,
-                    )
+            # False when another writer, or an earlier label, already
+            # holds this (src, dst, type) row; it stays as it is.
+            stored = store.insert_edge(
+                Edge(
+                    src=src_id,
+                    dst=dst_id,
+                    type=edge_type,
+                    weight=ONBOARD_EDGE_WEIGHT,
+                    anchor_text=reason,
+                    writer=EDGE_WRITER_ONBOARD,
                 )
-            except sqlite3.IntegrityError:
-                # Another writer, or an earlier label, already holds this
-                # (src, dst, type) row; it stays as it is.
-                stored = False
+            )
+            if labeled is not None:
+                ledger.append((labeled, e.kind))
             if stored:
                 written += 1
             else:
@@ -707,7 +715,6 @@ def accept_classifications(
     for c in classifications:
         if c.belief_type not in BELIEF_TYPES:
             raise ValueError(f"unknown belief_type: {c.belief_type}")
-    _validate_edge_labels(edge_labels)
 
     timestamp = now if now is not None else _utc_now_iso()
     sentences_data = json.loads(session.candidates_json)
