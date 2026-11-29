@@ -5264,9 +5264,10 @@ def _cmd_feedback(args: argparse.Namespace, out: object) -> int:
 
 
 def _cmd_stats(args: argparse.Namespace, out: object) -> int:
-    _ = args
     from aelfrice import __version__ as _aelf_version  # noqa: PLC0415
+    from aelfrice.feature_status import render_features
 
+    all_stores = bool(getattr(args, "all_stores", False))
     # #1834: resolve once, so the store and rule lines name the store
     # the counts and the HRR line come from.
     selection = resolve_store()
@@ -5280,8 +5281,13 @@ def _cmd_stats(args: argparse.Namespace, out: object) -> int:
         store = open_store_for_read(selection)
     except StoreNotFound as exc:
         # #2025: no counts, which would read as those of a store that is
-        # not there.
+        # not there. Nothing is opened or created. The default view ends
+        # here; the all-stores view goes on with the listed stores and the
+        # user store's line.
         print("\n".join((*header, str(exc))), file=out)  # type: ignore[arg-type]
+        if all_stores:
+            missing_view: str = render_features(selection.path, all_stores=True)
+            print(missing_view, end="", file=out)  # type: ignore[arg-type]
         return 0
     try:
         n_beliefs = store.count_beliefs()
@@ -5308,6 +5314,8 @@ def _cmd_stats(args: argparse.Namespace, out: object) -> int:
         file=out,
     )
     print(_format_hrr_persist_status_line(selection.path), file=out)  # type: ignore[arg-type]
+    features: str = render_features(selection.path, all_stores=all_stores)
+    print(features, end="", file=out)  # type: ignore[arg-type]
     return 0
 
 
@@ -11540,6 +11548,15 @@ def build_parser(*, show_advanced: bool = False) -> argparse.ArgumentParser:
     p_status = sub.add_parser(
         "status",
         help="summary of belief / lock / history counts",
+    )
+    p_status.add_argument(
+        "--all-stores",
+        action="store_true",
+        default=False,
+        help=(
+            "show the feature table for every store in the store list, "
+            "then the user store's path and lock count"
+        ),
     )
     p_status.set_defaults(func=_cmd_stats)
 
