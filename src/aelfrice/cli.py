@@ -24,7 +24,7 @@ import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Final, Mapping, Sequence, TypeGuard, cast
+from typing import TYPE_CHECKING, Any, Callable, Final, Mapping, Sequence, TypeGuard, cast
 
 from aelfrice.config_discovery import discover_config
 from aelfrice.doc_linker import ANCHOR_MANUAL, link_belief_to_document
@@ -223,6 +223,12 @@ from aelfrice.db_paths import (
     user_db_path,
 )
 from aelfrice.store import MemoryStore, ReadOnlyStoreUnavailable
+
+if TYPE_CHECKING:
+    # Types only. Counter code imports `aelfrice.feature_counters` where it
+    # writes a line, so a command that writes none never loads it.
+    from aelfrice.bfs_multihop import ScoredHop
+    from aelfrice.federation import PeerDep
 
 # #1314: how far ahead `aelf doctor` warns about a closing lock window,
 # and how many it names before collapsing to a count. Seven days is the
@@ -718,8 +724,63 @@ def _open_store_for_report(cmd: str) -> MemoryStore:
         return MemoryStore(":memory:")
 
 
+def _counted_store_path(store: MemoryStore) -> Path | None:
+    """The store file a command's counter lines go beside, or None.
+
+    An in-memory store has no folder, so it gets no counter lines.
+    """
+    if store.db_path == ":memory:":
+        return None
+    return Path(store.db_path)
+
+
+class _PeerReadLines:
+    """L15's counters-log lines for one peer-reading command.
+
+    `aelf search`, `aelf reason`, `aelf graph`, and `aelf export-canvas`
+    write one `ran` line when the command queried a federation peer and
+    one `delivered` line when its output carried a peer belief, under the
+    C12 setting. A peer counts as queried when a peer read ran while at
+    least one peer in `knowledge_deps.json` was reachable.
+
+    `aelfrice.feature_counters` is imported only when a line is due, so a
+    command that reads no peer never loads it.
+    """
+
+    def __init__(self, command: str) -> None:
+        self.command = command
+        self.store_path: Path | None = None
+        self.queried = False
+        self.delivered = False
+
+    def note_query(self, store: MemoryStore) -> None:
+        """Record a peer read. Call it while `store` is open."""
+        if self.queried:
+            return
+        # `MemoryStore.peer_deps` is annotated as a bare `list`.
+        deps = cast("list[PeerDep]", store.peer_deps())  # pyright: ignore[reportUnknownMemberType]
+        if any(dep.reachable for dep in deps):
+            self.queried = True
+            self.store_path = _counted_store_path(store)
+
+    def write(self) -> None:
+        """Write the run's lines, at most one of each kind."""
+        if not self.queried or self.store_path is None:
+            return
+        from aelfrice import feature_counters
+
+        run = feature_counters.begin_command_run(
+            self.command, store_path=self.store_path,
+        )
+        run.record("L15", feature_counters.EVENT_RAN, once=True)
+        if self.delivered:
+            run.record("L15", feature_counters.EVENT_DELIVERED, once=True)
+        run.flush()
+
+
 def _cmd_search(args: argparse.Namespace, out: object) -> int:
     show_conflicts = os.environ.get("AELF_SHOW_CONFLICTS", "0") == "1"
+    peer_lines = _PeerReadLines("search")
     store = _open_store_for_report("search")
     try:
         hits = retrieve(store, args.query, token_budget=args.budget)
@@ -729,6 +790,9 @@ def _cmd_search(args: argparse.Namespace, out: object) -> int:
         # rejected by the API surface (ForeignBeliefError). Empty when
         # no knowledge_deps.json or no reachable peers.
         peer_hits = store.search_peer_beliefs(args.query, limit=args.budget)
+        peer_lines.note_query(store)
+        # Every peer hit is printed below, in the text and JSON forms.
+        peer_lines.delivered = bool(peer_hits)
         if not hits and not peer_hits:
             n_beliefs = store.count_beliefs()
         else:
@@ -760,6 +824,7 @@ def _cmd_search(args: argparse.Namespace, out: object) -> int:
             }
     finally:
         store.close()
+        peer_lines.write()
     if not hits and not peer_hits:
         if n_beliefs == 0:
             print(
@@ -862,6 +927,15 @@ def _seeds_with_scopes(
     return seeds, scopes
 
 
+def _carries_peer_belief(
+    seed_scopes: dict[str, str | None], hops: Sequence[ScoredHop],
+) -> bool:
+    """Whether a walk's seeds or hops include a belief a peer owns."""
+    return any(v is not None for v in seed_scopes.values()) or any(
+        h.owning_scope is not None for h in hops
+    )
+
+
 def _cmd_reason(args: argparse.Namespace, out: object) -> int:
     """Surface a reasoning chain over the belief graph for a query.
 
@@ -873,6 +947,7 @@ def _cmd_reason(args: argparse.Namespace, out: object) -> int:
 
     Read-only: never writes to the store.
     """
+    peer_lines = _PeerReadLines("reason")
     store = _open_store()
     try:
         seeds: list = []
@@ -883,6 +958,7 @@ def _cmd_reason(args: argparse.Namespace, out: object) -> int:
                 if b is None:
                     # Fall through to peer stores before giving up (#713).
                     owner = store.find_foreign_owner(sid)
+                    peer_lines.note_query(store)
                     if owner is not None:
                         b = store.get_belief_in_scope(sid, owner)
                     if b is None:
@@ -895,6 +971,7 @@ def _cmd_reason(args: argparse.Namespace, out: object) -> int:
                 seeds.append(b)
         else:
             seeds, seed_scopes = _seeds_with_scopes(store, args.query, args.k)
+            peer_lines.note_query(store)
         if not seeds:
             print(
                 "aelf reason: no seeds (empty store, or query didn't "
@@ -919,8 +996,11 @@ def _cmd_reason(args: argparse.Namespace, out: object) -> int:
         )
         paths = _reason_derive_paths(seeds, hops)
         verdict, impasses = _reason_classify(seeds, hops, store, paths=paths)
+        # Both output forms print every seed and hop with its scope.
+        peer_lines.delivered = _carries_peer_belief(seed_scopes, hops)
     finally:
         store.close()
+        peer_lines.write()
 
     if args.json:
         import json
@@ -1164,6 +1244,7 @@ def _cmd_export_canvas(args: argparse.Namespace, out: object) -> int:
     from aelfrice.canvas_export import export_canvas  # local import
     import json as _json
 
+    peer_lines = _PeerReadLines("export-canvas")
     store = _open_store()
     try:
         seeds: list = []
@@ -1173,6 +1254,7 @@ def _cmd_export_canvas(args: argparse.Namespace, out: object) -> int:
                 b = store.get_belief(sid)
                 if b is None:
                     owner = store.find_foreign_owner(sid)
+                    peer_lines.note_query(store)
                     if owner is not None:
                         b = store.get_belief_in_scope(sid, owner)
                     if b is None:
@@ -1185,6 +1267,7 @@ def _cmd_export_canvas(args: argparse.Namespace, out: object) -> int:
                 seeds.append(b)
         else:
             seeds, seed_scopes = _seeds_with_scopes(store, args.query, args.k)
+            peer_lines.note_query(store)
         if not seeds:
             print(
                 "aelf export-canvas: no seeds (empty store, or query "
@@ -1205,8 +1288,11 @@ def _cmd_export_canvas(args: argparse.Namespace, out: object) -> int:
             seed_scopes=scopes_arg,
         )
         payload = export_canvas(seeds, hops, store)
+        # The canvas holds a node for every seed and hop.
+        peer_lines.delivered = _carries_peer_belief(seed_scopes, hops)
     finally:
         store.close()
+        peer_lines.write()
 
     text = _json.dumps(payload, indent=2, sort_keys=False) + "\n"
     if args.out and args.out != "-":
@@ -1245,6 +1331,7 @@ def _cmd_graph(args: argparse.Namespace, out: object) -> int:
     from aelfrice.models import EDGE_TYPES
     import json as _json
 
+    peer_lines = _PeerReadLines("graph")
     store = _open_store_for_report("graph")
     try:
         seeds: list = []
@@ -1254,6 +1341,7 @@ def _cmd_graph(args: argparse.Namespace, out: object) -> int:
                 b = store.get_belief(sid)
                 if b is None:
                     owner = store.find_foreign_owner(sid)
+                    peer_lines.note_query(store)
                     if owner is not None:
                         b = store.get_belief_in_scope(sid, owner)
                     if b is None:
@@ -1272,6 +1360,7 @@ def _cmd_graph(args: argparse.Namespace, out: object) -> int:
                 seed_scopes[b.id] = None
             else:
                 owner = store.find_foreign_owner(args.anchor)
+                peer_lines.note_query(store)
                 if owner is not None:
                     b = store.get_belief_in_scope(args.anchor, owner)
                     if b is not None:
@@ -1281,6 +1370,7 @@ def _cmd_graph(args: argparse.Namespace, out: object) -> int:
                     seeds, seed_scopes = _seeds_with_scopes(
                         store, args.anchor, k=1,
                     )
+                    peer_lines.note_query(store)
         if not seeds:
             print(
                 "aelf graph: no anchor (belief id not found, "
@@ -1333,8 +1423,11 @@ def _cmd_graph(args: argparse.Namespace, out: object) -> int:
                 preview_chars=preview_chars,
             )
             text = _json.dumps(payload, indent=2, sort_keys=False) + "\n"
+        # Both formats hold a node for every seed and hop.
+        peer_lines.delivered = _carries_peer_belief(seed_scopes, hops)
     finally:
         store.close()
+        peer_lines.write()
 
     if args.out and args.out != "-":
         from pathlib import Path as _Path
