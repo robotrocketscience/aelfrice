@@ -11,6 +11,7 @@ file; ACCEPTANCE.md marks them "setup not run on main".
 from __future__ import annotations
 
 import re
+import shutil
 from collections.abc import Callable
 from typing import Any
 
@@ -435,6 +436,81 @@ def test_s0_04_s0_07_seeded_counts(run: s.RunFolder, scenario: str, k: int) -> N
         assert n is not None, f"{rid} delivered {g.cell(rid, 'delivered')!r}"
     # Every row the scenario doesn't fire, the off step rows included.
     ex.never_fired_except(g, fired, f"{scenario} k={k}")
+
+
+ENTITY_NOTES = s.FIXTURES / "entities.md"
+TWIN_PROMPTS = [
+    "what does scripts/deploy.sh do",
+    "tell me about the web host",
+    s.QUERY,
+    LONG_MISS,
+]
+
+
+def _twin_rows(
+    run: s.RunFolder, name: str, off: dict[str, str]
+) -> tuple[s.Case, list[dict[str, Any]], list[dict[str, Any]]]:
+    """The same prompts on two copies of one seeded store, the step on and off.
+
+    The step's own switch (DESIGN.md sections 10.2 and 10.3) is the only
+    difference, so a prompt whose audit row differs between the copies is a
+    prompt where the step added, moved, or changed something (ruling 3; ruling
+    41). The expected count comes from that difference, not from the tags.
+    """
+    out: list[list[dict[str, Any]]] = []
+    cases: list[s.Case] = []
+    for arm, env in (("on", {}), ("off", off)):
+        c = run.case(f"{name}_{arm}")
+        shutil.copy(ENTITY_NOTES, c.fix / "BUILD.md")
+        c.seeded()
+        for i, text in enumerate(TWIN_PROMPTS):
+            c.ups(text, sid="tw", prompt_id=f"tw-{i}", over=env or None)
+        rows = ex.prompt_rows(c.store_dir)
+        s.setup_ok(len(rows) == len(TWIN_PROMPTS), f"{arm}: one audit row per prompt")
+        out.append(rows)
+        cases.append(c)
+    return cases[0], out[0], out[1]
+
+
+def _ids(row: dict[str, Any]) -> list[Any]:
+    return [b.get("id") for b in row.get("beliefs") or [] if isinstance(b, dict)]
+
+
+@pytest.mark.stage0_case("S0-04")
+def test_s0_04_l01_delivered_from_switch_off_twin(run: s.RunFolder) -> None:
+    """L01 delivered counts the prompts where the entity lane adds or moves a belief."""
+    c, on, off = _twin_rows(run, "s0_04l01", {"AELFRICE_ENTITY_INDEX": "0"})
+    acted = sum(1 for a, b in zip(on, off) if a.get("rendered_block") and _ids(a) != _ids(b))
+    ran = sum(1 for r in on if not ex.gate_skipped(r))
+    s.setup_ok(
+        0 < acted < ran,
+        f"L01 adds or moves a belief on some prompts and not others ({acted}/{ran})",
+    )
+    g = c.status().group
+    s.assert_count(g.cell("L01", "ran"), ran, "L01 ran")
+    s.assert_count(g.cell("L01", "delivered"), acted, "L01 delivered")
+
+
+@pytest.mark.stage0_case("S0-04")
+def test_s0_04_p01_delivered_from_switch_off_twin(run: s.RunFolder) -> None:
+    """P01 delivered counts the prompts where compression changes the block."""
+    c, on, off = _twin_rows(
+        run, "s0_04p01", {"AELFRICE_TYPE_AWARE_COMPRESSION": "0"}
+    )
+    acted = sum(
+        1
+        for a, b in zip(on, off)
+        if a.get("rendered_block") and a.get("rendered_block") != b.get("rendered_block")
+    )
+    ran = sum(1 for r in on if not ex.gate_skipped(r))
+    s.setup_ok(
+        0 < acted < ran,
+        f"P01 changes the block on some prompts and not others ({acted}/{ran}); "
+        "no shipped fixture found that makes it shorten a belief",
+    )
+    g = c.status().group
+    s.assert_count(g.cell("P01", "ran"), ran, "P01 ran")
+    s.assert_count(g.cell("P01", "delivered"), acted, "P01 delivered")
 
 
 @pytest.mark.stage0_case("S0-07")
