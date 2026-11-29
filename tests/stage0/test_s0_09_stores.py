@@ -133,9 +133,19 @@ def test_s0_09_commands_only_store_not_listed(run: s.RunFolder) -> None:
 @pytest.mark.stage0_case("S0-09")
 def test_s0_09_peer_and_user_store_stay_off_the_list(run: s.RunFolder) -> None:
     a = run.case("s0_09peer").seeded()
+    r = a.aelf("lock", "--user", "We sign every release tag.")
+    s.setup_ok(r.returncode == 0 and a.user_db.exists(), "a user store with a lock")
+    a.expected_locks.add("We sign every release tag.")
     deps = sc.peer_store(a)
     pe = sc.peer_env(deps)
     a.ups(s.QUERY, over=pe)
+    s.setup_ok(
+        any(
+            "We sign every release tag." in str(x.get("rendered_block"))
+            for x in s.audit_rows(a.store_dir, "user_prompt_submit")
+        ),
+        "A's prompt fire read the user store (its lock reached the block)",
+    )
     a.aelf("search", "migration check", over=pe)
     listed = _listed(a)
     peer = json.loads(deps.read_text())
