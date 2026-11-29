@@ -245,19 +245,44 @@ def _kept_reason(
 ) -> str | None:
     """Why an earlier version stays active, or ``None`` to retire it.
 
-    ``"locked"`` for a user lock. ``"elsewhere"`` when it is still the only
-    active version of a fact file whose URI is not in ``read_uris``.
+    ``"locked"`` for a user lock. ``"elsewhere"`` when a fact file whose URI
+    is not in ``read_uris`` still holds it (:func:`_holds`).
     """
     if belief.lock_level == LOCK_USER:
         return "locked"
     if any(
         a.doc_uri not in read_uris
         and a.doc_uri.startswith(MIRROR_SOURCE_URI_PREFIX)
-        and store.list_active_belief_ids_for_document(a.doc_uri) == [belief.id]
+        and _holds(store, a.doc_uri, belief.id)
         for a in store.get_doc_anchors(belief.id)
     ):
         return "elsewhere"
     return None
+
+
+def _holds(store: "MemoryStore", source_uri: str, belief_id: str) -> bool:
+    """Whether ``belief_id`` is the current version of the file at ``source_uri``.
+
+    The file's active versions are its current one plus earlier ones kept
+    for another reason: a user lock, or another fact file's anchor. With
+    those set aside, the file holds ``belief_id`` when it is the one left.
+    """
+    others = [
+        bid for bid in store.list_active_belief_ids_for_document(source_uri)
+        if bid != belief_id
+    ]
+    anchors = store.get_doc_anchors_batch(others)
+    for bid in others:
+        other = store.get_belief(bid)
+        if other is None or other.lock_level == LOCK_USER:
+            continue
+        if not any(
+            a.doc_uri != source_uri
+            and a.doc_uri.startswith(MIRROR_SOURCE_URI_PREFIX)
+            for a in anchors[bid]
+        ):
+            return False
+    return True
 
 
 @dataclass
