@@ -104,13 +104,23 @@ user's existing session. Falls back to the regex classifier on
    `aelf onboard --accept-classifications --session-id <id> --classifications-file -`
    The CLI prints a JSON summary with `inserted`,
    `skipped_non_persisting`, `skipped_existing`, `skipped_unclassified`,
-   `edges_written`, `edges_none`, and `edges_skipped`.
+   `edges_written`, `edges_none`, and the refused-label counts
+   `edges_skipped`, `edges_invalid`, `edges_not_handed_out`,
+   `edges_duplicate`, and `edges_locked`. A refused label never stops
+   the run; the CLI warns on stderr for each entry it could not read.
+
+   If the command exits 1, it stored nothing and the session stays
+   pending. Show its stderr line to the user and stop. A bad session id
+   or a malformed `classifications` array causes it; re-run
+   `/aelf:onboard` to start a fresh session.
 
 7. **Display.** Print one line, for example:
    `onboarded <path>: <inserted> added, <skipped_non_persisting>
    skipped (filtered out), <skipped_existing> skipped (already
    present), <skipped_unclassified> skipped (unclassified),
-   <edges_written> edges written, <edges_none> pairs unrelated`.
+   <edges_written> edges written, <edges_none> pairs unrelated,
+   <refused> labels refused`, where `<refused>` is the sum of the five
+   refused-label counts.
 
 If the subagent tool is unavailable in this host, fall back to step 1's
 regex path with a one-line notice: `aelf: subagent tool unavailable;
