@@ -461,7 +461,11 @@ def fire_lanes(ceiling: int | None) -> dict[str, object]:
                 core_ids.append(bid)
             for i in range(n_hits):
                 bid = f"H{i:031d}"
-                store.insert_belief(_belief(bid, f"{LANE_WORD} fact " + "z" * 400))
+                # #2023: a distinct prefix per hit at the same length, as the
+                # hook drops a hit whose rendered text repeats an earlier one.
+                store.insert_belief(
+                    _belief(bid, f"{i:03d} {LANE_WORD} fact " + "z" * 396)
+                )
                 hit_ids.append(bid)
         finally:
             store.close()
@@ -716,7 +720,7 @@ def exploration_slot() -> dict[str, object]:
                     )
                 for i in range(n_hits):
                     store.insert_belief(
-                        _belief(f"H{i:031d}", f"{LANE_WORD} fact " + "z" * 400)
+                        _belief(f"H{i:031d}", f"{i:03d} {LANE_WORD} fact " + "z" * 396)
                     )
             finally:
                 store.close()
@@ -852,13 +856,13 @@ def _cadence_store(work: Path) -> Path:
             store.insert_belief(
                 _belief(
                     f"C{i:031d}",
-                    "coreword unrelated material " + "w" * 200,
+                    f"{i:03d} coreword unrelated material " + "w" * 196,
                     alpha=4.0,
                 )
             )
         for i in range(CADENCE_HITS):
             store.insert_belief(
-                _belief(f"H{i:031d}", f"{LANE_WORD} fact " + "z" * 400)
+                _belief(f"H{i:031d}", f"{i:03d} {LANE_WORD} fact " + "z" * 396)
             )
         store.insert_belief(
             Belief(
@@ -1179,7 +1183,7 @@ def _resume_store(work: Path) -> Path:
             )
         for i in range(RESUME_HITS):
             store.insert_belief(
-                _belief(f"H{i:031d}", f"{LANE_WORD} fact " + "z" * 400)
+                _belief(f"H{i:031d}", f"{i:03d} {LANE_WORD} fact " + "z" * 396)
             )
     finally:
         store.close()
