@@ -273,9 +273,16 @@ def test_s0_09_list_cases(run: s.RunFolder) -> None:
     st = root.status("--all-stores")
     assert "store list lines skipped: 2" in st.text
     assert [g.path for g in st.groups].count(str(stores[0].db)) == 1
-    s.move_out(stores[1].db, root.dir / "aside")
+    # Ruling 79: the view continues after `store missing`, so the moved store
+    # is the one that sorts first and the next group must still print.
+    s.move_out(stores[0].db, root.dir / "aside")
     st = root.status("--all-stores")
-    assert st.by_path(stores[1].db).missing
+    assert st.by_path(stores[0].db).missing
+    after = st.by_path(stores[1].db)
+    assert not after.missing and after.cell("H01", "ran") != "never fired", (
+        "the group after a missing store didn't print"
+    )
+    assert (st.user_line or "").startswith("user store: ")
     lf.chmod(0o000)
     try:
         st = root.status("--all-stores")
