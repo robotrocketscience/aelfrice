@@ -306,8 +306,9 @@ class AcceptOnboardResult:
     accept or already in the ledger; a pair can carry several kinds), `edges_locked` (an end is a locked belief),
     and `edges_skipped` (an end names no stored belief, such as a
     dropped or unclassified sentence, or the edge row is already taken).
-    Only a written edge or a `none` is recorded as labeled, so a refused
-    pair is handed out again on the next run.
+    A written edge, a `none`, and a label whose row another writer holds
+    are recorded as labeled; any other refused pair is handed out again
+    on the next run.
     """
 
     session_id: str
@@ -663,7 +664,8 @@ def _write_edge_labels(
     timestamp: str,
 ) -> _EdgeCounts:
     """Store each acceptable edge label, marked as onboarding's, and
-    record each written edge or `none` in the ledger. See
+    record each written edge, `none`, or row another writer holds in
+    the ledger. See
     `AcceptOnboardResult` for the refusals and their order."""
     n = _EdgeCounts()
     ledger: list[tuple[str, str]] = []
@@ -707,7 +709,11 @@ def _write_edge_labels(
             edge_type = ONBOARD_EDGE_KINDS[e.kind]
             if edge_type is None:
                 n.none += 1
-            elif src is None or dst is None or not store.insert_edge(
+            elif src is None or dst is None:
+                # An end was never stored: the pair is handed out again.
+                n.skipped += 1
+                continue
+            elif store.insert_edge(
                 Edge(
                     src=src.id,
                     dst=dst.id,
@@ -717,12 +723,12 @@ def _write_edge_labels(
                     writer=EDGE_WRITER_ONBOARD,
                 )
             ):
-                # An end was never stored, or another writer, or an
-                # earlier label, holds this (src, dst, type) row.
-                n.skipped += 1
-                continue
-            else:
                 n.written += 1
+            else:
+                # Another writer, or an earlier label, holds this
+                # (src, dst, type) row. The pair is labeled all the same,
+                # so it is not handed out again.
+                n.skipped += 1
             if key is not None:
                 ledger.append((key, e.kind))
                 labeled.add((key, e.kind))
