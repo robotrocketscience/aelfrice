@@ -115,18 +115,30 @@ def test_s0_03_toml_key_flips_each_row_and_env_wins(run: s.RunFolder) -> None:
             f"{rid} with TOML {rows[rid]}: {g.cell(rid, 'state')!r}"
         )
     assert g.cell("L06", "state") == "off", "L06 has no TOML key on the hook path"
-    # Env set against TOML wins (ruling 5; DESIGN.md section 10.7b).
+    # Env set against TOML wins (ruling 5; DESIGN.md section 10.7b), where the
+    # code gives env precedence (ACCEPTANCE.md:157).
     back: dict[str, str] = {}
     for rid, (env, _val, _sec, _key, _tv) in SWITCHES.items():
-        if rid in rows and env is not None and rid != "B02":
+        if rid in rows and env is not None and rid not in ("B02", "L01"):
             default = defaults[rid]
             back[env] = _env_value_for(rid, default)
     g2 = c.status(over=back).group
-    for rid, (env, *_rest) in SWITCHES.items():
-        if env in back:
-            assert g2.cell(rid, "state") == defaults[rid], (
-                f"{rid}: env {env}={back[env]} against TOML"
-            )
+    wrong = [
+        f"{rid}: env {env}={back[env]} against TOML gives {g2.cell(rid, 'state')!r}"
+        for rid, (env, *_rest) in SWITCHES.items()
+        if env in back and g2.cell(rid, "state") != defaults[rid]
+    ]
+    assert not wrong, wrong
+    # Ruling "Stage 0 L01 env switch in S0-03" ("Fix the test"): the code reads
+    # AELFRICE_ENTITY_INDEX only as an off switch, so env 0 is set against a
+    # settings-file true.
+    env, off_val, sec, key, _tv = SWITCHES["L01"]
+    assert env is not None and sec is not None and key is not None
+    c.write_toml(_toml_text({**pairs, sec: {**pairs.get(sec, {}), key: "true"}}))
+    g3 = c.status(over={env: off_val}).group
+    assert g3.cell("L01", "state") == "off", (
+        f"L01: env {env}={off_val} against TOML true gives {g3.cell('L01', 'state')!r}"
+    )
 
 
 def _env_value_for(rid: str, state: str) -> str:
