@@ -30,6 +30,11 @@ pytestmark = pytest.mark.timeout(1500)
 
 STAGES = [f"K{i:02d}" for i in range(1, 11)]
 HELPERS = ("sidecar_warm", "core_gate_background", "ingest-transcript")
+HELPER_FINISHED = {
+    "sidecar_warm": "B05",
+    "core_gate_background": "B02",
+    "ingest-transcript": "B01",
+}
 COUNTER_MOD = "aelfrice.feature_counters"
 
 
@@ -94,6 +99,17 @@ def test_s0_20_helper_timing_lines(run: s.RunFolder) -> None:
     c.wait_no_cwd_procs(limit=120)
     hooks = [str(r.get("hook")) for r in s.jsonl(_timing(c))]
     missing = [f"NOWRITE {h}" for h in HELPERS if h not in hooks]
+    # S0-20: every K11 on-arm call also writes a counters line carrying a K11
+    # feature ID: each helper's own `finished` line (DESIGN.md section 10.9).
+    finished = {
+        str(ln.get("feature"))
+        for ln in s.counter_lines(c.store_dir, event="finished")
+    }
+    missing += [
+        f"NOWRITE {h} counters line"
+        for h, row in HELPER_FINISHED.items()
+        if row not in finished
+    ]
     assert not missing, (missing, hooks)
 
 
