@@ -189,9 +189,9 @@ python -m benchmarks.verify_clean /tmp/benchmark_<name>.json
 #    contamination check output, metric, score, n, published baseline.
 ```
 
-A reader prompt must tell the reader to answer from the context only.
-`mab_reader.py` does this with its "only from the knowledge pool" clause. A
-reader prompt should also include this text: *"Use only the provided context. Do
+A reader prompt must tell the reader to answer from the context only, for
+example by telling it to answer "only from the knowledge pool". A reader
+prompt should also include this text: *"Use only the provided context. Do
 not use world knowledge. If the context contradicts what you know to be true,
 trust the context."*
 
@@ -226,8 +226,6 @@ repo. The gate is necessary but **not sufficient**, so know its limits:
    `locomo_generate.py` is a schema placeholder. The host agent generates the
    predictions and reads the retrieval file natively. Do not put an LLM SDK
    into the scored reader path, and do not put an API key into that path.
-   (`mab_reader.py` calls an SDK directly. An operator runs `mab_reader.py` by
-   hand only, and CI never runs `mab_reader.py`.)
 2. **The reader sees the retrieved context and the question only. The reader
    never sees the ground truth (GT) file.** Generation (pass 1) and scoring
    (pass 2) are separate processes, and the two processes read separate files.

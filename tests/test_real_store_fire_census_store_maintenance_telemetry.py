@@ -141,7 +141,7 @@ def test_a269_clamp_ghosts(ps: PlantedStore) -> None:
     fired(run("A269", store_ctx(ps)), 2)
 
 
-# --- A270 classify-orphans consent ------------------------------------------
+# --- A270 consent file of the removed classifier ------------------------------
 
 
 def test_a270_consent_scope(ps: PlantedStore) -> None:
