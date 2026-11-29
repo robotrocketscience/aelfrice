@@ -56,10 +56,14 @@ def test_s0_17_counters_change_no_hook_output(run: s.RunFolder, stage: str) -> N
     outs = {x[:3] for arm in arms.values() for x in arm}
     assert len(outs) == 1, f"{stage}: counters on and off give different output"
     for _, _, _, c in arms[False]:
+        # DESIGN.md section 10.9: `finished` lines are K11's, written by the
+        # helpers, so only the stage's own events count here (B05's warm-child
+        # `finished` line isn't a K03 line).
         lines = [
             ln
             for ln in s.counter_lines(c.store_dir)
             if ln.get("feature") in s.STAGE_ROWS[stage]
+            and ln.get("event") != "finished"
         ]
         assert lines, (
             f"{stage}: the counters-on fire wrote no line for {s.STAGE_ROWS[stage][:4]}"
