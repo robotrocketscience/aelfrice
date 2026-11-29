@@ -228,6 +228,7 @@ if TYPE_CHECKING:
     # Types only. Counter code imports `aelfrice.feature_counters` where it
     # writes a line, so a command that writes none never loads it.
     from aelfrice.bfs_multihop import ScoredHop
+    from aelfrice.feature_counters import CounterRun
     from aelfrice.federation import PeerDep
 
 # #1314: how far ahead `aelf doctor` warns about a closing lock window,
@@ -4887,6 +4888,19 @@ def _refuse_user_store_id(
     return True
 
 
+def _begin_confirm_counter_run(store: MemoryStore) -> CounterRun | None:
+    """Start `aelf confirm`'s counter run beside `store`, or return None.
+
+    The run governs F05's lines by C01. An in-memory store gets no run.
+    """
+    store_path = _counted_store_path(store)
+    if store_path is None:
+        return None
+    from aelfrice import feature_counters
+
+    return feature_counters.begin_command_run("confirm", store_path=store_path)
+
+
 def _cmd_confirm(args: argparse.Namespace, out: object) -> int:
     """Explicit user affirmation of a belief. Bumps Beta-Bernoulli alpha by 1.0.
 
@@ -4906,6 +4920,10 @@ def _cmd_confirm(args: argparse.Namespace, out: object) -> int:
     if _refuse_user_store_id("confirm", args.belief_id, store):
         store.close()
         return 1
+    # F05's ran and delivered lines: the propagation step in `feedback.py`
+    # writes them through `feature_counters.current_run()`, so the run
+    # starts before the feedback is applied.
+    counter_run = _begin_confirm_counter_run(store)
     try:
         # ForeignBeliefError subclasses ValueError, so one clause covers both
         # the unknown-belief and foreign-belief rejections.
@@ -4921,6 +4939,8 @@ def _cmd_confirm(args: argparse.Namespace, out: object) -> int:
         return 1
     finally:
         store.close()
+        if counter_run is not None:
+            counter_run.flush()
 
     prior_alpha: float = result.prior_alpha
     new_alpha: float = result.new_alpha

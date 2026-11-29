@@ -41,12 +41,16 @@ already did the multi-hop walk). Kill switch:
 from __future__ import annotations
 
 import os
+import sys
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Final
+from typing import TYPE_CHECKING, Final
 
 from aelfrice.models import LOCK_USER, Belief
 from aelfrice.store import MemoryStore
+
+if TYPE_CHECKING:
+    from aelfrice.feature_counters import CounterRun
 
 POSITIVE: Final[str] = "positive"
 NEGATIVE: Final[str] = "negative"
@@ -65,6 +69,22 @@ PROPAGATION_SOURCE_PREFIX: Final[str] = "propagation:"
 
 def _propagation_enabled() -> bool:
     return os.environ.get(ENV_VALENCE_PROPAGATION, "1") != "0"
+
+
+def _count_line(row: str, event: str) -> None:
+    """Write `row`'s `event` line when this process's counter run may.
+
+    Shared code never imports `aelfrice.feature_counters`: it reads the
+    module only when counter code has already loaded it, and the run's
+    `writes` check keeps the line to the stages and commands the design
+    names. At most one line per run for each row and event.
+    """
+    fc = sys.modules.get("aelfrice.feature_counters")
+    if fc is None:
+        return
+    run: CounterRun | None = fc.current_run()
+    if run is not None and run.writes(row):
+        run.record(row, event, once=True)
 
 
 @dataclass
@@ -251,7 +271,12 @@ def apply_feedback(
         skipped_locked=locked and update_posterior,
     )
 
-    if posterior_applied and propagate and _propagation_enabled():
+    # F05 ran: every call reaches the propagation gate's check, so the
+    # switch is read first and the run counts while it is on.
+    propagation_on = _propagation_enabled()
+    if propagation_on:
+        _count_line("F05", "ran")
+    if posterior_applied and propagate and propagation_on:
         # #1168: gated on `posterior_applied`, not `update_posterior` — a
         # locked belief holds its posterior, and propagating from a move
         # that did not happen would leak the held signal into its
@@ -290,5 +315,7 @@ def apply_feedback(
                 # recipient just doesn't receive the echo.
                 continue
             result.propagated.append(downstream)
+        if result.propagated:
+            _count_line("F05", "delivered")
 
     return result
