@@ -57,6 +57,7 @@ import traceback
 from datetime import datetime, timezone
 from typing import IO, Callable, Final, Iterable
 
+from aelfrice import feature_sites
 from aelfrice.feedback import apply_feedback
 from aelfrice.models import Belief
 from aelfrice.retrieval import DEFAULT_TOKEN_BUDGET, retrieve
@@ -196,6 +197,9 @@ def record_retrieval(
 
     serr: IO[str] = stderr if stderr is not None else sys.stderr
     update_posterior: bool = _exposure_updates_posterior()
+    if update_posterior:
+        # Stage 0, F04: K01 only (`run.writes` drops it elsewhere).
+        feature_sites.step_ran("F04")
     # #1681: a user-scope lock lives in the user store, not this one, so
     # it has no row here to record an exposure against.
     beliefs = [b for b in beliefs if not is_user_scope_lock(b)]
@@ -237,4 +241,6 @@ def record_retrieval(
     except Exception:  # non-blocking: the whole group rolled back
         traceback.print_exc(file=serr)
         return 0
+    if update_posterior and written:
+        feature_sites.delivered("F04", once=True)
     return written
