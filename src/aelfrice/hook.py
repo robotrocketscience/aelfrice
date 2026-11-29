@@ -6893,6 +6893,8 @@ def _rebuild_and_format(
     floor_session: float = 0.0,
     floor_l1: float = 0.0,
     query_strategy: str = DEFAULT_STRATEGY,
+    bound_locks: bool = False,
+    shown_lock_ids: frozenset[str] = frozenset(),
 ) -> str:
     """Open the store and run the v1.4 rebuild.
 
@@ -6924,18 +6926,26 @@ def _rebuild_and_format(
             floor_session=floor_session,
             floor_l1=floor_l1,
             query_strategy=query_strategy,
+            bound_locks=bound_locks,
+            shown_lock_ids=shown_lock_ids,
         ))
     finally:
         store.close()
 
 
-def _build_rebuild_block_from_payload(payload: dict[str, object]) -> str:
+def _build_rebuild_block_from_payload(
+    payload: dict[str, object],
+    shown_lock_ids: frozenset[str] = frozenset(),
+) -> str:
     """Build the v1.4 rebuild block from a hook payload, or '' to skip.
 
     Shared by the SessionStart(source=="compact") injection (#1031).
     Honors the rebuilder `trigger_mode` config and the non-blocking hook
     contract: returns '' on `manual`/`dynamic` mode, an empty transcript,
     or a missing store. Never raises for control flow.
+
+    `shown_lock_ids` are the locks the baseline block above it showed;
+    the rebuild block skips them (#2024).
 
     Behavior parity: mirrors the resolution the (now-neutered) PreCompact
     hook used — canonical aelfrice `turns.jsonl` preferred, the host
@@ -6963,6 +6973,9 @@ def _build_rebuild_block_from_payload(payload: dict[str, object]) -> str:
         floor_session=config.floor_session,
         floor_l1=config.floor_l1,
         query_strategy=config.query_strategy,
+        # #2024: hold the locks to the budget and name the rest.
+        bound_locks=True,
+        shown_lock_ids=shown_lock_ids,
     )
 
 
@@ -7099,6 +7112,7 @@ def session_start(
         retrieve_start = time.monotonic()
         # #1681: see `_prime_user_locks`.
         _prime_user_locks(serr)
+        shown_lock_ids: frozenset[str] = frozenset()
         hits, body = _retrieve_baseline_with_block()
         if body:
             latency_ms = int((time.monotonic() - retrieve_start) * 1000)
@@ -7131,6 +7145,11 @@ def session_start(
             # Now that the baseline is on stdout, record what it showed
             # verbatim. Only reachable once the bytes are written.
             _begin_injection_epoch(session_id, hits)
+            # #2024: the post-compaction rebuild block below skips these.
+            # Every hit here is a lock (see above). A reference lock counts
+            # too: its manifest line carries the topic the rebuild block
+            # would render for it.
+            shown_lock_ids = frozenset(h.id for h in hits)
             # #280 mitigation 3: per-turn audit of the rendered block.
             # #321 additive fields: beliefs[], latency_ms, tokens.
             _write_hook_audit_record(
@@ -7153,7 +7172,9 @@ def session_start(
         # in the helper.
         if source == _SESSION_SOURCE_COMPACT:
             try:
-                rebuild_block = _build_rebuild_block_from_payload(payload)
+                rebuild_block = _build_rebuild_block_from_payload(
+                    payload, shown_lock_ids,
+                )
             except Exception:  # non-blocking: surface but do not fail
                 rebuild_block = ""
                 traceback.print_exc(file=serr)
@@ -7165,6 +7186,12 @@ def session_start(
                     rebuild_block,
                     max(0, payload_room - len(body) - len(sep)),
                 )
+                # #2024: the cut leaves `budget_used` counting beliefs it
+                # removed; count the ones the block still holds.
+                from aelfrice.context_rebuilder import (  # noqa: PLC0415
+                    restate_budget_used,
+                )
+                rebuild_block = restate_budget_used(rebuild_block)
                 if rebuild_block:
                     if sep:
                         sout.write(sep)

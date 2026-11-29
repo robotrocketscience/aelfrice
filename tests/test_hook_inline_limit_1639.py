@@ -610,7 +610,7 @@ def test_a_line_cut_rebuild_block_says_so(
 
     rebuild = "<aelfrice-rebuild>\n" + ("rebuild line\n" * 2_000) + "</aelfrice-rebuild>"
     monkeypatch.setattr(hook, "_build_rebuild_block_from_payload",
-                        lambda _payload: rebuild)
+                        lambda _payload, _shown: rebuild)
     db = tmp_path / "mk.db"
     _seed(db, n_locks=5)
     monkeypatch.setenv("AELFRICE_DB", str(db))
@@ -691,7 +691,7 @@ def test_the_compact_rebuild_block_gets_the_room_the_baseline_leaves(
     rebuild = f"<aelfrice-rebuild>\n{elements}</aelfrice-rebuild>"
     assert len(rebuild) > _LIMIT
     monkeypatch.setattr(hook, "_build_rebuild_block_from_payload",
-                        lambda _payload: rebuild)
+                        lambda _payload, _shown: rebuild)
     db = tmp_path / "rb.db"
     _seed(db, n_locks=5)
     monkeypatch.setenv("AELFRICE_DB", str(db))

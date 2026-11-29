@@ -878,6 +878,8 @@ def record_user_prompt_submit_log(
         "n_dropped_by_floor": 0,
         "n_dropped_by_dedup": n_dropped_by_dedup,
         "n_dropped_by_budget": 0,
+        # #2024: only the post-compaction rebuild skips shown locks.
+        "n_already_shown": 0,
         "total_chars_packed": sum(len(b.content) for b in hits_post_dedup),
     }
     synthetic_turn = RecentTurn(

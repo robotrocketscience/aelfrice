@@ -9,7 +9,7 @@ re-derivation.
 **The discriminator is `input.n_recent_turns`, not the pack summary.** An
 earlier account split the corpus by "the `rebuild_v14` pack-summary shape",
 which cannot work: both writers build `pack_summary` from the same helper, so
-every row carries the identical six keys. The UPS path passes exactly one
+every row carries the identical seven keys. The UPS path passes exactly one
 synthetic turn, so `n_recent_turns == 1` selects it; `context_rebuilder` passes
 the real window.
 
@@ -46,6 +46,7 @@ UPS_N_RECENT_TURNS = 1
 # if they ever diverge, the shape *would* become a usable discriminator and
 # this script should say so instead of silently keeping the old one.
 PACK_SUMMARY_KEYS = frozenset({
+    "n_already_shown",
     "n_candidates",
     "n_dropped_by_budget",
     "n_dropped_by_dedup",
