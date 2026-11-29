@@ -55,7 +55,7 @@ def _repo(root: Path) -> Path:
 
 def _emit(path: str) -> dict[str, object]:
     buf = io.StringIO()
-    code = main(argv=["onboard", path, "--emit-candidates"], out=buf)
+    code = main(argv=["onboard", path, "--emit-candidates", "--yes"], out=buf)
     assert code == 0
     payload = json.loads(buf.getvalue())
     assert isinstance(payload, dict)
@@ -128,7 +128,7 @@ def _session_count(db: Path) -> int:
 # neither; the regex classifier keeps the last one off the network.
 _MODES = pytest.mark.parametrize(
     "flags",
-    [("--check",), ("--emit-candidates",), ("--llm-classify=false",)],
+    [("--check",), ("--emit-candidates", "--yes"), ()],
     ids=["check", "emit-candidates", "scan"],
 )
 

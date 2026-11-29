@@ -16,6 +16,7 @@ pyproject.toml maps to `main()`.
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 import os
 import re
@@ -89,6 +90,8 @@ from aelfrice.stream_encoding import ensure_utf8_stdin, ensure_utf8_streams
 from aelfrice.benchmark import run_benchmark, seed_corpus
 from aelfrice.classification import (
     HostClassification,
+    HostEdgeLabel,
+    OnboardEstimate,
     accept_classifications,
     check_onboard_candidates,
     start_onboard_session,
@@ -103,14 +106,12 @@ from aelfrice.doctor import (
     DormantDB,
     HookPruneResult,
     _check_dormant_dbs,
-    classify_orphans as _classify_orphans,
     core_gate_coverage as _core_gate_coverage,
     diagnose,
     emit_core_gate_batches as _emit_core_gate_batches,
     format_core_gate_coverage as _format_core_gate_coverage,
     format_filesystem_corroboration_report as _format_fs_corroboration_report,
     format_orphan_feedback_report as _format_orphan_feedback_report,
-    format_orphan_report as _format_orphan_report,
     format_promotion_report as _format_promotion_report,
     format_report,
     format_utc_created_at_report as _format_utc_created_at_report,
@@ -120,26 +121,6 @@ from aelfrice.doctor import (
     prune_broken_aelf_hooks,
     repair_utc_created_at as _repair_utc_created_at,
     rerun_core_gate_batch as _rerun_core_gate_batch,
-)
-from aelfrice.llm_classifier import (
-    CONSENT_SCOPE_ONBOARD_CANDIDATES as _LLM_SCOPE_ONBOARD,
-    CONSENT_SCOPE_STORED_BELIEFS as _LLM_SCOPE_STORED_BELIEFS,
-    ENV_API_KEY as _LLM_ENV_API_KEY,
-    LLMAuthError as _LLMAuthError,
-    LLMConfig as _LLMConfig,
-    LLMSDKMismatchError as _LLMSDKMismatchError,
-    LLMTokenCapExceeded as _LLMTokenCapExceeded,
-    ScannerRouter as _LLMScannerRouter,
-    Sentinel as _LLMSentinel,
-    check_gates as _llm_check_gates,
-    format_telemetry_line as _llm_format_telemetry_line,
-    is_sentinel_valid as _llm_is_sentinel_valid,
-    prompt_for_consent as _llm_prompt_for_consent,
-    read_sentinel as _llm_read_sentinel,
-    resolve_enabled as _llm_resolve_enabled,
-    revoke_sentinel as _llm_revoke_sentinel,
-    sentinel_path as _llm_sentinel_path,
-    write_sentinel as _llm_write_sentinel,
 )
 from aelfrice.lifecycle import (
     PACKAGE_NAME as _PKG,
@@ -383,69 +364,6 @@ def _resolve_corpus_min() -> int:
 # --- Command handlers ----------------------------------------------------
 
 
-def _load_llm_config(root: Path) -> _LLMConfig:
-    """Walk up from `root` looking for `.aelfrice.toml`; parse
-    `[onboard.llm]`. Returns the default config if no file is found,
-    the file is malformed, or the table is missing.
-
-    Mirrors `NoiseConfig.discover` resilience: failures degrade to
-    defaults with a stderr trace; never raises.
-    """
-    import tomllib
-
-    # #1304: the walk lives in `config_discovery`, so it is memoized
-    # inside a `config_discovery_scope`. A private loop here is
-    # invisible to that memo and costs a full cwd-to-root walk.
-    start = root.resolve() if root.exists() else root
-    cfg_path = discover_config(start if start.is_dir() else start.parent)
-    if cfg_path is None:
-        return _LLMConfig.default()
-    try:
-        raw = cfg_path.read_bytes()
-        parsed: Any = tomllib.loads(
-            raw.decode("utf-8", errors="replace")
-        )
-    except (OSError, tomllib.TOMLDecodeError) as exc:
-        print(
-            f"aelfrice llm_classifier: cannot read {cfg_path}: {exc}",
-            file=sys.stderr,
-        )
-        return _LLMConfig.default()
-    if not isinstance(parsed, dict):
-        return _LLMConfig.default()
-    from typing import cast
-    parsed_dict = cast(dict[str, Any], parsed)
-    section = parsed_dict.get("onboard", {})
-    if isinstance(section, dict):
-        section_dict = cast(dict[str, Any], section)
-        llm_any = section_dict.get("llm", {})
-        if isinstance(llm_any, dict):
-            return _LLMConfig.from_mapping(
-                cast(dict[str, Any], llm_any)
-            )
-    return _LLMConfig.default()
-
-
-def _resolve_llm_flag(args: argparse.Namespace) -> bool | None:
-    """Resolve the --llm-classify CLI flag to True/False/None.
-
-    None: flag not present.
-    True: --llm-classify or --llm-classify=true.
-    False: --llm-classify=false.
-    """
-    raw = getattr(args, "llm_classify", None)
-    if raw is None:
-        return None
-    if isinstance(raw, bool):
-        return raw
-    s = str(raw).strip().lower()
-    if s in ("true", "1", "yes", "y", ""):
-        return True
-    if s in ("false", "0", "no", "n"):
-        return False
-    return True  # any other value: opt-in
-
-
 def _onboard_folder_refusal(path: str) -> str | None:
     """Why `path` can't be resolved to an absolute folder, or None (#1798).
 
@@ -464,10 +382,25 @@ def _onboard_folder_refusal(path: str) -> str | None:
     return None
 
 
+def _format_onboard_estimate(est: OnboardEstimate) -> str:
+    """The three estimate lines `--check` and `--emit-candidates` print."""
+    return (
+        f"beliefs to label: {est.beliefs}\n"
+        f"candidate pairs: {est.candidate_pairs}\n"
+        f"estimated subagent calls: {est.subagent_calls} "
+        f"(belief typing {est.belief_typing_calls}, "
+        f"edge labeling {est.edge_labeling_calls})"
+    )
+
+
 def _cmd_onboard_emit_candidates(args: argparse.Namespace, out: object) -> int:
     """Run the scanner+filter pipeline, persist a PENDING onboard session,
-    and print a JSON payload the host can hand to a classifier subagent.
-    No network call. No LLM gates. Pure local IO.
+    and print a JSON payload the host can hand to its labeling subagents:
+    the sentences to type and the candidate pairs to label.
+
+    Hands out work only with `--yes`, the operator's confirmation.
+    Without it, prints the estimate and opens no session. No network
+    call. Pure local IO.
     """
     if not args.path:
         print(
@@ -481,6 +414,19 @@ def _cmd_onboard_emit_candidates(args: argparse.Namespace, out: object) -> int:
         return 2
     repo_path = Path(args.path)
     force = bool(getattr(args, "force", False))
+    if not getattr(args, "yes", False):
+        store = _open_store()
+        try:
+            check = check_onboard_candidates(store, repo_path, force=force)
+        finally:
+            store.close()
+        print(
+            f"{_format_onboard_estimate(check.estimate)}\n"
+            "nothing handed out: confirm, then re-run with --yes to emit "
+            "the work",
+            file=out,  # type: ignore[arg-type]
+        )
+        return 0
     store = _open_store()
     try:
         result = start_onboard_session(store, repo_path, force=force)
@@ -490,22 +436,55 @@ def _cmd_onboard_emit_candidates(args: argparse.Namespace, out: object) -> int:
         "session_id": result.session_id,
         "n_already_present": result.n_already_present,
         "n_already_rejected": result.n_already_rejected,
+        "estimate": result.estimate.as_dict(),
         "sentences": [
             {"index": s.index, "text": s.text, "source": s.source}
             for s in result.sentences
         ],
+        "pairs": [dataclasses.asdict(p) for p in result.pairs],
     }
     print(json.dumps(payload), file=out)  # type: ignore[arg-type]
     return 0
 
 
+def _is_pair_end(x: object) -> bool:
+    """A sentence index (an int that is not a bool) or a belief id."""
+    return isinstance(x, (int, str)) and not isinstance(x, bool)
+
+
+def _parse_onboard_edge_labels(raw: list[Any]) -> list[HostEdgeLabel] | None:
+    """Edge labels from the accept payload, or None after printing why
+    one is malformed. A pair end is a sentence index (int) or a belief
+    id (str)."""
+    labels: list[HostEdgeLabel] = []
+    for d in raw:
+        entry = cast(dict[str, Any], d) if isinstance(d, dict) else {}
+        src, dst = entry.get("src"), entry.get("dst")
+        kind, reason = entry.get("kind"), entry.get("reason")
+        if not (
+            _is_pair_end(src) and _is_pair_end(dst)
+            and isinstance(kind, str)
+            and (reason is None or isinstance(reason, str))
+        ):
+            print(
+                f"aelf onboard --accept-classifications: bad edge {d}: "
+                "expected {src, dst, kind, reason} with src and dst a "
+                "sentence index or a belief id",
+                file=sys.stderr,
+            )
+            return None
+        labels.append(HostEdgeLabel(src=src, dst=dst, kind=kind, reason=reason))
+    return labels
+
+
 def _cmd_onboard_accept_classifications(
     args: argparse.Namespace, out: object
 ) -> int:
-    """Apply host-supplied classifications to a pending onboard session.
-    Reads `[{index, belief_type, persist}, ...]` JSON from a file or
-    stdin (`-`), calls accept_classifications, prints a JSON summary.
-    No network call.
+    """Apply host-supplied classifications and edge labels to a pending
+    onboard session. Reads `{"classifications": [{index, belief_type,
+    persist}, ...], "edges": [{src, dst, kind, reason}, ...]}` JSON, or
+    the older bare classifications array, from a file or stdin (`-`),
+    calls accept_classifications, prints a JSON summary. No network call.
     """
     session_id = getattr(args, "session_id", None)
     if not session_id:
@@ -552,15 +531,24 @@ def _cmd_onboard_accept_classifications(
             file=sys.stderr,
         )
         return 1
-    if not isinstance(data, list):
+    raw_edges: Any = []
+    if isinstance(data, dict):
+        data_obj = cast(dict[str, Any], data)
+        raw_edges = data_obj.get("edges", [])
+        data = data_obj.get("classifications", [])
+    if not isinstance(data, list) or not isinstance(raw_edges, list):
         print(
-            "aelf onboard --accept-classifications: expected a JSON array "
+            "aelf onboard --accept-classifications: expected a JSON object "
+            '{"classifications": [...], "edges": [...]} or a JSON array '
             "of {index, belief_type, persist} objects.",
             file=sys.stderr,
         )
         return 1
+    edges = _parse_onboard_edge_labels(cast(list[Any], raw_edges))
+    if edges is None:
+        return 1
     classifications: list[HostClassification] = []
-    for d in data:
+    for d in cast(list[Any], data):
         if not isinstance(d, dict):
             print(
                 "aelf onboard --accept-classifications: array entries must "
@@ -585,7 +573,9 @@ def _cmd_onboard_accept_classifications(
     store = _open_store()
     try:
         try:
-            result = accept_classifications(store, session_id, classifications)
+            result = accept_classifications(
+                store, session_id, classifications, edges=edges,
+            )
         except ValueError as exc:
             print(
                 f"aelf onboard --accept-classifications: {exc}",
@@ -602,6 +592,9 @@ def _cmd_onboard_accept_classifications(
                 "skipped_non_persisting": result.skipped_non_persisting,
                 "skipped_existing": result.skipped_existing,
                 "skipped_unclassified": result.skipped_unclassified,
+                "edges_written": result.edges_written,
+                "edges_none": result.edges_none,
+                "edges_skipped": result.edges_skipped,
             }
         ),
         file=out,  # type: ignore[arg-type]
@@ -619,7 +612,8 @@ def _cmd_onboard_accept_classifications(
 
 
 def _cmd_onboard_check(args: argparse.Namespace, out: object) -> int:
-    """Read-only pre-scan: print n_already_present / n_new and exit.
+    """Read-only pre-scan: print n_already_present / n_new and the
+    labeling estimate, and exit.
 
     Runs the extractor + present-check pipeline against the store without
     writing an onboard_sessions row or inserting beliefs. Lets the user
@@ -657,34 +651,11 @@ def _cmd_onboard_check(args: argparse.Namespace, out: object) -> int:
         f"already rejected: {result.n_already_rejected} candidates"
         f"{force_note}\n"
         f"new since last onboard: {result.n_new} candidates\n"
+        f"{_format_onboard_estimate(result.estimate)}\n"
         f"(read-only pre-scan; no beliefs inserted, no session persisted)",
         file=out,  # type: ignore[arg-type]
     )
     return 0
-
-
-def _llm_scopes_after_consent(
-    record: _LLMSentinel | None,
-    *,
-    model: str,
-    granted: str,
-) -> tuple[str, ...]:
-    """Scopes to persist after the user just consented to `granted` (#1172).
-
-    Prior scopes carry forward **only** when the sentinel on disk is still
-    valid for this model and major version. Otherwise the re-prompt was
-    triggered by a model / version change, which invalidates consent
-    wholesale — and the user was shown exactly one disclosure, so copying
-    the other scope across would manufacture consent they never gave for
-    the model now being called. Carrying scopes forward unconditionally
-    would let accepting the onboard prompt silently restore a stale
-    `stored_beliefs` grant, which is the same class of bug this issue is
-    about. Review catch (CodeRabbit, PR #1182).
-    """
-    prior: tuple[str, ...] = ()
-    if record is not None and _llm_is_sentinel_valid(record, model=model):
-        prior = tuple(record.scopes)
-    return tuple(dict.fromkeys((*prior, granted)))
 
 
 def _cmd_onboard(args: argparse.Namespace, out: object) -> int:
@@ -695,8 +666,8 @@ def _cmd_onboard(args: argparse.Namespace, out: object) -> int:
         return _cmd_onboard_check(args, out)
     # --emit-candidates / --accept-classifications: low-level entry
     # points used by the /aelf:onboard slash command to drive the
-    # polymorphic onboard handshake from a the upstream auto-memory tool session via
-    # Haiku Task subagents (no API key, no network from this CLI).
+    # polymorphic onboard handshake, with host subagents doing the
+    # labeling (no API key, no network from this CLI).
     if getattr(args, "emit_candidates", False):
         return _cmd_onboard_emit_candidates(args, out)
     if getattr(args, "accept_classifications", False):
@@ -709,145 +680,19 @@ def _cmd_onboard(args: argparse.Namespace, out: object) -> int:
             file=sys.stderr,
         )
         return 2
-    path = Path(args.path)
-
-    # --revoke-consent: remove sentinel and exit; no scan, no network.
-    if getattr(args, "revoke_consent", False):
-        sentinel = _llm_sentinel_path()
-        removed = _llm_revoke_sentinel(sentinel)
-        if removed:
-            print(f"aelf: revoked LLM-classify consent ({sentinel})", file=out)  # type: ignore[arg-type]
-        else:
-            print(
-                f"aelf: no LLM-classify consent sentinel at {sentinel}",
-                file=out,  # type: ignore[arg-type]
-            )
-        return 0
-
     refusal = _onboard_folder_refusal(args.path)
     if refusal is not None:
         print(f"aelf onboard: {refusal}", file=sys.stderr)
         return 2
-
-    cfg = _load_llm_config(path)
-    flag = _resolve_llm_flag(args)
-    enabled = _llm_resolve_enabled(flag=flag, config_enabled=cfg.enabled)
-    # Explicit opt-in is the CLI flag. When `enabled=True` came only
-    # from the post-v1.5 default (no flag, no explicit config-disable),
-    # we treat missing SDK / missing API key / non-TTY consent as soft
-    # failures and fall back to the regex classifier silently.
-    dry_run = bool(getattr(args, "dry_run", False))
-    # Explicit opt-in is the CLI flag, OR --dry-run (which only makes
-    # sense as a preview of the LLM path; soft-falling to regex would
-    # silently ignore the user's intent).
-    is_explicit_opt_in = (flag is True) or dry_run
-
-    if not enabled:
-        # Explicit opt-out: regex classifier, no LLM imports, zero
-        # network. Reachable via --llm-classify=false or
-        # [onboard.llm].enabled = false in .aelfrice.toml.
-        if dry_run:
-            print(
-                "aelf: --dry-run requires --llm-classify; "
-                "the regex path has nothing to dry-run.",
-                file=sys.stderr,
-            )
-            return 1
-        return _run_regex_onboard(args, out)
-
-    # Gates 1-3 (extra installed, env var, opt-in resolved).
-    gate = _llm_check_gates(
-        enabled=enabled,
-        model=cfg.model,
-        treat_missing_as_soft=not is_explicit_opt_in,
-    )
-    if not gate.pass_all:
-        if gate.exit_code is not None:
-            if gate.message:
-                print(gate.message, file=sys.stderr)
-            return gate.exit_code
-        # Soft-fall (default-derived path with missing SDK / key, or
-        # an unrecognised configuration). Run the regex onboard.
-        return _run_regex_onboard(args, out, soft_fallback=True)
-
-    # Gate 4: consent. --dry-run skips the prompt AND the network.
-    sentinel = _llm_sentinel_path()
-    sentinel_record = _llm_read_sentinel(sentinel)
-    if not _llm_is_sentinel_valid(
-        sentinel_record, model=cfg.model, required_scope=_LLM_SCOPE_ONBOARD,
-    ):
-        if dry_run:
-            # Dry-run must NOT prompt and MUST NOT write the sentinel.
-            print(
-                "aelf: dry-run skipping consent prompt "
-                f"(no valid sentinel at {sentinel}). No network call.",
-                file=sys.stderr,
-            )
-        else:
-            prompt = _llm_prompt_for_consent()
-            if not prompt.accepted:
-                if is_explicit_opt_in:
-                    print(
-                        f"aelf: --llm-classify aborted ({prompt.reason}); "
-                        "no network call.",
-                        file=sys.stderr,
-                    )
-                    return 1
-                # Default-derived consent rejection (or non-TTY) →
-                # silent fall-through to regex onboard. The user did
-                # not actively opt in; failing here would be hostile.
-                if prompt.reason != "non-tty":
-                    print(
-                        "aelf: LLM classification declined; "
-                        "falling back to regex classifier.",
-                        file=sys.stderr,
-                    )
-                return _run_regex_onboard(args, out, soft_fallback=True)
-            _llm_write_sentinel(
-                sentinel,
-                model=cfg.model,
-                scopes=_llm_scopes_after_consent(
-                    sentinel_record,
-                    model=cfg.model,
-                    granted=_LLM_SCOPE_ONBOARD,
-                ),
-            )
-
-    # Dry-run: print candidates without contacting the network.
-    if dry_run:
-        return _run_llm_dry_run(args, out)
-
-    # Real LLM path.
-    return _run_llm_onboard(args, out, cfg)
+    return _run_regex_onboard(args, out)
 
 
-def _run_regex_onboard(
-    args: argparse.Namespace,
-    out: object,
-    *,
-    soft_fallback: bool = False,
-) -> int:
-    """Default v1.0/v1.2 regex onboard. Unchanged behaviour.
+def _run_regex_onboard(args: argparse.Namespace, out: object) -> int:
+    """`aelf onboard <path>` from a plain shell: the regex classifier.
 
-    ``soft_fallback`` marks the calls that reach here *without* the user
-    explicitly asking for the regex path — the LLM classifier was the
-    resolved intent but a gate (missing SDK / API key, declined or
-    non-interactive consent) silently downgraded it. In that case emit a
-    one-line pointer to the no-API-key subagent flow so agents and users
-    who never opted out of quality classification learn it exists. The
-    explicit-opt-out call site (``--llm-classify=false`` /
-    ``[onboard.llm].enabled = false``, which is also how the slash
-    command's ``--no-subagents`` fallback runs) passes ``False`` and
-    stays silent.
+    No network and no API key. Host subagent typing runs only through
+    the `/aelf:onboard` emit and accept steps.
     """
-    if soft_fallback:
-        print(
-            "aelf: classified via the deterministic regex path "
-            "(no LLM classifier available). For higher-quality "
-            "classification with no API key, run /aelf:onboard "
-            "(subagent-driven; no extra billing).",
-            file=sys.stderr,
-        )
     store = _open_store()
     try:
         result = scan_repo(store, Path(args.path))
@@ -859,117 +704,6 @@ def _run_regex_onboard(
         f"{result.skipped_existing} skipped (already present), "
         f"{result.skipped_non_persisting} skipped (non-persisting), "
         f"{result.total_candidates} candidates seen",
-        file=out,  # type: ignore[arg-type]
-    )
-    return 0
-
-
-def _run_llm_dry_run(args: argparse.Namespace, out: object) -> int:
-    """Print the candidates that would be sent, without network IO.
-
-    Spec § 4.4: full extractor + noise filter + dedup pipeline,
-    print one line per candidate prefixed with the source string.
-    No sentinel side-effect (the caller already gated this path).
-    """
-    from aelfrice.scanner import (
-        extract_ast,
-        extract_filesystem,
-        extract_git_log,
-    )
-    from aelfrice.noise_filter import NoiseConfig, is_noise
-
-    root = Path(args.path)
-    cfg = NoiseConfig.discover(root)
-    candidates: list[Any] = []
-    candidates.extend(extract_filesystem(root))
-    candidates.extend(extract_git_log(root))
-    candidates.extend(extract_ast(root))
-
-    n_total = len(candidates)
-    n_kept = 0
-    print(f"# dry-run: extracting candidates from {root}", file=out)  # type: ignore[arg-type]
-    for c in candidates:
-        if is_noise(c.text, cfg):
-            continue
-        n_kept += 1
-        # Rough token estimate: ~30 tokens per candidate (source + text)
-        # — matches the spec § 6.1 budget.
-        single_line = c.text.replace("\n", " ").replace("\r", " ")
-        print(f"[{c.source}] {single_line}", file=out)  # type: ignore[arg-type]
-    print(
-        f"# dry-run: {n_kept} candidates after noise filter "
-        f"(of {n_total} extracted). No network call. No sentinel written.",
-        file=out,  # type: ignore[arg-type]
-    )
-    return 0
-
-
-def _run_llm_onboard(
-    args: argparse.Namespace,
-    out: object,
-    cfg: _LLMConfig,
-) -> int:
-    """Run scan_repo with an LLMScannerRouter installed.
-
-    Maps router exceptions (auth, SDK mismatch, cap) to exit-1 codes per
-    spec § 7.
-    Telemetry is printed to stdout after the scan completes.
-    """
-    api_key = os.environ.get(_LLM_ENV_API_KEY, "")
-    if not api_key:
-        # Defensive: gates already checked this; double-check before
-        # wiring the router.
-        print(
-            f"aelf: {_LLM_ENV_API_KEY} not set; cannot --llm-classify.",
-            file=sys.stderr,
-        )
-        return 1
-    router = _LLMScannerRouter(
-        api_key=api_key,
-        model=cfg.model,
-        max_tokens=cfg.max_tokens,
-    )
-    store = _open_store()
-    try:
-        result = scan_repo(store, Path(args.path), llm_router=router)
-    except _LLMAuthError as exc:
-        print(
-            f"aelf: Anthropic auth failure ({exc}). No beliefs inserted. "
-            f"Verify {_LLM_ENV_API_KEY}.",
-            file=sys.stderr,
-        )
-        return 1
-    except _LLMSDKMismatchError as exc:
-        print(
-            f"aelf: the installed LLM SDK can't make the classifier call "
-            f"({exc}). No beliefs inserted. Reinstall the [onboard-llm] extra "
-            "to get a supported SDK, or pass --llm-classify=false to use the "
-            "regex classifier.",
-            file=sys.stderr,
-        )
-        return 1
-    except _LLMTokenCapExceeded as exc:
-        print(str(exc), file=sys.stderr)
-        return 1
-    finally:
-        store.close()
-    if router.warning is not None:
-        print(
-            f"aelf: {router.warning}. Classified with the regex classifier.",
-            file=sys.stderr,
-        )
-    print(
-        f"onboarded {args.path}: "
-        f"{result.inserted} added, "
-        f"{result.skipped_existing} skipped (already present), "
-        f"{result.skipped_non_persisting} skipped (non-persisting), "
-        f"{result.total_candidates} candidates seen",
-        file=out,  # type: ignore[arg-type]
-    )
-    print(
-        _llm_format_telemetry_line(
-            model=router.model, telemetry=router.telemetry,
-        ),
         file=out,  # type: ignore[arg-type]
     )
     return 0
@@ -7788,8 +7522,7 @@ def _sentiment_from_prose_state() -> tuple[str, int]:
 
 def _load_aelfrice_config_dict(root: Path) -> dict[str, Any] | None:
     """Walk up from `root` for `.aelfrice.toml`; return the parsed dict
-    or None on miss / parse failure. Mirrors `_load_llm_config` walk
-    semantics but returns the whole file rather than one section.
+    or None on miss / parse failure.
     """
     import tomllib
 
@@ -8347,10 +8080,6 @@ def _cmd_doctor(args: argparse.Namespace, out: object) -> int:
                    `_cmd_doctor_core_gate`.
       - None     → run hooks and graph (default).
 
-    `--classify-orphans` routes to the targeted reclassification pass
-    (issue #206); it bypasses the hooks/graph checks entirely and exits
-    after printing the cost/distribution report.
-
     `--replay` routes to the v2.x full-equality probe (#262); it
     bypasses the hooks/graph checks and exits after printing the report.
     Exit 0 if ``mismatched + derived_orphan + edge_set_divergence == 0``
@@ -8366,8 +8095,6 @@ def _cmd_doctor(args: argparse.Namespace, out: object) -> int:
     host_doctor = _DOCTOR_BY_HOST.get(host_of(args))
     if host_doctor is not None:
         return host_doctor(args, out)
-    if getattr(args, "classify_orphans", False):
-        return _cmd_doctor_classify_orphans(args, out)
     if getattr(args, "scope", None) == "core-gate":
         return _cmd_doctor_core_gate(args, out)
     if (
@@ -8999,119 +8726,6 @@ def _cmd_doctor_replay(args: argparse.Namespace, out: object) -> int:
     return 0 if drift_total <= threshold else 1
 
 
-def _cmd_doctor_classify_orphans(
-    args: argparse.Namespace, out: object
-) -> int:
-    """Run the targeted Haiku reclassification pass for orphan beliefs.
-
-    An orphan is a belief where BOTH of the following are true:
-      - type = 'unknown' (never successfully typed by onboard/ingest)
-      - alpha + beta <= 2 (untouched prior is alpha=1, beta=1; any
-        feedback event pushes the sum above 2)
-
-    Reuses the same `classify_batch` path as `aelf onboard
-    --llm-classify`; no new LLM client is introduced.
-
-    With --dry-run: count and display orphans + before-distribution
-    without making any LLM calls or DB writes.
-    """
-    dry_run = bool(getattr(args, "dry_run", False))
-    max_n_raw = getattr(args, "max", None)
-    max_n: int | None = int(max_n_raw) if max_n_raw is not None else None
-
-    cfg = _LLMConfig.default()
-
-    # Gates 1-2: SDK importable, API key set. `check_gates` does NOT
-    # cover gate 4 — see its docstring — so the consent check below is
-    # not optional.
-    #
-    # All of this is skipped under --dry-run, which contacts nothing and
-    # so has no boundary to enforce; probing the SDK import for a preview
-    # was pointless work. Review catch (CodeRabbit, PR #1182).
-    if not dry_run:
-        gate = _llm_check_gates(enabled=True, model=cfg.model)
-        if not gate.pass_all and gate.exit_code is not None:
-            if gate.message:
-                print(gate.message, file=sys.stderr)
-            return gate.exit_code
-
-    api_key = os.environ.get(_LLM_ENV_API_KEY, "")
-    if not api_key and not dry_run:
-        print(
-            f"aelf: {_LLM_ENV_API_KEY} not set; --classify-orphans requires it. "
-            "Pass --dry-run to count orphans without making LLM calls.",
-            file=sys.stderr,
-        )
-        return 1
-
-    # Gate 4: consent (#1172). This command transmits the *content of
-    # stored beliefs* — including transcript-captured statements the
-    # user typed — which the onboard prompt never disclosed. So it
-    # requires a sentinel scoped to `stored_beliefs`; an onboard-only
-    # sentinel (every sentinel written before #1172) does not authorise
-    # it. --dry-run makes no outbound call, so it skips this entirely.
-    if not dry_run:
-        sentinel = _llm_sentinel_path()
-        record = _llm_read_sentinel(sentinel)
-        if not _llm_is_sentinel_valid(
-            record, model=cfg.model, required_scope=_LLM_SCOPE_STORED_BELIEFS,
-        ):
-            prompt = _llm_prompt_for_consent(scope=_LLM_SCOPE_STORED_BELIEFS)
-            if not prompt.accepted:
-                print(
-                    f"aelf: --classify-orphans aborted ({prompt.reason}); "
-                    "no belief content was sent. Preview the candidate set "
-                    "with: aelf doctor --classify-orphans --dry-run",
-                    file=sys.stderr,
-                )
-                return 1
-            _llm_write_sentinel(
-                sentinel,
-                model=cfg.model,
-                scopes=_llm_scopes_after_consent(
-                    record,
-                    model=cfg.model,
-                    granted=_LLM_SCOPE_STORED_BELIEFS,
-                ),
-            )
-
-    store = _open_store()
-    try:
-        orphan_report = _classify_orphans(
-            store,
-            api_key=api_key,
-            model=cfg.model,
-            max_tokens=cfg.max_tokens,
-            max_n=max_n,
-            dry_run=dry_run,
-        )
-    except _LLMAuthError as exc:
-        print(
-            f"aelf: Anthropic auth failure ({exc}). No beliefs updated. "
-            f"Verify {_LLM_ENV_API_KEY}.",
-            file=sys.stderr,
-        )
-        return 1
-    except _LLMSDKMismatchError as exc:
-        print(
-            f"aelf: the installed LLM SDK can't make the classifier call "
-            f"({exc}). No beliefs updated. Reinstall the [onboard-llm] extra "
-            "to get a supported SDK.",
-            file=sys.stderr,
-        )
-        return 1
-    except _LLMTokenCapExceeded as exc:
-        print(str(exc), file=sys.stderr)
-        return 1
-    finally:
-        store.close()
-
-    if orphan_report.warning is not None:
-        print(f"aelf: {orphan_report.warning}. No beliefs updated.", file=sys.stderr)
-    print(_format_orphan_report(orphan_report), file=out)  # type: ignore[arg-type]
-    return 0
-
-
 def _cmd_doctor_gc_orphan_feedback(
     args: argparse.Namespace, out: object
 ) -> int:
@@ -9561,7 +9175,7 @@ def _cmd_doctor_promote_retention(
     distinct sessions with no inbound CONTRADICTS edge. See
     docs/design/historical/belief_retention_class.md §4.
 
-    Opt-in by design (mirrors --classify-orphans from #206). Use
+    Opt-in by design. Use
     --dry-run to count candidates without mutating; --max N to cap
     promotions per run. Bypasses the hooks/graph checks.
     """
@@ -10383,9 +9997,11 @@ def build_parser(*, show_advanced: bool = False) -> argparse.ArgumentParser:
         dest="emit_candidates",
         action="store_true",
         help=(
-            "extract candidates, persist a PENDING onboard session, "
-            "and print {session_id, n_already_present, sentences[]} as "
-            "JSON to stdout. No network. Used by /aelf:onboard."
+            "with --yes: extract candidates, persist a PENDING onboard "
+            "session, and print {session_id, n_already_present, estimate, "
+            "sentences[], pairs[]} as JSON to stdout. Without --yes: print "
+            "the labeling estimate and hand out nothing. No network. Used "
+            "by /aelf:onboard."
         ),
     )
     p_onboard.add_argument(
@@ -10396,8 +10012,9 @@ def build_parser(*, show_advanced: bool = False) -> argparse.ArgumentParser:
             "read-only pre-scan: report how many candidates would be "
             "filtered as already-present vs handed to the classifier, "
             "then exit without inserting any beliefs or persisting a "
-            "session. No network, no LLM consent prompt. Use to decide "
-            "whether re-onboard is worth the classification cost (#761)."
+            "session, with the labeling estimate (beliefs to type, "
+            "candidate pairs, subagent calls). No network. Use to decide "
+            "whether re-onboard is worth the subagent calls (#761)."
         ),
     )
     p_onboard.add_argument(
@@ -10421,35 +10038,19 @@ def build_parser(*, show_advanced: bool = False) -> argparse.ArgumentParser:
         dest="classifications_file",
         default=None,
         help=(
-            "JSON file with [{index, belief_type, persist}, ...] entries. "
-            "Use '-' to read from stdin."
+            "JSON file with {\"classifications\": [{index, belief_type, "
+            "persist}, ...], \"edges\": [{src, dst, kind, reason}, ...]} "
+            "(a bare classifications array also works). Use '-' to read "
+            "from stdin."
         ),
     )
     p_onboard.add_argument(
-        "--llm-classify",
-        dest="llm_classify",
-        nargs="?",
-        const=True,
-        default=None,
-        help=(
-            "opt into the direct-API LLM classifier (v1.3.0+) — a "
-            "separate, optional route that needs the [onboard-llm] extra "
-            "and ANTHROPIC_API_KEY. This is NOT the only LLM-quality "
-            "path: the no-API-key, no-billing default is the subagent "
-            "flow, run via /aelf:onboard. The direct-API classifier "
-            "resolves ON by default since v1.5.0 but soft-falls to the "
-            "regex path when the extra/key/consent gates are unmet. Pass "
-            "--llm-classify=false to force off; default reads "
-            "[onboard.llm].enabled."
-        ),
-    )
-    p_onboard.add_argument(
-        "--dry-run",
-        dest="dry_run",
+        "--yes",
+        dest="yes",
         action="store_true",
         help=(
-            "print the candidates that would be sent to the classifier "
-            "without contacting the network. Implies --llm-classify."
+            "with --emit-candidates: confirm the estimate and hand out the "
+            "labeling work"
         ),
     )
     p_onboard.add_argument(
@@ -10462,15 +10063,6 @@ def build_parser(*, show_advanced: bool = False) -> argparse.ArgumentParser:
             "pass can re-roll them. Has no effect on candidates already "
             "stored as beliefs — those stay filtered. Apply on the "
             "--emit-candidates or --check entry; default is ledger-on (#801)."
-        ),
-    )
-    p_onboard.add_argument(
-        "--revoke-consent",
-        dest="revoke_consent",
-        action="store_true",
-        help=(
-            "remove the per-machine LLM-classify consent sentinel and "
-            "exit. No scan is run."
         ),
     )
     p_onboard.set_defaults(func=_cmd_onboard)
@@ -11741,29 +11333,11 @@ def build_parser(*, show_advanced: bool = False) -> argparse.ArgumentParser:
         ),
     )
     p_doctor.add_argument(
-        "--classify-orphans",
-        dest="classify_orphans",
-        action="store_true",
-        default=False,
-        help=(
-            "find beliefs with type='unknown' and no feedback signal "
-            "(alpha+beta <= 2), then re-classify them via Haiku batch. "
-            "Requires ANTHROPIC_API_KEY and the [onboard-llm] extra "
-            "(uv tool install \"aelfrice[onboard-llm]\"). "
-            "Bypasses the hooks/graph checks. "
-            "Combine with --dry-run to count orphans without LLM calls. "
-            "Combine with --max N to cap classifications per run "
-            "(recommended: 500 for large stores)."
-        ),
-    )
-    p_doctor.add_argument(
         "--dry-run",
         dest="dry_run",
         action="store_true",
         default=False,
         help=(
-            "with --classify-orphans: print orphan count and "
-            "before-distribution without making LLM calls or DB writes. "
             "with --promote-retention: count promotable snapshots "
             "without writing."
         ),
@@ -11775,9 +11349,6 @@ def build_parser(*, show_advanced: bool = False) -> argparse.ArgumentParser:
         default=None,
         metavar="N",
         help=(
-            "with --classify-orphans: cap the number of beliefs "
-            "classified per run. No cap by default; recommended: 500 "
-            "for large stores to bound per-run cost. "
             "with --promote-retention: cap the number of beliefs "
             "promoted per run."
         ),

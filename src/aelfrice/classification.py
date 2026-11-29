@@ -27,9 +27,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
+import re
 import secrets
-from dataclasses import dataclass
+import sqlite3
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Final
@@ -46,8 +49,16 @@ from aelfrice.classification_core import (
 from aelfrice.models import (
     BELIEF_TYPES,
     CORROBORATION_SOURCE_FILESYSTEM_INGEST,
+    EDGE_CONTRADICTS,
+    EDGE_RELATES_TO,
+    EDGE_SUPERSEDES,
+    EDGE_SUPPORTS,
+    EDGE_WRITER_ONBOARD,
     INGEST_SOURCE_FILESYSTEM,
+    LOCK_NONE,
     ONBOARD_STATE_PENDING,
+    Belief,
+    Edge,
     OnboardSession,
 )
 
@@ -64,6 +75,9 @@ __all__ = [
     "classify_sentence",
     "get_source_adjusted_prior",
     "HostClassification",
+    "HostEdgeLabel",
+    "OnboardEstimate",
+    "OnboardPair",
     "OnboardSentence",
     "StartOnboardResult",
     "AcceptOnboardResult",
@@ -71,6 +85,8 @@ __all__ = [
     "start_onboard_session",
     "accept_classifications",
     "check_onboard_candidates",
+    "onboard_estimate",
+    "select_candidate_pairs",
 ]
 
 
@@ -100,6 +116,37 @@ __all__ = [
 _ONBOARD_SESSION_ID_BYTES: Final[int] = 12
 _ONBOARD_BELIEF_ID_HEX_LEN: Final[int] = 16
 
+#: Edge kinds the host labels, and the edge type each one is stored as.
+#: `none` is a label (the pair was looked at and is unrelated) that
+#: writes no edge. A replaces edge points from the replacing belief to
+#: the replaced one, the SUPERSEDES direction (#1170).
+ONBOARD_EDGE_KINDS: Final[dict[str, str | None]] = {
+    "supports": EDGE_SUPPORTS,
+    "contradicts": EDGE_CONTRADICTS,
+    "replaces": EDGE_SUPERSEDES,
+    "relates_to": EDGE_RELATES_TO,
+    "none": None,
+}
+ONBOARD_EDGE_KIND_NEEDS_REASON: Final[str] = "relates_to"
+ONBOARD_EDGE_WEIGHT: Final[float] = 1.0
+
+#: Sentences per belief-typing subagent call (onboard.md step 3).
+ONBOARD_TYPING_BATCH: Final[int] = 50
+#: Candidate pairs per edge-labeling subagent call. A pair carries two
+#: texts, so half the typing batch.
+ONBOARD_EDGE_BATCH: Final[int] = 25
+
+# Candidate pair rule (docs/user/COMMANDS.md, "Candidate pairs"). Two
+# items pair when they come from the same source file or commit and
+# share a rare term: a word of four or more letters or digits that at
+# most `_RARE_TERM_MAX_DF` items of this onboard run contain. Each item
+# joins at most `_MAX_PAIRS_PER_ITEM` pairs and a run hands out at most
+# `_MAX_PAIRS` pairs; a re-run hands out the next unlabeled ones.
+_TERM_RE: Final[re.Pattern[str]] = re.compile(r"[a-z0-9]{4,}")
+_RARE_TERM_MAX_DF: Final[int] = 3
+_MAX_PAIRS_PER_ITEM: Final[int] = 5
+_MAX_PAIRS: Final[int] = 2000
+
 
 @dataclass
 class OnboardSentence:
@@ -121,12 +168,55 @@ class OnboardSentence:
     commit_date: str | None = None
 
 
+@dataclass(frozen=True)
+class OnboardPair:
+    """One candidate pair for the host to label with an edge kind.
+
+    Each end is a sentence `index` from the session (an `int`) or the id
+    of a belief already in the store (a `str`). The texts ride along so
+    the labeler needs nothing else.
+    """
+
+    src: int | str
+    dst: int | str
+    src_text: str
+    dst_text: str
+
+
+@dataclass(frozen=True)
+class OnboardEstimate:
+    """What an onboard run would hand out, and the subagent calls it
+    would take: one per typing batch and one per edge-labeling batch."""
+
+    beliefs: int
+    candidate_pairs: int
+    belief_typing_calls: int
+    edge_labeling_calls: int
+
+    @property
+    def subagent_calls(self) -> int:
+        return self.belief_typing_calls + self.edge_labeling_calls
+
+    def as_dict(self) -> dict[str, int]:
+        return {**asdict(self), "subagent_calls": self.subagent_calls}
+
+
+def onboard_estimate(n_beliefs: int, n_pairs: int) -> OnboardEstimate:
+    return OnboardEstimate(
+        beliefs=n_beliefs,
+        candidate_pairs=n_pairs,
+        belief_typing_calls=math.ceil(n_beliefs / ONBOARD_TYPING_BATCH),
+        edge_labeling_calls=math.ceil(n_pairs / ONBOARD_EDGE_BATCH),
+    )
+
+
 @dataclass
 class StartOnboardResult:
     """Output of `start_onboard_session`.
 
-    `sentences` is what the host needs to classify. `n_already_present`
-    counts candidates that were dropped before the host saw them because
+    `sentences` is what the host needs to classify, and `pairs` what it
+    needs to label with an edge kind. `n_already_present` counts
+    candidates that were dropped before the host saw them because
     a belief with the deterministic id already exists — re-running
     onboard on a tree the brain has already seen does not re-ask the
     host to classify the same content. `n_already_rejected` (#801)
@@ -139,6 +229,11 @@ class StartOnboardResult:
     sentences: list[OnboardSentence]
     n_already_present: int
     n_already_rejected: int = 0
+    pairs: list[OnboardPair] = field(default_factory=list[OnboardPair])
+
+    @property
+    def estimate(self) -> OnboardEstimate:
+        return onboard_estimate(len(self.sentences), len(self.pairs))
 
 
 @dataclass
@@ -157,14 +252,30 @@ class HostClassification:
 
 
 @dataclass
+class HostEdgeLabel:
+    """One edge label from the host for a candidate pair.
+
+    `src` and `dst` are pair ends as `OnboardPair` gives them. `kind` is
+    a key of `ONBOARD_EDGE_KINDS`. `reason` is required for relates_to
+    and stored as the edge's anchor text.
+    """
+
+    src: int | str
+    dst: int | str
+    kind: str
+    reason: str | None = None
+
+
+@dataclass
 class OnboardCheckResult:
     """Output of `check_onboard_candidates`.
 
     Read-only pre-scan: runs the three extractors and counts how many
     candidates would be filtered as already-present vs handed to the
-    classifier, without writing an onboard_sessions row or inserting
-    any beliefs. Lets callers decide whether re-onboard is worth the
-    LLM/CPU cost before dispatching classification (#761).
+    classifier, and how many candidate pairs would go to edge labeling,
+    without writing an onboard_sessions row or inserting any beliefs.
+    Lets callers decide whether re-onboard is worth the subagent calls
+    before dispatching classification (#761).
 
     `n_already_rejected` (#801) counts candidates currently in the
     rejection ledger (host previously verdict persist=False); they are
@@ -175,6 +286,11 @@ class OnboardCheckResult:
     n_new: int
     repo_path: str
     n_already_rejected: int = 0
+    n_candidate_pairs: int = 0
+
+    @property
+    def estimate(self) -> OnboardEstimate:
+        return onboard_estimate(self.n_new, self.n_candidate_pairs)
 
 
 @dataclass
@@ -182,7 +298,10 @@ class AcceptOnboardResult:
     """Output of `accept_classifications`.
 
     Mirrors `scanner.ScanResult` shape so callers can render either path
-    uniformly.
+    uniformly. `edges_written` counts edges stored, `edges_none` pairs
+    labeled `none`, and `edges_skipped` labels whose ends name no
+    stored belief (a dropped or unclassified sentence, an unknown id, a
+    self-pair, or an edge that already exists).
     """
 
     session_id: str
@@ -190,6 +309,9 @@ class AcceptOnboardResult:
     skipped_non_persisting: int
     skipped_existing: int
     skipped_unclassified: int
+    edges_written: int = 0
+    edges_none: int = 0
+    edges_skipped: int = 0
 
 
 def _utc_now_iso() -> str:
@@ -209,8 +331,12 @@ def _content_hash(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def _already_present(store: "MemoryStore", text: str, bid: str) -> bool:
-    """True when the store already holds this candidate's belief.
+def _pair_key(text_a: str, text_b: str) -> str:
+    return ":".join(sorted((_content_hash(text_a), _content_hash(text_b))))
+
+
+def _present_belief(store: "MemoryStore", text: str, bid: str) -> Belief | None:
+    """The stored belief this candidate already is, or None.
 
     The store dedups on `content_hash`, and a belief keeps the id derived
     from the first source that ingested it, so a lookup by `bid` alone
@@ -221,43 +347,41 @@ def _already_present(store: "MemoryStore", text: str, bid: str) -> bool:
     retired belief (#1215), so offering its paragraph again only made the
     host classify it again on every run, to no effect.
     """
-    if store.get_belief(bid) is not None:
-        return True
-    found = store.get_belief_by_content_hash(
+    found = store.get_belief(bid)
+    if found is not None:
+        return found
+    return store.get_belief_by_content_hash(
         _content_hash(text), include_retired=True,
     )
-    return found is not None
 
 
-def start_onboard_session(
+@dataclass(frozen=True)
+class _PoolItem:
+    """One pair end: a pending sentence (`ref` is its index) or a stored,
+    unlocked, active belief from the same corpus (`ref` is its id)."""
+
+    ref: int | str
+    text: str
+    source: str
+
+
+@dataclass
+class _Pool:
+    pending: list[OnboardSentence]
+    stored: list[_PoolItem]
+    n_already_present: int
+    n_already_rejected: int
+
+
+def _scan_pool(
     store: "MemoryStore",
     repo_path: Path,
     *,
-    now: str | None = None,
-    force: bool = False,
-) -> StartOnboardResult:
-    """Run the three scanner extractors against `repo_path`, filter out
-    candidates the store already holds, by id or by content and retired
-    beliefs included (see `_already_present`), or that are in the
-    rejection ledger when `force=False`, persist the rest
-    as a pending onboard_sessions row, and return the payload the host
-    should classify.
-
-    Idempotent: re-calling against the same tree returns a fresh
-    session_id whose `sentences` list excludes anything already present
-    *and* anything the host previously rejected with persist=False.
-    The host can answer with an empty list of classifications and the
-    session will close cleanly.
-
-    `force=True` (#801) bypasses the rejection ledger so previously
-    rejected candidates are re-emitted for the host to re-classify.
-    Already-present beliefs are still filtered — `force` only opts back
-    in to noise the host already saw, not to duplicate-stored content.
-
-    Raises `OSError`, before it scans or writes, when a relative
-    `repo_path` can't be resolved because the current folder was
-    removed or can't be searched (#1798).
-    """
+    force: bool,
+    with_recency: bool,
+) -> _Pool:
+    """Run the three extractors and sort every candidate into pending
+    (to type), stored (already a belief), or rejected (#801 ledger)."""
     # Lazy import: scanner imports classification at module-load (it
     # calls `classify_sentence`); importing scanner at top-level here
     # would form a circular import. Doing it inside the function defers
@@ -269,6 +393,143 @@ def start_onboard_session(
         extract_git_log,
     )
 
+    # #1609: mirror scan_repo's git-recency wiring so doc/ast candidates
+    # carry commit_date too, not only git:commit:* ones (which the
+    # extractor dates itself, recency map or not).
+    recency = _build_file_recency_map(repo_path) if with_recency else None
+    candidates = (
+        extract_filesystem(repo_path, recency=recency)
+        + extract_git_log(repo_path)
+        + extract_ast(repo_path, recency=recency)
+    )
+    rejected_ids: set[str] = (
+        set() if force else store.list_onboard_rejection_ids()
+    )
+    pool = _Pool(pending=[], stored=[], n_already_present=0, n_already_rejected=0)
+    seen_stored: set[str] = set()
+    for c in candidates:
+        bid = _derive_belief_id(c.text, c.source)
+        present = _present_belief(store, c.text, bid)
+        if present is not None:
+            pool.n_already_present += 1
+            # Locked beliefs are never relabeled, so they join no pair.
+            if (
+                present.lock_level == LOCK_NONE
+                and present.valid_to is None
+                and present.id not in seen_stored
+            ):
+                seen_stored.add(present.id)
+                pool.stored.append(_PoolItem(present.id, present.content, c.source))
+            continue
+        if bid in rejected_ids:
+            pool.n_already_rejected += 1
+            continue
+        pool.pending.append(
+            OnboardSentence(
+                index=len(pool.pending),
+                text=c.text,
+                source=c.source,
+                commit_date=c.commit_date,
+            )
+        )
+    return pool
+
+
+def _source_key(source: str) -> str:
+    """The file or commit a scanner source names: `doc:<path>:p3` and
+    `ast:<path>:func:f` reduce to `doc:<path>` and `ast:<path>`."""
+    # Imported here: store_split loads the store, which this module
+    # keeps off its import path.
+    from aelfrice.store_split import file_source_rel
+
+    rel = file_source_rel(source)
+    return source if rel is None else f"{source.split(':', 1)[0]}:{rel}"
+
+
+def select_candidate_pairs(
+    items: list[_PoolItem], labeled: set[str]
+) -> list[OnboardPair]:
+    """The pairs to hand out for edge labeling, by the rule above.
+
+    Deterministic: items are grouped by source key in sorted order and
+    ordered by content hash within a group, and pairs are taken in that
+    order. Pairs in `labeled` (by `_pair_key`) are left out before the
+    caps apply.
+    """
+    terms = [frozenset(_TERM_RE.findall(it.text.lower())) for it in items]
+    df: dict[str, int] = {}
+    for ts in terms:
+        for t in ts:
+            df[t] = df.get(t, 0) + 1
+    rare = [[t for t in ts if df[t] <= _RARE_TERM_MAX_DF] for ts in terms]
+    hashes = [_content_hash(it.text) for it in items]
+    groups: dict[str, list[int]] = {}
+    for i, it in enumerate(items):
+        groups.setdefault(_source_key(it.source), []).append(i)
+    per_item = [0] * len(items)
+    pairs: list[OnboardPair] = []
+    for key in sorted(groups):
+        members = sorted(groups[key], key=lambda i: hashes[i])
+        # A rare term is in at most _RARE_TERM_MAX_DF items, so each
+        # item's partners come from its terms' postings, not the group.
+        postings: dict[str, list[int]] = {}
+        for x, i in enumerate(members):
+            for t in rare[i]:
+                postings.setdefault(t, []).append(x)
+        for x, i in enumerate(members):
+            later = sorted({y for t in rare[i] for y in postings[t] if y > x})
+            for y in later:
+                j = members[y]
+                if len(pairs) >= _MAX_PAIRS:
+                    return pairs
+                if per_item[i] >= _MAX_PAIRS_PER_ITEM:
+                    break
+                if per_item[j] >= _MAX_PAIRS_PER_ITEM:
+                    continue
+                a, b = items[i], items[j]
+                if hashes[i] == hashes[j] or ":".join(sorted((hashes[i], hashes[j]))) in labeled:
+                    continue
+                pairs.append(OnboardPair(a.ref, b.ref, a.text, b.text))
+                per_item[i] += 1
+                per_item[j] += 1
+    return pairs
+
+
+def _pool_pairs(store: "MemoryStore", pool: _Pool) -> list[OnboardPair]:
+    items = [_PoolItem(s.index, s.text, s.source) for s in pool.pending] + pool.stored
+    return select_candidate_pairs(items, store.list_onboard_pair_label_keys())
+
+
+def start_onboard_session(
+    store: "MemoryStore",
+    repo_path: Path,
+    *,
+    now: str | None = None,
+    force: bool = False,
+) -> StartOnboardResult:
+    """Run the three scanner extractors against `repo_path`, filter out
+    candidates the store already holds, by id or by content and retired
+    beliefs included (see `_present_belief`), or that are in the
+    rejection ledger when `force=False`, persist the rest
+    as a pending onboard_sessions row, and return the payload the host
+    should classify, with the candidate pairs it should label.
+
+    Idempotent: re-calling against the same tree returns a fresh
+    session_id whose `sentences` list excludes anything already present
+    *and* anything the host previously rejected with persist=False,
+    and whose `pairs` exclude every pair already labeled, `none`
+    included. The host can answer with an empty list of
+    classifications and the session will close cleanly.
+
+    `force=True` (#801) bypasses the rejection ledger so previously
+    rejected candidates are re-emitted for the host to re-classify.
+    Already-present beliefs are still filtered — `force` only opts back
+    in to noise the host already saw, not to duplicate-stored content.
+
+    Raises `OSError`, before it scans or writes, when a relative
+    `repo_path` can't be resolved because the current folder was
+    removed or can't be searched (#1798).
+    """
     # #1798: record the resolved folder, since a relative path such as
     # `.` names nothing once the shell that typed it is gone. The
     # extractors below still read `repo_path` as given. realpath raises
@@ -276,39 +537,8 @@ def start_onboard_session(
     # can't be searched, so that run records no session.
     recorded_root = os.path.realpath(repo_path)
     timestamp = now if now is not None else _utc_now_iso()
-    # #1609: mirror scan_repo's git-recency wiring so doc/ast candidates
-    # carry commit_date too, not only git:commit:* ones (which the
-    # extractor dates itself, recency map or not).
-    recency = _build_file_recency_map(repo_path)
-    candidates = (
-        extract_filesystem(repo_path, recency=recency)
-        + extract_git_log(repo_path)
-        + extract_ast(repo_path, recency=recency)
-    )
-
-    rejected_ids: set[str] = (
-        set() if force else store.list_onboard_rejection_ids()
-    )
-
-    pending_sentences: list[OnboardSentence] = []
-    n_already_present = 0
-    n_already_rejected = 0
-    for c in candidates:
-        bid = _derive_belief_id(c.text, c.source)
-        if _already_present(store, c.text, bid):
-            n_already_present += 1
-            continue
-        if bid in rejected_ids:
-            n_already_rejected += 1
-            continue
-        pending_sentences.append(
-            OnboardSentence(
-                index=len(pending_sentences),
-                text=c.text,
-                source=c.source,
-                commit_date=c.commit_date,
-            )
-        )
+    pool = _scan_pool(store, repo_path, force=force, with_recency=True)
+    pairs = _pool_pairs(store, pool)
 
     session_id = _new_session_id()
     candidates_json = json.dumps(
@@ -319,7 +549,7 @@ def start_onboard_session(
                 "source": s.source,
                 "commit_date": s.commit_date,
             }
-            for s in pending_sentences
+            for s in pool.pending
         ]
     )
     store.insert_onboard_session(
@@ -334,9 +564,10 @@ def start_onboard_session(
     )
     return StartOnboardResult(
         session_id=session_id,
-        sentences=pending_sentences,
-        n_already_present=n_already_present,
-        n_already_rejected=n_already_rejected,
+        sentences=pool.pending,
+        n_already_present=pool.n_already_present,
+        n_already_rejected=pool.n_already_rejected,
+        pairs=pairs,
     )
 
 
@@ -348,10 +579,10 @@ def check_onboard_candidates(
 ) -> OnboardCheckResult:
     """Pre-scan a repo without persisting a session or inserting beliefs.
 
-    Runs the same extractor + dedup-by-id pipeline as
-    `start_onboard_session` but discards the candidate list and returns
-    only counts. No `onboard_sessions` row is written and no beliefs are
-    touched, so the call is side-effect free and safe to repeat.
+    Runs the same extractor, dedup, and pair selection as
+    `start_onboard_session` but returns only counts. No
+    `onboard_sessions` row is written and no beliefs are touched, so
+    the call is side-effect free and safe to repeat.
 
     Surfaces the same `n_already_present` signal the polymorphic
     handshake exposes via `--emit-candidates`, but at the human-facing
@@ -361,40 +592,78 @@ def check_onboard_candidates(
     `n_already_rejected` (#801) reports candidates currently in the
     rejection ledger; they are excluded from `n_new` unless `force=True`.
     """
-    from aelfrice.scanner import (
-        extract_ast,
-        extract_filesystem,
-        extract_git_log,
-    )
-
-    candidates = (
-        extract_filesystem(repo_path)
-        + extract_git_log(repo_path)
-        + extract_ast(repo_path)
-    )
-
-    rejected_ids: set[str] = (
-        set() if force else store.list_onboard_rejection_ids()
-    )
-
-    n_already_present = 0
-    n_already_rejected = 0
-    n_new = 0
-    for c in candidates:
-        bid = _derive_belief_id(c.text, c.source)
-        if _already_present(store, c.text, bid):
-            n_already_present += 1
-        elif bid in rejected_ids:
-            n_already_rejected += 1
-        else:
-            n_new += 1
-
+    pool = _scan_pool(store, repo_path, force=force, with_recency=False)
     return OnboardCheckResult(
-        n_already_present=n_already_present,
-        n_new=n_new,
+        n_already_present=pool.n_already_present,
+        n_new=len(pool.pending),
         repo_path=str(repo_path),
-        n_already_rejected=n_already_rejected,
+        n_already_rejected=pool.n_already_rejected,
+        n_candidate_pairs=len(_pool_pairs(store, pool)),
     )
+
+
+def _validate_edge_labels(edges: list[HostEdgeLabel]) -> None:
+    for e in edges:
+        if e.kind not in ONBOARD_EDGE_KINDS:
+            raise ValueError(f"unknown edge kind: {e.kind}")
+        if e.kind == ONBOARD_EDGE_KIND_NEEDS_REASON and not (e.reason or "").strip():
+            raise ValueError(f"a {e.kind} edge needs a reason: {e.src} -> {e.dst}")
+
+
+def _write_edge_labels(
+    store: "MemoryStore",
+    edges: list[HostEdgeLabel],
+    text_of_index: dict[int, str],
+    belief_of_index: dict[int, str],
+    timestamp: str,
+) -> tuple[int, int, int]:
+    """Store each labeled edge, marked as onboarding's, and record every
+    labeled pair in the ledger. Returns (written, none, skipped)."""
+    written = none = skipped = 0
+    ledger: list[tuple[str, str]] = []
+
+    def resolve(ref: int | str) -> tuple[str | None, str | None]:
+        """(text, belief id) of a pair end; either may be None."""
+        if isinstance(ref, int):
+            return text_of_index.get(ref), belief_of_index.get(ref)
+        b = store.get_belief(ref)
+        return (None, None) if b is None else (b.content, b.id)
+
+    # One transaction: one commit for the batch, not one per edge.
+    with store.transaction():
+        for e in edges:
+            (src_text, src_id), (dst_text, dst_id) = resolve(e.src), resolve(e.dst)
+            if src_text is not None and dst_text is not None:
+                ledger.append((_pair_key(src_text, dst_text), e.kind))
+            edge_type = ONBOARD_EDGE_KINDS[e.kind]
+            if edge_type is None:
+                none += 1
+                continue
+            if src_id is None or dst_id is None:
+                skipped += 1
+                continue
+            reason = e.reason if e.kind == ONBOARD_EDGE_KIND_NEEDS_REASON else None
+            try:
+                stored = store.insert_edge(
+                    Edge(
+                        src=src_id,
+                        dst=dst_id,
+                        type=edge_type,
+                        weight=ONBOARD_EDGE_WEIGHT,
+                        anchor_text=reason,
+                        writer=EDGE_WRITER_ONBOARD,
+                    )
+                )
+            except sqlite3.IntegrityError:
+                # Another writer, or an earlier label, already holds this
+                # (src, dst, type) row; it stays as it is.
+                stored = False
+            if stored:
+                written += 1
+            else:
+                skipped += 1
+        store.record_onboard_pair_labels(ledger, timestamp)
+    return written, none, skipped
 
 
 def accept_classifications(
@@ -402,9 +671,11 @@ def accept_classifications(
     session_id: str,
     classifications: list[HostClassification],
     *,
+    edges: list[HostEdgeLabel] | None = None,
     now: str | None = None,
 ) -> AcceptOnboardResult:
-    """Apply host-provided classifications to a pending onboard session.
+    """Apply host-provided classifications and edge labels to a pending
+    onboard session.
 
     Insert one belief per (sentence, classification) pair where the host
     set `persist=True`. Beliefs land with `pending_classification=False`
@@ -412,12 +683,20 @@ def accept_classifications(
     fallback. Sentences with no matching classification index are
     counted as `skipped_unclassified` (host chose to elide them).
 
-    Raises ValueError on:
+    Then store each edge label as an edge of its kind's type, marked
+    `EDGE_WRITER_ONBOARD` so the default readers skip it, and record
+    every labeled pair, `none` included, so a re-run does not hand it
+    out again.
+
+    Raises ValueError, before any write, on:
     - unknown session_id
     - session already in COMPLETED state (re-accepting is rejected so
       callers can't double-insert by replaying a stale message)
     - any classification whose `belief_type` is not in BELIEF_TYPES
+    - any edge label whose kind is unknown, or a relates_to label with
+      no reason
     """
+    edge_labels = edges or []
     session = store.get_onboard_session(session_id)
     if session is None:
         raise ValueError(f"unknown session: {session_id}")
@@ -428,6 +707,7 @@ def accept_classifications(
     for c in classifications:
         if c.belief_type not in BELIEF_TYPES:
             raise ValueError(f"unknown belief_type: {c.belief_type}")
+    _validate_edge_labels(edge_labels)
 
     timestamp = now if now is not None else _utc_now_iso()
     sentences_data = json.loads(session.candidates_json)
@@ -450,12 +730,14 @@ def accept_classifications(
     # set so the post-worker count of newly-inserted beliefs matches the
     # pre-#264 contract.
     ids_before: set[str] = set(store.list_belief_ids())
-    persisting_log_ids: list[str] = []
+    persisting_log_ids: list[tuple[int, str]] = []
+    text_of_index: dict[int, str] = {}
 
     for sd in sentences_data:
         idx = int(sd["index"])
         text = str(sd["text"])
         source = str(sd["source"])
+        text_of_index[idx] = text
         # #1609: older sessions persisted before commit_date was carried
         # in candidates_json have no such key at all — .get() rather than
         # sd["commit_date"] keeps those sessions loadable.
@@ -490,11 +772,12 @@ def accept_classifications(
             classifier_version=INGEST_CLASSIFIER_VERSION,
             rule_set_hash=rule_set_hash(),
         )
-        persisting_log_ids.append(log_id)
+        persisting_log_ids.append((idx, log_id))
 
+    belief_of_index: dict[int, str] = {}
     if persisting_log_ids:
         run_worker(store)
-        for log_id in persisting_log_ids:
+        for idx, log_id in persisting_log_ids:
             entry = store.get_ingest_log_entry(log_id)
             if entry is None:
                 continue
@@ -504,6 +787,7 @@ def accept_classifications(
             for bid in ids:
                 if not isinstance(bid, str):
                     continue
+                belief_of_index.setdefault(idx, bid)
                 if bid in ids_before:
                     skipped_existing += 1
                 else:
@@ -513,6 +797,9 @@ def accept_classifications(
                     # matching the pre-#264 per-iteration contract.
                     ids_before.add(bid)
 
+    edges_written, edges_none, edges_skipped = _write_edge_labels(
+        store, edge_labels, text_of_index, belief_of_index, timestamp,
+    )
     store.complete_onboard_session(session_id, timestamp)
     return AcceptOnboardResult(
         session_id=session_id,
@@ -520,4 +807,7 @@ def accept_classifications(
         skipped_non_persisting=skipped_non_persisting,
         skipped_existing=skipped_existing,
         skipped_unclassified=skipped_unclassified,
+        edges_written=edges_written,
+        edges_none=edges_none,
+        edges_skipped=edges_skipped,
     )

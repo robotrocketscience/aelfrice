@@ -44,6 +44,7 @@ def test_onboard_emit_candidates_returns_distinctive_token(
     result = aelf_run(
         "onboard",
         "--emit-candidates",
+        "--yes",
         str(tiny_project),
         timeout=90.0,
     )

@@ -96,12 +96,12 @@ def test_doctor_runs_the_host_scan_or_the_full_doctor(
     monkeypatch: pytest.MonkeyPatch, host: str, expected: str,
 ) -> None:
     calls = _recorders(monkeypatch, cli._DOCTOR_BY_HOST)
-    # `--classify-orphans` is the first branch of the full doctor, so
-    # reaching it shows the host table let the run through.
+    # `core-gate` is the first branch of the full doctor, so reaching it
+    # shows the host table let the run through.
     monkeypatch.setattr(
-        cli, "_cmd_doctor_classify_orphans",
+        cli, "_cmd_doctor_core_gate",
         lambda _a, _o: (calls.append("full doctor"), 0)[1],
     )
-    args = argparse.Namespace(host=host, classify_orphans=True)
+    args = argparse.Namespace(host=host, scope="core-gate")
     assert cli._cmd_doctor(args, io.StringIO()) == 0
     assert calls == [expected]

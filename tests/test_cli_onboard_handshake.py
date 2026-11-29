@@ -53,7 +53,7 @@ def test_emit_candidates_returns_valid_json(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
     _populate_repo(repo)
-    code, out = _run("onboard", str(repo), "--emit-candidates")
+    code, out = _run("onboard", str(repo), "--emit-candidates", "--yes")
     assert code == 0
     payload = json.loads(out)
     assert "session_id" in payload
@@ -70,7 +70,7 @@ def test_emit_candidates_persists_pending_session(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
     _populate_repo(repo)
-    code, out = _run("onboard", str(repo), "--emit-candidates")
+    code, out = _run("onboard", str(repo), "--emit-candidates", "--yes")
     assert code == 0
     sid = json.loads(out)["session_id"]
     store = MemoryStore(str(db_path()))
@@ -93,7 +93,7 @@ def test_accept_classifications_round_trip(
     repo = tmp_path / "repo"
     repo.mkdir()
     _populate_repo(repo)
-    code, out = _run("onboard", str(repo), "--emit-candidates")
+    code, out = _run("onboard", str(repo), "--emit-candidates", "--yes")
     assert code == 0
     payload = json.loads(out)
     sid = payload["session_id"]
@@ -126,7 +126,7 @@ def test_accept_classifications_reads_stdin(
     repo = tmp_path / "repo"
     repo.mkdir()
     _populate_repo(repo)
-    code, out = _run("onboard", str(repo), "--emit-candidates")
+    code, out = _run("onboard", str(repo), "--emit-candidates", "--yes")
     payload = json.loads(out)
     sid = payload["session_id"]
     classifications = [
@@ -155,7 +155,7 @@ def test_accept_classifications_marks_session_completed(
     repo = tmp_path / "repo"
     repo.mkdir()
     _populate_repo(repo)
-    code, out = _run("onboard", str(repo), "--emit-candidates")
+    code, out = _run("onboard", str(repo), "--emit-candidates", "--yes")
     payload = json.loads(out)
     sid = payload["session_id"]
     cls_file = tmp_path / "cls.json"
@@ -274,7 +274,7 @@ def test_check_reports_already_present_after_accept(tmp_path: Path) -> None:
     repo.mkdir()
     _populate_repo(repo)
 
-    emit_code, emit_out = _run("onboard", str(repo), "--emit-candidates")
+    emit_code, emit_out = _run("onboard", str(repo), "--emit-candidates", "--yes")
     assert emit_code == 0
     emit_payload = json.loads(emit_out)
     sid = emit_payload["session_id"]
@@ -330,7 +330,7 @@ def _reject_all(repo: Path, monkeypatch: pytest.MonkeyPatch) -> int:
     """Run emit + accept-all-persist:false. Returns the number of
     sentences rejected.
     """
-    _, emit_out = _run("onboard", str(repo), "--emit-candidates")
+    _, emit_out = _run("onboard", str(repo), "--emit-candidates", "--yes")
     payload = json.loads(emit_out)
     sid = payload["session_id"]
     sentences = payload["sentences"]
@@ -358,7 +358,7 @@ def test_emit_candidates_json_exposes_n_already_rejected(
     _populate_repo(repo)
     n = _reject_all(repo, monkeypatch)
     assert n > 0
-    code, out = _run("onboard", str(repo), "--emit-candidates")
+    code, out = _run("onboard", str(repo), "--emit-candidates", "--yes")
     assert code == 0
     payload = json.loads(out)
     assert payload["n_already_rejected"] == n
@@ -387,7 +387,7 @@ def test_force_flag_re_emits_previously_rejected(
     _populate_repo(repo)
     n = _reject_all(repo, monkeypatch)
     assert n > 0
-    code, out = _run("onboard", str(repo), "--emit-candidates", "--force")
+    code, out = _run("onboard", str(repo), "--emit-candidates", "--yes", "--force")
     assert code == 0
     payload = json.loads(out)
     assert len(payload["sentences"]) == n

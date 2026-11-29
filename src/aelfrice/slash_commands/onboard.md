@@ -7,147 +7,56 @@ allowed-tools:
   - Task
 ---
 <objective>
-Onboard a project into aelfrice using LLM-quality classification driven
-by host subagent tasks — no separate API key, no MCP roundtrip, no extra
-billing. Classification runs on a low-cost model by default and is
-user-selectable at run time (step 3a). Falls back to the regex
-classifier on `--no-subagents` or when the subagent tool is unavailable.
+Onboard a project into aelfrice with host subagents doing the labeling:
+they type each new belief and label the edge kind of each candidate
+pair. No API key and no separate billing: the subagents run on the
+user's existing session. Falls back to the regex classifier on
+`--no-subagents` or when the subagent tool is unavailable.
 </objective>
 
 <process>
 1. Parse `$ARGUMENTS`. If it contains `--no-subagents`, run
-   `aelf onboard "<path>" --llm-classify=false` (deterministic regex path) and display the output
-   verbatim. Stop. Otherwise extract `<path>` (everything that isn't
-   `--no-subagents`).
+   `aelf onboard "<path>"` (deterministic regex path, no labeling, no
+   edges) and display the output verbatim. Stop. Otherwise extract
+   `<path>` (everything that isn't `--no-subagents`).
 
-2. **Pre-scan and emit candidates.** First run the read-only pre-scan:
+2. **Show the estimate and ask for confirmation.** Run the read-only
+   pre-scan:
    `aelf onboard "<path>" --check`
-   Print the output verbatim so the user sees the idempotency state
-   before any session opens. Parse the `new since last onboard: <N>
-   candidates` line; if `N == 0`, stop — no session is opened, no
-   classification work is dispatched (#761).
+   Print the output verbatim. It ends with three estimate lines:
+   `beliefs to label: <N>`, `candidate pairs: <M>`, and
+   `estimated subagent calls: <K> (belief typing <T>, edge labeling <E>)`.
+   Belief typing is one call per batch of up to 50 sentences. Edge
+   labeling is one call per batch of up to 25 candidate pairs.
+   If `N` and `M` are both 0, stop: there is nothing to label.
 
-   Otherwise run:
-   `aelf onboard "<path>" --emit-candidates`
-   Parse the JSON. Capture `session_id`, `n_already_present`, and
-   `sentences` (a list of `{index, text, source}` objects).
-   If `sentences` is empty, run accept with an empty classification
-   list to close the session, print a one-line summary
-   (`onboarded <path>: 0 added, <n_already_present> already present`),
-   and stop.
+   Ask the user, through the host's question mechanism, to confirm the
+   run at that estimate. Dispatch nothing until the user confirms. If
+   the user declines, or nobody answers, stop with no session opened.
 
-3. **Batch.** Split `sentences` into batches of at most 50 entries.
+3. **Emit the work.** Only after the user confirms, run:
+   `aelf onboard "<path>" --emit-candidates --yes`
+   Parse the JSON. Capture `session_id`, `n_already_present`,
+   `sentences` (a list of `{index, text, source}`), and `pairs` (a list
+   of `{src, dst, src_text, dst_text}`). A pair end is a sentence
+   `index` (a number) or the id of a belief already in the store (a
+   string). Without `--yes` the command prints the estimate and hands
+   out nothing.
 
-   Then, **before dispatching any subagents in step 4**, print a single
-   human-readable block that explains what is about to happen, how long
-   it will take, and what it costs. Without this block, the wall of
-   "12 background agents launched" log lines reads as scary, even
-   though classification is cheap and finishes in a few minutes.
-
-   Compute everything from the actual batched payload (not fixed
-   numbers). When you fill in the block, name the classifier model the
-   user selected in the model-choice step below — render the string
-   verbatim (alias or full model id) so the printed `<model>` matches
-   the step 4 dispatch and the per-tier pricing you showed.
-
-   **Token estimate.** For each batch:
-   - `input_tokens ≈ ceil((1200 + sum(len(s["text"]) + len(s["source"]) + 30 for s in batch)) / 4)`
-     where `1200` is the rough character length of the classification
-     prompt template in step 4, and `/4` is the standard "~4 chars per
-     token" approximation from the provider's public token glossary.
-   - `output_tokens ≈ 40 * len(batch)` — one short JSON entry per
-     sentence (`{"index": N, "belief_type": "...", "persist": ...}`).
-
-   Sum across all batches.
-
-   **Cost estimate (per tier).** The token counts above are fixed; only
-   the per-token rate changes with the model. Compute the run's cost for
-   each of your host's model tiers — a low-cost tier, a mid tier, and a
-   top tier — at each model's currently published per-token rates from
-   the provider's public pricing page. (As a low-cost-tier anchor: a
-   rate around `$1/MTok input, $5/MTok output` puts a few-thousand-
-   sentence run in the low-cents range; refresh from the pricing page,
-   and price the mid/top tiers from their own current rates.)
-
-3a. **Choose the classifier model.** Before dispatching, let the user
-   pick which model tier classifies the batch. Present the three tiers —
-   naming the concrete model your host offers for each — with the
-   per-tier run cost from the estimate above:
-
-   - **low-cost tier — default, recommended.** The current behaviour.
-   - **mid tier.**
-   - **top tier.**
-
-   State the trade-off plainly: this task is short-label classification
-   (typing each sentence as `factual` / `preference` / `requirement` /
-   `correction` plus a keep/drop bit), and higher-tier models show
-   **strongly diminishing returns** on quality for it — the extra spend
-   rarely changes the labels. Recommend the low-cost tier.
-
-   Ask via the host's question mechanism which tier to use. **If the
-   user does not answer, or the run is non-interactive / scripted,
-   proceed with the low-cost tier** — the prompt is an optional
-   override, never a hard block, so unattended onboarding still works.
-   Carry the chosen model id into step 4's dispatch and the estimate
-   block's `<model>` / cost line.
-
-   **Time estimate.** Subagents dispatch in parallel waves of ~12.
-   Each wave takes ~30-90 seconds wall-clock — the classifier itself
-   is fast, but subagent spawn / queue overhead dominates per-token
-   latency. So:
-   Let `waves = ceil(n_batches / 12)`.
-   `wall_time_range ≈ [waves * 30s, waves * 90s]`
-   Render as a range, e.g. "~2-6 min" for 46 batches, "~30-90s" for
-   ≤12 batches.
-
-   **Print exactly one block**, in this shape:
-   ```text
-   ═ aelf onboard: parallel classification ═
-   what  <S> candidate sentences extracted from <path>. Each one needs
-         to be typed (factual / preference / requirement / correction)
-         or filtered as noise, so retrieval later can prioritize real
-         facts over boilerplate.
-   how   <N> batches of ≤50 sentences, dispatched to `<model>`
-         subagents in parallel waves of ~12 — that's why you'll see
-         "12 background agents launched" repeated several times below.
-   time  ~<X>-<Y> min  (subagent dispatch + classifier latency)
-   cost  ~<Ti>K input + ~<To>K output tokens
-         ≈ $<X.XX> equivalent API spend
-         billing: runs against your existing subagent quota
-                  (Max / Pro / Team) — no separate API charge.
-   ════════════════════════════════════════
-   ```
-   Round token counts to nearest K and cost to two decimals.
-   `<path>` is the path passed to the slash command; `<model>` is the
-   model id from step 4's `model:` field.
-
-   This is an upper-bound order-of-magnitude estimate, not a guarantee;
-   actual usage depends on per-batch retries and the subagent's system
-   prompt overhead, which the host can't observe. The point is to
-   replace "how much is this going to cost? how long will it take?"
-   with numbers up front.
-
-4. **Classify each batch via Task subagents on the chosen model.** For
-   each batch, invoke the Task tool with:
-   - `subagent_type`: `general-purpose`
-   - `model`: the model id chosen in step 3a (the low-cost tier by
-     default)
-   - `description`: e.g. `Classify onboard batch 1/N`
-   - `prompt`: the classification template below, with `<BATCH_JSON>`
-     replaced by the JSON-encoded batch.
-
-   Classification template:
+4. **Type the beliefs.** Split `sentences` into batches of at most 50.
+   For each batch, start a subagent on the host's low-cost model with
+   this prompt, `<BATCH_JSON>` replaced by the JSON-encoded batch:
    ```
    You are classifying candidate sentences extracted from a code repo
    into beliefs for a memory system. For each sentence, decide:
 
-   1. `belief_type` — one of:
-      - "factual"      — a statement of fact about the repo or project
-      - "preference"   — a stated preference or convention
-      - "requirement"  — a "must" / "should" / hard rule
-      - "correction"   — a fix-up of a prior fact ("not X, actually Y")
-   2. `persist` — true if this sentence should be stored as a belief,
-      false if it is too noisy / generic / off-topic to keep.
+   1. `belief_type`, one of:
+      - "factual": a statement of fact about the repo or project
+      - "preference": a stated preference or convention
+      - "requirement": a "must" or "should" or hard rule
+      - "correction": a fix-up of a prior fact ("not X, actually Y")
+   2. `persist`: true if this sentence should be stored as a belief,
+      false if it is too noisy, generic, or off-topic to keep.
 
    Respond with ONLY a JSON array, no prose, no markdown fences:
    [{"index": <int>, "belief_type": "<one of the four>", "persist": <bool>}, ...]
@@ -159,40 +68,62 @@ classifier on `--no-subagents` or when the subagent tool is unavailable.
    <BATCH_JSON>
    ```
 
-   The subagent must return a JSON array. Parse it; if parsing fails,
-   retry once with a "respond with JSON only, no prose" reminder. If
-   it still fails, drop that batch (the sentences will be counted as
-   `skipped_unclassified`).
+5. **Label the pairs.** Split `pairs` into batches of at most 25. For
+   each batch, start a subagent on the same model with this prompt,
+   `<PAIRS_JSON>` replaced by the JSON-encoded batch:
+   ```
+   You are labeling how two statements from the same code repo relate.
+   For each pair, pick one `kind`:
+   - "supports": src gives evidence for, or backs up, dst
+   - "contradicts": src and dst cannot both be true
+   - "replaces": src is the newer statement and replaces dst
+   - "relates_to": they are about the same thing in another way; give
+     a short `reason` that says how
+   - "none": they are not related
 
-5. **Aggregate.** Concatenate all per-batch arrays into one list of
-   `{index, belief_type, persist}` entries.
+   Respond with ONLY a JSON array, no prose, no markdown fences:
+   [{"src": <src as given>, "dst": <dst as given>, "kind": "<kind>", "reason": "<only for relates_to>"}, ...]
 
-6. **Apply.** Pipe the aggregated JSON into:
+   Include one entry per input pair and copy `src` and `dst` exactly.
+
+   Pairs:
+   <PAIRS_JSON>
+   ```
+
+   For either step: parse the returned JSON array. If parsing fails,
+   retry once with a "respond with JSON only, no prose" reminder. If it
+   still fails, drop that batch. Its sentences count as
+   `skipped_unclassified`, and its pairs come back unlabeled on the next
+   run.
+
+6. **Apply.** Concatenate the typing arrays into `classifications` and
+   the pair arrays into `edges`, then pipe
+   `{"classifications": [...], "edges": [...]}` into:
    `aelf onboard --accept-classifications --session-id <id> --classifications-file -`
    The CLI prints a JSON summary with `inserted`,
-   `skipped_non_persisting`, `skipped_existing`,
-   `skipped_unclassified`.
+   `skipped_non_persisting`, `skipped_existing`, `skipped_unclassified`,
+   `edges_written`, `edges_none`, and `edges_skipped`.
 
-7. **Display.** Print one human-readable line summarising the result,
-   e.g.:
+7. **Display.** Print one line, for example:
    `onboarded <path>: <inserted> added, <skipped_non_persisting>
    skipped (filtered out), <skipped_existing> skipped (already
    present), <skipped_unclassified> skipped (unclassified),
-   <n_already_present> pre-existing`.
+   <edges_written> edges written, <edges_none> pairs unrelated`.
 
-If the Task tool is unavailable in this host, fall back to step 1's
-regex path with a one-line notice: `aelf: Task tool unavailable;
+If the subagent tool is unavailable in this host, fall back to step 1's
+regex path with a one-line notice: `aelf: subagent tool unavailable;
 falling back to regex classifier.`
 </process>
 
 <notes>
-- Zero direct calls to the model provider's HTTP API. Classification is
-  performed by host subagent tasks drawing from the user's existing
-  session (on the model chosen in step 3a) — no API key, no separate
-  billing.
-- All beliefs land typed (`factual` / `preference` / `requirement` /
-  `correction`); none are `pending_classification=True`. The store-
-  layer dedup keys by `(text, source)` so re-running is idempotent.
-- `--no-subagents` is the deterministic-fallback escape hatch: same
-  semantics as `aelf onboard <path>` from a plain shell.
+- Zero direct calls to the model provider's HTTP API. Labeling runs on
+  host subagents drawing from the user's existing session.
+- Resuming: if a run stops partway, run `/aelf:onboard` again. The next
+  emit leaves out every sentence already typed and every pair already
+  labeled, `none` included.
+- Locked beliefs are never handed out for typing or pair labeling.
+- Onboarding's edges are written but not used: search, clustering, and
+  the confidence nudge skip them until the edge study reports.
+- `--no-subagents` is the deterministic fallback: same as
+  `aelf onboard <path>` from a plain shell.
 </notes>
