@@ -8450,20 +8450,6 @@ class MemoryStore:
         )
         self._commit()
 
-    def reopen_onboard_session(self, session_id: str, created_at: str) -> None:
-        """Set a session back to pending. An onboard session id comes
-        from its content, so a run that hands out the same work as a
-        completed session reopens that row."""
-        self._conn.execute(
-            """
-            UPDATE onboard_sessions
-            SET state = ?, completed_at = NULL, created_at = ?
-            WHERE session_id = ?
-            """,
-            (ONBOARD_STATE_PENDING, created_at, session_id),
-        )
-        self._commit()
-
     def get_onboard_session(self, session_id: str) -> OnboardSession | None:
         cur = self._conn.execute(
             "SELECT * FROM onboard_sessions WHERE session_id = ?",
@@ -8576,7 +8562,8 @@ class MemoryStore:
 
     def list_onboard_pair_label_keys(self) -> set[str]:
         """Every labeled pair key, to filter candidate pairs in bulk."""
-        return {key for key, _ in self.list_onboard_pair_labels()}
+        cur = self._conn.execute("SELECT DISTINCT pair_key FROM onboard_pair_labels")
+        return {str(row["pair_key"]) for row in cur.fetchall()}
 
     def list_onboard_pair_labels(self) -> set[tuple[str, str]]:
         """Every `(pair_key, kind)` label in the ledger."""

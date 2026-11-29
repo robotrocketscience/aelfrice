@@ -304,15 +304,13 @@ def test_accept_skips_existing_beliefs_inserted_after_session_started(
     assert outcome.inserted == 0
 
 
-def test_two_starts_over_the_same_work_share_a_session_id(
+def test_two_starts_produce_distinct_session_ids(
     store: MemoryStore, tmp_path: Path
 ) -> None:
-    """The id comes from what the session hands out, not from the clock."""
     _populate_repo(tmp_path)
     a = start_onboard_session(store, tmp_path, now="2026-04-26T00:00:00Z")
     b = start_onboard_session(store, tmp_path, now="2026-04-26T00:00:01Z")
-    assert a.session_id == b.session_id
-    assert len(store.list_pending_onboard_sessions()) == 1
+    assert a.session_id != b.session_id
 
 
 def _derive_id_for_sentence(text: str, source: str) -> str:

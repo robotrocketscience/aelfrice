@@ -327,10 +327,12 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _session_id_for(root: str, candidates_json: str, pairs_json: str) -> str:
-    """The session id, from what the session hands out: the same store
-    and corpus give the same id, so emit output repeats byte for byte."""
-    blob = json.dumps([root, candidates_json, pairs_json])
+def _session_id_for(root: str, candidates_json: str, pairs_json: str, n: int) -> str:
+    """The session id, from what the session hands out and `n`, the
+    store's session count before it. The same store and corpus give the
+    same id, so emit output repeats byte for byte, and a second emit on
+    one store opens a second session."""
+    blob = json.dumps([root, candidates_json, pairs_json, n])
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()[: 2 * _ONBOARD_SESSION_ID_BYTES]
 
 
@@ -568,22 +570,24 @@ def start_onboard_session(
         ]
     )
     pairs_json = json.dumps([[p.src, p.dst] for p in pairs])
-    session_id = _session_id_for(recorded_root, candidates_json, pairs_json)
-    existing = store.get_onboard_session(session_id)
-    if existing is None:
-        store.insert_onboard_session(
-            OnboardSession(
-                session_id=session_id,
-                repo_path=recorded_root,
-                state=ONBOARD_STATE_PENDING,
-                candidates_json=candidates_json,
-                created_at=timestamp,
-                completed_at=None,
-                pairs_json=pairs_json,
-            )
+    # The count only grows unless a session row was deleted; step past
+    # an id that is taken, which keeps the choice deterministic.
+    n = store.count_onboard_sessions()
+    session_id = _session_id_for(recorded_root, candidates_json, pairs_json, n)
+    while store.get_onboard_session(session_id) is not None:
+        n += 1
+        session_id = _session_id_for(recorded_root, candidates_json, pairs_json, n)
+    store.insert_onboard_session(
+        OnboardSession(
+            session_id=session_id,
+            repo_path=recorded_root,
+            state=ONBOARD_STATE_PENDING,
+            candidates_json=candidates_json,
+            created_at=timestamp,
+            completed_at=None,
+            pairs_json=pairs_json,
         )
-    elif existing.state != ONBOARD_STATE_PENDING:
-        store.reopen_onboard_session(session_id, timestamp)
+    )
     return StartOnboardResult(
         session_id=session_id,
         sentences=pool.pending,
@@ -663,15 +667,22 @@ def _write_edge_labels(
     n = _EdgeCounts()
     ledger: list[tuple[str, str]] = []
     labeled = store.list_onboard_pair_labels()
+    # `labeled` catches a repeat by content; `seen` also catches one whose
+    # end has no text to key on.
     seen: set[tuple[frozenset[int | str], str]] = set()
+    ends: dict[int | str, tuple[str | None, Belief | None]] = {}
 
     def resolve(ref: int | str) -> tuple[str | None, Belief | None]:
-        """(text, stored belief) of a pair end; either may be None."""
-        if isinstance(ref, int):
-            bid = belief_of_index.get(ref)
-            return text_of_index.get(ref), None if bid is None else store.get_belief(bid)
-        b = store.get_belief(ref)
-        return (None, None) if b is None else (b.content, b)
+        """(text, stored belief) of a pair end; either may be None. One
+        lookup per end, however many pairs it is in."""
+        if ref not in ends:
+            if isinstance(ref, int):
+                bid = belief_of_index.get(ref)
+                ends[ref] = (text_of_index.get(ref), None if bid is None else store.get_belief(bid))
+            else:
+                b = store.get_belief(ref)
+                ends[ref] = (None, None) if b is None else (b.content, b)
+        return ends[ref]
 
     # One transaction: one commit for the batch, not one per edge.
     with store.transaction():
