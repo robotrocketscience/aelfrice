@@ -80,15 +80,6 @@ aelf-pre-issue-hook = "aelfrice.pre_issue_create_hook:main"
 aelf-claude-memory-mirror = "aelfrice.hook_claude_memory_mirror:main"
 
 [project.optional-dependencies]
-onboard-llm = [
-    # Required only for `aelf onboard --llm-classify` (or
-    # `[onboard.llm].enabled = true`). The default install does NOT
-    # pull anthropic; the import is local to the call site so a
-    # default install has no `anthropic` symbol resolvable at any
-    # module load. Boundary policy: docs/design/llm_classifier.md § 4.
-    # 2.x sends the key as `Authorization: Bearer` and takes no `temperature` (#1845).
-    "anthropic>=2,<3",
-]
 archive = [
     # Required only for `aelf uninstall --archive`: AES-128-CBC + HMAC
     # via Fernet, with a scrypt-derived key from a user-supplied password.
