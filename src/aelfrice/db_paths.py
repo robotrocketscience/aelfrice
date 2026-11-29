@@ -880,7 +880,9 @@ def _open_existing_store(
     A path that can't be checked, such as under a folder without search
     permission, raises its `OSError`, or what `unreadable` makes of it.
     A store that is there but won't open raises
-    `ReadOnlyStoreUnavailable`. A store truncated to 0 bytes after the
+    `ReadOnlyStoreUnavailable`, except a file that holds no SQLite
+    database, which raises its `sqlite3.DatabaseError`
+    (`SQLITE_NOTADB`) for the caller to word. A store truncated to 0 bytes after the
     check is still opened, and the open writes the schema into it.
     """
     import sqlite3
@@ -1332,6 +1334,8 @@ def open_store_for_read(
     cost of a writability probe on a hot path, and nobody has measured
     what that costs.
     """
+    import sqlite3
+
     from aelfrice.store import ReadOnlyStoreUnavailable
 
     if selection is None:
@@ -1342,13 +1346,22 @@ def open_store_for_read(
     # command has no business seeding an identity sidecar there (#1415).
     if str(p) == ":memory:":
         return MemoryStore(str(p), project_context_default=store_identity(selection))
-    store = _open_existing_store(
-        p,
-        lambda: store_identity(selection),
-        lambda exc: ReadOnlyStoreUnavailable(
-            f"cannot check for a store at {p}: {exc.strerror}",
-        ),
-    )
+    try:
+        store = _open_existing_store(
+            p,
+            lambda: store_identity(selection),
+            lambda exc: ReadOnlyStoreUnavailable(
+                f"cannot check for a store at {p}: {exc.strerror}",
+            ),
+        )
+    except sqlite3.DatabaseError as exc:
+        # A file there that holds no SQLite database is a store that
+        # won't open: one line, not a traceback, and the file untouched.
+        if exc.sqlite_errorname != "SQLITE_NOTADB":
+            raise
+        raise ReadOnlyStoreUnavailable(
+            f"cannot open the store at {p}: {exc}",
+        ) from exc
     if store is None:
         raise StoreNotFound(selection)
     return store
