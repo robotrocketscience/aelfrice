@@ -977,17 +977,24 @@ def test_s0_04_f05_confirm_and_prompt_path(run: s.RunFolder) -> None:
     )
 
 
-@pytest.mark.stage0_case("S0-04")
-def test_s0_04_f05_prompt_path_with_strong_link_fixture(run: s.RunFolder) -> None:
-    c = run.case("s0_04f05p").seeded()
-    ids = c.belief_ids("%migration%")
-    other = [b for b in c.belief_ids() if b not in ids]
-    s.setup_ok(ids and other, "two beliefs for the link")
+def _strong_link_store(c: s.Case) -> None:
+    """Ruling 99's fixture: one SUPPORTS link by a direct insert, a test fixture.
+
+    The link starts at a shown belief that isn't locked (the ruling: "from a
+    shown belief whose confidence is at least 0.5"); the lock renders as a
+    lock, not as an exposure.
+    """
+    c.seeded()
+    locked = {
+        str(r[0])
+        for r in s.db_query(c.db, "select id from beliefs where lock_level != 'none'")
+    }
+    ids = [b for b in c.belief_ids("%migration%") if b not in locked]
+    other = [b for b in c.belief_ids() if b not in ids and b not in locked]
+    s.setup_ok(ids and other, "two unlocked beliefs for the link")
     import sqlite3
 
-    con = sqlite3.connect(
-        str(c.db)
-    )  # ruling 99: one SUPPORTS link by a direct insert, a test fixture
+    con = sqlite3.connect(str(c.db))
     try:
         cols = [r[1] for r in con.execute("pragma table_info(edges)")]
         row = {"src": ids[0], "dst": other[0], "type": "SUPPORTS", "weight": 1.0}
@@ -999,23 +1006,50 @@ def test_s0_04_f05_prompt_path_with_strong_link_fixture(run: s.RunFolder) -> Non
         con.commit()
     finally:
         con.close()
+
+
+def _prop_rows(c: s.Case) -> int:
+    return int(
+        s.db_query(
+            c.db,
+            "select count(*) from feedback_history where source like 'propagation:%'",
+        )[0][0]
+    )
+
+
+def _strong_link_fires(c: s.Case) -> int:
+    """3 retrieval prompts, each with a positive reply; returns the fires that propagated."""
     on = {"AELFRICE_EXPOSURE_UPDATES_POSTERIOR": "1"}
-    p0 = s.db_query(
-        c.db, "select count(*) from feedback_history where source like 'propagation:%'"
-    )[0][0]
+    wrote = 0
     for i in range(3):
-        c.ups(f"{s.QUERY} {i}", sid="fp", prompt_id=f"fp-{i}", over=on)
-        c.ups(
-            "thanks, that worked great", sid="fp", prompt_id=f"fp-t{i}", over=on
-        )  # rewrite 1
-    p1 = s.db_query(
-        c.db, "select count(*) from feedback_history where source like 'propagation:%'"
-    )[0][0]
-    s.setup_ok(p1 > p0, "main's prompt fires propagate over the fixture link")
-    g = c.status(over=on).group
+        for pid, text in ((f"fp-{i}", f"{s.QUERY} {i}"), (f"fp-t{i}", "thanks, that worked great")):
+            p0 = _prop_rows(c)
+            c.ups(text, sid="fp", prompt_id=pid, over=on)
+            wrote += 1 if _prop_rows(c) > p0 else 0
+    return wrote
+
+
+@pytest.mark.stage0_case("S0-04")
+def test_s0_04_f05_prompt_path_with_strong_link_fixture(run: s.RunFolder) -> None:
+    m = run.case("s0_04f05p_main")
+    _strong_link_store(m)
+    real = s.BIN
+    try:
+        s.BIN = s.main_bin()
+        main_wrote = _strong_link_fires(m)
+    finally:
+        s.BIN = real
+    s.setup_ok(main_wrote > 0, "main's prompt fires propagate over the fixture link")
+    c = run.case("s0_04f05p")
+    _strong_link_store(c)
+    wrote = _strong_link_fires(c)
+    s.setup_ok(wrote > 0, "the build's same fires propagate over the fixture link")
+    g = c.status(over={"AELFRICE_EXPOSURE_UPDATES_POSTERIOR": "1"}).group
     s.assert_count(g.cell("F05", "ran"), 6, "F05 ran on the prompt path")
-    assert (s.count_of(g.cell("F05", "delivered")) or 0) >= 1, (
-        "F05 delivered on the prompt path"
+    s.assert_count(
+        g.cell("F05", "delivered"),
+        wrote,
+        "F05 delivered on the prompt path: fires that wrote propagation rows",
     )
 
 
