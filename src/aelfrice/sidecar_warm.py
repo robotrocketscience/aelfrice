@@ -108,6 +108,12 @@ def spawn_sidecar_warm(env: dict[str, str] | None = None) -> bool:
     """
     if warm_disabled(env):
         return False
+    # Stage 0: K03 writes B05's ran line before the child starts, and
+    # flushes it so the line is on disk ahead of the child's own.
+    from aelfrice import feature_sites  # noqa: PLC0415
+
+    feature_sites.ran("B05")
+    feature_sites.flush()
     import subprocess  # noqa: PLC0415 — kept off the hook's import graph
     import sys  # noqa: PLC0415
 
@@ -254,5 +260,24 @@ def main() -> int:
     streams are `/dev/null`, so the audit row `_record_warm_outcome` writes
     is the only thing that survives the child.
     """
-    _record_warm_outcome(warm_sidecar())
+    outcome = warm_sidecar()
+    _record_warm_outcome(outcome)
+    _counters_finished(outcome)
     return 0
+
+
+def _counters_finished(outcome: str | None) -> None:
+    """Write B05's `finished` line after the child's own audit row.
+
+    A K11 helper run: B05 follows the SessionStart hook's setting (C03).
+    The counter module resolves the store, and the clock starts before
+    its first import (DESIGN.md section 3).
+    """
+    import time  # noqa: PLC0415
+
+    from aelfrice import feature_sites  # noqa: PLC0415
+
+    feature_sites.helper_finished(
+        "HELPER_SIDECAR_WARM", "B05", None,
+        started=time.perf_counter(), outcome=outcome,
+    )
