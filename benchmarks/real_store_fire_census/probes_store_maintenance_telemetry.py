@@ -115,7 +115,7 @@ def _a269(ctx: cc.Ctx) -> cc.Result:
 
 
 # --- A270 doctor --classify-orphans -----------------------------------------
-# cli._cmd_doctor_classify_orphans writes ~/.aelfrice/llm-classify-consented
+# The removed cli._cmd_doctor_classify_orphans wrote ~/.aelfrice/llm-classify-consented
 # with scope stored_beliefs before the paid batch. classify_orphans itself
 # rewrites type/origin via update_belief with no audit row, so the consent
 # scope is the only trace; it proves consent, not a completed batch.

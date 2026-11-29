@@ -120,6 +120,7 @@ EDGE_TYPES: Final[frozenset[str]] = frozenset(EDGE_VALENCE.keys())
 # skip them: the four kinds `/aelf:onboard` labels are written but not
 # used (no retrieval, clustering, contradiction, or feedback-propagation
 # read sees them) until the edge study decides how they should be used.
+# Plain edge counts (status, health, doctor) still include them.
 EDGE_WRITER_ONBOARD: Final[str] = "onboard"
 
 # --- Lock levels ---

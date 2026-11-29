@@ -607,8 +607,8 @@ def load_dedup_config(start: Path | None = None) -> DedupConfig:
 def format_audit_report(report: DedupAuditReport) -> str:
     """Render a `DedupAuditReport` as a human-readable plain-text block.
 
-    Used by `aelf doctor dedup`. The shape mirrors `format_orphan_report`
-    et al. in `doctor.py` so the doctor surface stays consistent.
+    Used by `aelf doctor dedup`. The shape follows the other doctor
+    reports so the doctor surface stays consistent.
     """
     lines: list[str] = []
     lines.append("aelf doctor dedup")
