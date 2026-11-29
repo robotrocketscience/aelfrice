@@ -193,7 +193,9 @@ def test_s0_09_user_store_file_unchanged_by_status(run: s.RunFolder) -> None:
     listing0 = sorted(os.listdir(a.user_dir))
     a.status("--all-stores")
     assert a.user_db.read_bytes() == before
-    new = sorted(set(os.listdir(a.user_dir)) - set(listing0))
+    # Ruling "Side files don't count": the listed store's -shm and -wal files aren't new files.
+    side = {f"{a.user_db.name}-shm", f"{a.user_db.name}-wal"}
+    new = sorted(set(os.listdir(a.user_dir)) - set(listing0) - side)
     print(f"report only: new files beside the user store: {new}")
     assert a.status("--all-stores").user_line.endswith("| locks: 1")
 

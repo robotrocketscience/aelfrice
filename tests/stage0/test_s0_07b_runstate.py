@@ -2,16 +2,14 @@
 
 ACCEPTANCE.md draft 14. Cases (c), (e), and (e F02 F03) fire main
 a1087964a's hooks first. Main's hooks are the installed binaries of a
-second environment named by `AELF_S0_MAIN_BIN`; with it unset, the main
-half runs through this tree's binaries, which is only right when this tree
-is main (the gate's own main run).
+second environment named by `AELF_S0_MAIN_BIN`, which must be set; with it
+unset these cases fail with a message saying so.
 """
 
 from __future__ import annotations
 
 import json
 import os
-from pathlib import Path
 
 import _expect as ex  # pyright: ignore[reportMissingImports]
 import _s0 as s  # pyright: ignore[reportMissingImports]
@@ -19,7 +17,6 @@ import pytest
 
 pytestmark = pytest.mark.timeout(900)
 
-MAIN_BIN = Path(os.environ.get("AELF_S0_MAIN_BIN", str(s.BIN)))
 AUDIT = "hook_audit.jsonl"
 
 
@@ -31,7 +28,7 @@ def _main_fire(
     body = s.payload(
         event, where, str(kw.pop("sid", "m1")), text, kw.pop("prompt_id", None)
     )  # type: ignore[arg-type]
-    r = c.run_cmd([str(MAIN_BIN / binary)], stdin=body, **kw)  # type: ignore[arg-type]
+    r = c.run_cmd([str(s.main_bin() / binary)], stdin=body, **kw)  # type: ignore[arg-type]
     s.setup_ok(r.returncode == 0, f"main's {binary} exits 0: {r.stderr[-200:]}")
     return r
 

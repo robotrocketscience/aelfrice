@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from pathlib import Path
 from typing import Any
 
@@ -181,6 +182,14 @@ def b02_candidate(c: s.Case, sid: str, n: int) -> str:
     s.setup_ok(r.returncode == 0, f"onboard candidate note: {r.stderr}")
     new = [b for b in c.belief_ids() if b not in before]
     s.setup_ok(new, "the candidate note made a belief")
+    # ACCEPTANCE.md:163 (r19): `aelf onboard` doesn't take AELF_SESSION_ID, so the
+    # harness sets the new belief's session to the Stop session in the temp store.
+    con = sqlite3.connect(str(c.db))
+    try:
+        con.execute("update beliefs set session_id = ? where id = ?", (sid, new[0]))
+        con.commit()
+    finally:
+        con.close()
     for _ in range(3):
         r = c.aelf("confirm", new[0])
         s.setup_ok(r.returncode == 0, f"confirm candidate: {r.stderr}")

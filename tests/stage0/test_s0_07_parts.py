@@ -408,6 +408,14 @@ def test_s0_07_first_delivery_trim_case(run: s.RunFolder, rid: str) -> None:
         )
         log = c.store_dir / "hook_audit.jsonl"
         quiet = c.store_dir / "unused"
+        # ACCEPTANCE.md:166: the quiet fire emits no block. The lock is what makes
+        # SessionStart emit one, so it is dropped after the day -7 write.
+        for (bid,) in s.db_query(
+            c.db, "select id from beliefs where locked_at is not null"
+        ):
+            r = c.aelf("unlock", str(bid))
+            s.setup_ok(r.returncode == 0, f"aelf unlock: {r.stderr[-200:]}")
+        c.expected_locks.clear()
     else:
         c.fire(
             "aelf-search-tool-hook",
@@ -428,10 +436,13 @@ def test_s0_07_first_delivery_trim_case(run: s.RunFolder, rid: str) -> None:
                 "aelf-session-start-hook",
                 "SessionStart",
                 sid=f"q{shift}",
-                over={**nowarm, "AELFRICE_MEMORY_BLOCK": "0"},
+                over=nowarm,
                 shift_days=shift,
             )
-            s.setup_ok(c2.returncode == 0, "quiet SessionStart exits 0")
+            s.setup_ok(
+                c2.returncode == 0 and c2.stdout == "",
+                "quiet SessionStart emits no block",
+            )
         else:
             c2 = c.fire(
                 "aelf-search-tool-hook",
@@ -931,26 +942,36 @@ def test_s0_04_f05_confirm_and_prompt_path(run: s.RunFolder) -> None:
         "select id from beliefs where valid_to is null and id not in (select src from edges) and id not in (select dst from edges) limit 1",
     )
     s.setup_ok(lonely, "a belief with no neighbours")
-    wrote = 0
+    wrote = runs = wrote_runs = 0
+
+    def prop_rows() -> int:
+        return int(
+            s.db_query(
+                c.db,
+                "select count(*) from feedback_history where source like 'propagation:%'",
+            )[0][0]
+        )
+
+    # Every probed source is a real confirm run; the expectation counts them all.
     for src, _n in srcs:
-        p0 = s.db_query(
-            c.db,
-            "select count(*) from feedback_history where source like 'propagation:%'",
-        )[0][0]
+        p0 = prop_rows()
         c.aelf("confirm", str(src))
-        p1 = s.db_query(
-            c.db,
-            "select count(*) from feedback_history where source like 'propagation:%'",
-        )[0][0]
-        if p1 - p0 >= 2:
-            wrote = p1 - p0
+        runs += 1
+        wrote = prop_rows() - p0
+        wrote_runs += 1 if wrote > 0 else 0
+        if wrote >= 2:
             break
     s.setup_ok(wrote >= 2, "a 2-neighbour confirm wrote 2 or more propagation rows")
+    p0 = prop_rows()
     c.aelf("confirm", str(lonely[0][0]))
+    runs += 1
+    wrote_runs += 1 if prop_rows() > p0 else 0
     g = c.status().group
-    s.assert_count(g.cell("F05", "ran"), 2, "F05 ran: two confirm runs")
+    s.assert_count(g.cell("F05", "ran"), runs, "F05 ran: the confirm runs made")
     s.assert_count(
-        g.cell("F05", "delivered"), 1, "F05 delivered: one run wrote propagation rows"
+        g.cell("F05", "delivered"),
+        wrote_runs,
+        "F05 delivered: runs that wrote propagation rows",
     )
 
 

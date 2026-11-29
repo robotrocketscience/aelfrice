@@ -164,6 +164,10 @@ def _on_env(rid: str) -> tuple[dict[str, str], str | None]:
     return {env: val}, None
 
 
+ALWAYS_COUNTING = {"H01", "F01", "F05", *DEFAULT_ON_K01}
+"""Rows every prompt fire counts (DESIGN.md:550; CHECK_1), fired in each on_* scenario."""
+
+
 def scen_step_on(rid: str) -> Callable[[s.Case, int], tuple[ex.Expect, set[str]]]:
     def run_it(c: s.Case, k: int) -> tuple[ex.Expect, set[str]]:
         env, toml = _on_env(rid)
@@ -200,7 +204,7 @@ def scen_step_on(rid: str) -> Callable[[s.Case, int], tuple[ex.Expect, set[str]]
             e.loose[rid] = "delivered source format not given outside src/"
         else:
             ex.step_expect(e, c.store_dir, rid)
-        return e, {rid}
+        return e, {rid, *ALWAYS_COUNTING}
 
     return run_it
 
@@ -368,12 +372,16 @@ def _peer_commands(c: s.Case, k: int) -> dict[str, dict[str, int | str]]:
         ["graph", "--seed-id", ids[0]],
         ["export-canvas", "--seed-id", ids[0]],
     ]
-    dl = 0
+    dl = ran = 0
     for i in range(k):
-        r = c.aelf(*cmds[i % len(cmds)])
-        s.setup_ok(r.returncode == 0, f"aelf {cmds[i % len(cmds)][0]} exits 0")
+        cmd = cmds[i % len(cmds)]
+        r = c.aelf(*cmd)
+        s.setup_ok(r.returncode == 0, f"aelf {cmd[0]} exits 0")
         dl += 1 if "[scope:peer]" in r.stdout else 0
-    return {"L15": {"ran": k, "delivered": dl}}
+        # Ruling "No, only peer reads": a graph or export-canvas run on a local
+        # seed id reads no peer, so ran counts search and reason runs (3 and 5).
+        ran += 1 if cmd[0] in ("search", "reason") else 0
+    return {"L15": {"ran": ran, "delivered": dl}}
 
 
 SCENARIOS: dict[

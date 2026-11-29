@@ -6,7 +6,6 @@ subfolder (ruling 96). Marker syntax is from docs/user/CONFIG.md `[store]`.
 
 from __future__ import annotations
 
-import os
 import shutil
 from collections.abc import Callable
 from pathlib import Path
@@ -18,7 +17,6 @@ import pytest
 
 pytestmark = pytest.mark.timeout(1500)
 
-MAIN_BIN = Path(os.environ.get("AELF_S0_MAIN_BIN", str(s.BIN)))
 GITC = [
     "-c",
     "user.name=s0",
@@ -212,6 +210,12 @@ def test_s0_14b_shared_folder_matched_by_session(run: s.RunFolder) -> None:
 
 # ---------------------------------------------------------------- S0-14c
 
+
+def _no_tag(kw: dict[str, Any]) -> dict[str, Any]:
+    """The fire kwargs without the K02 text tag."""
+    return {k: v for k, v in kw.items() if k != "tag"}
+
+
 PAYLOADS: list[tuple[str, str, Callable[[s.Case, Path, dict[str, Any]], Any]]] = [
     (
         "K02",
@@ -219,10 +223,10 @@ PAYLOADS: list[tuple[str, str, Callable[[s.Case, Path, dict[str, Any]], Any]]] =
         lambda c, cwd, kw: c.fire(
             "aelf-transcript-logger",
             "UserPromptSubmit",
-            "turn asks about the migration check",
+            f"turn asks about the migration check{kw.pop('tag', '')}",
             sid="pc",
             cwd=cwd,
-            **kw,
+            **_no_tag(kw),
         ),
     ),
     (
@@ -234,7 +238,7 @@ PAYLOADS: list[tuple[str, str, Callable[[s.Case, Path, dict[str, Any]], Any]]] =
             "grep -rn migration .",
             sid="pb",
             cwd=cwd,
-            **kw,
+            **_no_tag(kw),
         ),
     ),
     (
@@ -246,7 +250,7 @@ PAYLOADS: list[tuple[str, str, Callable[[s.Case, Path, dict[str, Any]], Any]]] =
             "migration",
             sid="pg",
             cwd=cwd,
-            **kw,
+            **_no_tag(kw),
         ),
     ),
     (
@@ -258,7 +262,7 @@ PAYLOADS: list[tuple[str, str, Callable[[s.Case, Path, dict[str, Any]], Any]]] =
             "look into the migration check",
             sid="pa",
             cwd=cwd,
-            **kw,
+            **_no_tag(kw),
         ),
     ),
     (
@@ -270,7 +274,7 @@ PAYLOADS: list[tuple[str, str, Callable[[s.Case, Path, dict[str, Any]], Any]]] =
             "gh issue create --title probe --body x",
             sid="pi",
             cwd=cwd,
-            **kw,
+            **_no_tag(kw),
         ),
     ),
     (
@@ -283,7 +287,7 @@ PAYLOADS: list[tuple[str, str, Callable[[s.Case, Path, dict[str, Any]], Any]]] =
             sid="pm",
             cwd=cwd,
             payload_extra={"file_path": str(sc.memory_file(c))},
-            **kw,
+            **_no_tag(kw),
         ),
     ),
 ]
@@ -390,8 +394,10 @@ def _main_git_calls(
     log.write_text("")
     real = s.BIN
     try:
-        s.BIN = MAIN_BIN  # fire() builds argv from s.BIN
-        fire(c, cwd, {"unset": unset})
+        s.BIN = s.main_bin()  # fire() builds argv from s.BIN
+        # Distinct K02 text: the logger drops a repeat line within 2 seconds
+        # (DESIGN.md:102), so main's fire mustn't make the build's a repeat.
+        fire(c, cwd, {"unset": unset, "tag": " (main's fire)"})
     finally:
         s.BIN = real
     for f in _counter_files(c.run.root):
@@ -425,14 +431,18 @@ def test_s0_14c_marker_errors_write_no_line(run: s.RunFolder, n: int) -> None:
             f"case {n}: aelf {argv[0]} exit {r.returncode}",
         )
     git_log = c.write_git_counter_stub()
+    over: list[str] = []
     for stage, rid, fire in PAYLOADS:
+        main_calls = _main_git_calls(c, cwd, NO_DB, fire, git_log)
         git_log.write_text("")
         r = fire(c, cwd, {"unset": NO_DB})
         assert r.returncode == 0, (
             f"case {n} {stage}: exit {r.returncode}, main's hook exits 0 on a marker error (CONFIG.md)"
         )
         assert not _counter_files(c.run.root), f"case {n} {stage} wrote a counters line"
-        assert len(git_log.read_text().splitlines()) <= (1 if stage == "K05" else 0), (
-            f"case {n} {stage} git calls"
-        )
-    del rid
+        calls = len(git_log.read_text().splitlines())
+        if calls > main_calls:  # ACCEPTANCE.md:186: no more than main's same fire
+            over.append(
+                f"{stage}/{rid}: {calls} git calls, main's same fire {main_calls}"
+            )
+    assert not over, f"case {n}: {over}"
