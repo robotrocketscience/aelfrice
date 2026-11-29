@@ -45,7 +45,9 @@ from aelfrice.classification_core import (
     classify_sentence,
     get_source_adjusted_prior,
 )
-from aelfrice.claude_memory import derive_memory_dir, parse_memory_file
+from aelfrice.claude_memory import (
+    derive_memory_dir, is_memory_index, parse_memory_file,
+)
 from aelfrice.derivation import (
     DerivationInput,
     RouteOverrides,
@@ -195,12 +197,12 @@ def store_current_version(
     version that a person or another pass retired stays retired. Returns
     the stored id.
     """
-    belief_id, _ = store.insert_or_corroborate(
+    belief_id, inserted = store.insert_or_corroborate(
         belief, source_type=CORROBORATION_SOURCE_CLAUDE_MEMORY,
     )
     if belief_id != belief.id:
         return belief_id
-    if restore:
+    if restore and not inserted:
         last = store.list_feedback_events(belief_id, limit=1)
         if (
             last and last[0].source == FEEDBACK_SOURCE_CLAUDE_MEMORY_RETIRE
@@ -320,7 +322,7 @@ def _fact_files(memory_dir: Path) -> list[tuple[Path, str]]:
     """``(path, text)`` of each readable fact file, ``MEMORY.md`` skipped."""
     files: list[tuple[Path, str]] = []
     for path in sorted(memory_dir.glob("*.md")):
-        if path.name == "MEMORY.md" or not path.is_file():
+        if is_memory_index(path) or not path.is_file():
             continue
         try:
             files.append(

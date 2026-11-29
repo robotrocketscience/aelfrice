@@ -260,7 +260,7 @@ def _legacy_versions(env: Env, name: str, bodies: list[str]) -> list[str]:
 
 def test_repair_lists_then_retires_legacy_versions_only_with_apply(env: Env) -> None:
     path = env.memory / "ledger.md"
-    ids = _legacy_versions(env, "ledger.md", [_ledger(n) for n in (2, 3, 4)])
+    _legacy_versions(env, "ledger.md", [_ledger(n) for n in (2, 3, 4)])
     # A mirrored belief that no current fact file accounts for: its file
     # is gone, and its first line matches no other file.
     gone = env.write_fact("gone.md", "The wombat roster is kept by hand.")
