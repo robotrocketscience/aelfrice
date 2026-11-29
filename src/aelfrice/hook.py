@@ -276,6 +276,112 @@ def __getattr__(name: str) -> Any:
     )
 
 
+# ---------------------------------------------------------------------------
+# Feature counters (stage 0)
+# ---------------------------------------------------------------------------
+#
+# The four console scripts this module serves (K01, K03, K04, K09) begin a
+# counter run in their `main_*` entry point, so a test that calls
+# `user_prompt_submit()` or `stop()` in process writes no counter line.
+# `aelfrice.feature_counters` is imported only there, after the start time
+# is read. Every site below goes through `_count`, which loads nothing
+# unless that module is already loaded, so `import aelfrice.hook` and an
+# in-process fire keep their module counts (#1351, #1527).
+
+_FEATURE_COUNTERS_MODULE: Final[str] = "aelfrice.feature_counters"
+
+
+def _counters_begin(stage: str) -> None:
+    """Begin this hook process's counter run. Fail-soft.
+
+    The counter module resolves the store, so the lookup is timed as
+    counter code (DESIGN.md section 3); the clock starts before its first
+    import.
+    """
+    try:
+        from aelfrice import feature_sites  # noqa: PLC0415
+    except Exception:
+        return
+    feature_sites.begin_hook(stage, started=time.perf_counter())
+
+
+_feature_sites_mod: Any = None
+"""`aelfrice.feature_sites`, cached once a counter run exists."""
+
+
+def _fsites() -> Any:
+    """`aelfrice.feature_sites`, or None when this process runs no counters."""
+    global _feature_sites_mod
+    if _feature_sites_mod is None:
+        if _FEATURE_COUNTERS_MODULE not in sys.modules:
+            return None
+        try:
+            from aelfrice import feature_sites  # noqa: PLC0415
+        except Exception:
+            return None
+        _feature_sites_mod = feature_sites
+    return _feature_sites_mod
+
+
+def _count(row: str, event: str = "ran", *, once: bool = False) -> None:
+    """Write one counters-log line for `row` when the run may. Fail-soft."""
+    fs = _fsites()
+    if fs is not None:
+        fs.record(row, event, once=once)
+
+
+def _count_step(row: str) -> None:
+    """A step row's ran line, at most one per run."""
+    _count(row, "ran", once=True)
+
+
+def _tags_collecting() -> bool:
+    """True while this K01 run collects step tags (C01 on)."""
+    fs = _fsites()
+    return fs is not None and fs.collecting()
+
+
+def _count_check(row: str) -> bool:
+    """True when this run may write `row`'s lines."""
+    fs = _fsites()
+    return fs is not None and fs.record_check(row)
+
+
+def _block_step(row: str) -> None:
+    """Record that step `row` changed the prompt hook's block."""
+    fs = _fsites()
+    if fs is not None:
+        fs.block_step(row)
+
+
+def _tag_step(row: str, beliefs: Iterable[Any]) -> None:
+    """Tag beliefs that step `row` added or moved."""
+    fs = _fsites()
+    if fs is not None:
+        fs.tag(row, beliefs)
+
+
+def _counters_join() -> None:
+    """Join the store list after a read-write store open."""
+    fs = _fsites()
+    if fs is not None:
+        fs.join_store()
+
+
+def _counters_flush() -> None:
+    """Write buffered lines now, before a helper starts."""
+    fs = _fsites()
+    if fs is not None:
+        fs.flush()
+
+
+def _counters_finish() -> None:
+    """Flush the run's lines and write its timing line."""
+    fs = _fsites()
+    if fs is not None:
+        fs.finish()
+
+
 DEFAULT_HOOK_TOKEN_BUDGET: Final[int] = 1500
 """Conservative default budget for hook-injected context.
 
@@ -2540,8 +2646,12 @@ def _write_hook_audit_record(
     source: str | None = None,
     config: HookAuditConfig | None = None,
     stderr: IO[str] | None = None,
-) -> None:
+) -> bool:
     """Build and append a hook-audit record. Fail-soft.
+
+    Returns True when the record reached the append (the audit is on and
+    the store is a file), so a caller can pair a counters-log line with
+    the row.
 
     No-op when audit is disabled by config. The record captures the
     full rendered block so a reviewer can see *exactly* what the hook
@@ -2583,14 +2693,14 @@ def _write_hook_audit_record(
     """
     cfg = config if config is not None else load_hook_audit_config(stderr=stderr)
     if not cfg.enabled:
-        return
+        return False
     try:
         p = db_path()
         if str(p) == ":memory:":
-            return
+            return False
         audit_path = _audit_path_for_db(p)
     except Exception:
-        return
+        return False
     record: dict[str, object] = {
         "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "hook": hook,
@@ -2604,6 +2714,8 @@ def _write_hook_audit_record(
         record["session_id"] = session_id
     if beliefs is not None:
         record["beliefs"] = [_serialize_belief_for_audit(b) for b in beliefs]
+    if hook == AUDIT_HOOK_USER_PROMPT_SUBMIT:
+        _add_step_fields(record)
     if latency_ms is not None:
         record["latency_ms"] = int(latency_ms)
     if prompt_shape_gate_skip is not None:
@@ -2625,6 +2737,29 @@ def _write_hook_audit_record(
     if source:
         record["source"] = source
     _append_audit(audit_path, record, cfg.max_bytes, stderr=stderr)
+    return True
+
+
+def _add_step_fields(record: dict[str, object]) -> None:
+    """Add the stage 0 step tags and block-level field to a prompt row.
+
+    Only while the run collects them (K01 with C01 on): each belief
+    record gains `steps`, the steps that added or moved it, and the row
+    gains `block_steps`, the steps that changed the block. Fail-soft.
+    """
+    fs = _fsites()
+    if fs is None or not fs.collecting():
+        return
+    try:
+        for rec in cast(list[dict[str, object]], record.get("beliefs") or []):
+            steps = fs.belief_steps(str(rec.get("id")))
+            if steps is not None:
+                rec[fs.BELIEF_STEPS_KEY] = steps
+        block = fs.block_steps()
+        if block is not None:
+            record[fs.BLOCK_STEPS_KEY] = block
+    except Exception:
+        pass
 
 
 def _last_sidecar_outcome() -> str | None:
@@ -3317,7 +3452,16 @@ def user_prompt_submit(
         # binds `outcome` to a `BlockCeilingOutcome` further down, and a
         # second annotation on the same name is a type error rather than
         # a shadow.
+        # Stage 0: collect step tags and the block-level field for this
+        # fire's audit row, while the run writes K01's rows (C01 on).
+        _fs_begin = _fsites()
+        if _fs_begin is not None:
+            _fs_begin.begin_tags()
         command_outcome: CommandOutcome | None = None
+        # Stage 0: A02 (typed command) and A04 (session-start sub-block)
+        # are reached on every fire with a parsed prompt.
+        _count_step("A02")
+        _count_step("A04")
         try:
             command_outcome = execute_aelf_command(
                 prompt, session_id=session_id, stderr=serr
@@ -3326,6 +3470,8 @@ def user_prompt_submit(
             # Belt for the executor's own net. A command must never cost
             # this prompt its memory injection.
             command_outcome = None
+        if command_outcome is not None and command_outcome.took_effect:
+            _count("A02", "delivered", once=True)
         if command_outcome is not None:
             # #1622: record the outcome HERE, before anything else in the
             # turn can fail. The retrieval below can raise or be killed at
@@ -3430,6 +3576,7 @@ def user_prompt_submit(
             if str(p) != ":memory:":
                 p.parent.mkdir(parents=True, exist_ok=True)
                 ups_store = MemoryStore(str(p))
+                _counters_join()
         except Exception:
             ups_store = None
         # #578: detect first prompt of a new session and build the
@@ -3453,6 +3600,7 @@ def user_prompt_submit(
                 )
                 cadence_resume_block = _maybe_read_cadence_resume(serr)
                 if cadence_resume_block:
+                    _block_step("P14")
                     if session_start_block:
                         session_start_block = (
                             cadence_resume_block + "\n\n" + session_start_block
@@ -3524,6 +3672,7 @@ def user_prompt_submit(
                     room_chars=max(0, ck_room),
                 )
                 if ck_body:
+                    _block_step("P14")
                     cadence_checkpoint_block = (
                         f"<cadence-checkpoint>\n{ck_body}\n</cadence-checkpoint>"
                     )
@@ -3576,6 +3725,7 @@ def user_prompt_submit(
         # by the category rerank below. Drives the <category-focus> note.
         category_focus: list[str] = []
         if config.prompt_shape_gate_enabled:
+            _count_step("L12")
             gate_skip, gate_reason = _should_skip_bm25(prompt)
         retrieve_start = time.monotonic()
         # Bound on every path, not only the retrieving one (CodeQL 566).
@@ -3620,6 +3770,7 @@ def user_prompt_submit(
             # `prompt`, not this augmented query.
             retrieval_query = prompt
             if config.conversation_aware_query_enabled:
+                _count_step("L13")
                 try:
                     payload_for_turns: dict[str, object] = (
                         cast(dict[str, object], json.loads(raw))
@@ -3663,8 +3814,22 @@ def user_prompt_submit(
                 prompt_override_scope,
             )
 
+            # Stage 0: the belief tags in this fire's audit row come from
+            # the fire's main retrieval on; the session-start and cadence
+            # retrievals above don't tag the row's beliefs.
+            _fs = _fsites()
+            _l13_tagging = False
+            if _fs is not None and _fs.collecting():
+                _fs.reset_belief_tags()
+                _l13_tagging = retrieval_query != prompt
             with prompt_override_scope(prompt):
                 hits = _retrieve(retrieval_query, budget, store=ups_store)
+            if _l13_tagging:
+                # The conversation-aware query replaced the prompt, so it
+                # chose every belief retrieval returned past the locks.
+                _tag_step("L13", [h for h in hits if not _is_user_locked(h)])
+            # A01's lock count runs on every fire the gate doesn't skip.
+            _count_step("A01")
             # #858 defect 3: drop hits whose stored project_context is
             # non-empty AND does not match the active in-process
             # context. '' on either side means "no filter": legacy
@@ -3677,7 +3842,11 @@ def user_prompt_submit(
             # #856: drop beliefs the user has scope-out'd this session
             # BEFORE telemetry / dedup / format so downstream counts
             # reflect what was actually injected.
+            _count_step("A03")
+            _n_before_exclusions = len(hits)
             hits = _filter_session_exclusions(hits, session_id)
+            if len(hits) < _n_before_exclusions:
+                _block_step("A03")
             # #1126: category rerank-on-trigger. When a category fires
             # (always-on, or a keyword phrase in the prompt), lift its
             # member beliefs to the TOP of the retrieval output and pull in
@@ -3743,7 +3912,11 @@ def user_prompt_submit(
             hits_pre_dedup = list(hits)
             # AC6: optional dedup before formatting.
             if config.collapse_duplicate_hashes:
+                _count_step("P13")
+                _n_before_dedup = len(hits)
                 hits = _dedup_by_content_hash(hits)
+                if len(hits) < _n_before_dedup:
+                    _count("P13", "delivered", once=True)
             # #2023: two beliefs whose text differs only past the cap
             # render as the same element, so drop by the rendered text.
             # An exact repeat stays with the option above.
@@ -3820,10 +3993,15 @@ def user_prompt_submit(
             # (see injection_ledger's module docstring).
             already_rendered: frozenset[str] = frozenset()
             if _turn_differential_enabled():
+                _count_step("P12")
                 from aelfrice.injection_ledger import (  # noqa: PLC0415
                     read_rendered,
                 )
                 already_rendered = read_rendered(session_id)
+                if already_rendered and _tags_collecting() and any(
+                    h.id in already_rendered for h in hits
+                ):
+                    _block_step("P12")
             # #578: inject session-start sub-block on first prompt.
             if session_start_block:
                 body = _format_hits_with_session_start(
@@ -4367,6 +4545,9 @@ def user_prompt_submit(
                 ups_store.close()
             except Exception:
                 pass
+        _fs_end = _fsites()
+        if _fs_end is not None:
+            _fs_end.end_tags()
     return 0
 
 
@@ -4400,12 +4581,14 @@ def _maybe_phantom_opportunity_block(
         config = load_phantom_generation_config(start=cwd)
         if not config.enabled:
             return ""
+        _count_step("P16")
         p = db_path()
         if str(p) == ":memory:":
             return ""
         from aelfrice.store import MemoryStore  # noqa: PLC0415
 
         store = MemoryStore(str(p))
+        _counters_join()
         try:
             opportunities = evaluate_opportunities(
                 prompt=prompt,
@@ -4419,9 +4602,12 @@ def _maybe_phantom_opportunity_block(
             )
         finally:
             store.close()
-        return format_opportunity_note(
+        note = format_opportunity_note(
             opportunities, auto_dispatch=config.auto_dispatch
         )
+        if note:
+            _block_step("P16")
+        return note
     except Exception as exc:  # fail-soft: never break the hook
         print(
             f"aelfrice: phantom trigger failed (non-fatal): {exc}",
@@ -4460,12 +4646,17 @@ def _maybe_phantom_promotion_block(
         config = load_phantom_promotion_config(start=cwd)
         if not config.enabled and not config.auto_promote:
             return ""
+        if config.enabled:
+            _count_step("P17")
+        if config.auto_promote:
+            _count_step("P18")
         p = db_path()
         if str(p) == ":memory:":
             return ""
         from aelfrice.store import MemoryStore  # noqa: PLC0415
 
         store = MemoryStore(str(p))
+        _counters_join()
         try:
             # #1650: promote first, so a phantom promoted now is no longer a
             # candidate for the note below. The notice counts against the
@@ -4491,8 +4682,13 @@ def _maybe_phantom_promotion_block(
             )
         finally:
             store.close()
+        promotion_note = format_promotion_note(opportunities)
+        if promotion_note:
+            _block_step("P17")
+        if notice:
+            _block_step("P18")
         return "\n".join(
-            part for part in (notice, format_promotion_note(opportunities)) if part
+            part for part in (notice, promotion_note) if part
         )
     except Exception as exc:  # fail-soft: never break the hook
         print(
@@ -4680,6 +4876,7 @@ def _substitute_exploration_slots(
             return hits
         if not is_exploration_enabled(start=cwd, store=store):
             return hits
+        _count_step("L09")
 
         from aelfrice.exploration import (  # noqa: PLC0415
             derive_seed,
@@ -4766,6 +4963,7 @@ def _substitute_exploration_slots(
 
         displaced_ids = {b.id for b in displaced}
         out = [b for b in hits if b.id not in displaced_ids] + drawn
+        _tag_step("L09", cast("list[Any]", drawn))
 
         try:
             store.record_exploration(
@@ -5104,6 +5302,7 @@ def _filter_by_project_context(hits: list[Belief]) -> list[Belief]:
     active = active_project_context()
     if not active:
         return hits
+    _count_step("L14")
     out: list[Belief] = []
     for b in hits:
         if b.scope != BELIEF_SCOPE_PROJECT:
@@ -5111,6 +5310,8 @@ def _filter_by_project_context(hits: list[Belief]) -> list[Belief]:
             continue
         if b.project_context == "" or b.project_context == active:
             out.append(b)
+    if len(out) < len(hits):
+        _block_step("L14")
     return out
 
 
@@ -5525,6 +5726,7 @@ def _split_belief_lines(
             is_provenance_render_enabled,
         )
         provenance_render = is_provenance_render_enabled()
+    _count_step("P09")
     hits = order_for_injection(hits, policy)
     belief_lines: list[str] = []
     manifest_lines: list[str] = []
@@ -5548,6 +5750,7 @@ def _split_belief_lines(
             continue
         belief_lines.append(_belief_element_line(h))
     if provenance_render:
+        _count_step("P10")
         belief_lines = _group_by_provenance(
             hits, belief_lines, already_rendered=already_rendered
         )
@@ -5776,7 +5979,9 @@ def _open_store() -> MemoryStore:
     p = db_path()
     if str(p) != ":memory:":
         p.parent.mkdir(parents=True, exist_ok=True)
-    return MemoryStore(str(p))
+    store = MemoryStore(str(p))
+    _counters_join()
+    return store
 
 
 @contextmanager
@@ -5797,6 +6002,7 @@ def _store_handle(store: MemoryStore | None) -> Iterator[MemoryStore | None]:
         yield None
         return
     fresh = MemoryStore(str(p))
+    _counters_join()
     try:
         yield fresh
     finally:
@@ -6044,6 +6250,7 @@ def apply_sentiment_feedback(
         toml_cfg = _load_aelfrice_toml(stderr=serr)
         if not sf.is_enabled(toml_cfg):
             return 0
+        _count_step("F01")
         signal = sf.detect_sentiment(prompt)
         if signal is None:
             return 0
@@ -6161,6 +6368,7 @@ def _apply_category_boost(
         toml_cfg = _load_aelfrice_toml(start=payload_cwd, stderr=stderr)
         if not catmod.is_enabled(toml_cfg):
             return hits, []
+        _count_step("P11")
         store = _open_store()
         try:
             fired = catmod.match_prompt(prompt, store.list_categories())
@@ -7384,6 +7592,7 @@ def session_start(
     recap_line: str | None = None
     recap_enabled = _recap_enabled()
     if recap_enabled:
+        _count("B07")
         try:
             from aelfrice.feed_log import (  # noqa: PLC0415
                 feed_path as _feed_path,
@@ -7507,7 +7716,7 @@ def session_start(
             _begin_injection_epoch(session_id, hits)
             # #280 mitigation 3: per-turn audit of the rendered block.
             # #321 additive fields: beliefs[], latency_ms, tokens.
-            _write_hook_audit_record(
+            _ss_row_written = _write_hook_audit_record(
                 hook=AUDIT_HOOK_SESSION_START,
                 prompt="",
                 rendered_block=body,
@@ -7520,6 +7729,10 @@ def session_start(
                 source=source,
                 stderr=serr,
             )
+            if _ss_row_written:
+                # Stage 0: H02's first-delivery line comes with every
+                # `session_start` row (ruling 84 re-ask).
+                _count("H02", "first_delivery")
         # #1031: carry the context-rebuilder block on the post-compaction
         # SessionStart, the channel the harness honors (PreCompact cannot
         # inject `additionalContext`). Raw stdout here is added to context
@@ -7574,6 +7787,7 @@ def session_start(
         try:
             if recap_line:
                 print(recap_line, file=sout)
+                _count("B07", "delivered")
             _write_recap_last_ts(_utc_now_iso())
         except Exception:
             # never break SessionStart on recap-side errors
@@ -8310,6 +8524,9 @@ def _core_gate_label_in_background(
             session_id=session_id,
             created_at=_utc_now_iso(),
         )
+    # Stage 0: K04 writes B02's ran line before the child starts.
+    _count("B02")
+    _counters_flush()
     if not background.spawn(batch_id, db_path=store.db_path, claude=claude):
         background.report_spawn_failure(store.db_path, batch_id, stderr)
     return batch_id
@@ -8410,6 +8627,7 @@ def _maybe_core_gate_session_end(
         return False
     if override is None and not _core_gate_session_end_toml_enabled(start, stderr):
         return False
+    _count("B03")
 
     from aelfrice.core_gate import current_classifier_version  # noqa: PLC0415
     from aelfrice.models import (  # noqa: PLC0415
@@ -8451,6 +8669,7 @@ def _maybe_core_gate_session_end(
         },
     }))
     stdout.write("\n")
+    _count("B03", "delivered")
     return True
 
 
@@ -8519,6 +8738,10 @@ def stop(
             store = _open_store()
         except Exception:
             store = None
+        # Stage 0: H03's delivered line counts a Stop fire that delivered
+        # anything, once (ruling 26): an auto-lock write or the core-gate
+        # continuation.
+        stop_delivered = False
         if store is not None:
             try:
                 candidates = _collect_lock_candidates(store, session_id)
@@ -8537,10 +8760,11 @@ def stop(
                 # so a failure here costs only the batch, never the lock
                 # listing above or the cadence checkpoint below.
                 try:
-                    _maybe_core_gate_session_end(
+                    if _maybe_core_gate_session_end(
                         store, cast(dict[str, Any], payload), session_id,
                         env=env, stdout=sout, stderr=serr,
-                    )
+                    ):
+                        stop_delivered = True
                 except Exception as exc:
                     print(
                         "aelfrice: core-gate session-end batch failed "
@@ -8564,6 +8788,8 @@ def stop(
                     )
             finally:
                 store.close()
+        if stop_delivered:
+            _count("H03", "delivered")
         # Cadence checkpoint (#749 P1) runs independently of the lock-
         # prompt path so an empty-candidates session still fires when
         # the configured policy says it should.
@@ -9019,6 +9245,7 @@ def _maybe_run_ups_cadence_checkpoint(
     )
     if not resolve_cadence_enabled(start=cwd):
         return None
+    _count_step("P14")
     policy = resolve_cadence_policy(start=cwd)
 
     if policy == POLICY_P1_EVERY_K_TURNS:
@@ -9237,6 +9464,7 @@ def _maybe_log_cadence_shadow_tick(
     try:
         if not resolve_cadence_shadow_mode_enabled(start=cwd):
             return
+        _count("P15")
 
         # Gather all policy inputs into one full config. Shadow predicates
         # are policy-agnostic, so a single cfg with every knob populated
@@ -9616,6 +9844,7 @@ def _maybe_run_wonder_autogc(stderr: IO[str]) -> None:
     """
     if not _wonder_autogc_enabled():
         return
+    _count("B06")
     try:
         from aelfrice.wonder.lifecycle import wonder_gc
 
@@ -9637,6 +9866,10 @@ def _maybe_run_wonder_autogc(stderr: IO[str]) -> None:
                     ttl_days=ttl_days,
                     trigger="sessionstart_autogc",
                 )
+                # Stage 0: B06's first-delivery line comes with every
+                # `wonder.gc` row (ruling 84 re-ask).
+                if _count_check("B06") and feed_log.is_enabled():
+                    _count("B06", "first_delivery")
             except Exception:
                 # Feed log is best-effort telemetry; a write failure must
                 # not suppress the operator-facing stderr notice below.
@@ -9732,25 +9965,45 @@ def build_session_start_recap_line(
 def main() -> int:
     """Entry point for `python -m aelfrice.hook`."""
     ensure_utf8_streams()
-    return user_prompt_submit()
+    _counters_begin("K01")
+    _count("H01")
+    try:
+        return user_prompt_submit()
+    finally:
+        _counters_finish()
 
 
 def main_pre_compact() -> int:
     """Entry point for the PreCompact hook console script."""
     ensure_utf8_streams()
-    return pre_compact()
+    _counters_begin("K09")
+    _count("H05")
+    try:
+        return pre_compact()
+    finally:
+        _counters_finish()
 
 
 def main_session_start() -> int:
     """Entry point for the SessionStart hook console script."""
     ensure_utf8_streams()
-    return session_start()
+    _counters_begin("K03")
+    _count("H02")
+    try:
+        return session_start()
+    finally:
+        _counters_finish()
 
 
 def main_stop() -> int:
     """Entry point for the Stop hook console script (#582)."""
     ensure_utf8_streams()
-    return stop()
+    _counters_begin("K04")
+    _count("H03")
+    try:
+        return stop()
+    finally:
+        _counters_finish()
 
 
 if __name__ == "__main__":
