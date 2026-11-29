@@ -168,10 +168,6 @@ MANIFEST: dict[str, tuple[str, str]] = {
         MOVES,
         "carries the snapshot's posterior back on a review decision",
     ),
-    "doctor.py::classify_orphans::update_belief": (
-        MOVES,
-        "orphan reclassification; posterior rides along",
-    ),
     "cli.py::_cmd_lock::update_belief": (
         MOVES,
         "four call sites in one function (resolve, tier, two window "

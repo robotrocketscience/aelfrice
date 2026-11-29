@@ -1,10 +1,9 @@
 """The LLM onboard classifier's request text, as a leaf module (#1658).
 
-`aelfrice.llm_classifier` sends this system prompt and builds each user
-message with `build_user_message`, and re-exports both. They live here
-so `classification_core.rule_set_hash()` can hash them on the ingest
-path without importing `llm_classifier`, whose import costs about 17 ms
-in a hook process that would otherwise never load it.
+The removed API-key classifier sent this system prompt and built each
+user message with `build_user_message`. Nothing sends them now. They
+stay because `classification_core.rule_set_hash()` hashes them, and
+dropping them would change every stored `ingest_log.rule_set_hash`.
 
 Imports here must stay leaf: the standard library only.
 """

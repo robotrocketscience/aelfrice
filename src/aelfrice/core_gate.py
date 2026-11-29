@@ -42,7 +42,8 @@ LABELS: Final[frozenset[str]] = frozenset(
 #: as for the onboard classifier. A label, not a model identity.
 CLASSIFIER_MODEL_TIER: Final[str] = "smallest"
 
-#: Largest batch the host should send in one prompt (llm_classifier.md).
+#: Largest batch the host should send in one prompt, as for onboard
+#: typing (`classification.ONBOARD_TYPING_BATCH`).
 MAX_BATCH: Final[int] = 50
 
 RUBRIC: Final[str] = """\

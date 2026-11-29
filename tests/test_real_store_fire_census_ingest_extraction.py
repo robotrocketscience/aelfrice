@@ -19,7 +19,6 @@ import sqlite3
 import subprocess
 import sys
 import time
-import types
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -469,18 +468,21 @@ def test_a161_scan_rows_make_the_filter_untraceable(ps: PlantedStore) -> None:
     assert r.detail["scan_rows"] == 4 and r.detail["scan_rows_noise"] == 0, r
 
 
-def test_a148_llm_router_fallback(ps: PlantedStore, monkeypatch: pytest.MonkeyPatch) -> None:
-    from aelfrice import llm_classifier as llm
-    from aelfrice.llm_classifier import ScannerRouter
-    from aelfrice.scanner import scan_repo
+def test_a148_llm_router_fallback(ps: PlantedStore) -> None:
+    # The API-key classifier that wrote these rows is removed; a stub
+    # router writes the same row shape its offline fallback wrote, which
+    # is what a store from before the removal still holds.
+    from aelfrice.scanner import LLMRoute, SentenceCandidate, scan_repo
 
-    def offline(*_: object, **__: object) -> object:
-        # _call_with_retries builds the SDK client; a failed build raises this.
-        raise llm.LLMTransientError("offline")
+    class OfflineRouter:
+        def classify(self, candidates: list[SentenceCandidate]) -> list[LLMRoute]:
+            return [
+                LLMRoute("factual", "agent_inferred", True, 1.0, 1.0,
+                         audit_source="onboard.llm.fallback:offline")
+                for _ in candidates
+            ]
 
-    monkeypatch.setattr(llm, "_call_with_retries", offline)
-    router = ScannerRouter(api_key="census-no-key", sdk_module=types.ModuleType("fake_sdk"))
-    scan_repo(ps.open(), make_project(ps.root), llm_router=router)
+    scan_repo(ps.open(), make_project(ps.root), llm_router=OfflineRouter())
     r = probe(ps, "A148")
     assert_fired(r, 4)
     assert r.detail == {"fallback_rows": 4}

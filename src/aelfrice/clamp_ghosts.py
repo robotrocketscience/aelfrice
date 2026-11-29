@@ -46,16 +46,11 @@ justification is auditable.
 **`route_overrides` writes (origin, α) verbatim.** `derive()` skips the
 classifier entirely on that branch (`derivation.py`, the
 `inp.route_overrides is not None` block), so `get_source_adjusted_prior`
-never runs and nothing structurally caps α. Neither shipped producer
-reaches a clampable origin with an inflated α, and they miss it for
-different reasons — worth stating, because the safety here rests on the
-producers, not on the branch:
+never runs and nothing structurally caps α. The one shipped producer
+does not reach a clampable origin with an inflated α. That is worth
+stating, because the safety here rests on the producer, not on the
+branch:
 
-- `llm_classifier` (`aelf onboard`, default on since v1.5) is
-  restricted to `{agent_inferred, document_recent}` by
-  `_PERMITTED_ORIGINS`, and takes its α from `get_source_adjusted_prior`
-  on the candidate's `doc:`/`ast:`/`git:` source label — so it is
-  deflated like any other non-user insert and tops out at 1.8, not 9.0.
 - `claude_memory_reconcile` (#985 mirror, #1089 sweep) does write the
   **undeflated** prior, up to α=9.0 — but on `origin=user_validated`,
   which `USER_PRIOR_ORIGINS` excludes.

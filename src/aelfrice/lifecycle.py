@@ -950,7 +950,7 @@ def artifact_paths(
 # `test_uninstall_artifacts`.
 
 _DOTDIR_INSTALL_STATE: Final[tuple[str, ...]] = (
-    "llm-classify-consented",      # llm_classifier.SENTINEL_FILENAME
+    "llm-classify-consented",      # consent file of the removed API-key classifier
     "spine-backfilled",            # temporal_spine.SPINE_BACKFILLED_SENTINEL
     "installed-manifest-version",  # auto_install.STAMP_PATH
     "migrated-to-uv",              # MIGRATED_TO_UV_SENTINEL (this module)

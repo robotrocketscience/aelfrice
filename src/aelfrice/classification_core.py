@@ -454,8 +454,8 @@ def _rule_set_payload() -> dict[str, object]:
 
     It hashes the data structures themselves, never source text:
     `inspect.getsource` fails on a bytecode-only install (#1719). The LLM
-    classifier's prompt comes from `aelfrice.llm_prompt`, the leaf module
-    `llm_classifier` sends it from, imported here rather than at module
+    classifier's prompt comes from `aelfrice.llm_prompt`, a leaf module
+    the removed API-key classifier sent it from, imported here rather than at module
     level so an import failure degrades the digest to None. The
     user-message entry is the message `build_user_message` builds for one
     fixed candidate, so a change to the request format counts too.

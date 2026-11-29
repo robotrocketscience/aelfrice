@@ -6,7 +6,7 @@ _LAZY_NAMES = ("__version__", "PackageNotFoundError")
 # through to `__getattr__` below. They exist so static analysis keeps the
 # types the eager block used to provide: without them `__version__` widens
 # to the `__getattr__` return type and every downstream consumer of it
-# degrades (4 new pyright errors across cli.py and llm_classifier.py).
+# degrades (pyright errors in cli.py).
 # Deliberately not behind `if TYPE_CHECKING:` — that would import `typing`
 # at module scope and spend part of the startup this change exists to save.
 __version__: str

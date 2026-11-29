@@ -8,6 +8,7 @@ out the way the census runner sees them.
 """
 from __future__ import annotations
 
+import json
 import sqlite3
 from collections.abc import Iterator
 from datetime import datetime, timedelta, timezone
@@ -144,14 +145,18 @@ def test_a269_clamp_ghosts(ps: PlantedStore) -> None:
 
 
 def test_a270_consent_scope(ps: PlantedStore) -> None:
-    from aelfrice import llm_classifier as lc
+    # The removed API-key classifier wrote this consent file; a store
+    # from before the removal may still have one, in this shape.
     gctx = global_ctx(ps.global_dir)
-    p = lc.sentinel_path()
-    assert ps.global_dir.resolve() in p.resolve().parents
-    lc.write_sentinel(p, model="m", scopes=(lc.CONSENT_SCOPE_ONBOARD_CANDIDATES,))
+    p = ps.global_dir / "llm-classify-consented"
+
+    def write(scopes: list[str]) -> None:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps({"model": "m", "scopes": scopes}), encoding="utf-8")
+
+    write(["onboard_candidates"])
     silent(run("A270", gctx))  # onboard-only consent does not count
-    lc.write_sentinel(p, model="m", scopes=(lc.CONSENT_SCOPE_ONBOARD_CANDIDATES,
-                                            lc.CONSENT_SCOPE_STORED_BELIEFS))
+    write(["onboard_candidates", "stored_beliefs"])
     fired(run("A270", global_ctx(ps.global_dir)), 1)
 
 

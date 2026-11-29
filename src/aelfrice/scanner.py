@@ -37,13 +37,9 @@ from aelfrice.models import (
 from aelfrice.noise_filter import NoiseConfig, is_noise
 from aelfrice.store import MemoryStore
 
-# Optional v1.3+ LLM-classify routing path. `LLMRouter` is a Protocol
-# the scanner depends on; production callers pass an instance built in
-# `aelfrice.llm_classifier`. The actual `anthropic` SDK is NOT imported
-# here — the SDK call lives behind the Protocol. Default install never
-# builds a router so this surface is never reached without explicit
-# opt-in. v1.0/v1.2 callers keep `llm_router=None` and the regex path
-# is unchanged.
+# Optional routing path. `LLMRouter` is a Protocol the scanner depends
+# on; no shipped caller passes one since the API-key classifier was
+# removed, so `scan_repo` runs the regex path. Tests pass a mock.
 from typing import Protocol
 
 # Directories the scanner never descends into. Standard "build artefact"
@@ -118,10 +114,7 @@ class SentenceCandidate:
 class LLMRouter(Protocol):
     """Minimal interface scanner needs from an LLM-classify driver.
 
-    Production callers pass `aelfrice.llm_classifier.ScannerRouter`
-    (defined there, with the SDK import kept lazy inside its methods); tests pass a
-    mock. The protocol decouples scanner.py from the optional
-    `anthropic` SDK at module-load.
+    No shipped caller passes one; tests pass a mock.
 
     Contract: `classify` returns one route per candidate in input
     order. The router is responsible for batching, telemetry, and
