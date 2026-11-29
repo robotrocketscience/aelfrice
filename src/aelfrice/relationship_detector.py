@@ -58,13 +58,16 @@ import tomllib
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Final, IO, cast
+from typing import TYPE_CHECKING, Any, Final, IO, cast
 
 from aelfrice.bm25 import tokenize
 
 from aelfrice.config_discovery import discover_config
 from aelfrice.dedup import _jaccard_prefiltered_pairs, jaccard
 from aelfrice.store import MemoryStore
+
+if TYPE_CHECKING:
+    from aelfrice.feature_counters import CounterRun
 
 SECTION: Final[str] = "relationship_detector"
 JACCARD_KEY: Final[str] = "jaccard_min"
@@ -957,6 +960,22 @@ class SemanticEdgeWriteReport:
     n_edges_skipped_self_pair: int
 
 
+def _count_line(row: str, event: str) -> None:
+    """Write `row`'s `event` line when this process's counter run may.
+
+    Shared code never imports `aelfrice.feature_counters`: it reads the
+    module only when counter code has already loaded it, and the run's
+    `writes` check keeps the line to the stages and commands the design
+    names. At most one line per run for each row and event.
+    """
+    fc = sys.modules.get("aelfrice.feature_counters")
+    if fc is None:
+        return
+    run: CounterRun | None = fc.current_run()
+    if run is not None and run.writes(row):
+        run.record(row, event, once=True)
+
+
 def write_semantic_edges(
     store: "MemoryStore",
     *,
@@ -1019,6 +1038,8 @@ def write_semantic_edges(
     """
     from aelfrice.models import Edge, EDGE_CONTRADICTS
 
+    # W02 ran: ingest calls this only with `auto_detect` on.
+    _count_line("W02", "ran")
     restrict: frozenset[str] | None = (
         frozenset(new_belief_ids) if new_belief_ids is not None else None
     )
@@ -1095,6 +1116,8 @@ def write_semantic_edges(
         edges_per_belief[a_id] = edges_per_belief.get(a_id, 0) + 1
         edges_per_belief[b_id] = edges_per_belief.get(b_id, 0) + 1
 
+    if n_written:
+        _count_line("W02", "delivered")
     return SemanticEdgeWriteReport(
         n_contradicts_high=len(high_pairs),
         n_edges_written=n_written,

@@ -23,6 +23,7 @@ import random
 import re
 import subprocess
 import sys
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Final, Mapping, Sequence, TypeGuard, cast
@@ -8796,6 +8797,26 @@ def _cmd_store(args: argparse.Namespace, out: object) -> int:
     return 1 if report.failed else 0
 
 
+def _begin_ingest_helper_run(store: MemoryStore) -> CounterRun | None:
+    """Start the ingest helper's K11 counter run beside `store`.
+
+    Only a run whose argv carries the hidden `--counters-helper` flag,
+    which the transcript logger passes, calls this, so a manual
+    `aelf ingest-transcript` writes no counter line. The timer starts
+    before the counter module's first import in this process. An
+    in-memory store gets no run.
+    """
+    store_path = _counted_store_path(store)
+    if store_path is None:
+        return None
+    started = time.perf_counter()
+    from aelfrice import feature_counters
+
+    return feature_counters.begin_helper_run(
+        feature_counters.HELPER_INGEST, started=started, store_path=store_path,
+    )
+
+
 def _cmd_ingest_transcript(args: argparse.Namespace, out: object) -> int:
     """Ingest one or many JSONL turn-logs into the active project's DB.
 
@@ -8829,10 +8850,18 @@ def _cmd_ingest_transcript(args: argparse.Namespace, out: object) -> int:
         print(f"ingest-transcript: {path} not found", file=sys.stderr)
         return 1
     store = _open_store()
+    helper_run = (
+        _begin_ingest_helper_run(store)
+        if getattr(args, "counters_helper", False) else None
+    )
     try:
         result = ingest_jsonl(store, path, source_label=args.source_label)
     finally:
         store.close()
+    if helper_run is not None:
+        # B01's finished line follows the ingest's own `ingest_log` record.
+        helper_run.finished("B01")
+        helper_run.finish()
     print(
         f"ingest-transcript: {path.name} "
         f"lines={result.lines_read} "
@@ -12328,6 +12357,15 @@ def build_parser(*, show_advanced: bool = False) -> argparse.ArgumentParser:
     p_ingest_transcript.add_argument(
         "--source-label", default="transcript",
         help="source label written on every belief (default: 'transcript')",
+    )
+    # Hidden: `feature_counters.HELPER_FLAG`, which the transcript logger
+    # passes its ingest helper. Only a single-file run with it writes the
+    # helper's counter lines (B01 finished, W01 to W03) and timing line.
+    p_ingest_transcript.add_argument(
+        "--counters-helper",
+        action="store_true",
+        default=False,
+        help=argparse.SUPPRESS,
     )
     p_ingest_transcript.set_defaults(func=_cmd_ingest_transcript)
 
