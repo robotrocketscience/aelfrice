@@ -717,8 +717,10 @@ def feature_states(start: Path, env: Mapping[str, str],
         "P17": phantom_promotion_opportunity.should_trigger_phantom_promotion(start=start),
         "P18": auto_promote,
         "F01": sentiment_feedback.is_enabled(doc),
-        # The hook returns on the master switch before it reads this one.
-        "F02": sentiment_feedback.is_enabled(doc) and sentiment_feedback.is_negative_enabled(doc),
+        # Its own switch only (env, then TOML, then default): the hook returns
+        # on F01's switch before it reads this one, so with F01 off an on F02
+        # can't run, and the mark shows that.
+        "F02": sentiment_feedback.is_negative_enabled(doc),
         "F03": deferred_feedback.is_enqueue_on_retrieve_enabled(start=start),
         "F04": env.get(hook_search.ENV_EXPOSURE_UPDATES_POSTERIOR, "0") == "1",
         "F05": env.get(ENV_VALENCE_PROPAGATION, "1") != "0",
