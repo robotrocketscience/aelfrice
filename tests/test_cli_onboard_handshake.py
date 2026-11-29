@@ -220,6 +220,27 @@ def test_accept_classifications_rejects_unknown_session(tmp_path: Path) -> None:
     assert code == 1
 
 
+def test_bad_classification_exits_before_any_edge_warning(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """An exit 1 stores nothing, so no edge warning may claim the rest
+    of the run was kept."""
+    f = tmp_path / "cls.json"
+    f.write_text(json.dumps(
+        {"classifications": [{"index": 0}], "edges": [{"src": 1.5}]}
+    ))
+    code, _ = _run(
+        "onboard",
+        "--accept-classifications",
+        "--session-id", "abc",
+        "--classifications-file", str(f),
+    )
+    err = capsys.readouterr().err
+    assert code == 1
+    assert "bad entry" in err
+    assert "refused edge" not in err
+
+
 # --- onboard --check (#761) --------------------------------------------
 
 

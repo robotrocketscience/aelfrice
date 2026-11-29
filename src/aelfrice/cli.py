@@ -546,7 +546,6 @@ def _cmd_onboard_accept_classifications(
             file=sys.stderr,
         )
         return 1
-    edges, malformed_edges = _parse_onboard_edge_labels(cast(list[Any], raw_edges))
     classifications: list[HostClassification] = []
     for d in cast(list[Any], data):
         if not isinstance(d, dict):
@@ -570,6 +569,8 @@ def _cmd_onboard_accept_classifications(
                 file=sys.stderr,
             )
             return 1
+    # After the classifications check, so no edge warning precedes an exit 1.
+    edges, malformed_edges = _parse_onboard_edge_labels(cast(list[Any], raw_edges))
     store = _open_store()
     try:
         try:
