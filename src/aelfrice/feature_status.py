@@ -488,7 +488,8 @@ class StoreData:
     @cached_property
     def _audit(self) -> tuple[Path, bool, list[tuple[int, dict[str, Any]]], int | None]:
         """(path, exists, timed rows, oldest time) of the audit log and its
-        rotated file."""
+        rotated file. Rows and dates read both files; `exists` is the live
+        file alone, so a surviving `.1` does not hide a moved live log."""
         from aelfrice.hook_audit import AUDIT_FILENAME, AUDIT_ROTATED_SUFFIX
 
         path = self.folder / AUDIT_FILENAME
@@ -499,7 +500,7 @@ class StoreData:
             if t is not None:
                 timed.append((t, r))
         oldest = min((t for t, _ in timed), default=None)
-        return path, path.exists() or rotated.exists(), timed, oldest
+        return path, path.exists(), timed, oldest
 
     def audit_source(self, keep: Callable[[Mapping[str, Any]], bool], *, off: bool) -> Source:
         path, exists, timed, oldest = self._audit
