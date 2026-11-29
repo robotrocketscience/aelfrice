@@ -24,7 +24,7 @@ import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Final, Mapping, Sequence, cast
+from typing import Any, Callable, Final, Mapping, Sequence, TypeGuard, cast
 
 from aelfrice.config_discovery import discover_config
 from aelfrice.doc_linker import ANCHOR_MANUAL, link_belief_to_document
@@ -447,7 +447,7 @@ def _cmd_onboard_emit_candidates(args: argparse.Namespace, out: object) -> int:
     return 0
 
 
-def _is_pair_end(x: object) -> bool:
+def _is_pair_end(x: object) -> TypeGuard[int | str]:
     """A sentence index (an int that is not a bool) or a belief id."""
     return isinstance(x, (int, str)) and not isinstance(x, bool)
 
