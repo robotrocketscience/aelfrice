@@ -673,9 +673,11 @@ def test_s0_04_w04_off_never_fired_then_keeps_on_counts(run: s.RunFolder) -> Non
     on = b.status(over={"AELFRICE_CAPTURE_PRINT_MODE": "1"}).group
     sc.logger_turn(b, "hl2", 1, over={"CLAUDE_CODE_ENTRYPOINT": "sdk-cli"})
     g = b.status().group
-    assert g.cell("W04", "ran") == "never fired", (
-        "W04 is off for status now (ruling 39)"
-    )
+    # Ruling "The old count" (W04 off): status keeps the switch-on count.
+    assert (g.cell("W04", "ran"), g.cell("W04", "delivered")) == (
+        on.cell("W04", "ran"),
+        on.cell("W04", "delivered"),
+    ), "W04 with its switch off keeps its count from before"
     g = b.status(over={"AELFRICE_CAPTURE_PRINT_MODE": "1"}).group
     assert (g.cell("W04", "ran"), g.cell("W04", "delivered")) == (
         on.cell("W04", "ran"),
