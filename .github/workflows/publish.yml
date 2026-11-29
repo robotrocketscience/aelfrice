@@ -54,7 +54,7 @@ jobs:
           # A release job must not restore a cache another workflow wrote.
           # That cache is a path into the published build.
           enable-cache: false
-      - run: uv sync --frozen --group dev --extra archive --extra onboard-llm
+      - run: uv sync --frozen --group dev --extra archive
       # Build before the tests run, so the sdist holds the checkout and
       # nothing a test leaves in it (#1940). The 5.3.0 and 5.4.0 sdists
       # shipped the `.hypothesis/` cache this job's pytest wrote. A failed

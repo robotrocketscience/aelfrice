@@ -19,7 +19,7 @@ Parsed by line rather than with PyYAML on purpose: `yaml` is not in this
 project's dependency set — it reaches a local venv only as a transitive
 dependency of optional extras, so an `import yaml` here passes locally and
 fails under CI's
-`uv sync --frozen --group dev --extra archive --extra onboard-llm`. The parser
+`uv sync --frozen --group dev --extra archive`. The parser
 is small enough to be wrong quietly, so `test_parse_sync_extras_*` pins its
 shape directly instead of trusting it through the assertions above.
 """
@@ -223,7 +223,7 @@ def test_parse_sync_extras_refuses_a_line_that_is_not_a_sync() -> None:
         ({"archive", "benchmarks"}, {"archive"}, True),
         ({"archive"}, {"archive", "benchmarks"}, False),
         # Naming today's extras does not cover a workflow that syncs them all.
-        ({"archive", "benchmarks", "onboard-llm"}, {ALL_EXTRAS}, False),
+        ({"archive", "benchmarks"}, {ALL_EXTRAS}, False),
         (set(), {"archive"}, False),
     ],
 )

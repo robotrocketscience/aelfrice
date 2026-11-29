@@ -2114,9 +2114,9 @@ def test_a_relative_repo_root_works(env: Env, tmp_path: Path, monkeypatch: pytes
 def test_python_and_extras_reach_the_step(env: Env, tmp_path: Path, run_bisect: Runner) -> None:
     shas = env.repo(["", "a"])
     rc, _ = run_bisect(tmp_path / "repo", shas[0], shas[1], _A, points={shas[1]: 7}, step=False,
-                       extra=("--python", "3.13", "--extra", "archive", "--extra", "onboard-llm"))
+                       extra=("--python", "3.13", "--extra", "archive", "--extra", "benchmarks"))
     assert rc == 0
-    assert env.uv_calls()[0] == ["sync", "--frozen", "--extra", "archive", "--extra", "onboard-llm", "--python", "3.13"]
+    assert env.uv_calls()[0] == ["sync", "--frozen", "--extra", "archive", "--extra", "benchmarks", "--python", "3.13"]
 
 
 def test_the_default_step_runs_by_absolute_path(env: Env, tmp_path: Path, run_bisect: Runner) -> None:

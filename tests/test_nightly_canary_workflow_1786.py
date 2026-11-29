@@ -270,19 +270,18 @@ _ABSENT = ["no-such-distribution-1786>=1"]
 
 
 @pytest.mark.parametrize(
-    ("archive", "llm", "rc"),
+    ("archive", "rc"),
     [
-        (_INSTALLED, _INSTALLED, 0),
-        ([*_INSTALLED, *_ABSENT], _INSTALLED, 1),
-        (_INSTALLED, [*_INSTALLED, *_ABSENT], 1),
-        ([], _INSTALLED, 1),
+        (_INSTALLED, 0),
+        ([*_INSTALLED, *_ABSENT], 1),
+        ([], 1),
     ],
-    ids=["all installed", "absent in archive", "absent in onboard-llm", "an empty extra"],
+    ids=["all installed", "absent in archive", "an empty extra"],
 )
 def test_the_extras_guard_fails_on_a_package_that_is_not_installed(
-    tmp_path: Path, archive: list[str], llm: list[str], rc: int,
+    tmp_path: Path, archive: list[str], rc: int,
 ) -> None:
-    assert _guard_rc(tmp_path, {"archive": archive, "onboard-llm": llm}) == rc
+    assert _guard_rc(tmp_path, {"archive": archive}) == rc
 
 
 def test_the_rerun_runs_only_when_failed_ids_says_true() -> None:

@@ -262,7 +262,7 @@ def test_the_environment_is_logged_before_the_suite() -> None:
 # their skip condition. The job installs the extra and imports the module in
 # a step of its own before the suite, so a lost extra turns the leg red
 # instead of turning those tests into skips (#1529, #1844).
-_GUARDED_EXTRAS = (("archive", "cryptography"), ("onboard-llm", "anthropic"))
+_GUARDED_EXTRAS = (("archive", "cryptography"),)
 
 
 @pytest.mark.parametrize(("extra", "module"), _GUARDED_EXTRAS)

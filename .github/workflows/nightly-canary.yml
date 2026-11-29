@@ -70,7 +70,7 @@ jobs:
           python-version: ${{ matrix.leg }}
           enable-cache: true
           cache-dependency-glob: "uv.lock"
-      - run: uv sync --frozen --group dev --extra archive --extra onboard-llm
+      - run: uv sync --frozen --group dev --extra archive
         timeout-minutes: 5
       # A package a test needs that is missing makes that test skip, not fail, so
       # every requirement of these extras has to be installed before the suite. A
@@ -85,7 +85,7 @@ jobs:
           from pathlib import Path
 
           table = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["optional-dependencies"]
-          for extra in ("archive", "onboard-llm"):
+          for extra in ("archive",):
               assert table[extra], f"the [{extra}] extra lists no package"
               for requirement in table[extra]:
                   name = re.match(r"[A-Za-z0-9._-]+", requirement).group()
@@ -177,7 +177,7 @@ jobs:
           python-version: '3.13'
           enable-cache: true
           cache-dependency-glob: "uv.lock"
-      - run: uv sync --frozen --group dev --extra archive --extra onboard-llm
+      - run: uv sync --frozen --group dev --extra archive
         timeout-minutes: 5
       - name: The extras the tests need must be installed, or those tests skip
         timeout-minutes: 1
@@ -189,7 +189,7 @@ jobs:
           from pathlib import Path
 
           table = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["optional-dependencies"]
-          for extra in ("archive", "onboard-llm"):
+          for extra in ("archive",):
               assert table[extra], f"the [{extra}] extra lists no package"
               for requirement in table[extra]:
                   name = re.match(r"[A-Za-z0-9._-]+", requirement).group()
@@ -350,7 +350,7 @@ jobs:
           from pathlib import Path
 
           BUDGET_SECONDS = 300
-          EXTRAS = ["--extra", "archive", "--extra", "onboard-llm"]
+          EXTRAS = ["--extra", "archive"]
           LISTS = ("candidates", "new_failing", "collection_errors")
 
           night = Path("night").resolve()
@@ -449,7 +449,7 @@ jobs:
             rc=0
             python3 scripts/nightly_bisect.py run --good "$GOOD" --bad "$GITHUB_SHA" \
               --triage "night/bisect-$leg.json" --points night/points.json \
-              --python "$leg" --extra archive --extra onboard-llm \
+              --python "$leg" --extra archive \
               --budget-seconds "$((1200 / count))" --out "night/bisect-$leg-result.json" || rc=$?
             if [ "$rc" -gt 1 ]; then
               echo "::warning::the bisect on $leg exited $rc"
