@@ -445,7 +445,8 @@ class CounterRun:
     `begin_command_run`. The newest run is `current_run()`.
 
     A run with no store (the lookup failed, or the store folder is
-    missing) writes nothing and creates nothing. Every write is
+    missing) writes nothing and creates nothing. A hook run also writes
+    nothing unless the store file itself exists. Every write is
     best-effort: an `OSError` drops the line and the hook goes on.
     """
 
@@ -669,6 +670,10 @@ class CounterRun:
             else:
                 self.store_path = os.fspath(store_path) or None
             if self._kind == _KIND_HOOK:
+                # A hook run beside a store file that doesn't exist yet
+                # writes nothing: no counters log, lock, or trim stamp.
+                if self.store_path is not None and not os.path.exists(self.store_path):
+                    self.store_path = None
                 self._check_marker()
                 self._maybe_trim()
 
