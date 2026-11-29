@@ -396,7 +396,7 @@ def _main_git_calls(
     try:
         s.BIN = s.main_bin()  # fire() builds argv from s.BIN
         # Distinct K02 text: the logger drops a repeat line within 2 seconds
-        # (DESIGN.md:102), so main's fire mustn't make the build's a repeat.
+        # (merge_check_2026-11-29 CHECK_2), so main's fire mustn't make the build's a repeat.
         fire(c, cwd, {"unset": unset, "tag": " (main's fire)"})
     finally:
         s.BIN = real
