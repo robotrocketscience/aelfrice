@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from aelfrice.models import EDGE_CONTRADICTS, EDGE_WRITER_ONBOARD, Edge
+from aelfrice.models import EDGE_CONTRADICTS, EDGE_SUPERSEDES, EDGE_WRITER_ONBOARD, Edge
 from aelfrice.store import MemoryStore
 from aelfrice.store_split import (
     _read_rows,  # pyright: ignore[reportPrivateUsage]
@@ -115,3 +115,11 @@ def test_split_reads_a_store_from_before_the_mark(tmp_path: Path) -> None:
     conn.close()
     rows = _split_rows(path, {"a", "b"})
     assert [(e.src, e.dst, e.writer) for e in rows.edges] == [("a", "b", None)]
+
+
+def test_split_superseders_skip_onboard_replaces(store: MemoryStore, tmp_path: Path) -> None:
+    store.insert_edge(Edge("new", "old", EDGE_SUPERSEDES, 1.0, writer=EDGE_WRITER_ONBOARD))
+    store.insert_edge(Edge("newer", "older", EDGE_SUPERSEDES, 1.0))
+    rows = _split_rows(str(tmp_path / "mark.db"), {"new", "old", "newer", "older"})
+    assert {e.writer for e in rows.edges} == {EDGE_WRITER_ONBOARD, None}
+    assert rows.superseders == {"older": {"newer"}}

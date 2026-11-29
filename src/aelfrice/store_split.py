@@ -866,9 +866,13 @@ def _read_rows(conn: sqlite3.Connection, ids: set[str]) -> _SourceRows:
             (cand, cand),
         ).fetchall()
     ]
+    # Onboarding's edges are copied but not used, so they decide nothing.
     superseders: dict[str, set[str]] = {}
     for e in edges:
-        if e.type == EDGE_SUPERSEDES and e.src != e.dst:
+        if (
+            e.type == EDGE_SUPERSEDES and e.src != e.dst
+            and e.writer != EDGE_WRITER_ONBOARD
+        ):
             superseders.setdefault(e.dst, set()).add(e.src)
     return _SourceRows(
         beliefs, documents, feedback, corroborations, edges, evidence,
