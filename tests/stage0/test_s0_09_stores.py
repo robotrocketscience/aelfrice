@@ -190,13 +190,16 @@ def test_s0_09_user_store_file_unchanged_by_status(run: s.RunFolder) -> None:
     a.expected_locks.add("We sign every release tag.")
     a.ups(s.QUERY)
     before = a.user_db.read_bytes()
-    listing0 = sorted(os.listdir(a.user_dir))
+    dirs = (a.user_dir, a.db.parent)
+    listing0 = {d: set(os.listdir(d)) for d in dirs}
     a.status("--all-stores")
     assert a.user_db.read_bytes() == before
-    # Ruling "Side files don't count": the listed store's -shm and -wal files aren't new files.
-    side = {f"{a.user_db.name}-shm", f"{a.user_db.name}-wal"}
-    new = sorted(set(os.listdir(a.user_dir)) - set(listing0) - side)
-    print(f"report only: new files beside the user store: {new}")
+    # Ruling "Don't count, both stores": the -shm and -wal side files of the
+    # project store and the user store aren't new files.
+    side = {f"{db.name}-{x}" for db in (a.user_db, a.db) for x in ("shm", "wal")}
+    for d in dirs:
+        new = sorted(set(os.listdir(d)) - listing0[d] - side)
+        print(f"report only: new files in {d}: {new}")
     assert a.status("--all-stores").user_line.endswith("| locks: 1")
 
 
