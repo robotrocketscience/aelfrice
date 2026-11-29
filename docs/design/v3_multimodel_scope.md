@@ -10,7 +10,7 @@ No new module. No multi-provider client surface added to aelfrice. The polymorph
 
 ## Why
 
-The five reasons in [`v2_multimodel.md`](v2_multimodel.md) § *Recommendation* (privacy, determinism, cost, no-benchmark, substrate-removed-justification) are unchanged at v3.0. None of v2.1's defaults flips weakened any of them: PRIVACY.md still caps optional outbound at the single-provider classifier path for `--llm-classify`, the determinism property has if anything *hardened* under [#605](https://github.com/robotrocketscience/aelfrice/issues/605)'s relatedness ratification (see [`v3_relatedness_philosophy.md`](v3_relatedness_philosophy.md)), and no bench result has landed showing cross-model voting moves an `aelf bench` number.
+The five reasons in [`v2_multimodel.md`](v2_multimodel.md) § *Recommendation* (privacy, determinism, cost, no-benchmark, substrate-removed-justification) are unchanged at v3.0. None of v2.1's defaults flips weakened any of them: PRIVACY.md still capped optional outbound at the single-provider classifier path for `--llm-classify`, a flag since removed, the determinism property has if anything *hardened* under [#605](https://github.com/robotrocketscience/aelfrice/issues/605)'s relatedness ratification (see [`v3_relatedness_philosophy.md`](v3_relatedness_philosophy.md)), and no bench result has landed showing cross-model voting moves an `aelf bench` number.
 
 What changed is the alternative surface. At v2.0 the only way to get "this question deserves more than one angle" was multi-provider voting on a single prompt. At v2.1 the wonder-dispatch surface ships:
 

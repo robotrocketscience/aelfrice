@@ -8,7 +8,7 @@ Status: spec, no implementation. **Recommendation: defer to v2.x with a strict e
 
 ## What's being decided
 
-Whether to port the research-line `multimodel.py` (~143-189 LOC) to v2.0. The module runs the same prompt across multiple providers (Claude + GPT + local), takes a majority vote, and tags low-consensus beliefs `origin = multi_model_disagreement`. v1.x routes `--llm-classify` through Claude Haiku alone.
+Whether to port the research-line `multimodel.py` (~143-189 LOC) to v2.0. The module runs the same prompt across multiple providers (several hosted models and a local one), takes a majority vote, and tags low-consensus beliefs `origin = multi_model_disagreement`. v1.x routed `--llm-classify` through one small hosted model; that flag has since been removed.
 
 ## Substrate dependency
 
@@ -20,7 +20,7 @@ None mechanically. But under Option B (substrate_decision.md ratified), per-axis
 
 Five reasons:
 
-1. **Privacy regression.** PRIVACY.md caps optional outbound at "Claude Haiku via `ANTHROPIC_API_KEY` for `--llm-classify`." Multi-provider consensus expands the trust surface to *N* third parties. That requires a deliberate PRIVACY.md rewrite, not a quiet ship. Some users running aelfrice precisely *because* it's local-first would treat this as a regression.
+1. **Privacy regression.** PRIVACY.md capped optional outbound at one small hosted model, reached with an API key, for `--llm-classify`, a flag since removed. Multi-provider consensus expands the trust surface to *N* third parties. That requires a deliberate PRIVACY.md rewrite, not a quiet ship. Some users running aelfrice precisely *because* it's local-first would treat this as a regression.
 2. **Determinism regression.** Multi-model consensus is non-deterministic by construction. Same prompt, different runs, different outputs. PHILOSOPHY's determinism property breaks.
 3. **Cost.** *N×* the per-onboard token spend. Onboard is already the most expensive operation in the system.
 4. **No benchmark backs cross-model improvement.** The research line shipped multimodel without publishing evidence that consensus measurably improves classification quality over single-model. `V2_REENTRY_QUEUE.md` decision #1 (strict bench-impact gate) applies. Until consensus moves an `aelf bench` number ≥ 3pp on classification accuracy or onboard quality, the cost isn't justified.
