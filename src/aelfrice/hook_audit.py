@@ -818,7 +818,7 @@ def load_user_prompt_submit_config(
     """
     serr: IO[str] = stderr if stderr is not None else sys.stderr
     # Shared discovery (#1304): inside a `config_discovery_scope`
-    # N readers cost one walk instead of N. Semantics unchanged —
+    # N readers cost one walk instead of N. Semantics unchanged:
     # the loop this replaces already stopped at the first
     # `.aelfrice.toml` it found and never continued past it.
     candidate = discover_config(start)
@@ -874,7 +874,7 @@ def load_user_prompt_submit_config(
         window_obj: Any = section.get(
             _CONV_AWARE_WINDOW_KEY, DEFAULT_CONV_AWARE_WINDOW,
         )
-        # bool is a subclass of int — reject it explicitly so a
+        # bool is a subclass of int; reject it explicitly so a
         # stray `true` doesn't silently become window=1.
         if not isinstance(window_obj, int) or isinstance(
             window_obj, bool,
