@@ -30,33 +30,21 @@ Four exceptions are on by default:
 
 ## No telemetry
 
-aelfrice doesn't report back to any server. **The shipped package contains no network telemetry:** no conditional import for telemetry, no commented-out endpoint, and no environment-variable switch that turns telemetry on. A local-only writer of session statistics does exist (`aelf session-delta`, [`src/aelfrice/telemetry.py`](../../src/aelfrice/telemetry.py)), and it stays inert until you wire a SessionEnd hook yourself. It appends counts to `~/.aelfrice/telemetry.jsonl` and makes no network calls. To confirm that, read `pyproject.toml`: the base install adds only `numpy`, `scipy`, and `snowballstemmer`, and those three packages do the local retrieval math and contain no network code. The `[onboard-llm]`, `[archive]`, and `[benchmarks]` extras are opt-in; `pip install aelfrice` on its own installs none of the three.
+aelfrice doesn't report back to any server. **The shipped package contains no network telemetry:** no conditional import for telemetry, no commented-out endpoint, and no environment-variable switch that turns telemetry on. A local-only writer of session statistics does exist (`aelf session-delta`, [`src/aelfrice/telemetry.py`](../../src/aelfrice/telemetry.py)), and it stays inert until you wire a SessionEnd hook yourself. It appends counts to `~/.aelfrice/telemetry.jsonl` and makes no network calls. To confirm that, read `pyproject.toml`: the base install adds only `numpy`, `scipy`, and `snowballstemmer`, and those three packages do the local retrieval math and contain no network code. The `[archive]` and `[benchmarks]` extras are opt-in; `pip install aelfrice` on its own installs neither.
 
 ## Onboard-time outbound call
 
-aelfrice runs LLM-quality classification once per project, at onboard time. Retrieval and storage stay local. Two default-on paths still send content during routine use: the pre-issue duplicate guard sends words from an issue title you type, and background core-gate labeling sends the session's new core candidates. The uv-tool migration in `aelf setup`, also on by default, sends only package requests. The table at the end of this section lists every outbound path and its default.
+aelfrice runs LLM-quality labeling once per project, at onboard time. Retrieval and storage stay local. Two default-on paths still send content during routine use: the pre-issue duplicate guard sends words from an issue title you type, and background core-gate labeling sends the session's new core candidates. The uv-tool migration in `aelf setup`, also on by default, sends only package requests. The table at the end of this section lists every outbound path and its default.
 
-**The default flow at v1.5.0+ is host-driven and makes zero direct calls from the aelfrice CLI itself.** When you run `/aelf:onboard <path>` from a host that exposes a Task tool (Claude Code and similar), the slash command body in [`src/aelfrice/slash_commands/onboard.md`](../../src/aelfrice/slash_commands/onboard.md) drives the classifier through the host's own model dispatch, against the cheapest model in its stack. The host already has whatever credentials and billing it needs, aelfrice doesn't require an API key, and the aelfrice package never imports `anthropic` on this path. Your data already goes to your host LLM, so aelfrice reuses the cheapest model in that stack to classify once.
+**Onboarding makes zero direct calls from the aelfrice CLI.** When you run `/aelf:onboard <path>` from a host that can start subagents, the slash command body in [`src/aelfrice/slash_commands/onboard.md`](../../src/aelfrice/slash_commands/onboard.md) shows you an estimate of the subagent calls first and waits for your confirmation. It then has the host's own subagents type the candidate sentences and label the candidate pairs, on the cheapest model in the host's stack. The host already has whatever credentials and billing it needs, and aelfrice needs no API key. Your data already goes to your host LLM, so aelfrice reuses that stack to label once.
 
-**The direct-API fallback (`aelf onboard --llm-classify`) requires an explicit opt-in on three of its four gates.** This path is for people who don't run a host with a Task tool. Those people want aelfrice to call the vendor API directly. Four gates guard the path, and if any one of them is missing, aelfrice makes no outbound call:
+`aelf onboard <path>` from a plain shell runs the regex classifier and makes no network call. The API-key classifier routes, `aelf onboard --llm-classify` and `aelf doctor --classify-orphans`, are removed, along with the `[onboard-llm]` extra. No aelfrice code reads `ANTHROPIC_API_KEY`.
 
-1. You installed the optional extra with `pip install aelfrice[onboard-llm]`.
-2. You set `ANTHROPIC_API_KEY` in your environment.
-3. `[onboard.llm].enabled` resolves true, which it does **by default since v1.5.0**. To hold this gate closed, set `enabled = false` in `.aelfrice.toml`, or pass `--llm-classify=false`. Gates 1, 2, and 4 are the explicit opt-in gates: the install of the extra, the API key, and the consent prompt or the consent sentinel.
-4. You accepted the interactive confirmation prompt, which appears once per machine. Alternatively, you created the consent sentinel in advance for use in continuous integration (CI).
+**What the host's subagents see:** the candidate sentences and paragraphs that the onboard scanner already extracts, with their `source` strings (for example `doc:README.md:p3`), and for each candidate pair the two statements' texts. Those candidates are markdown paragraphs, git commit subjects, and Python docstrings. A pair end can be a belief that an earlier onboard of the same corpus already stored.
 
-The v1.5.0 default-on flip in `[onboard.llm].enabled` is non-destructive. If you didn't pass `--llm-classify` and you have no `[onboard-llm]` extra or no `ANTHROPIC_API_KEY`, you silently get the v1.0/v1.2 regex behavior. `check_gates` performs this soft-fall. To confirm the behavior, read these three sources:
-
-- `pyproject.toml` — `[onboard-llm]` is an opt-in extra.
-- `src/aelfrice/scanner.py` — the regex classifier is the default classifier.
-- `docs/design/llm_classifier.md` § 4 — the full boundary policy on the direct-API path.
-
-**What aelfrice sends when you opt in:** the candidate sentences and paragraphs that the onboard scanner already extracts. Those candidates are markdown paragraphs, git commit subjects, and Python docstrings. aelfrice also sends their `source` strings, for example `doc:README.md:p3`, along with a templated system prompt that contains no user data.
-
-**What aelfrice never sends:**
+**What onboarding never hands out:**
 
 - file contents beyond the extracted candidate,
-- the `ANTHROPIC_API_KEY` itself, which serves only as the bearer token,
 - working directory paths,
 - hostnames,
 - usernames,
@@ -65,34 +53,14 @@ The v1.5.0 default-on flip in `[onboard.llm].enabled` is non-destructive. If you
 - the git config,
 - the git author email,
 - anything in a file that matches the `INEDIBLE` marker,
-- anything in a `_SKIP_DIRS` directory.
+- anything in a `_SKIP_DIRS` directory,
+- locked beliefs.
 
 The opt-out surface is the same surface that already governs the local ingest.
 
-### `aelf doctor --classify-orphans` — an opt-in path that sends *stored* content
+**Telemetry remains zero.** aelfrice sends no report about its own LLM usage. On the host-driven path, the aelfrice CLI makes zero direct outbound calls, because the host LLM handles its own network I/O under its own credentials.
 
-Two outbound paths send the content of stored beliefs: this one, and background core-gate labeling, which is on by default (see the inventory below). The other outbound paths send no stored belief content. `aelf onboard` sends candidate text that aelfrice extracts from your project, and the pre-issue guard sends words from the title of the issue you create. `aelf gate list` sends repo identity, label filters, and issue numbers. The update notifier, `aelf upgrade`, and the uv-tool migration send only requests for release or package data. This path asks for consent, so this page describes it separately. The path asks the vendor model to assign a type to the beliefs still marked `unknown`, and to do that it sends **the content of those stored beliefs**. That content can include statements you typed that aelfrice captured from conversation transcripts.
-
-The boundary of this path is *not* identical to the boundary of onboard. The command passes `enabled=True` internally, so `[onboard.llm].enabled = false` does **not** close a gate here. Running the command is itself the explicit opt-in. These conditions guard the command:
-
-- you installed the `[onboard-llm]` extra,
-- you set `ANTHROPIC_API_KEY`,
-- you ran `aelf doctor --classify-orphans` explicitly, and no default path and no background path reaches that command,
-- and a consent sentinel records the `stored_beliefs` scope.
-
-That last condition works like this:
-
-- The consent sentinel records **which data classes** aelfrice showed you when you accepted, and the `scopes` key holds that record. An `aelf onboard` sentinel grants `onboard_candidates` only.
-- `--classify-orphans` requires the `stored_beliefs` scope. When you run `--classify-orphans`, it prompts separately for that scope, and the prompt carries a disclosure that names the stored belief content explicitly. Accepting that scope does **not** widen what `aelf onboard` sends, and it enables no recurring call and no background call.
-- A sentinel written before this scoping existed has no `scopes` key. aelfrice reads such a sentinel as onboard-only, so that sentinel doesn't authorize this path and aelfrice prompts you once.
-- `aelf doctor --classify-orphans --dry-run` counts the candidate set and prints it, with **no gate check and no network call**, so you can audit exactly what aelfrice would send before you consent.
-- `aelf doctor revoke-llm-consent` removes the sentinel, and therefore removes both scopes.
-
-Before v4.2.0, this command hardcoded its gate to open and never read the sentinel. With the extra installed and `ANTHROPIC_API_KEY` exported, the command transmitted belief content with no prompt (#1172). If you ran the command on an affected version, that belief content went to the vendor API, and `revoke-llm-consent` couldn't have prevented the transmission, because the command consulted no sentinel.
-
-**Telemetry remains zero.** aelfrice sends no report about its own LLM usage. It prints the tokens consumed on stdout for you to read, and never writes them to a network endpoint or a logging service. On the direct-API path, `aelf onboard --llm-classify` makes one or more requests to `https://api.anthropic.com/`, and nothing else. On the host-driven path, the aelfrice CLI makes zero direct outbound calls, because the host LLM handles its own network I/O under its own credentials.
-
-**The shipped aelfrice package has eight outbound-capable paths. Four of these paths run by default, with no extra, API key, or consent.** `aelf onboard` is on by default too, but it calls out only when all three are in place. This page counts paths, not calls, because either LLM path can issue several batched requests in one run.
+**The shipped aelfrice package has six outbound-capable paths. Four of these paths run by default.** This page counts paths, not calls, because one path can issue several batched requests in one run.
 
 | Path | Default | Transmits |
 |---|---|---|
@@ -100,26 +68,21 @@ Before v4.2.0, this command hardcoded its gate to open and never read the sentin
 | Pre-issue duplicate guard — `gh issue list --search <tokens>` before `gh issue create`. To disable it, set `AELFRICE_NO_PRE_ISSUE_GUARD=1`. To bypass it once, set `ALLOW_DUP_ISSUE=1`. To never install it, run `aelf setup --no-pre-issue-guard`. | **on** since v3.4.0 | **yes** — the tokens come from the issue title you typed |
 | Background core-gate labeling — `claude -p` on its smallest model in a detached process (`core_gate_background.py`). To disable it, set `AELFRICE_CORE_GATE_BACKGROUND=0` or `[core_gate] background = false`. | **on** since #1741, and on Windows since #1761, when `claude` is on `PATH` | **yes** — the text of the session's new core candidates, to the model behind your `claude` login |
 | One-shot uv-tool migration in `aelf setup`, not in `aelf setup --host codex`: `uv tool install --force aelfrice` (`lifecycle.py`). It installs every aelfrice command into uv's tool bin folder (`~/.local/bin` by default) and writes `~/.aelfrice/migrated-to-uv` on success. | **on**, when this machine has no uv-tool install of aelfrice, `~/.aelfrice/migrated-to-uv` doesn't exist, and `uv` is on `PATH` | nothing beyond package requests for aelfrice and its dependencies |
-| `aelf onboard` (direct-API classifier) | on by default since v1.5.0, but runs only with the `[onboard-llm]` extra, `ANTHROPIC_API_KEY`, and recorded consent | candidate sentences the onboard scanner extracts |
-| `aelf doctor --classify-orphans` | opt-in, consent-gated | stored belief content |
 | `aelf gate list` — `gh issue list` and `gh issue view` against the repo aelfrice detects from your git remote (`gate_list.py`) | off; an explicit command, hidden from `--help` | repo identity and label filters; no belief content |
 | `aelf upgrade`: an in-process GET to `https://pypi.org/pypi/aelfrice/json` (`lifecycle.py`). With `AELF_NO_UPDATE_CHECK=1`, it reads the cached result instead. It prints the upgrade command and installs nothing. | off; an explicit command | nothing; the command only reads |
 
 Of the four default-on paths, the notifier transmits nothing and the uv-tool migration sends only package requests; the pre-issue guard and background labeling do transmit. An audit is most likely to miss those two, because each reaches the network by running another program rather than through a socket. See the note on the verification grep above.
 
-Four rows are of that kind: the pre-issue guard, background labeling, the uv-tool migration, and `aelf gate list`. Each of them runs a program other than aelfrice, and that program makes the call. The update notifier also starts a process, a detached copy of your Python interpreter, but the GET in that process is aelfrice's own code in `lifecycle.py`, which the in-process grep finds. Those four rows are why the count in this section has been wrong before: the in-process grep can't see a program a path runs, and it finds the files of `aelf onboard` and `aelf doctor --classify-orphans` only through incidental words, because both call the model vendor's Python SDK, which its pattern doesn't name. To find every row, run both greps and also search for that SDK's imports. When you add an outbound path, add its row here, then check which of the two greps would have found that path.
+Four rows are of that kind: the pre-issue guard, background labeling, the uv-tool migration, and `aelf gate list`. Each of them runs a program other than aelfrice, and that program makes the call. The update notifier also starts a process, a detached copy of your Python interpreter, but the GET in that process is aelfrice's own code in `lifecycle.py`, which the in-process grep finds. Those four rows are why the count in this section has been wrong before: the in-process grep can't see a program a path runs. To find every row, run both greps. When you add an outbound path, add its row here, then check which of the two greps would have found that path.
 
 **Confirm at the source:**
 
 ```bash
-# anthropic SDK is not installed by default
-pip show anthropic 2>/dev/null || echo "not installed (expected default)"
-
-# aelfrice never imports anthropic at module load
+# no aelfrice code imports the model vendor's SDK
 grep -rn "import anthropic\|from anthropic" src/aelfrice/
 
-# the only opt-in surface is --llm-classify or [onboard.llm].enabled
-grep -rn "llm-classify\|onboard\.llm\|llm_classify" src/aelfrice/
+# no aelfrice code reads the API key outside a docstring
+grep -rn "ANTHROPIC_API_KEY" src/aelfrice/
 ```
 
 ## No accounts

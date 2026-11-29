@@ -207,7 +207,7 @@ The earlier research line had a much bigger surface: twenty-nine Model Context P
 
 ## Lean dependencies, on purpose
 
-aelfrice has three hard runtime dependencies, and an argument justifies each one. `numpy` and `scipy` came in at v1.5 (#148) for the BM25 sparse-matvec retrieval lane, and they now also do the math for holographic reduced representations (HRR) and the spectral-graph math. `snowballstemmer` came in at v1.7 (#154) for Porter stemming. Everything else is the Python standard library plus SQLite, which the standard library already wraps. Optional extras add capability without entering the default install: `[onboard-llm]` is the classifier SDK for the direct API, `[archive]` is cryptography, and `[benchmarks]` holds the dev-side adapters.
+aelfrice has three hard runtime dependencies, and an argument justifies each one. `numpy` and `scipy` came in at v1.5 (#148) for the BM25 sparse-matvec retrieval lane, and they now also do the math for holographic reduced representations (HRR) and the spectral-graph math. `snowballstemmer` came in at v1.7 (#154) for Porter stemming. Everything else is the Python standard library plus SQLite, which the standard library already wraps. Optional extras add capability without entering the default install: `[archive]` is cryptography, and `[benchmarks]` holds the dev-side adapters.
 
 Every dependency is maintenance cost and attack surface. Larger components are a vector index, an embedding service, and a neural reranker. Such a component enters aelfrice only when an experiment shows that the existing stack is the limiting part.
 

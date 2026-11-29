@@ -81,7 +81,7 @@ arms only if a classifier has labeled it as one of the following:
   CLI accepts the labels; the aelfrice CLI makes no outbound call on that
   path. Background labeling (#1741, below) runs the host's `claude` CLI
   instead. For the onboard
-  flow, read [`design/llm_classifier.md`](design/llm_classifier.md).
+  flow, read [`slash_commands/onboard.md`](../src/aelfrice/slash_commands/onboard.md).
 - The precedent is the pattern, not the payload. The onboard handshake
   accepts `belief_type` and `persist` for the four belief types, and it
   rejects any other type. This gate needs its own accepted schema that

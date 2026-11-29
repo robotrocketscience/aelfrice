@@ -1,5 +1,7 @@
 # LLM-Haiku onboard classifier (opt-in)
 
+> **Removed.** The direct-API classifier this memo describes, `aelf onboard --llm-classify`, `aelf doctor --classify-orphans`, and the `[onboard-llm]` extra are removed. No aelfrice code reads `ANTHROPIC_API_KEY`. `/aelf:onboard` types beliefs and labels candidate pairs through the host's own subagents; see [COMMANDS.md](../user/COMMANDS.md). The memo stays as the design record.
+
 Design memo for the v1.3.0 milestone. Tracking issue: [#145](https://github.com/robotrocketscience/aelfrice/issues/145).
 
 Cross-references: [ROADMAP.md § v1.3.0](../concepts/ROADMAP.md#v130--retrieval-wave),

@@ -46,11 +46,7 @@ The research line shipped a larger set of extractors:
 
 These extractors stay deferred from the scope. The directive-detection path has consequences for the architecture. If that path lands, it lands together with the violation-detection tier of [what aelfrice can and can't guarantee, in the philosophy doc](../concepts/PHILOSOPHY.md#what-we-can-and-cant-guarantee).
 
-Classification on the CLI path uses the regex-based priors unless the direct-API classifier's requirements are met. Three paths give classification of higher quality:
-
-- **`/aelf:onboard <path>`** (v1.5.x, default-on) — a host-driven flow that drives the four-class classifier through the host model's Task tool. This path needs no API key. If the host's Task tool isn't available, the flow falls back to the regex classifier. See [the LLM classifier design](../design/llm_classifier.md).
-- **`/aelf:onboard`** — the polymorphic flow, which routes through the host LLM.
-- **`aelf onboard`** (v1.3+, default-on since v1.5) — routes through the vendor's small model directly, through its SDK. It needs the `[onboard-llm]` extra, `ANTHROPIC_API_KEY`, and a one-time consent; without them, it falls back to the regex classifier. Four consent gates enforce the privacy boundary. See [the LLM classifier design](../design/llm_classifier.md).
+`aelf onboard` from a shell classifies with the regex-based priors. `/aelf:onboard <path>` gives classification of higher quality: the host's own subagents type each candidate and label candidate pairs with an edge kind, and the flow needs no API key. If the host can't start subagents, the flow falls back to the regex classifier.
 
 ## BFS multi-hop temporal coherence
 

@@ -5,8 +5,7 @@ This document describes how aelfrice fits together, and it maps directly to the 
 ## Principles
 
 1. **Determinism end to end.** Every retrieval result is bit-identical for the same write log and the same code, and every result traces to named beliefs and named rules. See [determinism is the property, in the philosophy document](PHILOSOPHY.md#determinism-is-the-property). **The `edges` are the standing exception.** The code as shipped writes the edges outside the log, so two stores with identical `ingest_log` content can hold different graphs, and the L3 edge-walk lane can then return different results ([#1283](https://github.com/robotrocketscience/aelfrice/issues/1283)).
-2. **SQLite plus a small numeric stack.** The hot path has no vector DB, no embeddings, and no large language model (LLM). Beyond the standard library, aelfrice requires `numpy`, `scipy`, and `snowballstemmer`. `numpy` and `scipy` (added v1.5.0, #148) serve the sparse matrix-vector (matvec) lane for Best Matching 25 (BM25), and the lane for holographic reduced representations (HRR) and the spectral-graph lane now use them too. `snowballstemmer` (added v1.7.0, #154) does the Porter stemming. Three extras are optional:
-    - `[onboard-llm]` — the software development kit (SDK) for the direct-API onboard classifier, used by `aelf onboard --llm-classify`.
+2. **SQLite plus a small numeric stack.** The hot path has no vector DB, no embeddings, and no large language model (LLM). Beyond the standard library, aelfrice requires `numpy`, `scipy`, and `snowballstemmer`. `numpy` and `scipy` (added v1.5.0, #148) serve the sparse matrix-vector (matvec) lane for Best Matching 25 (BM25), and the lane for holographic reduced representations (HRR) and the spectral-graph lane now use them too. `snowballstemmer` (added v1.7.0, #154) does the Porter stemming. Two extras are optional:
     - `[archive]` — cryptography, used by `aelf uninstall --archive`.
     - `[benchmarks]` — the adapters on the development side.
 3. **Confidence is Bayesian.** Confidence is `α / (α + β)`, and every update has a closed-form rule. At v1.3.0+ the code combines the posterior log-additively with BM25 on the L1 tier. For what the partial ranking covers and does not cover, see [the limitations list](../user/LIMITATIONS.md).
@@ -42,7 +41,7 @@ understates how often the code works around the ordering. The converse also hold
 is an inversion. `store.py` defers `federation` only for the cost of the import, and the comment at that site
 records that `federation` is a leaf module that imports nothing from `store`. That deferral keeps
 `subprocess` and `json` out of every consumer of the store. The table is also a curated subset: it holds 35
-modules against the 146 `.py` files under `src/aelfrice/`, so it isn't an exhaustive map.
+modules against the 145 `.py` files under `src/aelfrice/`, so it isn't an exhaustive map.
 
 | Module | Responsibility |
 |---|---|
@@ -196,14 +195,7 @@ The specification documents are [the entity-index spec](../design/entity_index.m
 
 Classification uses the priors, with a regex fallback, and the scan is idempotent on `content_hash`.
 
-**The LLM onboard classifier (v1.3+, default-on since v1.5).** `aelf onboard` routes each candidate through the vendor's small model instead of through the regex path. Four consent gates enforce the privacy boundary:
-
-- the `[onboard-llm]` extra is installed;
-- `ANTHROPIC_API_KEY` is present;
-- the classifier isn't turned off: `[onboard.llm].enabled` defaults to `true`, and `--llm-classify=false` or `enabled = false` turns it off;
-- a one-time interactive consent prompt is answered, and a sentinel file records the answer.
-
-Unless you pass `--llm-classify` or `--dry-run`, a failed gate makes onboard fall back to the regex path without an error, whether the classifier is on by default or through `enabled = true`; with either flag, a missing extra or API key is an error, and with `--llm-classify` a declined consent is too. `--dry-run` previews the candidates and calls no API. The specification is [the LLM-classifier spec](../design/llm_classifier.md). This path is one of several that transmit user content outbound. Two others are on by default. Background labeling sends the session's new core candidates from the `Stop` hook; it runs only when `claude` is on your `PATH`, and never in a headless session or on the Codex host. The pre-issue guard sends words from an issue title to `gh issue list --search`. For every outbound path and its default, see the table in [the onboard-time outbound call section of the privacy document](../user/PRIVACY.md#onboard-time-outbound-call).
+**Host-driven onboard labeling.** `/aelf:onboard` runs `aelf onboard --check`, shows the estimated subagent calls, and waits for your confirmation. It then runs `--emit-candidates --yes`, has the host's subagents type each sentence and label candidate pairs, and hands both back through `--accept-classifications`. The aelfrice CLI makes no outbound call on this path, and no aelfrice code reads an API key. Onboarding marks the edges it writes, and the default readers skip marked edges, so search, clustering, and the confidence nudge don't use them yet. Two outbound paths that transmit user content are on by default. Background labeling sends the session's new core candidates from the `Stop` hook; it runs only when `claude` is on your `PATH`, and never in a headless session or on the Codex host. The pre-issue guard sends words from an issue title to `gh issue list --search`. For every outbound path and its default, see the table in [the onboard-time outbound call section of the privacy document](../user/PRIVACY.md#onboard-time-outbound-call).
 
 ## Claude Code hook
 
@@ -311,7 +303,7 @@ The following items were listed here in the past, and they have since shipped:
 - Posterior-aware retrieval ranking → **shipped v1.3.0** (partial; [the Bayesian-ranking spec](../design/bayesian_ranking.md))
 - BFS multi-hop graph retrieval → **shipped v1.3.0** ([the BFS multi-hop spec](../design/bfs_multihop.md))
 - Entity index and named-entity recognition (NER) → **shipped v1.3.0** ([the entity-index spec](../design/entity_index.md))
-- LLM in the hot path (the optional onboard classifier) → **shipped v1.3.0** ([the LLM-classifier spec](../design/llm_classifier.md))
+- LLM in the hot path (the optional onboard classifier) → **shipped v1.3.0, removed later** ([the LLM-classifier spec](../design/llm_classifier.md))
 - BM25F anchor-text retrieval → **shipped v1.7.0**, default-on (#148/#154). The uplift is +0.6650 in normalized discounted cumulative gain at k (NDCG@k) on the v0.1 retrieve_uplift fixture.
 - HRR primitives and the structural lane → **shipped v1.7.0**, default-on as of v2.1 ([the HRR integration design](../design/feature-hrr-integration.md)). The source is at `src/aelfrice/hrr_index.py`. This closes three items: the vocabulary-gap-recovery claim, the #154 composition tracker, and the #437 reproducibility-harness at 11/11 (the v2.1.0 cut, 2026-05-08). See the note above on the current badge.
 - Heat-kernel authority scorer → **shipped v1.6.0** (opt-in). The default flipped on at v2.1 (the #154 composition tracker) and back off in #1162, because nothing in `src/` builds the eigenbasis cache the scorer needs, so the lane can't fire on a production path.

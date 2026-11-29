@@ -206,7 +206,7 @@ cd <project-root>
 aelf onboard .
 ```
 
-`aelf onboard .` walks the project and ingests the structural facts as candidate beliefs. The command reads the filesystem, the git log, and the Python abstract syntax tree (AST). It classifies with the regular-expression classifier unless you configure the direct-API classifier. It typically takes less than one second on a project of 50k lines of code. A second run is idempotent, because the command dedupes on `(source, sentence)`.
+`aelf onboard .` walks the project and ingests the structural facts as candidate beliefs. The command reads the filesystem, the git log, and the Python abstract syntax tree (AST). It classifies with the regular-expression classifier. It typically takes less than one second on a project of 50k lines of code. A second run is idempotent, because the command dedupes on `(source, sentence)`.
 
 ## 5. Lock the rules you care about
 
@@ -533,10 +533,10 @@ of those files records that a step already happened. A file that
 survived would make a reinstall read a stale decision as current. The
 install state is:
 
-- the **LLM classification consent sentinel**. This one is
-  load-bearing. The sentinel used to outlive the uninstall, so a later
-  reinstall read the grant as still valid and never re-prompted
-  (#1186). The sentinel now goes. A reinstall asks again.
+- the **LLM classification consent sentinel** that the removed
+  API-key classifier wrote. The sentinel used to outlive the uninstall,
+  so a later reinstall read the grant as still valid and never
+  re-prompted (#1186). Uninstall still removes it.
 - the manifest-version stamp and the uv-migration stamp. A reinstall
   of the same version therefore re-merges the hooks. A stamp that
   survives the uninstall makes the reinstall short-circuit into a
