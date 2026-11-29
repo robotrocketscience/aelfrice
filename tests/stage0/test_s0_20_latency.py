@@ -155,7 +155,7 @@ def test_s0_20_import_part(run: s.RunFolder, stage: str) -> None:
     try:
         s.BIN = s.main_bin()
         # Distinct K02 text keeps the build's fire out of the logger's
-        # 2-second repeat window (DESIGN.md:90, :102; CHECK_2).
+        # 2-second repeat window (merge_check_2026-11-29 CHECK_2).
         m = IMPORT_PAYLOADS[stage](
             c, {"over": {"PYTHONPROFILEIMPORTTIME": "1"}, "tag": " (main's fire)"}
         )
