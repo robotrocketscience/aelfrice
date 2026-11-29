@@ -444,7 +444,7 @@ def format_mirror_version_report(report: MirrorVersionReport) -> str:
         lines.append(f"  {name}: {verb} {bid}")
     groups = (
         ("locked, kept", [f"{name}: {bid}" for name, bid in report.locked]),
-        ("still the only version of a fact file this directory doesn't "
+        ("still the current version of a fact file this directory doesn't "
          "hold, kept", [f"{name}: {bid}" for name, bid in report.elsewhere]),
         ("mirrored beliefs no fact file accounts for, kept",
          report.unattributed),

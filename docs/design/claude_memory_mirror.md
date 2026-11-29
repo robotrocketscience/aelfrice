@@ -148,7 +148,9 @@ several ids.
   Each retired belief gets one `feedback_history` row of valence 0 under
   `claude_memory:retire`. `aelf restore <id>` brings one back.
 - **Kept.** A locked belief stays active. So does a belief that is still the
-  only active version of another fact file with the same body.
+  current version of another fact file with the same body. A file's current
+  version is the one active version left once its locked versions, and the
+  versions another fact file anchors, are set aside.
 - **Revert.** When a file goes back to a version the mirror retired, the ingest
   restores that version and writes a valence 0 row under
   `claude_memory:restore`. A version that you or another pass retired stays
