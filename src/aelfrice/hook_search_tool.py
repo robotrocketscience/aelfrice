@@ -79,6 +79,7 @@ from aelfrice.search_tool_names import (
     SEARCH_TOOL_NAMES_BY_HOST,
     SHELL_TOOL_NAME_BY_HOST,
 )
+from aelfrice import feature_sites
 from aelfrice.stream_encoding import ensure_utf8_streams, read_payload_text
 
 QUERY_TOKEN_LIMIT: Final[int] = 5
@@ -827,6 +828,9 @@ def _append_telemetry(
                 if tmp_path.exists():
                     tmp_path.unlink(missing_ok=True)
                 raise
+        # Stage 0: H07's first-delivery line comes with every row this
+        # log gets (ruling 84 re-ask).
+        feature_sites.first_delivery("H07")
     except Exception as exc:  # fail-soft contract
         serr = stderr if stderr is not None else sys.stderr
         print(
@@ -1373,11 +1377,13 @@ def _do_search(
     session_obj = payload.get("session_id")
     session_id = session_obj if isinstance(session_obj, str) else None
     if _is_search_tool_call(payload, host):
+        feature_sites.ran("H06")
         query = _extract_query(payload)
         if query is None:
             _emit_action_triggers_only(payload, stdout, stderr)
             return
     elif payload.get("tool_name") == SHELL_TOOL_NAME_BY_HOST[host]:
+        feature_sites.ran("H07")
         # v1.5.0 #155 Bash matcher path. Per-turn fire cap applies
         # only to this lane; the search-tool lane (Grep, Glob,
         # WebSearch, WebFetch) fires once per direct tool call and is
@@ -1459,6 +1465,7 @@ def _do_search(
         BASH_INJECTED_L1_LIMIT if bash_source else INJECTED_L1_LIMIT
     )
     store = MemoryStore(str(p))
+    feature_sites.join_store()
     try:
         # #1681: user-scope locks are L0 here too. Read once and passed to
         # `retrieve()`, so the `[L0]` tag and the packed set agree.
@@ -1525,6 +1532,9 @@ def _do_search(
         latest_fire_idx=latest_fire_idx,
     )
     _emit(stdout, context)
+    if bash_source is None and shown_ids:
+        # Stage 0, H06 delivered: the call's output carried a belief.
+        feature_sites.delivered("H06")
     # #1639: record only what the block showed. A line cut to fit the host's
     # limit was not injected, and recording it would make the next fire
     # report it as "already in prompt context" when it never was.
@@ -1668,12 +1678,17 @@ def main(
         payload = _read_payload(sin, serr)
         if payload is None:
             return 0
+        if stdin is None:
+            # Stage 0: the console script's run, not an in-process call.
+            feature_sites.begin_payload_hook("K05", payload)
         rc = _check_action_lock_violation(payload, serr, host=host)
         if rc != 0:
             return rc
         _do_search(payload, sout, stderr=serr, host=host)
     except Exception:  # non-blocking: surface but never raise
         traceback.print_exc(file=serr)
+    finally:
+        feature_sites.finish()
     return 0
 
 
