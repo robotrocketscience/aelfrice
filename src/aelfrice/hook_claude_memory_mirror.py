@@ -60,6 +60,7 @@ import sys
 import traceback
 from typing import IO, Final, Mapping, cast
 
+from aelfrice import feature_sites
 from aelfrice.hosts import CLAUDE_HOST, DEFAULT_HOST
 from aelfrice.stream_encoding import ensure_utf8_streams, read_payload_text
 
@@ -136,6 +137,7 @@ def _do_mirror(
 
     if not is_mirror_enabled():
         return
+    feature_sites.ran("H09")
 
     # The mirror is on and the path is a memory fact file: read the
     # written content from disk (authoritative over the tool_input, which
@@ -164,8 +166,11 @@ def _do_mirror(
         p.parent.mkdir(parents=True, exist_ok=True)
 
     store = MemoryStore(str(p))
+    feature_sites.join_store()
     try:
-        ingest_memory_text(store, text, path)
+        if ingest_memory_text(store, text, path) is not None:
+            # Stage 0, H09 delivered: a belief was written or updated.
+            feature_sites.delivered("H09")
     finally:
         store.close()
 
@@ -188,9 +193,14 @@ def main(
         payload = _read_payload(sin, serr)
         if payload is None:
             return 0
+        if stdin is None:
+            # Stage 0: the console script's run, not an in-process call.
+            feature_sites.begin_payload_hook("K08", payload)
         _do_mirror(payload, host=host)
     except Exception:  # non-blocking: surface but never raise
         traceback.print_exc(file=serr)
+    finally:
+        feature_sites.finish()
     return 0
 
 

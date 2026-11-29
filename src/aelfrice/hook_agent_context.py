@@ -53,6 +53,7 @@ import sys
 import traceback
 from typing import IO, Final, cast
 
+from aelfrice import feature_sites
 from aelfrice.stream_encoding import ensure_utf8_streams, read_payload_text
 
 AGENT_TOOL_NAMES: Final[tuple[str, ...]] = ("Agent", "Task")
@@ -193,6 +194,7 @@ def _do_inject(
     """
     if _is_disabled() or _skips_payload(payload):
         return
+    feature_sites.ran("H10")
     dispatch = _extract_dispatch(payload)
     if dispatch is None:
         return
@@ -230,6 +232,7 @@ def _do_inject(
         return
 
     store = MemoryStore(str(p))
+    feature_sites.join_store()
     try:
         # #1949: locks only. #1681: read the user locks with this hook's
         # stderr, so an unreadable user store warns there.
@@ -262,6 +265,7 @@ def _do_inject(
 
     block = _build_block(list(hits))
     _emit(stdout, tool_input, f"{block}\n\n{prompt}")
+    feature_sites.delivered("H10")
 
 
 def main(
@@ -279,9 +283,14 @@ def main(
         payload = _read_payload(sin, serr)
         if payload is None:
             return 0
+        if stdin is None:
+            # Stage 0: the console script's run, not an in-process call.
+            feature_sites.begin_payload_hook("K06", payload)
         _do_inject(payload, sout, stderr=serr)
     except Exception:  # non-blocking: surface but never raise
         traceback.print_exc(file=serr)
+    finally:
+        feature_sites.finish()
     return 0
 
 
