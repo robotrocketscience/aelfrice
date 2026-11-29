@@ -430,6 +430,32 @@ def test_an_unopenable_store_is_one_line(
     assert any(ln.startswith(prefix) for ln in proc.stderr.splitlines()), proc.stderr
 
 
+_NOT_A_DATABASE = b"these bytes are not an SQLite database\n"
+
+
+@pytest.mark.parametrize("case", _READ_COMMANDS, ids=_command_id)
+def test_a_non_database_store_file_is_one_line(
+    sandbox: Sandbox, case: tuple[tuple[str, ...], int],
+) -> None:
+    """A file that holds no SQLite database is a store that can't be opened.
+
+    docs/user/COMMANDS.md promises one line, `cannot open the store at
+    <path>: <reason>`, and exit 1 for a store that is there but won't
+    open, and the reporting command leaves the file as it found it.
+    """
+    argv, _ = case
+    sandbox.store.parent.mkdir(parents=True)
+    sandbox.store.write_bytes(_NOT_A_DATABASE)
+    proc = sandbox.aelf(*argv)
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert "Traceback" not in proc.stderr, proc.stderr
+    lines = [ln for ln in proc.stderr.splitlines() if ln.strip()]
+    assert len(lines) == 1, proc.stderr
+    prefix = f"aelf {argv[0]}: cannot open the store at {sandbox.store}: "
+    assert lines[0].startswith(prefix), proc.stderr
+    assert sandbox.store.read_bytes() == _NOT_A_DATABASE
+
+
 def test_lock_still_creates_the_store(sandbox: Sandbox) -> None:
     proc = sandbox.aelf("lock", "repo scope rule for 2025")
     assert proc.returncode == 0, proc.stdout + proc.stderr

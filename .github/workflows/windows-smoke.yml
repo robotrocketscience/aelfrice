@@ -26,6 +26,7 @@ on:
       - 'tests/test_lock_gaps_platform_1622.py'
       - 'tests/test_core_gate_background_windows_1761.py'
       - 'tests/test_store_unc_open_2025.py'
+      - 'tests/test_store_rw_uri_windows_2025.py'
       - '.github/workflows/windows-smoke.yml'
       - 'pyproject.toml'
       # #1493 — the wheel job packages the tree, so a lock change can move
@@ -121,6 +122,12 @@ jobs:
       # this does not show the plain open works against one.
       - name: UNC store open suite
         run: uv run pytest tests/test_store_unc_open_2025.py -q
+
+      # #2025. The reporting open of an existing local store goes through a
+      # `mode=rw` file URI. The #2025 CLI tests skip here (bash launcher),
+      # so this opens a populated store in process and reads a belief back.
+      - name: reporting open of a local store
+        run: uv run pytest tests/test_store_rw_uri_windows_2025.py -q
 
       # #1412 AC1. Those suites drive the Windows branch through the
       # `windows=` seam, which is exactly as good as the seam's fidelity to
