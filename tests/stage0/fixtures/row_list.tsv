@@ -1,0 +1,86 @@
+# Stage 0 row list from DESIGN.md draft 14 section 10.0, unsigned (84 rows).
+# Columns: id, printed name, printed default state. Tab separated.
+H01	UserPromptSubmit retrieval hook	set on, registered
+H02	SessionStart hook	set on, registered
+H03	Stop hook	set on, registered
+H04	transcript logger	set on, registered
+H05	PreCompact rebuilder entry	set off, not registered
+H06	search tool hook, Grep, Glob, WebSearch, WebFetch	set on, registered
+H07	Bash search hook	set on, registered
+H08	duplicate-issue guard	set on, registered
+H09	claude-memory mirror	set off, registered
+H10	subagent context hook	set on, registered
+H11	commit ingest	set on, registered
+L01	entity index, prompt hook only	on
+L02	BM25F anchor text, prompt hook only	on
+L03	BM25F per-field scoring, prompt hook only	off
+L04	BFS multi-hop, prompt hook only	off
+L05	HRR structural lane, prompt hook only	on
+L06	HRR expand, prompt hook only	off
+L07	heat kernel, prompt hook only	off
+L08	temporal spine lane, prompt hook only	on
+L09	exploration slots, prompt hook only	off
+L10	fan effect, prompt hook only	off
+L11	expansion gate, prompt hook only	on
+L12	prompt-shape gate, prompt hook only	on
+L13	conversation-aware query, prompt hook only	on
+L14	project-context filter, prompt hook only	off
+L15	federation peers, search, reason, graph, and export-canvas only	off
+L16	meta-belief half-life, prompt hook only	off
+L17	meta-belief anchor weight, prompt hook only	off
+L18	meta-belief BFS depth budget, prompt hook only	off
+P01	type-aware compression, prompt hook only	on
+P02	intentional clustering, prompt hook only	on
+P03	max-coverage pack, prompt hook only	off
+P04	entity-persist demote, prompt hook only	on
+P05	supersession demote, prompt hook only	off
+P06	origin tiebreak, prompt hook only	off
+P07	gamma posterior temperature, prompt hook only	off
+P08	zeta posterior rerank, prompt hook only	off
+P09	order policy, prompt hook only	mode lane
+P10	provenance render, prompt hook only	off
+P11	belief categories boost, prompt hook only	off
+P12	turn differential, prompt hook only	off
+P13	collapse duplicate hashes, prompt hook only	off
+P14	cadence checkpoint and resume blocks, prompt hook only	off
+P15	cadence shadow mode, Stop hook only	off
+P16	phantom opportunity note, prompt hook only	off
+P17	phantom promotion note, prompt hook only	off
+P18	phantom auto-promote, prompt hook only	off
+F01	sentiment feedback, positive, prompt hook only	on
+F02	sentiment feedback, negative, prompt hook only	off
+F03	implicit feedback enqueue, every retrieval call	off
+F04	exposure moves the posterior, prompt hook only	off
+F05	valence propagation, prompt hook and aelf confirm only	on
+W01	temporal spine writer, ingest helper only	on
+W02	contradiction detector at ingest, ingest helper only	off
+W03	reworded-support log, ingest helper and store split	off
+W04	headless-session capture, transcript logger only	off
+W05	stop-cadence ingest flush, transcript logger only	on
+B01	background transcript ingest	on
+B02	core-candidate labeling, detached	on
+B03	core-candidate ask at session end	off
+B04	auto-lock corrections	off
+B05	sidecar warm	on
+B06	wonder auto-GC at SessionStart	on
+B07	session-start recap line	on
+B08	update check	on
+G01	hook audit log	on
+G02	rebuild log	on
+G03	feed log	on
+A01	locked-belief injection, prompt hook only	on
+A02	typed aelf command, prompt hook only	on
+A03	session exclusions, prompt hook only	on
+A04	first-prompt session-start sub-block, prompt hook only	on
+C01	counters for the prompt hook	on
+C02	counters for the transcript logger	on
+C03	counters for the SessionStart hook	on
+C04	counters for the Stop hook	on
+C05	counters for the search tool hooks	on
+C06	counters for the subagent context hook	on
+C07	counters for the duplicate-issue guard	on
+C08	counters for the claude-memory mirror	on
+C09	counters for the PreCompact hook	on
+C10	counters for the commit ingest	on
+C11	counters for the helpers	on
+C12	counters for peer reads by commands	on
