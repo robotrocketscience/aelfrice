@@ -15,6 +15,10 @@ import pytest
 
 from aelfrice.models import EDGE_CONTRADICTS, EDGE_WRITER_ONBOARD, Edge
 from aelfrice.store import MemoryStore
+from aelfrice.store_split import (
+    _read_rows,  # pyright: ignore[reportPrivateUsage]
+    _SourceRows,  # pyright: ignore[reportPrivateUsage]
+)
 
 
 @pytest.fixture(autouse=True)
@@ -88,3 +92,26 @@ def test_a_read_only_store_from_before_the_mark_reads_edges(tmp_path: Path) -> N
         r.close()
     cols = [row[1] for row in sqlite3.connect(path).execute("PRAGMA table_info(edges)")]
     assert "writer" not in cols, "the read-only open wrote to the file"
+
+
+def _split_rows(path: str, ids: set[str]) -> _SourceRows:
+    conn = sqlite3.connect(path)
+    try:
+        return _read_rows(conn, ids)
+    finally:
+        conn.close()
+
+
+def test_split_reads_a_store_from_before_the_mark(tmp_path: Path) -> None:
+    """`aelf store split` reads its source through a raw read-only
+    connection, which runs no migration."""
+    path = str(tmp_path / "old.db")
+    s = MemoryStore(path)
+    s.insert_edge(Edge("a", "b", EDGE_CONTRADICTS, 0.5))
+    s.close()
+    conn = sqlite3.connect(path)
+    conn.execute("ALTER TABLE edges DROP COLUMN writer")
+    conn.commit()
+    conn.close()
+    rows = _split_rows(path, {"a", "b"})
+    assert [(e.src, e.dst, e.writer) for e in rows.edges] == [("a", "b", None)]
