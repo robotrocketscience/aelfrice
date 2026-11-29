@@ -632,7 +632,6 @@ def feature_states(start: Path, env: Mapping[str, str],
         deferred_feedback,
         expansion_gate,
         feed_log,
-        hook,
         hook_audit,
         hook_search,
         injection_ledger,
@@ -651,12 +650,17 @@ def feature_states(start: Path, env: Mapping[str, str],
         transcript_logger,
     )
     from aelfrice.db_paths import active_project_context
-    from aelfrice.env_names import ENV_SESSIONSTART_RECAP
+    from aelfrice.env_names import (
+        AUTOLOCK_ENV_VAR,
+        CORE_GATE_SESSION_END_ENV,
+        ENV_SESSIONSTART_RECAP,
+        ENV_WONDER_AUTOGC,
+    )
     from aelfrice.feedback import ENV_VALENCE_PROPAGATION
 
     doc = _toml_document(start)
     sink = io.StringIO()
-    ups = hook.load_user_prompt_submit_config(start, stderr=sink)
+    ups = hook_audit.load_user_prompt_submit_config(start, stderr=sink)
     r = retrieval
     gate_forced = _env_bool(env, expansion_gate.ENV_FORCE_EXPANSION) is True
     gate_unset = _env_bool(env, expansion_gate.ENV_NO_EXPANSION_GATE) is True
@@ -664,10 +668,10 @@ def feature_states(start: Path, env: Mapping[str, str],
     auto_promote = _env_bool(env, phantom_promotion_opportunity.ENV_PHANTOM_AUTO_PROMOTE)
     if auto_promote is None:
         auto_promote = _toml_bool(doc, "phantom_promotion", "auto_promote") is True
-    session_end = _env_bool(env, hook.CORE_GATE_SESSION_END_ENV)
+    session_end = _env_bool(env, CORE_GATE_SESSION_END_ENV)
     if session_end is None:
         session_end = _toml_bool(
-            doc, hook.CORE_GATE_CONFIG_SECTION, hook.CORE_GATE_SESSION_END_KEY
+            doc, hook_audit.CORE_GATE_CONFIG_SECTION, hook_audit.CORE_GATE_SESSION_END_KEY
         ) is True
     try:
         flush_turns = int(env.get(transcript_logger.STOP_FLUSH_TURNS_ENV, ""))
@@ -726,9 +730,9 @@ def feature_states(start: Path, env: Mapping[str, str],
         "B01": True,
         "B02": core_gate_background.background_enabled(dict(env), start, sink),
         "B03": session_end,
-        "B04": env.get(hook.AUTOLOCK_ENV_VAR, "").strip().lower() in _TRUTHY,
+        "B04": env.get(AUTOLOCK_ENV_VAR, "").strip().lower() in _TRUTHY,
         "B05": not sidecar_warm.warm_disabled(dict(env)),
-        "B06": env.get(hook.ENV_WONDER_AUTOGC, "").strip().lower() not in _FALSY,
+        "B06": env.get(ENV_WONDER_AUTOGC, "").strip().lower() not in _FALSY,
         "B07": env.get(ENV_SESSIONSTART_RECAP) != "0",
         "B08": not lifecycle.is_disabled(dict(env)),
         "G01": hook_audit.load_hook_audit_config(start, env=dict(env), stderr=sink).enabled,
@@ -758,7 +762,7 @@ def _mirror_setting(start: Path, env: Mapping[str, str]) -> bool | None:
 
 def _hook_set_on(row: str, start: Path, env: Mapping[str, str]) -> bool:
     """A hook row's own switch, before the opt-out file. H09 is per store."""
-    from aelfrice import hook_agent_context
+    from aelfrice.env_names import ENV_AGENT_CONTEXT
 
     if row == "H01":
         from aelfrice.hook_audit import memory_block_enabled
@@ -769,7 +773,7 @@ def _hook_set_on(row: str, start: Path, env: Mapping[str, str]) -> bool:
     if row == "H08":
         return env.get("AELFRICE_NO_PRE_ISSUE_GUARD") != "1"
     if row == "H10":
-        return env.get(hook_agent_context.ENV_AGENT_CONTEXT, "").strip().lower() not in _FALSY
+        return env.get(ENV_AGENT_CONTEXT, "").strip().lower() not in _FALSY
     return True
 
 

@@ -95,6 +95,30 @@ from aelfrice.hook_audit import (
 from aelfrice.hook_audit import (
     user_prompt_submit_telemetry_path as user_prompt_submit_telemetry_path,
 )
+# The `[user_prompt_submit_hook]` config and the `[core_gate] session_end`
+# TOML names moved to `hook_audit` for the same reason: `aelf status` reads
+# them, and importing them from here closed `cli -> feature_status -> hook
+# -> cli`. Re-exported for the call sites below and existing callers.
+from aelfrice.hook_audit import (
+    CORE_GATE_CONFIG_SECTION as CORE_GATE_CONFIG_SECTION,
+)
+from aelfrice.hook_audit import (
+    CORE_GATE_SESSION_END_KEY as CORE_GATE_SESSION_END_KEY,
+)
+from aelfrice.hook_audit import (
+    DEFAULT_CONV_AWARE_ENABLED as DEFAULT_CONV_AWARE_ENABLED,
+)
+from aelfrice.hook_audit import (
+    DEFAULT_CONV_AWARE_WEIGHT as DEFAULT_CONV_AWARE_WEIGHT,
+)
+from aelfrice.hook_audit import (
+    DEFAULT_CONV_AWARE_WINDOW as DEFAULT_CONV_AWARE_WINDOW,
+)
+from aelfrice.hook_audit import MAX_CONV_AWARE_WEIGHT as MAX_CONV_AWARE_WEIGHT
+from aelfrice.hook_audit import UserPromptSubmitConfig as UserPromptSubmitConfig
+from aelfrice.hook_audit import (
+    load_user_prompt_submit_config as load_user_prompt_submit_config,
+)
 from aelfrice.stream_encoding import ensure_utf8_streams, read_payload_text
 
 try:
@@ -261,6 +285,16 @@ def _lazy(name: str) -> Any:
     )
 
 
+_ENV_NAMES_FROM_ENV_NAMES: Final[frozenset[str]] = frozenset({
+    "AUTOLOCK_ENV_VAR",
+    "CORE_GATE_SESSION_END_ENV",
+    "ENV_WONDER_AUTOGC",
+})
+"""Switch names this module used to define, now in `env_names` so
+`feature_status` reads them without importing this module (that import
+closed `cli -> feature_status -> hook -> cli`)."""
+
+
 def __getattr__(name: str) -> Any:
     """PEP 562 fallback for the deferred names (#1527).
 
@@ -268,9 +302,18 @@ def __getattr__(name: str) -> Any:
     `monkeypatch.setattr(hook, "search_for_prompt", ...)` -- which reads the
     old value before it writes -- would raise AttributeError on a module that
     has not resolved the name yet.
+
+    It also serves the switch names that moved to `env_names`
+    (`_ENV_NAMES_FROM_ENV_NAMES`), so `hook.AUTOLOCK_ENV_VAR` keeps working
+    without a module-scope import that would add a module to the
+    `import aelfrice.hook` count `test_hook_import_cost_1351` pins.
     """
     if name in _LAZY_RETRIEVAL_NAMES:
         return _lazy(name)
+    if name in _ENV_NAMES_FROM_ENV_NAMES:
+        from aelfrice import env_names  # noqa: PLC0415
+
+        return getattr(env_names, name)
     raise AttributeError(
         f"module {__name__!r} has no attribute {name!r}"
     )
@@ -2123,26 +2166,8 @@ _CWD_KEY: Final[str] = "cwd"
 _SOURCE_KEY: Final[str] = "source"
 _SESSION_SOURCE_COMPACT: Final[str] = "compact"
 
-# ---------------------------------------------------------------------------
-# Per-hook configuration (#218 AC6)
-# ---------------------------------------------------------------------------
-
-_UPS_SECTION: Final[str] = "user_prompt_submit_hook"
-_COLLAPSE_KEY: Final[str] = "collapse_duplicate_hashes"
-_PROMPT_SHAPE_GATE_KEY: Final[str] = "prompt_shape_gate_enabled"
-# #909: conversation-aware retrieval. The live per-prompt UPS retrieval
-# BM25s the literal prompt only; when the topic vocabulary lives in the
-# dialog history (paraphrase / pronoun / numeric reference) and not in
-# the current prompt, the load-bearing thread scores ~0 lexically and is
-# never surfaced. Folding a SMALL window of recent turns into the query
-# restores it. Deliberately NOT the rebuilder's `turn_window_n` (default
-# 50): a large window re-buries the thread on topic-drift (empirically
-# verified). Small window + prompt-weighting keeps the current prompt
-# dominant and avoids dragging in stale topics.
-_CONV_AWARE_KEY: Final[str] = "conversation_aware_query_enabled"
-_CONV_AWARE_WINDOW_KEY: Final[str] = "conversation_aware_turn_window"
-_CONV_AWARE_WEIGHT_KEY: Final[str] = "conversation_aware_prompt_weight"
-_KIND_COMPRESSION_KEY: Final[str] = "kind_compression"
+# The `[user_prompt_submit_hook]` config (#218 AC6) lives in `hook_audit`
+# and is bound at the top of this module.
 ENV_HOOK_KIND_COMPRESSION: Final[str] = "AELFRICE_HOOK_KIND_COMPRESSION"
 _ENV_HOOK_FALSE: Final[frozenset[str]] = frozenset({"0", "false", "no", "off"})
 _ENV_HOOK_TRUE: Final[frozenset[str]] = frozenset({"1", "true", "yes", "on"})
@@ -2150,151 +2175,6 @@ _HOOK_KIND_COMPRESSION_OVERRIDE: ContextVar[bool | None] = ContextVar(
     "aelfrice_hook_kind_compression_override",
     default=None,
 )
-# Default ON: this is the fix for #909, opt-out via config. Window kept
-# small; weight repeats the current prompt's tokens to keep its BM25
-# term-frequency contribution dominant over the appended turn text.
-DEFAULT_CONV_AWARE_ENABLED: Final[bool] = True
-DEFAULT_CONV_AWARE_WINDOW: Final[int] = 4
-DEFAULT_CONV_AWARE_WEIGHT: Final[int] = 3
-# Upper bound on the prompt weight. `_build_conversation_aware_query()`
-# materializes `[prompt] * weight`, so an unbounded value (e.g. a typo
-# like 100000) would balloon the FTS query on the UPS hot path and
-# violate the hook's non-blocking contract. Out-of-range values fall
-# back to the default, mirroring the < 1 floor handling.
-MAX_CONV_AWARE_WEIGHT: Final[int] = 8
-
-
-@dataclass(frozen=True)
-class UserPromptSubmitConfig:
-    """Configuration for the UserPromptSubmit hook.
-
-    Loaded from `.aelfrice.toml [user_prompt_submit_hook]` by
-    `load_user_prompt_submit_config()`. All fields default to OFF/safe
-    so missing config degrades gracefully.
-    """
-
-    collapse_duplicate_hashes: bool = False
-    prompt_shape_gate_enabled: bool = True
-    conversation_aware_query_enabled: bool = DEFAULT_CONV_AWARE_ENABLED
-    conversation_aware_turn_window: int = DEFAULT_CONV_AWARE_WINDOW
-    conversation_aware_prompt_weight: int = DEFAULT_CONV_AWARE_WEIGHT
-    kind_compression: bool = True
-
-
-def load_user_prompt_submit_config(
-    start: Path | None = None,
-    *,
-    stderr: IO[str] | None = None,
-) -> UserPromptSubmitConfig:
-    """Walk up from `start` looking for `.aelfrice.toml`.
-
-    Returns the resolved `[user_prompt_submit_hook]` config. Missing
-    file / missing section / malformed TOML / wrong-typed values all
-    degrade to defaults with a stderr trace; never raises.
-    """
-    serr: IO[str] = stderr if stderr is not None else sys.stderr
-    # Shared discovery (#1304): inside a `config_discovery_scope`
-    # N readers cost one walk instead of N. Semantics unchanged —
-    # the loop this replaces already stopped at the first
-    # `.aelfrice.toml` it found and never continued past it.
-    candidate = discover_config(start)
-    if candidate is not None:
-        try:
-            raw = candidate.read_bytes()
-        except OSError as exc:
-            print(
-                f"aelfrice hook: cannot read {candidate}: {exc}",
-                file=serr,
-            )
-            return UserPromptSubmitConfig()
-        try:
-            parsed: dict[str, Any] = tomllib.loads(
-                raw.decode("utf-8", errors="replace"),
-            )
-        except tomllib.TOMLDecodeError as exc:
-            print(
-                f"aelfrice hook: malformed TOML in {candidate}: {exc}",
-                file=serr,
-            )
-            return UserPromptSubmitConfig()
-        section_obj: Any = parsed.get(_UPS_SECTION, {})
-        if not isinstance(section_obj, dict):
-            return UserPromptSubmitConfig()
-        section = cast(dict[str, Any], section_obj)
-        collapse_obj: Any = section.get(_COLLAPSE_KEY, False)
-        if not isinstance(collapse_obj, bool):
-            print(
-                f"aelfrice hook: ignoring [{_UPS_SECTION}] "
-                f"{_COLLAPSE_KEY} in {candidate} (expected bool)",
-                file=serr,
-            )
-            collapse_obj = False
-        gate_obj: Any = section.get(_PROMPT_SHAPE_GATE_KEY, True)
-        if not isinstance(gate_obj, bool):
-            print(
-                f"aelfrice hook: ignoring [{_UPS_SECTION}] "
-                f"{_PROMPT_SHAPE_GATE_KEY} in {candidate} (expected bool)",
-                file=serr,
-            )
-            gate_obj = True
-        conv_obj: Any = section.get(
-            _CONV_AWARE_KEY, DEFAULT_CONV_AWARE_ENABLED,
-        )
-        if not isinstance(conv_obj, bool):
-            print(
-                f"aelfrice hook: ignoring [{_UPS_SECTION}] "
-                f"{_CONV_AWARE_KEY} in {candidate} (expected bool)",
-                file=serr,
-            )
-            conv_obj = DEFAULT_CONV_AWARE_ENABLED
-        window_obj: Any = section.get(
-            _CONV_AWARE_WINDOW_KEY, DEFAULT_CONV_AWARE_WINDOW,
-        )
-        # bool is a subclass of int — reject it explicitly so a
-        # stray `true` doesn't silently become window=1.
-        if not isinstance(window_obj, int) or isinstance(
-            window_obj, bool,
-        ) or window_obj < 0:
-            print(
-                f"aelfrice hook: ignoring [{_UPS_SECTION}] "
-                f"{_CONV_AWARE_WINDOW_KEY} in {candidate} "
-                f"(expected non-negative int)",
-                file=serr,
-            )
-            window_obj = DEFAULT_CONV_AWARE_WINDOW
-        weight_obj: Any = section.get(
-            _CONV_AWARE_WEIGHT_KEY, DEFAULT_CONV_AWARE_WEIGHT,
-        )
-        if (
-            not isinstance(weight_obj, int)
-            or isinstance(weight_obj, bool)
-            or weight_obj < 1
-            or weight_obj > MAX_CONV_AWARE_WEIGHT
-        ):
-            print(
-                f"aelfrice hook: ignoring [{_UPS_SECTION}] "
-                f"{_CONV_AWARE_WEIGHT_KEY} in {candidate} "
-                f"(expected int in [1, {MAX_CONV_AWARE_WEIGHT}])",
-                file=serr,
-            )
-            weight_obj = DEFAULT_CONV_AWARE_WEIGHT
-        kind_compression_obj: Any = section.get(_KIND_COMPRESSION_KEY, True)
-        if not isinstance(kind_compression_obj, bool):
-            print(
-                f"aelfrice hook: ignoring [{_UPS_SECTION}] "
-                f"{_KIND_COMPRESSION_KEY} in {candidate} (expected bool)",
-                file=serr,
-            )
-            kind_compression_obj = True
-        return UserPromptSubmitConfig(
-            collapse_duplicate_hashes=collapse_obj,
-            prompt_shape_gate_enabled=gate_obj,
-            conversation_aware_query_enabled=conv_obj,
-            conversation_aware_turn_window=window_obj,
-            conversation_aware_prompt_weight=weight_obj,
-            kind_compression=kind_compression_obj,
-        )
-    return UserPromptSubmitConfig()
 
 
 def _parse_hook_env_bool(name: str) -> bool | None:
@@ -7966,6 +7846,7 @@ def _format_baseline_hits(
 # Stop hook — session-end correction-lock prompt (#582)
 # ---------------------------------------------------------------------------
 
+
 STOP_PROMPT_OPEN_TAG: Final[str] = "<aelfrice-session-end>"
 STOP_PROMPT_CLOSE_TAG: Final[str] = "</aelfrice-session-end>"
 
@@ -7997,6 +7878,7 @@ _STOP_PROMPT_AGENT_ORIGINS: Final[frozenset[str]] = frozenset({
     ORIGIN_AGENT_INFERRED,
     ORIGIN_AGENT_REMEMBERED,
 })
+
 
 
 def _belief_is_lock_candidate(b: "Belief", session_id: str) -> bool:
@@ -8253,16 +8135,8 @@ def _utc_now_iso() -> str:
 # Session-end core-gate continuation (#1638)
 # ---------------------------------------------------------------------------
 
-CORE_GATE_SESSION_END_ENV: Final[str] = "AELFRICE_CORE_GATE_SESSION_END"
-"""Override for the session-end classifier batch, which is off by default
-(#1740). `0`/`false`/`no`/`off`
-turns it off and `1`/`true`/`yes`/`on` turns it on, overriding the TOML
-key in both directions; any other value falls through to the key."""
-
-CORE_GATE_CONFIG_SECTION: Final[str] = "core_gate"
-CORE_GATE_SESSION_END_KEY: Final[str] = "session_end"
-"""`[core_gate] session_end` in `.aelfrice.toml`. Default `false` (#1740):
-the batch adds a turn to the user's conversation, so it is opt-in."""
+# `CORE_GATE_SESSION_END_ENV` lives in `aelfrice.env_names` (see `__getattr__`);
+# the `[core_gate] session_end` TOML names live in `hook_audit`.
 
 CORE_GATE_SESSION_END_N_MIN: Final[int] = 1
 """Fewest candidates that make the session-end batch fire.
@@ -8308,6 +8182,8 @@ batch row would be written for a prompt no model sees."""
 def _core_gate_session_end_env(env: dict[str, str] | None) -> bool | None:
     """The env-var override: True, False, or None when unset or unrecognised."""
     src = env if env is not None else os.environ
+    from aelfrice.env_names import CORE_GATE_SESSION_END_ENV  # noqa: PLC0415
+
     raw = src.get(CORE_GATE_SESSION_END_ENV)
     if raw is None:
         return None
@@ -9793,8 +9669,7 @@ def _recap_enabled(env: dict[str, str] | None = None) -> bool:
 # collect a locked belief. The sweep is a soft delete that `aelf restore`
 # undoes, and it reports itself in the feed log and on stderr.
 
-ENV_WONDER_AUTOGC: Final[str] = "AELFRICE_WONDER_AUTOGC"
-"""Set to 0/false/no/off to stop the once-per-SessionStart wonder GC."""
+# `ENV_WONDER_AUTOGC` lives in `aelfrice.env_names` (see `__getattr__`).
 
 ENV_WONDER_AUTOGC_TTL_DAYS: Final[str] = "AELFRICE_WONDER_AUTOGC_TTL_DAYS"
 """Override the auto-GC age threshold in days (default 14, min 1)."""
@@ -9811,6 +9686,8 @@ def _wonder_autogc_enabled(env: dict[str, str] | None = None) -> bool:
     the sweep, the same reading the repo's other default-on switches use.
     """
     src = env if env is not None else os.environ
+    from aelfrice.env_names import ENV_WONDER_AUTOGC  # noqa: PLC0415
+
     val = src.get(ENV_WONDER_AUTOGC, "").strip().lower()
     return val not in _ENV_FALSY
 
