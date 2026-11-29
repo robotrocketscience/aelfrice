@@ -119,7 +119,7 @@ def test_s0_03_toml_key_flips_each_row_and_env_wins(run: s.RunFolder) -> None:
     # code gives env precedence (ACCEPTANCE.md:157).
     back: dict[str, str] = {}
     for rid, (env, _val, _sec, _key, _tv) in SWITCHES.items():
-        if rid in rows and env is not None and rid not in ("B02", "L01"):
+        if rid in rows and env is not None and rid != "B02" and rid not in OFF_ONLY_ENV:
             default = defaults[rid]
             back[env] = _env_value_for(rid, default)
     g2 = c.status(over=back).group
@@ -129,16 +129,29 @@ def test_s0_03_toml_key_flips_each_row_and_env_wins(run: s.RunFolder) -> None:
         if env in back and g2.cell(rid, "state") != defaults[rid]
     ]
     assert not wrong, wrong
-    # Ruling "Stage 0 L01 env switch in S0-03" ("Fix the test"): the code reads
-    # AELFRICE_ENTITY_INDEX only as an off switch, so env 0 is set against a
-    # settings-file true.
-    env, off_val, sec, key, _tv = SWITCHES["L01"]
-    assert env is not None and sec is not None and key is not None
-    c.write_toml(_toml_text({**pairs, sec: {**pairs.get(sec, {}), key: "true"}}))
-    g3 = c.status(over={env: off_val}).group
-    assert g3.cell("L01", "state") == "off", (
-        f"L01: env {env}={off_val} against TOML true gives {g3.cell('L01', 'state')!r}"
-    )
+    # Rulings "Stage 0 L01 env switch in S0-03" ("Fix the test") and "Stage 0
+    # G01 and G02 env switches in S0-03" ("Apply the L01 fix"): the code reads
+    # these env switches only as off switches, so env 0 is set against a
+    # settings-file true and the row reads off.
+    off_pairs = {sec: dict(kv) for sec, kv in pairs.items()}
+    off_env: dict[str, str] = {}
+    for rid in sorted(OFF_ONLY_ENV):
+        env, off_val, sec, key, _tv = SWITCHES[rid]
+        assert env is not None and sec is not None and key is not None
+        off_pairs.setdefault(sec, {})[key] = "true"
+        off_env[env] = off_val
+    c.write_toml(_toml_text(off_pairs))
+    g3 = c.status(over=off_env).group
+    wrong3 = [
+        f"{rid}: env {SWITCHES[rid][0]}=0 against TOML true gives {g3.cell(rid, 'state')!r}"
+        for rid in sorted(OFF_ONLY_ENV)
+        if g3.cell(rid, "state") != "off"
+    ]
+    assert not wrong3, wrong3
+
+
+OFF_ONLY_ENV = frozenset({"L01", "G01", "G02"})
+"""Rows whose env switch the code reads only as an off switch (rulings above)."""
 
 
 def _env_value_for(rid: str, state: str) -> str:
