@@ -1,0 +1,317 @@
+"""Stage 0 check S0-20: the latency profile's structural parts.
+
+ACCEPTANCE.md draft 14 S0-20. The timed batches, J's 60 first calls, T's
+projected weeks, and the first-delivery split run on the real store copies,
+which this pass may not open; those parts fail here as setups that can't
+run (DESIGN.md:125, ACCEPTANCE.md:153). The parts that need no real copy
+run on temp stores: NOWRITE per stage, the helper timing lines, the import
+part, J's marker rule, (e)'s precondition, (f), and (g).
+
+Timing hand-off file: `AELFRICE_COUNTERS_TIMING`, one JSON line per call
+with `hook`, `pid`, `ts`, `counter_ms`, `join_ms`, and `trim_ms`.
+"""
+
+from __future__ import annotations
+
+import fcntl
+import os
+import re
+import subprocess
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+import _s0 as s  # pyright: ignore[reportMissingImports]
+import _scen as sc  # pyright: ignore[reportMissingImports]
+import pytest
+
+pytestmark = pytest.mark.timeout(1500)
+
+MAIN_BIN = Path(os.environ.get("AELF_S0_MAIN_BIN", str(s.BIN)))
+STAGES = [f"K{i:02d}" for i in range(1, 11)]
+HELPERS = ("sidecar_warm", "core_gate_background", "ingest-transcript")
+COUNTER_MOD = "aelfrice.feature_counters"
+
+
+def _timing(c: s.Case) -> Path:
+    return c.dir / "timing.jsonl"
+
+
+def _on_fire(c: s.Case, stage: str, n: int = 0, **kw: Any) -> Any:
+    over = {
+        **sc.STAGE_ENV.get(stage, {}),
+        "AELFRICE_COUNTERS_TIMING": str(_timing(c)),
+        **kw.pop("over", {}),
+    }
+    return sc.stage_fire(c, stage, n, over=over, **kw)
+
+
+def _nowrite(c: s.Case, stage: str, before_lines: int, before_timing: int) -> list[str]:
+    out = []
+    lines = [
+        ln
+        for ln in s.counter_lines(c.store_dir)[before_lines:]
+        if ln.get("feature") in s.STAGE_ROWS[stage]
+    ]
+    if not lines:
+        out.append(f"NOWRITE {stage} counters line")
+    if len(s.jsonl(_timing(c))) <= before_timing:
+        out.append(f"NOWRITE {stage} timing line")
+    return out
+
+
+@pytest.mark.stage0_case("S0-20")
+@pytest.mark.parametrize("stage", STAGES)
+def test_s0_20_on_arm_calls_write_both_lines(run: s.RunFolder, stage: str) -> None:
+    c = run.case(f"s0_20nw_{stage.lower()}").seeded()
+    misses: list[str] = []
+    for n in range(3):
+        b0, t0 = len(s.counter_lines(c.store_dir)), len(s.jsonl(_timing(c)))
+        _on_fire(c, stage, n, sid=f"nw{n}")
+        misses += _nowrite(c, stage, b0, t0)
+    assert not misses, misses
+    for row in s.jsonl(_timing(c)):
+        for key in ("hook", "pid", "ts", "counter_ms", "join_ms", "trim_ms"):
+            assert key in row, f"timing line lacks {key}: {row}"
+
+
+@pytest.mark.stage0_case("S0-20")
+def test_s0_20_helper_timing_lines(run: s.RunFolder) -> None:
+    c = run.case("s0_20help").seeded()
+    c.write_claude_stub('{"labels": []}')
+    timing = {"AELFRICE_COUNTERS_TIMING": str(_timing(c))}
+    c.fire("aelf-session-start-hook", "SessionStart", sid="h1", over=timing)
+    sid = "h2"
+    sc.b02_candidate(c, sid, 0)
+    c.fire(
+        "aelf-stop-hook",
+        "Stop",
+        "done",
+        sid=sid,
+        over={**timing, "AELFRICE_CORE_GATE_BACKGROUND": "1", "AELF_SESSION_ID": sid},
+    )
+    sc.logger_turn(c, "h3", 0, over={**timing, "AELFRICE_INGEST_STOP_FLUSH_TURNS": "1"})
+    c.wait_no_cwd_procs(limit=120)
+    hooks = [str(r.get("hook")) for r in s.jsonl(_timing(c))]
+    missing = [f"NOWRITE {h}" for h in HELPERS if h not in hooks]
+    assert not missing, (missing, hooks)
+
+
+IMPORT_PAYLOADS = {
+    "K02": lambda c, kw: c.fire(
+        "aelf-transcript-logger",
+        "UserPromptSubmit",
+        "turn about the deploy step",
+        sid="i2",
+        **kw,
+    ),
+    "K05": lambda c, kw: c.fire(
+        "aelf-search-tool-hook", "PreToolUse:Bash", "cat notes.txt", sid="i5", **kw
+    ),
+    "K06": lambda c, kw: c.fire(
+        "aelf-agent-context-hook", "PreToolUse:Bash", "ls", sid="i6", **kw
+    ),
+    "K07": lambda c, kw: c.fire(
+        "aelf-pre-issue-hook", "PreToolUse:Bash", "ls -la", sid="i7", **kw
+    ),
+    "K08": lambda c, kw: c.fire(
+        "aelf-claude-memory-mirror",
+        "PostToolUse:Write",
+        "x",
+        sid="i8",
+        payload_extra={"file_path": str(c.work / "other.md")},
+        **kw,
+    ),
+}
+RAN_ROW = {"K02": "H04", "K05": "H07"}
+
+
+def _imports(stderr: str) -> set[str]:
+    mods = set()
+    for ln in stderr.splitlines():
+        if ln.startswith("import time:") and "|" in ln:
+            mods.add(ln.rsplit("|", 1)[1].strip())
+    return mods
+
+
+@pytest.mark.stage0_case("S0-20")
+@pytest.mark.parametrize("stage", sorted(IMPORT_PAYLOADS))
+def test_s0_20_import_part(run: s.RunFolder, stage: str) -> None:
+    c = run.case(f"s0_20imp_{stage.lower()}").seeded()
+    real = s.BIN
+    try:
+        s.BIN = MAIN_BIN
+        m = IMPORT_PAYLOADS[stage](c, {"over": {"PYTHONPROFILEIMPORTTIME": "1"}})
+    finally:
+        s.BIN = real
+    main_mods = _imports(m.stderr)
+    s.setup_ok(main_mods, f"{stage}: -X importtime printed an import list")
+    s.setup_ok(
+        not {"aelfrice.session_ring", "aelfrice.db_paths"} & main_mods,
+        f"{stage}: main imports neither module",
+    )
+    b0 = len(s.counter_lines(c.store_dir))
+    r = IMPORT_PAYLOADS[stage](c, {"over": {"PYTHONPROFILEIMPORTTIME": "1"}})
+    got = _imports(r.stderr) & {"aelfrice.session_ring", "aelfrice.db_paths"}
+    assert not got, f"{stage} imports {got}"
+    if stage in RAN_ROW:
+        new = [
+            ln
+            for ln in s.counter_lines(c.store_dir)[b0:]
+            if ln.get("feature") == RAN_ROW[stage] and ln.get("event") == "ran"
+        ]
+        assert new, f"{stage}: no {RAN_ROW[stage]} ran line"
+
+
+@pytest.mark.stage0_case("S0-20")
+@pytest.mark.parametrize("stage", STAGES)
+def test_s0_20_j_marker_has_join_ms(run: s.RunFolder, stage: str) -> None:
+    c = run.case(f"s0_20j_{stage.lower()}").seeded()
+    marker = c.store_dir / "feature_counters.joined"
+    s.setup_ok(not marker.exists(), "no join marker before the first call")
+    _on_fire(c, stage, 0, sid="j0")
+    rows = s.jsonl(_timing(c))
+    if marker.exists():
+        assert rows and rows[-1].get("join_ms") is not None, (
+            f"{stage}: marker appeared with join_ms null"
+        )
+    else:
+        pytest.fail(
+            f"{stage}: no join marker after the stage's first call (J = 0 is reported; the gate fails a stage that never joins on a temp store)"
+        )
+
+
+@pytest.mark.stage0_case("S0-20")
+@pytest.mark.parametrize("stage", STAGES)
+def test_s0_20_t_trim_call_reports_trim_ms(run: s.RunFolder, stage: str) -> None:
+    c = run.case(f"s0_20t_{stage.lower()}").seeded()
+    c.ups(f"{s.QUERY} old", shift_days=-8)
+    s.wait_next_utc_second()
+    _on_fire(c, stage, 0, sid="t0")
+    rows = s.jsonl(_timing(c))
+    assert rows and rows[-1].get("trim_ms") is not None, (
+        f"{stage}: the day's first call reported no trim_ms"
+    )
+    assert s.utc_date_days_ago(8) not in [
+        s.ts_date(x.get("ts")) for x in s.counter_lines(c.store_dir)
+    ]
+
+
+@pytest.mark.stage0_case("S0-20")
+def test_s0_20_e_no_store_path_precondition_and_lines(run: s.RunFolder) -> None:
+    c = run.case("s0_20e")
+    repo = run.git_dir("s0_20e_repo")
+    c.git_init(repo)
+    c.onboard(cwd=repo, unset=("AELFRICE_DB",))
+    r = c.aelf("status", cwd=repo, unset=("AELFRICE_DB",))
+    store = next(
+        (ln[7:].strip() for ln in r.stdout.splitlines() if ln.startswith("store: ")), ""
+    )
+    s.setup_ok(
+        re.search(r"^store rule: +git\b", r.stdout, re.MULTILINE)
+        and Path(store).exists(),
+        f"status names the store by rule git: {store}",
+    )
+    misses = []
+    for stage in ("K02", "K05", "K06", "K07", "K08"):
+        t0 = len(s.jsonl(_timing(c)))
+        _on_fire(c, stage, 0, sid=f"e{stage}", cwd=repo, unset=("AELFRICE_DB",))
+        if len(s.jsonl(_timing(c))) <= t0:
+            misses.append(f"NOWRITE {stage}")
+    assert not misses, misses
+
+
+def _fire_in_thread(
+    c: s.Case, stage: str, over: dict[str, str]
+) -> tuple[threading.Thread, dict[str, Any]]:
+    box: dict[str, Any] = {}
+
+    def go() -> None:
+        box["r"] = _on_fire(c, stage, 0, sid="f0", over=over)
+
+    t = threading.Thread(target=go, daemon=True)
+    t.start()
+    return t, box
+
+
+def _lsof_has(path: Path) -> bool:
+    r = subprocess.run(
+        ["/usr/sbin/lsof", str(path)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    return len(r.stdout.splitlines()) > 1
+
+
+@pytest.mark.stage0_case("S0-20")
+@pytest.mark.parametrize("stage", STAGES)
+def test_s0_20_f_lock_hold_counts_in_counter_ms(run: s.RunFolder, stage: str) -> None:
+    c = run.case(f"s0_20f_{stage.lower()}").seeded()
+    _on_fire(c, stage, 9, sid="pre")
+    lock = c.store_dir / "feature_counters.jsonl.lock"
+    assert lock.exists(), "the lock file exists before the hold (build output)"
+    t0 = len(s.jsonl(_timing(c)))
+    with lock.open("a") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        t, box = _fire_in_thread(c, stage, {})
+        deadline = time.monotonic() + 30
+        while not _lsof_has(lock) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        time.sleep(0.02)
+        fcntl.flock(fh, fcntl.LOCK_UN)
+    t.join(timeout=120)
+    s.setup_ok("r" in box, "the fired run finished")
+    rows = s.jsonl(_timing(c))[t0:]
+    assert rows and float(rows[-1].get("counter_ms") or 0) >= 20, (
+        f"{stage}: counter_ms {rows[-1:]}"
+    )
+
+
+@pytest.mark.stage0_case("S0-20")
+@pytest.mark.parametrize("stage", STAGES)
+def test_s0_20_g_load_delay_counts_in_counter_ms(run: s.RunFolder, stage: str) -> None:
+    c = run.case(f"s0_20g_{stage.lower()}").seeded()
+    r = _on_fire(c, stage, 0, sid="g0", over={"PYTHONPROFILEIMPORTTIME": "1"})
+    s.setup_ok(r is not None, "fired")
+    assert COUNTER_MOD in _imports(r.stderr), (
+        f"{stage}: no import of {COUNTER_MOD} without the shim"
+    )
+    t0 = len(s.jsonl(_timing(c)))
+    _on_fire(
+        c,
+        stage,
+        1,
+        sid="g1",
+        over={
+            "PYTHONPATH": str(s.SHIM),
+            "R16_DELAY_MODULE": COUNTER_MOD,
+            "R16_DELAY_MS": "20",
+        },
+    )
+    rows = s.jsonl(_timing(c))[t0:]
+    assert rows and float(rows[-1].get("counter_ms") or 0) >= 20, (
+        f"{stage}: counter_ms {rows[-1:]}"
+    )
+
+
+REAL_COPY_PARTS = [
+    "timed batches: M2 with its interval, J, T, P_off, P_on per stage per store copy",
+    "first-delivery part: M2 split for K03 and K05",
+    "J: 60 first calls per stage per store copy",
+    # Decision 112, "No limit, report it": K10's T is reported with no limit.
+    "T: 60 trim calls on each copy's projected week, K10's reported with no limit",
+    # Decision 111, "Check first, swap or drop": the census lists each copy's transcripts and
+    # the main session replaces or drops a copy without them before the timing plan is locked.
+    "inputs: K01 and K02 prompts from each copy's transcripts, copies without them swapped or dropped at the census",
+]
+
+
+@pytest.mark.stage0_case("S0-20")
+@pytest.mark.parametrize("part", REAL_COPY_PARTS)
+def test_s0_20_real_store_copy_parts(part: str) -> None:
+    pytest.fail(
+        f"setup can't run: {part} needs the real store copies, which this pass may not open (ACCEPTANCE.md S0-20)"
+    )
