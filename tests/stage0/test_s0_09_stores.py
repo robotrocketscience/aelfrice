@@ -125,6 +125,14 @@ def test_s0_09_commands_only_store_not_listed(run: s.RunFolder) -> None:
     )
     for argv in (["ingest-transcript", str(arch)],):
         c.aelf(*argv)
+    # One run of the ingest helper on C (DESIGN.md section 10.9, K11: the
+    # logger passes `--counters-helper`; CONTRACT.md "Helper flag"). The warm
+    # and core-gate children start only from K03 and K04 fires, which join C.
+    r = c.aelf("ingest-transcript", "--counters-helper", str(arch))
+    s.setup_ok(
+        r.returncode == 0 and s.counter_lines(c.store_dir, "B01", "finished"),
+        f"the ingest helper ran on C and wrote its finished line: {r.stderr[-200:]}",
+    )
     assert str(c.db) not in _listed(a), "a commands-only store joined the list"
     c.ups(s.QUERY)
     assert str(c.db) in _listed(a), "C's first hook run didn't join"
