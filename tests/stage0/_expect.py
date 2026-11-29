@@ -3,8 +3,8 @@
 Ran counts for K01 step rows come from the audit rows main's code writes
 for the same fires (prompt-shape gate skips), as ACCEPTANCE.md S0-04 says.
 Delivered counts come from the source DESIGN.md section 10 names for each
-row. Step tags and the block-level field are read as the row ID string
-(`_s0.carries_tag`), since the design fixes no field name.
+row. Step rows read each belief record's `steps` list and block rows the
+audit row's `block_steps` list (RULINGS_R3.md, step label names ruling).
 """
 
 from __future__ import annotations
@@ -14,10 +14,10 @@ from typing import Any
 
 import _s0 as s  # pyright: ignore[reportMissingImports]
 
-TAG_ROWS = {f"L{i:02d}" for i in range(1, 11)} | {"L13", "L16", "L17", "L18"}
+TAG_ROWS = {f"L{i:02d}" for i in range(1, 11)} - {"L07"} | {"L13", "L16", "L17", "L18"}
 TAG_ROWS |= {"P02", "P03", "P04", "P05", "P06", "P07", "P08", "P11"}
 BLOCK_FIELD_ROWS = {"L14", "P01", "P12", "P14", "P16", "P17", "A03"}
-GATE_ALWAYS = {"A02", "A04", "L12"}
+GATE_ALWAYS = {"A02", "A04", "L12", "P14"}  # P14: ACCEPTANCE.md:160, r19
 
 
 @dataclass
@@ -50,12 +50,10 @@ def step_expect(
         len(rows) if rid in GATE_ALWAYS else sum(1 for r in rows if not gate_skipped(r))
     )
     dl = s.delivering(rows)
-    if rid in TAG_ROWS or rid in BLOCK_FIELD_ROWS:
-        delivered: int | str = sum(
-            1
-            for r in dl
-            if s.carries_tag({k: v for k, v in r.items() if k != "rendered_block"}, rid)
-        )
+    if rid in TAG_ROWS:
+        delivered: int | str = sum(1 for r in dl if s.belief_steps(r, rid))
+    elif rid in BLOCK_FIELD_ROWS:
+        delivered = sum(1 for r in dl if s.block_steps(r, rid))
     elif rid == "L11":
         delivered = sum(1 for r in rows if r.get("expansion_gate_skipped_bfs"))
     elif rid == "L12":

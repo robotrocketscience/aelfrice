@@ -537,19 +537,47 @@ def ts_seconds(value: Any) -> int:
     return int(parsed.timestamp())
 
 
-def carries_tag(obj: Any, tag: str) -> bool:
-    """True when `tag` appears as an exact string value anywhere in `obj`.
+STEPS_KEY = "steps"
+BLOCK_STEPS_KEY = "block_steps"
+"""Step-label keys, ratified as built (RULINGS_R3.md, "Stage 0 step label names and format").
 
-    The step tags and the block-level field are new audit-row fields whose
-    names DESIGN.md doesn't fix; the tests read a tag as the row ID string
-    (question filed in dispositions/AGENT_QUESTIONS.md).
-    """
-    if isinstance(obj, str):
-        return obj == tag
+`steps` sits on each record of a `user_prompt_submit` row's `beliefs` list and
+`block_steps` on the row; both are sorted lists of row ID strings, written
+only with C01 on (CONTRACT.md "Step tags").
+"""
+
+
+def main_bin() -> Path:
+    """Main a1087964a's console-script folder, from `AELF_S0_MAIN_BIN`."""
+    value = os.environ.get("AELF_S0_MAIN_BIN", "")
+    if not value:
+        raise AssertionError(
+            "AELF_S0_MAIN_BIN is unset: set it to the bin folder of an environment "
+            "installed from main a1087964a, as in "
+            "`AELF_S0_MAIN_BIN=<main venv>/bin uv run pytest tests/stage0`; "
+            "the main half of this check must not run through the build's binaries"
+        )
+    return Path(value)
+
+
+def belief_steps(row: dict[str, Any], tag: str) -> bool:
+    """True when a belief record of the audit row lists `tag` in its `steps`."""
+    return any(
+        tag in (b.get(STEPS_KEY) or [])
+        for b in row.get("beliefs") or []
+        if isinstance(b, dict)
+    )
+
+
+def block_steps(row: dict[str, Any], tag: str) -> bool:
+    """True when the audit row's `block_steps` lists `tag`."""
+    return tag in (row.get(BLOCK_STEPS_KEY) or [])
+
+
+def carries_tag(obj: Any, tag: str) -> bool:
+    """True when the audit row `obj` carries `tag` in `steps` or `block_steps`."""
     if isinstance(obj, dict):
-        return any(carries_tag(v, tag) for v in obj.values())  # type: ignore[union-attr]
-    if isinstance(obj, list):
-        return any(carries_tag(v, tag) for v in obj)  # type: ignore[union-attr]
+        return belief_steps(obj, tag) or block_steps(obj, tag)
     return False
 
 
