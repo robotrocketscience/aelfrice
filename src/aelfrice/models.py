@@ -113,6 +113,15 @@ EDGE_VALENCE: Final[dict[str, float]] = {
 
 EDGE_TYPES: Final[frozenset[str]] = frozenset(EDGE_VALENCE.keys())
 
+# --- Edge writers ---
+# `edges.writer` names the writer of an edge row when that writer must be
+# told apart from the rest. NULL is every writer that predates the column
+# or needs no mark. Onboarding marks its edges so the default readers can
+# skip them: the four kinds `/aelf:onboard` labels are written but not
+# used (no retrieval, clustering, contradiction, or feedback-propagation
+# read sees them) until the edge study decides how they should be used.
+EDGE_WRITER_ONBOARD: Final[str] = "onboard"
+
 # --- Lock levels ---
 LOCK_NONE: Final[str] = "none"
 LOCK_USER: Final[str] = "user"
@@ -561,6 +570,8 @@ class Edge:
     by ingest paths that have access to source prose at edge-
     creation time; left None on programmatic / bulk inserts.
     Truncated to ANCHOR_TEXT_MAX_LEN characters on construction.
+
+    `writer` is the `edges.writer` mark (`EDGE_WRITER_ONBOARD` or None).
     """
 
     src: str
@@ -568,6 +579,7 @@ class Edge:
     type: str
     weight: float
     anchor_text: str | None = None
+    writer: str | None = None
 
     def __post_init__(self) -> None:
         if self.anchor_text is not None and len(self.anchor_text) > ANCHOR_TEXT_MAX_LEN:

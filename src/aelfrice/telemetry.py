@@ -92,6 +92,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, cast
 
+from aelfrice.models import EDGE_WRITER_ONBOARD
 from aelfrice.store import MemoryStore
 
 DEFAULT_TELEMETRY_PATH: Path = Path.home() / ".aelfrice" / "telemetry.jsonl"
@@ -169,8 +170,10 @@ def _snapshot_beliefs(store: MemoryStore) -> dict[str, Any]:
     # Count superseded (beliefs with an incoming SUPERSEDES edge)
     cur = store._conn.execute(  # pyright: ignore[reportPrivateUsage]
         """
-        SELECT COUNT(DISTINCT dst) AS n FROM edges WHERE type = 'SUPERSEDES'
-        """
+        SELECT COUNT(DISTINCT dst) AS n FROM edges
+        WHERE type = 'SUPERSEDES' AND writer IS NOT ?
+        """,
+        (EDGE_WRITER_ONBOARD,),
     )
     row = cur.fetchone()
     n_superseded = int(row["n"]) if row else 0

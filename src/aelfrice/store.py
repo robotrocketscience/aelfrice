@@ -62,6 +62,7 @@ from aelfrice.models import (
     EDGE_RELATES_TO,
     EDGE_SUPERSEDES,
     EDGE_VALENCE,
+    EDGE_WRITER_ONBOARD,
     EXPOSURE_ONLY_FEEDBACK_SOURCES,
     FEEDBACK_SOURCE_REASSERT_REVIVE,
     ORIGIN_SPECULATIVE,
@@ -398,6 +399,7 @@ _SCHEMA: tuple[str, ...] = (
         type        TEXT NOT NULL,
         weight      REAL NOT NULL,
         anchor_text TEXT,
+        writer      TEXT,
         PRIMARY KEY (src, dst, type)
     )
     """,
@@ -692,6 +694,19 @@ _SCHEMA: tuple[str, ...] = (
         text        TEXT NOT NULL,
         source      TEXT NOT NULL,
         rejected_at TEXT NOT NULL
+    )
+    """,
+    # Onboard pair-label ledger: one row per candidate pair the host has
+    # labeled at `aelf onboard --accept-classifications`, `none` included,
+    # so a re-run of `--emit-candidates` hands out only unlabeled pairs.
+    # `pair_key` is the two contents' sha256 hashes, sorted and joined by
+    # ':', so the key holds whether a pair end was a pending sentence or a
+    # stored belief when it was labeled.
+    """
+    CREATE TABLE IF NOT EXISTS onboard_pair_labels (
+        pair_key   TEXT PRIMARY KEY,
+        kind       TEXT NOT NULL,
+        labeled_at TEXT NOT NULL
     )
     """,
     # #1176 proposal 5: the exploration-slot ledger. One row per firing
@@ -1015,6 +1030,9 @@ SCHEMA_META_CORROBORATION_SOURCE_DEDUP: Final[str] = (
 _MIGRATIONS: tuple[str, ...] = (
     "ALTER TABLE beliefs ADD COLUMN session_id TEXT",
     "ALTER TABLE edges ADD COLUMN anchor_text TEXT",
+    # Who wrote the edge, when the default readers must tell it apart
+    # (`models.EDGE_WRITER_ONBOARD`). NULL on every other row.
+    "ALTER TABLE edges ADD COLUMN writer TEXT",
     "ALTER TABLE beliefs ADD COLUMN origin TEXT NOT NULL DEFAULT 'unknown'",
     # The v2.0 #196 hibernation columns used to be added here. #1658
     # removed those ADD entries along with adding the DROP entries at
@@ -1342,14 +1360,30 @@ def _row_to_session(row: sqlite3.Row) -> Session:
 
 def _row_to_edge(row: sqlite3.Row) -> Edge:
     # row["anchor_text"] safe: v1.2 migration guarantees the column on
-    # any store this code instantiates. Legacy rows return None.
+    # any store this code instantiates. Legacy rows return None. A peer
+    # store opened read-only may predate `writer`, so that one is probed.
     return Edge(
         src=row["src"],
         dst=row["dst"],
         type=row["type"],
         weight=row["weight"],
         anchor_text=row["anchor_text"],
+        writer=row["writer"] if "writer" in row.keys() else None,
     )
+
+
+#: SQL predicate for an edge row the default readers use: every row but
+#: onboarding's (`models.EDGE_WRITER_ONBOARD`), which are written but not
+#: used until the edge study reports. `_E_EDGE_IN_USE` is the same test on
+#: an `edges e` alias.
+_EDGE_IN_USE: Final[str] = f"writer IS NOT '{EDGE_WRITER_ONBOARD}'"
+_E_EDGE_IN_USE: Final[str] = f"e.{_EDGE_IN_USE}"
+
+
+def _in_use(edges: list[Edge]) -> list[Edge]:
+    """`edges` without onboarding's rows, for reads that can't filter in
+    SQL (a peer store may predate the `writer` column)."""
+    return [e for e in edges if e.writer != EDGE_WRITER_ONBOARD]
 
 
 def _row_to_feedback(row: sqlite3.Row) -> FeedbackEvent:
@@ -4030,7 +4064,7 @@ class MemoryStore:
         # protects it" behaviour.
         exposure_only_json = json.dumps(sorted(EXPOSURE_ONLY_FEEDBACK_SOURCES))
         cur = self._conn.execute(
-            """
+            f"""
             SELECT b.id
             FROM beliefs b
             WHERE b.type = 'speculative'
@@ -4051,6 +4085,7 @@ class MemoryStore:
                   SELECT 1 FROM edges e
                   WHERE e.type = 'RESOLVES'
                     AND (e.src = b.id OR e.dst = b.id)
+                    AND {_E_EDGE_IN_USE}
               )
             """,
             (
@@ -7043,7 +7078,7 @@ class MemoryStore:
               AND ep.episodes >= ?
               AND NOT EXISTS (
                   SELECT 1 FROM edges e
-                  WHERE e.dst = b.id AND e.type = 'CONTRADICTS'
+                  WHERE e.dst = b.id AND e.type = 'CONTRADICTS' AND {_E_EDGE_IN_USE}
               )
             ORDER BY b.created_at ASC
             {limit_clause}
@@ -7101,7 +7136,7 @@ class MemoryStore:
               AND ep.episodes >= ?
               AND NOT EXISTS (
                   SELECT 1 FROM edges e
-                  WHERE e.dst = b.id AND e.type = 'CONTRADICTS'
+                  WHERE e.dst = b.id AND e.type = 'CONTRADICTS' AND {_E_EDGE_IN_USE}
               )
             ORDER BY b.created_at ASC
             {limit_clause}
@@ -7127,13 +7162,13 @@ class MemoryStore:
         """
         ids_json = None if ids is None else json.dumps(list(ids))
         return [_row_to_belief(r) for r in self._conn.execute(
-            """
+            f"""
             SELECT b.* FROM beliefs b
             WHERE b.origin = ? AND b.valid_to IS NULL AND b.lock_level != ?
               AND (? IS NULL OR b.id IN (SELECT je.value FROM json_each(?) je))
               AND NOT EXISTS (
                   SELECT 1 FROM edges e
-                  WHERE e.dst = b.id AND e.type = 'CONTRADICTS')
+                  WHERE e.dst = b.id AND e.type = 'CONTRADICTS' AND {_E_EDGE_IN_USE})
               AND NOT EXISTS (
                   SELECT 1 FROM feedback_history f
                   WHERE f.belief_id = b.id AND f.valence < 0)
@@ -7174,13 +7209,13 @@ class MemoryStore:
         an inbound CONTRADICTS edge contributes nothing.
         """
         twins = self._conn.execute(
-            """
+            f"""
             SELECT t.id, t.origin, t.session_id, t.created_at FROM beliefs t
             WHERE t.content_hash = ?
               AND t.valid_to IS NULL AND t.id != ?
               AND NOT EXISTS (
                   SELECT 1 FROM edges e
-                  WHERE e.dst = t.id AND e.type = 'CONTRADICTS')
+                  WHERE e.dst = t.id AND e.type = 'CONTRADICTS' AND {_E_EDGE_IN_USE})
               AND NOT EXISTS (
                   SELECT 1 FROM feedback_history f
                   WHERE f.belief_id = t.id AND f.valence < 0)
@@ -7373,7 +7408,7 @@ class MemoryStore:
         unresolved contradictions a reviewer or `aelf resolve` should act on.
         """
         cur = self._conn.execute(
-            """
+            f"""
             SELECT DISTINCT
                 MIN(e.src, e.dst) AS a,
                 MAX(e.src, e.dst) AS b
@@ -7381,6 +7416,7 @@ class MemoryStore:
             JOIN beliefs ba ON ba.id = e.src
             JOIN beliefs bb ON bb.id = e.dst
             WHERE e.type = 'CONTRADICTS'
+              AND {_E_EDGE_IN_USE}
               AND ba.lock_level != 'none'
               AND bb.lock_level != 'none'
             ORDER BY a, b
@@ -7402,7 +7438,7 @@ class MemoryStore:
         an edge-creation event or an edge timestamp.
         """
         cur = self._conn.execute(
-            """
+            f"""
             SELECT DISTINCT
                 MIN(e.src, e.dst) AS a,
                 MAX(e.src, e.dst) AS b
@@ -7410,6 +7446,7 @@ class MemoryStore:
             JOIN beliefs ba ON ba.id = e.src
             JOIN beliefs bb ON bb.id = e.dst
             WHERE e.type = 'CONTRADICTS'
+              AND {_E_EDGE_IN_USE}
               AND ba.valid_to IS NULL
               AND bb.valid_to IS NULL
             ORDER BY a, b
@@ -7427,7 +7464,8 @@ class MemoryStore:
         4.15 ms vs ~0 ms per call on a 24k-edge production store.
         """
         row = self._conn.execute(
-            "SELECT 1 FROM edges WHERE type = ? LIMIT 1", (type_,),
+            f"SELECT 1 FROM edges WHERE type = ? AND {_EDGE_IN_USE} LIMIT 1",
+            (type_,),
         ).fetchone()
         return row is not None
 
@@ -7678,23 +7716,33 @@ class MemoryStore:
 
         Returns True when the edge was written and False when it was
         skipped, so a caller that counts writes counts only real ones.
+
+        An unmarked edge replaces onboarding's edge of the same
+        `(src, dst, type)`. Readers skip onboarding's edges, so a writer
+        that found none through `get_edge` writes its own in that row.
         """
         if e.src == e.dst:
             return False
         self.assert_local_ownership(e.src)
         self.assert_local_ownership(e.dst)
+        if e.writer is None:
+            self._conn.execute(
+                "DELETE FROM edges WHERE src = ? AND dst = ? AND type = ? AND writer = ?",
+                (e.src, e.dst, e.type, EDGE_WRITER_ONBOARD),
+            )
         self._conn.execute(
-            "INSERT INTO edges (src, dst, type, weight, anchor_text) "
-            "VALUES (?, ?, ?, ?, ?)",
-            (e.src, e.dst, e.type, e.weight, e.anchor_text),
+            "INSERT INTO edges (src, dst, type, weight, anchor_text, writer) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (e.src, e.dst, e.type, e.weight, e.anchor_text, e.writer),
         )
         self._bump_edge_version(e.src, e.dst, e.type)
         self._commit_mutation()
         return True
 
     def get_edge(self, src: str, dst: str, type_: str) -> Edge | None:
+        """The edge in use for `(src, dst, type_)`; onboarding's is skipped."""
         cur = self._conn.execute(
-            "SELECT * FROM edges WHERE src = ? AND dst = ? AND type = ?",
+            f"SELECT * FROM edges WHERE src = ? AND dst = ? AND type = ? AND {_EDGE_IN_USE}",
             (src, dst, type_),
         )
         row = cur.fetchone()
@@ -7784,7 +7832,9 @@ class MemoryStore:
         index is needed to keep this O(k) in the outgoing degree.
         """
         cur = self._conn.execute(
-            "SELECT * FROM edges WHERE src = ? ORDER BY dst, type", (src,)
+            f"SELECT * FROM edges WHERE src = ? AND {_EDGE_IN_USE} "
+            "ORDER BY dst, type",
+            (src,),
         )
         return [_row_to_edge(r) for r in cur.fetchall()]
 
@@ -7912,7 +7962,7 @@ class MemoryStore:
             cur = conn.execute(
                 "SELECT * FROM edges WHERE src = ? ORDER BY dst, type", (src,)
             )
-            return [_row_to_edge(r) for r in cur.fetchall()]
+            return _in_use([_row_to_edge(r) for r in cur.fetchall()])
         except sqlite3.OperationalError:
             return []
 
@@ -7968,7 +8018,8 @@ class MemoryStore:
         ph = ",".join("?" * len(belief_ids))
         params = tuple(belief_ids) + tuple(belief_ids)
         cur = self._conn.execute(
-            f"SELECT * FROM edges WHERE src IN ({ph}) OR dst IN ({ph})",
+            f"SELECT * FROM edges WHERE (src IN ({ph}) OR dst IN ({ph})) "
+            f"AND {_EDGE_IN_USE}",
             params,
         )
         return [_row_to_edge(r) for r in cur.fetchall()]
@@ -7996,11 +8047,11 @@ class MemoryStore:
         if not belief_ids:
             return set()
         cur = self._conn.execute(
-            """
+            f"""
             SELECT DISTINCT e.dst
             FROM edges e
             JOIN json_each(?) AS cand ON cand.value = e.dst
-            WHERE e.type = ?
+            WHERE e.type = ? AND {_E_EDGE_IN_USE}
             """,
             (json.dumps(sorted(set(belief_ids))), EDGE_SUPERSEDES),
         )
@@ -8089,7 +8140,9 @@ class MemoryStore:
         per `dst` is the belief's in-degree, which is small.
         """
         cur = self._conn.execute(
-            "SELECT * FROM edges WHERE dst = ? ORDER BY src, type", (dst,)
+            f"SELECT * FROM edges WHERE dst = ? AND {_EDGE_IN_USE} "
+            "ORDER BY src, type",
+            (dst,),
         )
         return [_row_to_edge(r) for r in cur.fetchall()]
 
@@ -8111,7 +8164,7 @@ class MemoryStore:
             cur = conn.execute(
                 "SELECT * FROM edges WHERE dst = ? ORDER BY src, type", (dst,)
             )
-            return [_row_to_edge(r) for r in cur.fetchall()]
+            return _in_use([_row_to_edge(r) for r in cur.fetchall()])
         except sqlite3.OperationalError:
             return []
 
@@ -8119,7 +8172,7 @@ class MemoryStore:
         """Stream every edge in the store. Ordering is insertion order
         (sqlite ROWID). Used by graph-wide builders such as the signed
         Laplacian eigenbasis (#149)."""
-        cur = self._conn.execute("SELECT * FROM edges")
+        cur = self._conn.execute(f"SELECT * FROM edges WHERE {_EDGE_IN_USE}")
         for r in cur:
             yield _row_to_edge(r)
 
@@ -8141,6 +8194,7 @@ class MemoryStore:
         cur = self._conn.execute(
             "SELECT dst, anchor_text FROM edges "
             "WHERE anchor_text IS NOT NULL AND anchor_text != '' "
+            f"AND {_EDGE_IN_USE} "
             "ORDER BY dst ASC, src ASC, type ASC"
         )
         for row in cur.fetchall():
@@ -8456,6 +8510,33 @@ class MemoryStore:
         """
         cur = self._conn.execute("SELECT belief_id FROM onboard_rejections")
         return {row["belief_id"] for row in cur.fetchall()}
+
+    def record_onboard_pair_labels(
+        self, labels: list[tuple[str, str]], labeled_at: str,
+    ) -> None:
+        """Record `(pair_key, kind)` for each onboard candidate pair the
+        host labeled, in one write.
+
+        Idempotent on `pair_key`: a later label replaces the kind and
+        refreshes `labeled_at`.
+        """
+        if not labels:
+            return
+        self._conn.executemany(
+            """
+            INSERT INTO onboard_pair_labels (pair_key, kind, labeled_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(pair_key) DO UPDATE SET
+                kind = excluded.kind, labeled_at = excluded.labeled_at
+            """,
+            [(key, kind, labeled_at) for key, kind in labels],
+        )
+        self._commit()
+
+    def list_onboard_pair_label_keys(self) -> set[str]:
+        """Every labeled pair key, to filter candidate pairs in bulk."""
+        cur = self._conn.execute("SELECT pair_key FROM onboard_pair_labels")
+        return {str(row["pair_key"]) for row in cur.fetchall()}
 
     def count_onboard_rejections(self) -> int:
         cur = self._conn.execute(

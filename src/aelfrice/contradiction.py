@@ -108,6 +108,7 @@ from typing import Final, Optional, Sequence
 from aelfrice.derivation import decision_text
 from aelfrice.models import (
     EDGE_CONTRADICTS,
+    EDGE_WRITER_ONBOARD,
     EDGE_RESOLVES,
     EDGE_SUPERSEDES,
     LOCK_USER,
@@ -388,8 +389,10 @@ def find_unresolved_contradictions(
         _ = b  # never reached; placeholder for future API
     # Fall through to direct SQL since list_beliefs is not exposed
     rows = store._conn.execute(  # type: ignore[attr-defined]
-        "SELECT src, dst FROM edges WHERE type = ?",
-        (EDGE_CONTRADICTS,),
+        # Onboarding's CONTRADICTS edges are written but not used
+        # (`models.EDGE_WRITER_ONBOARD`), so they open no contradiction.
+        "SELECT src, dst FROM edges WHERE type = ? AND writer IS NOT ?",
+        (EDGE_CONTRADICTS, EDGE_WRITER_ONBOARD),
     ).fetchall()
     for row in rows:
         a, b = row["src"], row["dst"]
