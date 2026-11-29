@@ -162,7 +162,7 @@ several ids.
   retires the earlier ones. A belief without an anchor counts as a file's
   version when the mirror minted it and its first line matches exactly one fact
   file's current first line. A mirrored belief that matches no file, or more
-  than one, is listed and kept, and so is a belief that is still the only
+  than one, is listed and kept, and so is a belief that is still the current
   version of a fact file outside the directory the pass reads. `--apply`
   retires exactly the beliefs the dry run lists.
 
