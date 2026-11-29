@@ -39,6 +39,13 @@ def test_get_edge_skips_the_onboard_row(store: MemoryStore) -> None:
     assert store.get_edge("a", "b", EDGE_CONTRADICTS) is None
 
 
+def test_a_second_onboard_label_is_skipped(store: MemoryStore) -> None:
+    _onboard(store)
+    assert store.insert_edge(
+        Edge("a", "b", EDGE_CONTRADICTS, 1.0, writer=EDGE_WRITER_ONBOARD)
+    ) is False
+
+
 def test_an_unmarked_write_replaces_the_onboard_row(store: MemoryStore) -> None:
     _onboard(store)
     assert store.insert_edge(Edge("a", "b", EDGE_CONTRADICTS, 0.5)) is True
@@ -55,7 +62,29 @@ def test_an_unmarked_duplicate_still_raises(store: MemoryStore) -> None:
 
 def test_an_onboard_label_leaves_a_detected_edge_alone(store: MemoryStore) -> None:
     store.insert_edge(Edge("a", "b", EDGE_CONTRADICTS, 0.5))
-    with pytest.raises(sqlite3.IntegrityError):
-        _onboard(store)
+    assert store.insert_edge(
+        Edge("a", "b", EDGE_CONTRADICTS, 1.0, writer=EDGE_WRITER_ONBOARD)
+    ) is False
     got = store.get_edge("a", "b", EDGE_CONTRADICTS)
     assert got is not None and got.writer is None
+
+
+def test_a_read_only_store_from_before_the_mark_reads_edges(tmp_path: Path) -> None:
+    """A read-only open runs no migration, so the column may be missing."""
+    path = str(tmp_path / "old.db")
+    s = MemoryStore(path)
+    s.insert_edge(Edge("a", "b", EDGE_CONTRADICTS, 0.5))
+    s.close()
+    conn = sqlite3.connect(path)
+    conn.execute("ALTER TABLE edges DROP COLUMN writer")
+    conn.commit()
+    conn.close()
+    r = MemoryStore(path, read_only=True)
+    try:
+        assert [e.dst for e in r.edges_from("a")] == ["b"]
+        assert [e.src for e in r.edges_to("b")] == ["a"]
+        assert r.get_edge("a", "b", EDGE_CONTRADICTS) is not None
+    finally:
+        r.close()
+    cols = [row[1] for row in sqlite3.connect(path).execute("PRAGMA table_info(edges)")]
+    assert "writer" not in cols, "the read-only open wrote to the file"

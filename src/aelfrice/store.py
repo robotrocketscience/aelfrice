@@ -1845,6 +1845,7 @@ class MemoryStore:
             # is a write, and a diagnostic has no business minting the
             # federation identity of the store it is inspecting.
             self._local_scope_id = self._read_only_scope_id()
+            self._shadow_edges_without_writer()
         else:
             self._local_scope_id: str = _retry_on_schema_change(
                 self._apply_open_schema
@@ -2288,6 +2289,21 @@ class MemoryStore:
         DB; never rotated.
         """
         return self._local_scope_id
+
+    def _shadow_edges_without_writer(self) -> None:
+        """Let edge reads run on a read-only store from before `edges.writer`.
+
+        A read-only open runs no migration, and the edge readers filter on
+        `writer`. A temporary view named `edges` takes precedence over
+        `main.edges` for this connection and reads every row as unmarked.
+        It lives in the connection's temp schema, so the file is not
+        written.
+        """
+        cols = {r[1] for r in self._conn.execute("PRAGMA main.table_info(edges)")}
+        if cols and "writer" not in cols:
+            self._conn.execute(
+                "CREATE TEMP VIEW edges AS SELECT *, NULL AS writer FROM main.edges"
+            )
 
     def _read_only_scope_id(self) -> str:
         """The persisted scope id, or `""` if the store has none (#1328).
@@ -7720,6 +7736,7 @@ class MemoryStore:
         An unmarked edge replaces onboarding's edge of the same
         `(src, dst, type)`. Readers skip onboarding's edges, so a writer
         that found none through `get_edge` writes its own in that row.
+        An onboard edge whose row is taken returns False.
         """
         if e.src == e.dst:
             return False
@@ -7730,11 +7747,16 @@ class MemoryStore:
                 "DELETE FROM edges WHERE src = ? AND dst = ? AND type = ? AND writer = ?",
                 (e.src, e.dst, e.type, EDGE_WRITER_ONBOARD),
             )
-        self._conn.execute(
-            "INSERT INTO edges (src, dst, type, weight, anchor_text, writer) "
+        # An onboard edge never displaces a row already there, whoever
+        # wrote it, so it is skipped rather than raised.
+        verb = "INSERT" if e.writer is None else "INSERT OR IGNORE"
+        cur = self._conn.execute(
+            f"{verb} INTO edges (src, dst, type, weight, anchor_text, writer) "
             "VALUES (?, ?, ?, ?, ?, ?)",
             (e.src, e.dst, e.type, e.weight, e.anchor_text, e.writer),
         )
+        if cur.rowcount == 0:
+            return False
         self._bump_edge_version(e.src, e.dst, e.type)
         self._commit_mutation()
         return True

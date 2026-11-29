@@ -194,6 +194,8 @@ def _read_legacy_edges(conn: sqlite3.Connection) -> list[Edge]:
     cur = conn.execute("SELECT * FROM edges")
     rows = cur.fetchall()
     has_anchor = bool(rows) and "anchor_text" in rows[0].keys()
+    # Onboarding's mark travels with its edge, so the target skips it too.
+    has_writer = bool(rows) and "writer" in rows[0].keys()
     return [
         Edge(
             src=row["src"],
@@ -201,6 +203,7 @@ def _read_legacy_edges(conn: sqlite3.Connection) -> list[Edge]:
             type=row["type"],
             weight=float(row["weight"]),
             anchor_text=row["anchor_text"] if has_anchor else None,
+            writer=row["writer"] if has_writer else None,
         )
         for row in rows
     ]
