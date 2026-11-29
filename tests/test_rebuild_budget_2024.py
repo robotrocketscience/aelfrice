@@ -289,16 +289,19 @@ def test_the_sixty_lock_store_accounts_for_each_lock_once(
     """The issue's 60-lock store, as the hook prints it.
 
     The baseline fills nearly all of the shared output limit: it shows some
-    locks, names some, and counts the rest.
+    locks, names some, and counts the rest. The rebuild block repeats none
+    of the locks the baseline shows. This test checks that nothing regresses
+    and does not tell the fixed code from main.
     """
     _seed_locks(sandbox, 60)
-    baseline, _ = sandbox.fire_compact_blocks()
+    baseline, block = sandbox.fire_compact_blocks()
     shown = _baseline_shown(baseline)
     named = _naming_lines(baseline)
     assert len(named) == 1, baseline[-600:]
     more = re.search(r"and (\d+) more", named[0])
     n_named = len(re.findall(r"\b[0-9a-f]{16}\b", named[0]))
     assert len(shown) + n_named + (int(more.group(1)) if more else 0) == 60
+    assert [lock_id for lock_id in shown if lock_id in block] == [], block
 
 
 def test_the_block_names_the_locks_the_budget_left_out(
