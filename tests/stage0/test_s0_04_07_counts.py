@@ -371,6 +371,7 @@ def _peer_commands(c: s.Case, k: int) -> dict[str, dict[str, int | str]]:
         ["search", "zebra quantum lattice"],
         ["reason", "migration check"],
         ["graph", "--seed-id", ids[0]],
+        ["export-canvas", "migration check"],
         ["export-canvas", "--seed-id", ids[0]],
     ]
     dl = ran = 0
@@ -380,8 +381,12 @@ def _peer_commands(c: s.Case, k: int) -> dict[str, dict[str, int | str]]:
         s.setup_ok(r.returncode == 0, f"aelf {cmd[0]} exits 0")
         dl += 1 if "[scope:peer]" in r.stdout else 0
         # Ruling "No, only peer reads": a graph or export-canvas run on a local
-        # seed id reads no peer, so ran counts search and reason runs (3 and 5).
-        ran += 1 if cmd[0] in ("search", "reason") else 0
+        # seed id reads no peer. An export-canvas query picks its seeds the way
+        # search does and reads the peer (ruling 48 part 3: "reads peers the
+        # same way"), so ran counts search, reason, and that canvas run. Its
+        # canvas shows the peer's belief under the local copy's id, so it
+        # carries no peer-only belief and adds no delivered line.
+        ran += 1 if cmd[0] in ("search", "reason") or cmd[1:] == ["migration check"] else 0
     return {"L15": {"ran": ran, "delivered": dl}}
 
 
@@ -402,7 +407,7 @@ SCENARIOS: dict[
     "mirror": (_hook_scen("K08", _mirror, {"H09"}), 2),
     "agent": (_hook_scen("K06", _agent, {"H10"}, lock=False), 2),
     "commit": (_hook_scen("K10", _commit, {"H11"}), 2),
-    "l15": (_hook_scen("L15", _peer_commands, {"L15"}), 5),
+    "l15": (_hook_scen("L15", _peer_commands, {"L15"}), 6),
 }
 for _rid in OFF_STEP_ROWS:
     SCENARIOS[f"on_{_rid.lower()}"] = (scen_step_on(_rid), 4)
