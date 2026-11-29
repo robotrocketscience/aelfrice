@@ -11,7 +11,7 @@ Onboard a project into aelfrice with host subagents doing the labeling:
 they type each new belief and label the edge kind of each candidate
 pair. No API key and no separate billing: the subagents run on the
 user's existing session. Falls back to the regex classifier on
-`--no-subagents` or when the subagent tool is unavailable.
+`--no-subagents` or when the host's Task tool is unavailable.
 </objective>
 
 <process>

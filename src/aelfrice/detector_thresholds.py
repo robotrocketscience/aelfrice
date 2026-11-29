@@ -948,6 +948,12 @@ EXCLUDED_WRITERS: Final[tuple[tuple[str, str], ...]] = (
         "no threshold to pin",
     ),
     (
+        "aelfrice.classification",
+        "relays the edge labels the host's subagents chose during "
+        "/aelf:onboard, marked writer='onboard' so the default readers "
+        "skip them; it applies no threshold of its own",
+    ),
+    (
         "aelfrice.benchmark",
         "builds a fixed synthetic multi-hop fixture for benchmarks, not "
         "a detector over user beliefs",
