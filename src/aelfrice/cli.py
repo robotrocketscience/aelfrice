@@ -595,6 +595,10 @@ def _cmd_onboard_accept_classifications(
                 "edges_written": result.edges_written,
                 "edges_none": result.edges_none,
                 "edges_skipped": result.edges_skipped,
+                "edges_invalid": result.edges_invalid,
+                "edges_not_handed_out": result.edges_not_handed_out,
+                "edges_duplicate": result.edges_duplicate,
+                "edges_locked": result.edges_locked,
             }
         ),
         file=out,  # type: ignore[arg-type]

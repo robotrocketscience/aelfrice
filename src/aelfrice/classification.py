@@ -30,7 +30,6 @@ import json
 import math
 import os
 import re
-import secrets
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -297,11 +296,17 @@ class AcceptOnboardResult:
     """Output of `accept_classifications`.
 
     Mirrors `scanner.ScanResult` shape so callers can render either path
-    uniformly. `edges_written` counts edges stored, `edges_none` pairs
-    labeled `none`, and `edges_skipped` labels not written: an unknown
-    kind, a `relates_to` with no reason, an end that names no stored
-    belief (a dropped or unclassified sentence, an unknown id), a
-    self-pair, or an edge that already exists.
+    uniformly. `edges_written` counts edges stored and `edges_none`
+    pairs labeled `none`. Every other label is refused and counted once,
+    under the first reason that applies, in this order:
+    `edges_invalid` (an unknown kind, or a `relates_to` with no reason),
+    `edges_not_handed_out` (a pair this session did not hand out),
+    `edges_duplicate` (a second label of one kind for one pair, in this
+    accept or already in the ledger; a pair can carry several kinds), `edges_locked` (an end is a locked belief),
+    and `edges_skipped` (an end names no stored belief, such as a
+    dropped or unclassified sentence, or the edge row is already taken).
+    Only a written edge or a `none` is recorded as labeled, so a refused
+    pair is handed out again on the next run.
     """
 
     session_id: str
@@ -312,14 +317,21 @@ class AcceptOnboardResult:
     edges_written: int = 0
     edges_none: int = 0
     edges_skipped: int = 0
+    edges_invalid: int = 0
+    edges_not_handed_out: int = 0
+    edges_duplicate: int = 0
+    edges_locked: int = 0
 
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _new_session_id() -> str:
-    return secrets.token_hex(_ONBOARD_SESSION_ID_BYTES)
+def _session_id_for(root: str, candidates_json: str, pairs_json: str) -> str:
+    """The session id, from what the session hands out: the same store
+    and corpus give the same id, so emit output repeats byte for byte."""
+    blob = json.dumps([root, candidates_json, pairs_json])
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()[: 2 * _ONBOARD_SESSION_ID_BYTES]
 
 
 def _derive_belief_id(text: str, source: str) -> str:
@@ -544,7 +556,6 @@ def start_onboard_session(
     pool = _scan_pool(store, repo_path, force=force, with_recency=True)
     pairs = _pool_pairs(store, pool)
 
-    session_id = _new_session_id()
     candidates_json = json.dumps(
         [
             {
@@ -556,16 +567,23 @@ def start_onboard_session(
             for s in pool.pending
         ]
     )
-    store.insert_onboard_session(
-        OnboardSession(
-            session_id=session_id,
-            repo_path=recorded_root,
-            state=ONBOARD_STATE_PENDING,
-            candidates_json=candidates_json,
-            created_at=timestamp,
-            completed_at=None,
+    pairs_json = json.dumps([[p.src, p.dst] for p in pairs])
+    session_id = _session_id_for(recorded_root, candidates_json, pairs_json)
+    existing = store.get_onboard_session(session_id)
+    if existing is None:
+        store.insert_onboard_session(
+            OnboardSession(
+                session_id=session_id,
+                repo_path=recorded_root,
+                state=ONBOARD_STATE_PENDING,
+                candidates_json=candidates_json,
+                created_at=timestamp,
+                completed_at=None,
+                pairs_json=pairs_json,
+            )
         )
-    )
+    elif existing.state != ONBOARD_STATE_PENDING:
+        store.reopen_onboard_session(session_id, timestamp)
     return StartOnboardResult(
         session_id=session_id,
         sentences=pool.pending,
@@ -613,65 +631,91 @@ def _edge_label_valid(e: HostEdgeLabel) -> bool:
     return e.kind != ONBOARD_EDGE_KIND_NEEDS_REASON or bool((e.reason or "").strip())
 
 
+@dataclass
+class _EdgeCounts:
+    written: int = 0
+    none: int = 0
+    skipped: int = 0
+    invalid: int = 0
+    not_handed_out: int = 0
+    duplicate: int = 0
+    locked: int = 0
+
+
+def _handed_out(pairs_json: str | None) -> set[frozenset[int | str]]:
+    """The unordered `{src, dst}` pairs a session handed out."""
+    if not pairs_json:
+        return set()
+    return {frozenset(pair) for pair in json.loads(pairs_json)}
+
+
 def _write_edge_labels(
     store: "MemoryStore",
     edges: list[HostEdgeLabel],
+    handed_out: set[frozenset[int | str]],
     text_of_index: dict[int, str],
     belief_of_index: dict[int, str],
     timestamp: str,
-) -> tuple[int, int, int]:
-    """Store each labeled edge, marked as onboarding's, and record every
-    labeled pair in the ledger. Returns (written, none, skipped)."""
-    written = none = skipped = 0
+) -> _EdgeCounts:
+    """Store each acceptable edge label, marked as onboarding's, and
+    record each written edge or `none` in the ledger. See
+    `AcceptOnboardResult` for the refusals and their order."""
+    n = _EdgeCounts()
     ledger: list[tuple[str, str]] = []
+    labeled = store.list_onboard_pair_labels()
+    seen: set[tuple[frozenset[int | str], str]] = set()
 
-    def resolve(ref: int | str) -> tuple[str | None, str | None]:
-        """(text, belief id) of a pair end; either may be None."""
+    def resolve(ref: int | str) -> tuple[str | None, Belief | None]:
+        """(text, stored belief) of a pair end; either may be None."""
         if isinstance(ref, int):
-            return text_of_index.get(ref), belief_of_index.get(ref)
+            bid = belief_of_index.get(ref)
+            return text_of_index.get(ref), None if bid is None else store.get_belief(bid)
         b = store.get_belief(ref)
-        return (None, None) if b is None else (b.content, b.id)
+        return (None, None) if b is None else (b.content, b)
 
     # One transaction: one commit for the batch, not one per edge.
     with store.transaction():
         for e in edges:
-            # A bad label, or an end that was never stored, stays out of
-            # the ledger, so a re-run offers the pair again.
+            refs = frozenset((e.src, e.dst))
             if not _edge_label_valid(e):
-                skipped += 1
+                n.invalid += 1
                 continue
-            (src_text, src_id), (dst_text, dst_id) = resolve(e.src), resolve(e.dst)
-            labeled = None if src_text is None or dst_text is None else _pair_key(src_text, dst_text)
+            if refs not in handed_out:
+                n.not_handed_out += 1
+                continue
+            (src_text, src), (dst_text, dst) = resolve(e.src), resolve(e.dst)
+            key = None if src_text is None or dst_text is None else _pair_key(src_text, dst_text)
+            if (refs, e.kind) in seen or (key, e.kind) in labeled:
+                n.duplicate += 1
+                continue
+            seen.add((refs, e.kind))
+            if any(b is not None and b.lock_level != LOCK_NONE for b in (src, dst)):
+                n.locked += 1
+                continue
             edge_type = ONBOARD_EDGE_KINDS[e.kind]
             if edge_type is None:
-                none += 1
-                if labeled is not None:
-                    ledger.append((labeled, e.kind))
-                continue
-            if src_id is None or dst_id is None:
-                skipped += 1
-                continue
-            reason = e.reason if e.kind == ONBOARD_EDGE_KIND_NEEDS_REASON else None
-            # False when another writer, or an earlier label, already
-            # holds this (src, dst, type) row; it stays as it is.
-            stored = store.insert_edge(
+                n.none += 1
+            elif src is None or dst is None or not store.insert_edge(
                 Edge(
-                    src=src_id,
-                    dst=dst_id,
+                    src=src.id,
+                    dst=dst.id,
                     type=edge_type,
                     weight=ONBOARD_EDGE_WEIGHT,
-                    anchor_text=reason,
+                    anchor_text=e.reason if e.kind == ONBOARD_EDGE_KIND_NEEDS_REASON else None,
                     writer=EDGE_WRITER_ONBOARD,
                 )
-            )
-            if labeled is not None:
-                ledger.append((labeled, e.kind))
-            if stored:
-                written += 1
+            ):
+                # An end was never stored, or another writer, or an
+                # earlier label, holds this (src, dst, type) row.
+                n.skipped += 1
+                continue
             else:
-                skipped += 1
+                n.written += 1
+            if key is not None:
+                ledger.append((key, e.kind))
+                labeled.add((key, e.kind))
         store.record_onboard_pair_labels(ledger, timestamp)
-    return written, none, skipped
+    return n
 
 
 def accept_classifications(
@@ -693,16 +737,17 @@ def accept_classifications(
 
     Then store each edge label as an edge of its kind's type, marked
     `EDGE_WRITER_ONBOARD` so the default readers skip it, and record
-    every labeled pair, `none` included, so a re-run does not hand it
-    out again.
+    each written edge and each `none` as labeled, so a re-run does not
+    hand that pair out again.
 
     Raises ValueError, before any write, on:
     - unknown session_id
     - session already in COMPLETED state (re-accepting is rejected so
       callers can't double-insert by replaying a stale message)
     - any classification whose `belief_type` is not in BELIEF_TYPES
-    - any edge label whose kind is unknown, or a relates_to label with
-      no reason
+
+    A bad edge label is refused and counted, not raised, so one bad
+    label does not discard the rest of the run.
     """
     edge_labels = edges or []
     session = store.get_onboard_session(session_id)
@@ -804,8 +849,9 @@ def accept_classifications(
                     # matching the pre-#264 per-iteration contract.
                     ids_before.add(bid)
 
-    edges_written, edges_none, edges_skipped = _write_edge_labels(
-        store, edge_labels, text_of_index, belief_of_index, timestamp,
+    n = _write_edge_labels(
+        store, edge_labels, _handed_out(session.pairs_json),
+        text_of_index, belief_of_index, timestamp,
     )
     store.complete_onboard_session(session_id, timestamp)
     return AcceptOnboardResult(
@@ -814,7 +860,11 @@ def accept_classifications(
         skipped_non_persisting=skipped_non_persisting,
         skipped_existing=skipped_existing,
         skipped_unclassified=skipped_unclassified,
-        edges_written=edges_written,
-        edges_none=edges_none,
-        edges_skipped=edges_skipped,
+        edges_written=n.written,
+        edges_none=n.none,
+        edges_skipped=n.skipped,
+        edges_invalid=n.invalid,
+        edges_not_handed_out=n.not_handed_out,
+        edges_duplicate=n.duplicate,
+        edges_locked=n.locked,
     )

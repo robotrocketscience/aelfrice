@@ -423,7 +423,8 @@ _SCHEMA: tuple[str, ...] = (
         state           TEXT NOT NULL,
         candidates_json TEXT NOT NULL,
         created_at      TEXT NOT NULL,
-        completed_at    TEXT
+        completed_at    TEXT,
+        pairs_json      TEXT
     )
     """,
     """
@@ -704,9 +705,10 @@ _SCHEMA: tuple[str, ...] = (
     # stored belief when it was labeled.
     """
     CREATE TABLE IF NOT EXISTS onboard_pair_labels (
-        pair_key   TEXT PRIMARY KEY,
+        pair_key   TEXT NOT NULL,
         kind       TEXT NOT NULL,
-        labeled_at TEXT NOT NULL
+        labeled_at TEXT NOT NULL,
+        PRIMARY KEY (pair_key, kind)
     )
     """,
     # #1176 proposal 5: the exploration-slot ledger. One row per firing
@@ -1033,6 +1035,9 @@ _MIGRATIONS: tuple[str, ...] = (
     # Who wrote the edge, when the default readers must tell it apart
     # (`models.EDGE_WRITER_ONBOARD`). NULL on every other row.
     "ALTER TABLE edges ADD COLUMN writer TEXT",
+    # The candidate pairs an onboard session handed out; accept refuses a
+    # label for any other pair. NULL on a session from before the column.
+    "ALTER TABLE onboard_sessions ADD COLUMN pairs_json TEXT",
     "ALTER TABLE beliefs ADD COLUMN origin TEXT NOT NULL DEFAULT 'unknown'",
     # The v2.0 #196 hibernation columns used to be added here. #1658
     # removed those ADD entries along with adding the DROP entries at
@@ -1553,6 +1558,7 @@ def _row_to_onboard_session(row: sqlite3.Row) -> OnboardSession:
         candidates_json=row["candidates_json"],
         created_at=row["created_at"],
         completed_at=row["completed_at"],
+        pairs_json=row["pairs_json"] if "pairs_json" in row.keys() else None,
     )
 
 
@@ -7749,10 +7755,9 @@ class MemoryStore:
             )
         # An onboard edge never displaces a row already there, whoever
         # wrote it, so it is skipped rather than raised.
-        verb = "INSERT" if e.writer is None else "INSERT OR IGNORE"
         cur = self._conn.execute(
-            f"{verb} INTO edges (src, dst, type, weight, anchor_text, writer) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
+            ("INSERT INTO edges" if e.writer is None else "INSERT OR IGNORE INTO edges")
+            + " (src, dst, type, weight, anchor_text, writer) VALUES (?, ?, ?, ?, ?, ?)",
             (e.src, e.dst, e.type, e.weight, e.anchor_text, e.writer),
         )
         if cur.rowcount == 0:
@@ -8435,13 +8440,27 @@ class MemoryStore:
             """
             INSERT INTO onboard_sessions (
                 session_id, repo_path, state, candidates_json,
-                created_at, completed_at
-            ) VALUES (?, ?, ?, ?, ?, ?)
+                created_at, completed_at, pairs_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 s.session_id, s.repo_path, s.state, s.candidates_json,
-                s.created_at, s.completed_at,
+                s.created_at, s.completed_at, s.pairs_json,
             ),
+        )
+        self._commit()
+
+    def reopen_onboard_session(self, session_id: str, created_at: str) -> None:
+        """Set a session back to pending. An onboard session id comes
+        from its content, so a run that hands out the same work as a
+        completed session reopens that row."""
+        self._conn.execute(
+            """
+            UPDATE onboard_sessions
+            SET state = ?, completed_at = NULL, created_at = ?
+            WHERE session_id = ?
+            """,
+            (ONBOARD_STATE_PENDING, created_at, session_id),
         )
         self._commit()
 
@@ -8539,17 +8558,17 @@ class MemoryStore:
         """Record `(pair_key, kind)` for each onboard candidate pair the
         host labeled, in one write.
 
-        Idempotent on `pair_key`: a later label replaces the kind and
-        refreshes `labeled_at`.
+        A pair can carry several kinds, one label each (a pair can both
+        contradict and replace). A second label of the same kind for the
+        same pair is ignored; `accept_classifications` refuses it before
+        it gets here.
         """
         if not labels:
             return
         self._conn.executemany(
             """
-            INSERT INTO onboard_pair_labels (pair_key, kind, labeled_at)
+            INSERT OR IGNORE INTO onboard_pair_labels (pair_key, kind, labeled_at)
             VALUES (?, ?, ?)
-            ON CONFLICT(pair_key) DO UPDATE SET
-                kind = excluded.kind, labeled_at = excluded.labeled_at
             """,
             [(key, kind, labeled_at) for key, kind in labels],
         )
@@ -8557,8 +8576,12 @@ class MemoryStore:
 
     def list_onboard_pair_label_keys(self) -> set[str]:
         """Every labeled pair key, to filter candidate pairs in bulk."""
-        cur = self._conn.execute("SELECT pair_key FROM onboard_pair_labels")
-        return {str(row["pair_key"]) for row in cur.fetchall()}
+        return {key for key, _ in self.list_onboard_pair_labels()}
+
+    def list_onboard_pair_labels(self) -> set[tuple[str, str]]:
+        """Every `(pair_key, kind)` label in the ledger."""
+        cur = self._conn.execute("SELECT pair_key, kind FROM onboard_pair_labels")
+        return {(str(row["pair_key"]), str(row["kind"])) for row in cur.fetchall()}
 
     def count_onboard_rejections(self) -> int:
         cur = self._conn.execute(

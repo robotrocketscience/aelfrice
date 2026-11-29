@@ -604,6 +604,10 @@ class OnboardSession:
     candidates_json: str
     created_at: str
     completed_at: str | None
+    #: JSON list of the `[src, dst]` pairs this session handed out for
+    #: edge labeling. None on a row written before the column existed,
+    #: which hands out no pair.
+    pairs_json: str | None = None
 
 
 @dataclass(frozen=True)
