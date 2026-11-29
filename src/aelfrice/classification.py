@@ -299,7 +299,8 @@ class AcceptOnboardResult:
     uniformly. `edges_written` counts edges stored and `edges_none`
     pairs labeled `none`. Every other label is refused and counted once,
     under the first reason that applies, in this order:
-    `edges_invalid` (an unknown kind, or a `relates_to` with no reason),
+    `edges_invalid` (an entry that is not an edge label, an unknown
+    kind, or a `relates_to` with no reason),
     `edges_not_handed_out` (a pair this session did not hand out),
     `edges_duplicate` (a second label of one kind for one pair, in this
     accept or already in the ledger; a pair can carry several kinds), `edges_locked` (an end is a locked belief),

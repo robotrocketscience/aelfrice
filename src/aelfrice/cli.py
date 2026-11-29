@@ -452,11 +452,12 @@ def _is_pair_end(x: object) -> bool:
     return isinstance(x, (int, str)) and not isinstance(x, bool)
 
 
-def _parse_onboard_edge_labels(raw: list[Any]) -> list[HostEdgeLabel] | None:
-    """Edge labels from the accept payload, or None after printing why
-    one is malformed. A pair end is a sentence index (int) or a belief
-    id (str)."""
+def _parse_onboard_edge_labels(raw: list[Any]) -> tuple[list[HostEdgeLabel], int]:
+    """Edge labels from the accept payload, and the count of malformed
+    entries, each refused with a warning so the rest of the run is kept.
+    A pair end is a sentence index (int) or a belief id (str)."""
     labels: list[HostEdgeLabel] = []
+    malformed = 0
     for d in raw:
         entry = cast(dict[str, Any], d) if isinstance(d, dict) else {}
         src, dst = entry.get("src"), entry.get("dst")
@@ -467,14 +468,15 @@ def _parse_onboard_edge_labels(raw: list[Any]) -> list[HostEdgeLabel] | None:
             and (reason is None or isinstance(reason, str))
         ):
             print(
-                f"aelf onboard --accept-classifications: bad edge {d}: "
+                f"aelf onboard --accept-classifications: refused edge {d}: "
                 "expected {src, dst, kind, reason} with src and dst a "
                 "sentence index or a belief id",
                 file=sys.stderr,
             )
-            return None
+            malformed += 1
+            continue
         labels.append(HostEdgeLabel(src=src, dst=dst, kind=kind, reason=reason))
-    return labels
+    return labels, malformed
 
 
 def _cmd_onboard_accept_classifications(
@@ -544,9 +546,7 @@ def _cmd_onboard_accept_classifications(
             file=sys.stderr,
         )
         return 1
-    edges = _parse_onboard_edge_labels(cast(list[Any], raw_edges))
-    if edges is None:
-        return 1
+    edges, malformed_edges = _parse_onboard_edge_labels(cast(list[Any], raw_edges))
     classifications: list[HostClassification] = []
     for d in cast(list[Any], data):
         if not isinstance(d, dict):
@@ -575,6 +575,9 @@ def _cmd_onboard_accept_classifications(
         try:
             result = accept_classifications(
                 store, session_id, classifications, edges=edges,
+            )
+            result = dataclasses.replace(
+                result, edges_invalid=result.edges_invalid + malformed_edges,
             )
         except ValueError as exc:
             print(
