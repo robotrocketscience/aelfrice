@@ -287,3 +287,29 @@ def test_s0_03_earlier_lines_c12_search_leaves_l15_never_fired(
     r = c.aelf("search", "migration check", over=pe)
     g = c.status(over=pe).group
     _governed_never_fired(g, ["L15"], "C12 off")
+
+
+@pytest.mark.stage0_case("S0-03")
+def test_s0_03_c01_off_writes_no_step_labels(run: s.RunFolder) -> None:
+    """With C01 off, the prompt hook's audit row carries neither step-label key.
+
+    Ruling "Stage 0 step label names and format": `steps` and `block_steps`
+    are written only with that counter on (CONTRACT.md "Step tags"). The on
+    arm is the control that keeps the off arm from passing on a build that
+    writes no labels at all.
+    """
+    on = run.case("s0_03c01on").seeded()
+    on.ups(s.QUERY, sid="c1on")
+    on_rows = s.audit_rows(on.store_dir, "user_prompt_submit")
+    s.setup_ok(on_rows and on_rows[-1].get("beliefs"), "the on-arm fire logged beliefs")
+    assert s.BLOCK_STEPS_KEY in on_rows[-1], "C01 on: no block_steps on the audit row"
+    assert all(s.STEPS_KEY in b for b in on_rows[-1]["beliefs"]), (
+        "C01 on: a belief record lacks steps"
+    )
+    off = run.case("s0_03c01off").seeded()
+    off.ups(s.QUERY, sid="c1off", over={s.STAGE_SETTING["K01"][0]: "0"})
+    rows = s.audit_rows(off.store_dir, "user_prompt_submit")
+    s.setup_ok(rows and rows[-1].get("beliefs"), "the off-arm fire logged beliefs")
+    assert s.BLOCK_STEPS_KEY not in rows[-1], "C01 off: block_steps on the audit row"
+    with_steps = [b.get("id") for b in rows[-1]["beliefs"] if s.STEPS_KEY in b]
+    assert not with_steps, f"C01 off: steps on belief records {with_steps}"
