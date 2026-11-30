@@ -57,18 +57,22 @@ def _count_run(started: float) -> None:
     `started` is read before this process first imports the counter
     module, so the store lookup and the import count in `counter_ms`.
     With no store path there is nothing to write beside, so the run
-    stops before the counter module loads.
+    stops before the counter module loads. Any error from counter code
+    is dropped, so counting never changes the hook's exit code.
     """
-    store_path = _store_path()
-    if store_path is None:
-        return
-    from aelfrice import feature_counters
+    try:
+        store_path = _store_path()
+        if store_path is None:
+            return
+        from aelfrice import feature_counters
 
-    run = feature_counters.begin_hook_run(
-        "K10", started=started, store_path=store_path,
-    )
-    run.ran("H11")
-    run.finish()
+        run = feature_counters.begin_hook_run(
+            "K10", started=started, store_path=store_path,
+        )
+        run.ran("H11")
+        run.finish()
+    except Exception:  # noqa: BLE001 - counting never changes the hook
+        return
 
 
 def main(

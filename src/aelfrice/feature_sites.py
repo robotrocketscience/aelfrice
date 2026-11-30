@@ -282,9 +282,12 @@ def tag_ids(row: str, ids: Iterable[str]) -> None:
     run = current_run()
     if run is None:
         return
-    with _span(run):
-        for bid in ids:
-            tags.setdefault(bid, set()).add(row)
+    try:
+        with _span(run):
+            for bid in ids:
+                tags.setdefault(bid, set()).add(row)
+    except Exception:
+        return
 
 
 def tag(row: str, beliefs: Iterable[Any]) -> None:

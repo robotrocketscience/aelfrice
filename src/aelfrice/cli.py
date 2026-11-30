@@ -759,25 +759,31 @@ class _PeerReadLines:
         """Record a peer read. Call it while `store` is open."""
         if self.queried:
             return
-        # `MemoryStore.peer_deps` is annotated as a bare `list`.
-        deps = cast("list[PeerDep]", store.peer_deps())  # pyright: ignore[reportUnknownMemberType]
-        if any(dep.reachable for dep in deps):
-            self.queried = True
-            self.store_path = _counted_store_path(store)
+        try:
+            # `MemoryStore.peer_deps` is annotated as a bare `list`.
+            deps = cast("list[PeerDep]", store.peer_deps())  # pyright: ignore[reportUnknownMemberType]
+            if any(dep.reachable for dep in deps):
+                self.queried = True
+                self.store_path = _counted_store_path(store)
+        except Exception:  # noqa: BLE001 - counting never changes the command
+            return
 
     def write(self) -> None:
         """Write the run's lines, at most one of each kind."""
         if not self.queried or self.store_path is None:
             return
-        from aelfrice import feature_counters
+        try:
+            from aelfrice import feature_counters
 
-        run = feature_counters.begin_command_run(
-            self.command, store_path=self.store_path,
-        )
-        run.record("L15", feature_counters.EVENT_RAN, once=True)
-        if self.delivered:
-            run.record("L15", feature_counters.EVENT_DELIVERED, once=True)
-        run.flush()
+            run = feature_counters.begin_command_run(
+                self.command, store_path=self.store_path,
+            )
+            run.record("L15", feature_counters.EVENT_RAN, once=True)
+            if self.delivered:
+                run.record("L15", feature_counters.EVENT_DELIVERED, once=True)
+            run.flush()
+        except Exception:  # noqa: BLE001 - counting never changes the command
+            return
 
 
 def _cmd_search(args: argparse.Namespace, out: object) -> int:
@@ -4892,14 +4898,18 @@ def _refuse_user_store_id(
 def _begin_confirm_counter_run(store: MemoryStore) -> CounterRun | None:
     """Start `aelf confirm`'s counter run beside `store`, or return None.
 
-    The run governs F05's lines by C01. An in-memory store gets no run.
+    The run governs F05's lines by C01. An in-memory store gets no run,
+    and an error from counter code gives no run.
     """
     store_path = _counted_store_path(store)
     if store_path is None:
         return None
-    from aelfrice import feature_counters
+    try:
+        from aelfrice import feature_counters
 
-    return feature_counters.begin_command_run("confirm", store_path=store_path)
+        return feature_counters.begin_command_run("confirm", store_path=store_path)
+    except Exception:  # noqa: BLE001 - counting never changes the command
+        return None
 
 
 def _cmd_confirm(args: argparse.Namespace, out: object) -> int:
@@ -4941,7 +4951,10 @@ def _cmd_confirm(args: argparse.Namespace, out: object) -> int:
     finally:
         store.close()
         if counter_run is not None:
-            counter_run.flush()
+            try:
+                counter_run.flush()
+            except Exception:  # noqa: BLE001 - counting never changes the command
+                pass
 
     prior_alpha: float = result.prior_alpha
     new_alpha: float = result.new_alpha
@@ -8246,17 +8259,21 @@ def _begin_ingest_helper_run(store: MemoryStore) -> CounterRun | None:
     which the transcript logger passes, calls this, so a manual
     `aelf ingest-transcript` writes no counter line. The timer starts
     before the counter module's first import in this process. An
-    in-memory store gets no run.
+    in-memory store gets no run, and an error from counter code gives no
+    run.
     """
     store_path = _counted_store_path(store)
     if store_path is None:
         return None
     started = time.perf_counter()
-    from aelfrice import feature_counters
+    try:
+        from aelfrice import feature_counters
 
-    return feature_counters.begin_helper_run(
-        feature_counters.HELPER_INGEST, started=started, store_path=store_path,
-    )
+        return feature_counters.begin_helper_run(
+            feature_counters.HELPER_INGEST, started=started, store_path=store_path,
+        )
+    except Exception:  # noqa: BLE001 - counting never changes the command
+        return None
 
 
 def _cmd_ingest_transcript(args: argparse.Namespace, out: object) -> int:
@@ -8302,8 +8319,11 @@ def _cmd_ingest_transcript(args: argparse.Namespace, out: object) -> int:
         store.close()
     if helper_run is not None:
         # B01's finished line follows the ingest's own `ingest_log` record.
-        helper_run.finished("B01")
-        helper_run.finish()
+        try:
+            helper_run.finished("B01")
+            helper_run.finish()
+        except Exception:  # noqa: BLE001 - counting never changes the command
+            pass
     print(
         f"ingest-transcript: {path.name} "
         f"lines={result.lines_read} "
