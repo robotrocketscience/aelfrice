@@ -45,10 +45,12 @@ _REQUIREMENT_ANCHOR_RE: re.Pattern[str] = re.compile(
     r"\b(must not|cannot|fails if)\b"
 )
 
-# A leading "No," or "Nope" opens a reply that corrects what came before.
-# The punctuation after "no" is required, so a rule that starts with the
-# word ("No secrets go in logs.") doesn't read as an announcement.
-_ANNOUNCEMENT_LEAD_RE: re.Pattern[str] = re.compile(r"^(?:no\s*[,.!;:]|nope\b)")
+# A leading "No" or "Nope" opens a reply that corrects what came before.
+# "No" counts only when a punctuation mark follows it, so a rule that
+# starts with the word ("No secrets go in logs.") doesn't read as an
+# announcement. "Nope" counts only before a space, a punctuation mark
+# other than a hyphen, or the end of the text, so "Nope-free" doesn't.
+_ANNOUNCEMENT_LEAD_RE: re.Pattern[str] = re.compile(r"^(?:no\s*[,.!;:]|nope(?![\w-]))")
 
 _DECLARATIVE_RE: re.Pattern[str] = re.compile(
     r"(?:is|are|needs to be|should be|must be) "
