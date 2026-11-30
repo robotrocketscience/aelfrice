@@ -743,7 +743,9 @@ class _PeerReadLines:
     write one `ran` line when the command queried a federation peer and
     one `delivered` line when its output carried a peer belief, under the
     C12 setting. A peer counts as queried when a peer read ran while at
-    least one peer in `knowledge_deps.json` was reachable.
+    least one peer in `knowledge_deps.json` was reachable. The `ran` line
+    is written when the store closes; the `delivered` line only after the
+    command's output has printed, so output that raises writes none.
 
     `aelfrice.feature_counters` is imported only when a line is due, so a
     command that reads no peer never loads it.
@@ -754,6 +756,7 @@ class _PeerReadLines:
         self.store_path: Path | None = None
         self.queried = False
         self.delivered = False
+        self._run: CounterRun | None = None
 
     def note_query(self, store: MemoryStore) -> None:
         """Record a peer read. Call it while `store` is open."""
@@ -769,19 +772,27 @@ class _PeerReadLines:
             return
 
     def write(self) -> None:
-        """Write the run's lines, at most one of each kind."""
+        """Write the `ran` line, at most once. Call it when the store closes."""
+        self._record("ran")
+
+    def write_delivered(self) -> None:
+        """Write the `delivered` line, at most once, when the output carried
+        a peer belief. Call it after the output has printed."""
+        if self.delivered:
+            self._record("delivered")
+
+    def _record(self, event: str) -> None:
         if not self.queried or self.store_path is None:
             return
         try:
-            from aelfrice import feature_counters
+            if self._run is None:
+                from aelfrice import feature_counters
 
-            run = feature_counters.begin_command_run(
-                self.command, store_path=self.store_path,
-            )
-            run.record("L15", feature_counters.EVENT_RAN, once=True)
-            if self.delivered:
-                run.record("L15", feature_counters.EVENT_DELIVERED, once=True)
-            run.flush()
+                self._run = feature_counters.begin_command_run(
+                    self.command, store_path=self.store_path,
+                )
+            self._run.record("L15", event, once=True)
+            self._run.flush()
         except Exception:  # noqa: BLE001 - counting never changes the command
             return
 
@@ -876,6 +887,7 @@ def _cmd_search(args: argparse.Namespace, out: object) -> int:
                         row["slot_conflict_scope"] = "user"
             rows.append(row)
         print(_json.dumps(rows, indent=2), file=out)  # type: ignore[arg-type]
+        peer_lines.write_delivered()
         return 0
     from aelfrice.user_locks import is_user_scope_lock
 
@@ -897,6 +909,7 @@ def _cmd_search(args: argparse.Namespace, out: object) -> int:
             f"[scope:{peer_name}] {conflict_marker}{belief.id}: {belief.content}",
             file=out,  # type: ignore[arg-type]
         )
+    peer_lines.write_delivered()
     return 0
 
 
@@ -1073,6 +1086,7 @@ def _cmd_reason(args: argparse.Namespace, out: object) -> int:
             ],
         }
         print(json.dumps(payload, indent=2), file=out)  # type: ignore[arg-type]
+        peer_lines.write_delivered()
         return 0
 
     print(f"query: {args.query}", file=out)  # type: ignore[arg-type]
@@ -1087,6 +1101,7 @@ def _cmd_reason(args: argparse.Namespace, out: object) -> int:
     if not hops:
         print("(no expansions — seeds have no outbound edges within budget)", file=out)  # type: ignore[arg-type]
         _emit_reason_footer(verdict, impasses, paths, out)
+        peer_lines.write_delivered()
         return 0
     print("chain:", file=out)  # type: ignore[arg-type]
     for h in hops:
@@ -1100,6 +1115,7 @@ def _cmd_reason(args: argparse.Namespace, out: object) -> int:
         if path_str:
             print(f"{indent}  via {path_str}", file=out)  # type: ignore[arg-type]
     _emit_reason_footer(verdict, impasses, paths, out)
+    peer_lines.write_delivered()
     return 0
 
 
@@ -1313,6 +1329,7 @@ def _cmd_export_canvas(args: argparse.Namespace, out: object) -> int:
         )
     else:
         print(text, end="", file=out)  # type: ignore[arg-type]
+    peer_lines.write_delivered()
     return 0
 
 
@@ -1457,6 +1474,7 @@ def _cmd_graph(args: argparse.Namespace, out: object) -> int:
         )
     else:
         print(text, end="", file=out)  # type: ignore[arg-type]
+    peer_lines.write_delivered()
     return 0
 
 
