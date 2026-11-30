@@ -354,6 +354,7 @@ def _seconds(value: object) -> int | None:
 
     The counters module's parser first; then an ISO time, treated as UTC
     when it carries no offset, for store columns and logs it doesn't read.
+    A time whose UTC date falls outside years 1 to 9999 is unreadable.
     """
     epoch = _counters().parse_ts(value)
     if epoch is None and isinstance(value, str) and value:
@@ -366,7 +367,12 @@ def _seconds(value: object) -> int | None:
         epoch = dt.timestamp()
     if epoch is None or not math.isfinite(epoch):
         return None
-    return math.floor(epoch)
+    seconds = math.floor(epoch)
+    try:
+        _utc_date(seconds)
+    except (OverflowError, ValueError, OSError):
+        return None
+    return seconds
 
 
 def _read_jsonl(path: Path) -> list[dict[str, Any]]:
@@ -453,8 +459,9 @@ class StoreData:
 
     @cached_property
     def _counter_index(self) -> tuple[dict[tuple[str, str], list[int]], int | None]:
-        """Line times by (row, event), and the oldest line's time. A line
-        with no readable time still marks its (row, event) as present."""
+        """Line times by (row, event), and the oldest line's time. The
+        counters module's reader has already skipped lines with no
+        readable time."""
         index: dict[tuple[str, str], list[int]] = {}
         oldest: int | None = None
         for ln in self.counter_lines or []:
