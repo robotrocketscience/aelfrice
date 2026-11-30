@@ -873,10 +873,9 @@ def _read_stamp(stamp: str) -> str | None:
 
 
 def _trim(log: str, now: float) -> None:
-    """Drop every line whose `ts` is more than 7 days before `now`.
-
-    A line with no readable `ts` is kept: it isn't dated more than 7 days
-    back. Runs under the counters-log lock.
+    """Drop every line whose `ts` is more than 7 days before `now`, and
+    every line with no `ts` that `parse_ts` reads, since status skips
+    those. Runs under the counters-log lock.
     """
     try:
         with open(log, "rb") as fh:
@@ -888,7 +887,7 @@ def _trim(log: str, now: float) -> None:
     dropped = 0
     for line in raw.splitlines(keepends=True):
         ts = _line_ts(line)
-        if ts is not None and ts < cutoff:
+        if ts is None or ts < cutoff:
             dropped += 1
             continue
         kept.append(line if line.endswith(b"\n") else line + b"\n")
