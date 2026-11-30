@@ -387,7 +387,7 @@ def _read_jsonl(path: Path) -> list[dict[str, Any]]:
             continue
         try:
             obj: object = json.loads(line)
-        except (ValueError, UnicodeDecodeError):
+        except (ValueError, UnicodeDecodeError, RecursionError):
             continue
         if isinstance(obj, dict):
             out.append(cast(dict[str, Any], obj))
@@ -790,7 +790,7 @@ def _hook_set_on(row: str, start: Path, env: Mapping[str, str]) -> bool:
 def _read_json_file(path: Path) -> dict[str, Any]:
     try:
         obj: object = json.loads(path.read_bytes())
-    except (OSError, ValueError, UnicodeDecodeError):
+    except (OSError, ValueError, UnicodeDecodeError, RecursionError):
         return {}
     return cast(dict[str, Any], obj) if isinstance(obj, dict) else {}
 
