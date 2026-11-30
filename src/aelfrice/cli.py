@@ -993,11 +993,23 @@ class _PeerReadLines:
         """Write the `ran` line, at most once. Call it when the store closes."""
         self._record("ran")
 
-    def write_delivered(self) -> None:
+    def write_delivered(self, out: object) -> None:
         """Write the `delivered` line, at most once, when the output carried
-        a peer belief. Call it after the output has printed."""
-        if self.delivered:
-            self._record("delivered")
+        a peer belief. Call it after the output has printed to `out`.
+
+        Flushes `out` first; when the flush raises, as on a closed pipe,
+        the output never arrived, so no `delivered` line is written. The
+        error is left for the interpreter's own flush at exit, as on main.
+        """
+        if not self.delivered:
+            return
+        flush = getattr(out, "flush", None)
+        if flush is not None:
+            try:
+                flush()
+            except Exception:  # noqa: BLE001 - counting never changes the command
+                return
+        self._record("delivered")
 
     def _record(self, event: str) -> None:
         if not self.queried or self.store_path is None:
@@ -1105,7 +1117,7 @@ def _cmd_search(args: argparse.Namespace, out: object) -> int:
                         row["slot_conflict_scope"] = "user"
             rows.append(row)
         print(_json.dumps(rows, indent=2), file=out)  # type: ignore[arg-type]
-        peer_lines.write_delivered()
+        peer_lines.write_delivered(out)
         return 0
     from aelfrice.user_locks import is_user_scope_lock
 
@@ -1127,7 +1139,7 @@ def _cmd_search(args: argparse.Namespace, out: object) -> int:
             f"[scope:{peer_name}] {conflict_marker}{belief.id}: {belief.content}",
             file=out,  # type: ignore[arg-type]
         )
-    peer_lines.write_delivered()
+    peer_lines.write_delivered(out)
     return 0
 
 
@@ -1304,7 +1316,7 @@ def _cmd_reason(args: argparse.Namespace, out: object) -> int:
             ],
         }
         print(json.dumps(payload, indent=2), file=out)  # type: ignore[arg-type]
-        peer_lines.write_delivered()
+        peer_lines.write_delivered(out)
         return 0
 
     print(f"query: {args.query}", file=out)  # type: ignore[arg-type]
@@ -1319,7 +1331,7 @@ def _cmd_reason(args: argparse.Namespace, out: object) -> int:
     if not hops:
         print("(no expansions — seeds have no outbound edges within budget)", file=out)  # type: ignore[arg-type]
         _emit_reason_footer(verdict, impasses, paths, out)
-        peer_lines.write_delivered()
+        peer_lines.write_delivered(out)
         return 0
     print("chain:", file=out)  # type: ignore[arg-type]
     for h in hops:
@@ -1333,7 +1345,7 @@ def _cmd_reason(args: argparse.Namespace, out: object) -> int:
         if path_str:
             print(f"{indent}  via {path_str}", file=out)  # type: ignore[arg-type]
     _emit_reason_footer(verdict, impasses, paths, out)
-    peer_lines.write_delivered()
+    peer_lines.write_delivered(out)
     return 0
 
 
@@ -1547,7 +1559,7 @@ def _cmd_export_canvas(args: argparse.Namespace, out: object) -> int:
         )
     else:
         print(text, end="", file=out)  # type: ignore[arg-type]
-    peer_lines.write_delivered()
+    peer_lines.write_delivered(out)
     return 0
 
 
@@ -1692,7 +1704,7 @@ def _cmd_graph(args: argparse.Namespace, out: object) -> int:
         )
     else:
         print(text, end="", file=out)  # type: ignore[arg-type]
-    peer_lines.write_delivered()
+    peer_lines.write_delivered(out)
     return 0
 
 
