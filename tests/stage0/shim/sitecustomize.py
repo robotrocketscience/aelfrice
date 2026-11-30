@@ -68,3 +68,16 @@ if _target:
             return spec
 
     sys.meta_path.insert(0, _DelayFinder())
+
+# Import fault: S0_FAIL_IMPORT names one module; importing it raises
+# ImportError, so a command fails at the step that first imports it.
+_fail = os.environ.get("S0_FAIL_IMPORT", "")
+if _fail:
+    import importlib.abc as _fabc
+
+    class _FailFinder(_fabc.MetaPathFinder):
+        def find_spec(self, name, path=None, target=None):
+            if name == _fail:
+                raise ImportError(f"S0_FAIL_IMPORT: {name}")
+
+    sys.meta_path.insert(0, _FailFinder())
