@@ -754,14 +754,20 @@ def _skip_headless(payload: dict[str, object]) -> bool:
             is_print_mode_capture_enabled,
         )
 
-        if not is_headless_hook_env():
-            return False
         cwd = payload.get("cwd")
         start = Path(cwd) if isinstance(cwd, str) and cwd else None
+        if not is_headless_hook_env():
+            # Stage 0, W04 ran: every run that reaches this check counts
+            # while the switch is on. An attended run reads the switch
+            # only for the counter, quietly, so its stderr is unchanged.
+            if feature_sites.record_check("W04"):
+                with feature_sites.counting():
+                    capture = is_print_mode_capture_enabled(start=start, quiet=True)
+                if capture:
+                    feature_sites.step_ran("W04")
+            return False
         if not is_print_mode_capture_enabled(start=start):
             return True
-        # Stage 0, W04 ran: a headless run read the switch and found it on.
-        # The switch is read only where the logger always read it.
         feature_sites.step_ran("W04")
         _headless_captured = True
         return False
