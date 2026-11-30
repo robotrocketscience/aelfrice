@@ -736,11 +736,19 @@ class CounterRun:
                 pass
         self._trim_ms = box[0]
 
+    def _finish_at_exit(self) -> None:
+        """`finish`, registered with `atexit`. Any error is dropped, so a
+        counter fault prints nothing at exit."""
+        try:
+            self.finish()
+        except Exception:  # noqa: BLE001 - counting never changes the output
+            pass
+
     def finish(self) -> None:
         """End the run: flush, stop the clock, clear `current_run()` when
         it is this run, and write the timing line when
         `AELFRICE_COUNTERS_TIMING` names an absolute path. Idempotent;
-        also registered with `atexit` when the run begins. A command
+        `_finish_at_exit` calls it at exit when the run begins. A command
         calls it when it returns, so a later caller in the same process
         doesn't write through this run."""
         global _current
@@ -748,7 +756,7 @@ class CounterRun:
             return
         self.flush()
         self._done = True
-        atexit.unregister(self.finish)
+        atexit.unregister(self._finish_at_exit)
         if _current is self:
             _current = None
         if self._kind == _KIND_COMMAND or self._started is None:
@@ -978,7 +986,7 @@ def _begin(run: CounterRun) -> CounterRun:
     if _current is not None and _current is not run:
         _current.finish()
     _current = run
-    atexit.register(run.finish)
+    atexit.register(run._finish_at_exit)  # pyright: ignore[reportPrivateUsage]
     return run
 
 
