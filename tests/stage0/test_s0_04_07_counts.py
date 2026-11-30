@@ -518,6 +518,62 @@ def test_s0_04_p01_delivered_from_switch_off_twin(run: s.RunFolder) -> None:
     s.assert_count(g.cell("P01", "delivered"), acted, "P01 delivered")
 
 
+SCOPE_PATTERN = "postgres"
+SCOPE_PROMPTS = [
+    "where does the database live and how do migrations run",
+    LONG_MISS,
+    "which database lives in postgres",
+    "quasarwhistle marmalade frobnication",
+]
+
+
+def _scope_arm(
+    run: s.RunFolder, name: str, pattern: str
+) -> tuple[s.Case, list[dict[str, Any]]]:
+    """One session on a seeded store: `/aelf:scope-out <pattern>`, then SCOPE_PROMPTS."""
+    c = run.case(name).seeded()
+    prompts = [f"/aelf:scope-out {pattern}", *SCOPE_PROMPTS]
+    for i, text in enumerate(prompts):
+        c.ups(text, sid="sx", prompt_id=f"sx-{i}")
+    rows = ex.prompt_rows(c.store_dir)
+    s.setup_ok(len(rows) == len(prompts), f"{name}: one audit row per prompt")
+    return c, rows
+
+
+@pytest.mark.stage0_case("S0-04")
+def test_s0_04_a03_delivered_from_no_match_twin(run: s.RunFolder) -> None:
+    """A03 delivered counts the prompts whose block the session exclusion changed.
+
+    Two copies of one seeded store get the same session: a typed
+    `/aelf:scope-out` whose pattern matches the planted postgres note, or one
+    that matches no belief (ACCEPTANCE.md S0-04, "A03 with a typed
+    `/aelf:scope-out` whose pattern matches at least one belief and with
+    none"), then the same prompts. The pattern is the only difference, so a
+    fire whose no-match copy shows a belief the matching copy doesn't is a
+    fire where the exclusion dropped a belief (ruling 43). The expected count
+    comes from that difference, not from the build's `block_steps`.
+    """
+    miss = LONG_MISS.split()[0]
+    c, on = _scope_arm(run, "s0_04a03_on", SCOPE_PATTERN)
+    c_off, off = _scope_arm(run, "s0_04a03_off", miss)
+    s.setup_ok(
+        c.belief_ids(f"%{SCOPE_PATTERN}%") and not c_off.belief_ids(f"%{miss}%"),
+        f"one pattern matches a belief ({SCOPE_PATTERN!r}) and one matches none",
+    )
+    acted = sum(
+        1
+        for a, b in zip(on, off)
+        if a.get("rendered_block") and set(_ids(b)) - set(_ids(a))
+    )
+    shown = sum(1 for a in on if a.get("rendered_block"))
+    s.setup_ok(
+        0 < acted < shown,
+        f"the exclusion drops a belief on some prompts and not others ({acted}/{shown})",
+    )
+    g = c.status().group
+    s.assert_count(g.cell("A03", "delivered"), acted, "A03 delivered")
+
+
 @pytest.mark.stage0_case("S0-07")
 def test_s0_07_prompt_fires_alone_leave_l15_never_fired(run: s.RunFolder) -> None:
     c = run.case("s0_07l15p").seeded()
