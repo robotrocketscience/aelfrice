@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from typing import Final
 
 from aelfrice import correction as _correction
-from aelfrice.correction import detect_correction
+from aelfrice.correction import announces_correction, detect_correction
 from aelfrice.models import (
     BELIEF_CORRECTION,
     BELIEF_FACTUAL,
@@ -333,13 +333,14 @@ def classify_sentence(text: str, source: str) -> ClassificationResult:
     Pipeline (in evaluation order):
     1. Empty / whitespace-only -> factual, persist=False.
     2. Question form -> factual, persist=False.
-    3. Correction-detector positive -> correction. Runs before the
-       requirement check, so a sentence that corrects and states a
-       rule is a correction.
+    3. Correction-detector positive that also announces a correction
+       (`announces_correction`) -> correction, even when the sentence
+       states a rule.
     4. Requirement keywords -> requirement.
-    5. Preference keywords -> preference.
-    6. Speculative float (hedged musing, #1081) -> factual, persist=False.
-    7. Default -> factual.
+    5. Correction-detector positive -> correction.
+    6. Preference keywords -> preference.
+    7. Speculative float (hedged musing, #1081) -> factual, persist=False.
+    8. Default -> factual.
 
     Always sets pending_classification=True in v1.0; the host-handshake
     path that flips it to False ships at v0.6.0.
@@ -371,14 +372,16 @@ def classify_sentence(text: str, source: str) -> ClassificationResult:
             pending_classification=True,
         )
 
-    # 3. Correction (per the no-LLM detector). Runs before the
-    #    requirement check: a sentence that corrects and also states
-    #    a rule is typed correction (ruled 2026-11-29). Same #226
-    #    reasoning as below: the user-only gate suppressed
-    #    onboard-extracted corrections; deflated alpha at non-user
-    #    sources handles the false-positive concern.
+    # 3. Announced correction. A sentence the detector flags that also
+    #    announces a correction (a correction anchor such as "instead"
+    #    or "actually", a prior-reference term, or a leading "No,") is
+    #    typed correction even when it states a rule (ruled 2026-11-29).
+    #    The announcement matters because "must not" alone counts as an
+    #    imperative signal and "not" as negation, so a plain negated
+    #    rule such as "The build must not fail." clears the detector's
+    #    threshold without correcting anything; it stays a requirement.
     cresult = detect_correction(text)
-    if cresult.is_correction:
+    if cresult.is_correction and announces_correction(text):
         alpha, beta = get_source_adjusted_prior(BELIEF_CORRECTION, source)
         return ClassificationResult(
             belief_type=BELIEF_CORRECTION,
@@ -408,7 +411,21 @@ def classify_sentence(text: str, source: str) -> ClassificationResult:
             pending_classification=True,
         )
 
-    # 5. Preference keywords (any source).
+    # 5. Correction (per the no-LLM detector). Same #226 reasoning:
+    #    the user-only gate suppressed onboard-extracted corrections;
+    #    deflated alpha at non-user sources handles the false-positive
+    #    concern.
+    if cresult.is_correction:
+        alpha, beta = get_source_adjusted_prior(BELIEF_CORRECTION, source)
+        return ClassificationResult(
+            belief_type=BELIEF_CORRECTION,
+            alpha=alpha,
+            beta=beta,
+            persist=True,
+            pending_classification=True,
+        )
+
+    # 6. Preference keywords (any source).
     if _has_any(text_lower, _PREFERENCE_KEYWORDS):
         alpha, beta = get_source_adjusted_prior(BELIEF_PREFERENCE, source)
         return ClassificationResult(
@@ -419,7 +436,7 @@ def classify_sentence(text: str, source: str) -> ClassificationResult:
             pending_classification=True,
         )
 
-    # 6. Speculative float (#1081): a hedged musing that reached the
+    # 7. Speculative float (#1081): a hedged musing that reached the
     #    default-factual bucket (not a typed requirement/correction/
     #    preference). Declarative in form but tentative in force — passive
     #    capture was storing these conversational fragments as beliefs.
@@ -435,7 +452,7 @@ def classify_sentence(text: str, source: str) -> ClassificationResult:
             pending_classification=True,
         )
 
-    # 7. Default: factual.
+    # 8. Default: factual.
     alpha, beta = get_source_adjusted_prior(BELIEF_FACTUAL, source)
     return ClassificationResult(
         belief_type=BELIEF_FACTUAL,

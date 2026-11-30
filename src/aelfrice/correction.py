@@ -45,6 +45,11 @@ _REQUIREMENT_ANCHOR_RE: re.Pattern[str] = re.compile(
     r"\b(must not|cannot|fails if)\b"
 )
 
+# A leading "No," or "Nope" opens a reply that corrects what came before.
+# The punctuation after "no" is required, so a rule that starts with the
+# word ("No secrets go in logs.") doesn't read as an announcement.
+_ANNOUNCEMENT_LEAD_RE: re.Pattern[str] = re.compile(r"^(?:no\s*[,.!;:]|nope\b)")
+
 _DECLARATIVE_RE: re.Pattern[str] = re.compile(
     r"(?:is|are|needs to be|should be|must be) "
     r"(?:the|a|an|\d|only|always)"
@@ -263,4 +268,25 @@ def detect_correction(text: str) -> CorrectionResult:
         is_correction=is_correction,
         signals=signals,
         confidence=confidence,
+    )
+
+
+def announces_correction(text: str) -> bool:
+    """Return True when `text` announces that it corrects something.
+
+    Any one of these counts: a correction anchor (`_CORRECTION_ANCHOR_RE`,
+    such as "instead" or "actually"), a prior-reference term
+    (`_PRIOR_REF_RE`, such as "we agreed"), or a leading "No," or "Nope"
+    (`_ANNOUNCEMENT_LEAD_RE`). A requirement anchor ("must not",
+    "cannot", "fails if"), negation, and always/never language don't
+    count. `classify_sentence` uses this to decide whether a sentence the
+    detector flags is typed correction when it also states a rule.
+
+    Pure function: no I/O, no side effects, deterministic for any input.
+    """
+    text_lower: str = text.lower().strip()
+    return bool(
+        _CORRECTION_ANCHOR_RE.search(text_lower)
+        or _PRIOR_REF_RE.search(text_lower)
+        or _ANNOUNCEMENT_LEAD_RE.match(text_lower)
     )
