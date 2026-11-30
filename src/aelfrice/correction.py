@@ -46,10 +46,11 @@ _REQUIREMENT_ANCHOR_RE: re.Pattern[str] = re.compile(
 )
 
 # A leading "No" or "Nope" opens a reply that corrects what came before.
-# "No" counts only when a punctuation mark follows it, so a rule that
-# starts with the word ("No secrets go in logs.") doesn't read as an
-# announcement. "Nope" counts only before a space, a punctuation mark
-# other than a hyphen, or the end of the text, so "Nope-free" doesn't.
+# "No" counts only when a comma, period, exclamation mark, semicolon, or
+# colon follows it, with or without spaces between, so a rule that starts
+# with the word ("No secrets go in logs.") doesn't read as an
+# announcement. "Nope" counts unless a letter, digit, underscore, or
+# hyphen follows it, so "Nope-free" doesn't.
 _ANNOUNCEMENT_LEAD_RE: re.Pattern[str] = re.compile(r"^(?:no\s*[,.!;:]|nope(?![\w-]))")
 
 _DECLARATIVE_RE: re.Pattern[str] = re.compile(
@@ -279,8 +280,10 @@ def announces_correction(text: str) -> bool:
 
     Any one of these counts: a correction anchor (`_CORRECTION_ANCHOR_RE`,
     such as "instead" or "actually"), a prior-reference term
-    (`_PRIOR_REF_RE`, such as "we agreed"), or a leading "No," or "Nope"
-    (`_ANNOUNCEMENT_LEAD_RE`). A requirement anchor ("must not",
+    (`_PRIOR_REF_RE`, such as "we agreed"), or a leading "No" or "Nope"
+    (`_ANNOUNCEMENT_LEAD_RE`): "No" followed by a comma, period,
+    exclamation mark, semicolon, or colon, or "Nope" not followed by a
+    letter, digit, underscore, or hyphen. A requirement anchor ("must not",
     "cannot", "fails if"), negation, and always/never language don't
     count. `classify_sentence` uses this to decide whether a sentence the
     detector flags is typed correction when it also states a rule.

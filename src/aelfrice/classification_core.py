@@ -395,8 +395,9 @@ def classify_sentence(text: str, source: str) -> ClassificationResult:
 
     # 3. Announced correction. A sentence the detector flags that also
     #    announces a correction (a correction anchor such as "instead"
-    #    or "actually", a prior-reference term, or a leading "No,") is
-    #    typed correction even when it states a rule (ruled 2026-11-29).
+    #    or "actually", a prior-reference term, or a leading "No" or
+    #    "Nope" as `announces_correction` defines them) is typed
+    #    correction even when it states a rule (ruled 2026-11-29).
     #    The announcement matters because "must not" alone counts as an
     #    imperative signal and "not" as negation, so a plain negated
     #    rule such as "The build must not fail." clears the detector's
