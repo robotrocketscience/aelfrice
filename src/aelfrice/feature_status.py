@@ -419,11 +419,13 @@ def _jsonl_files(folder: Path) -> list[Path]:
         return []
 
 
-def _times(records: Iterable[Mapping[str, Any]], key: str = "ts") -> list[int]:
+def _times(records: Iterable[Mapping[str, Any]], key: str = "ts",
+           latest: int | None = None) -> list[int]:
+    """The readable `key` times of `records`, leaving out any after `latest`."""
     out: list[int] = []
     for r in records:
         t = _seconds(r.get(key))
-        if t is not None:
+        if t is not None and (latest is None or t <= latest):
             out.append(t)
     return out
 
@@ -462,10 +464,22 @@ def _source(path: Path | str, exists: bool, events: Iterable[int], oldest: Itera
 class StoreData:
     """The sources beside one store, each read once and only when needed."""
 
-    def __init__(self, store_path: Path) -> None:
+    def __init__(self, store_path: Path, latest: int | None = None) -> None:
+        """`latest`: the last second a counted record may carry; records
+        dated after it are left out, as status counts nothing from the
+        future. None counts every readable time."""
         self.store_path = store_path
         self.folder = store_path.parent
+        self.latest = latest
         self._conn: sqlite3.Connection | None = None
+
+    def _time(self, value: object) -> int | None:
+        """`value` as whole epoch seconds, or None when unreadable or after
+        `latest`."""
+        t = _seconds(value)
+        if t is None or (self.latest is not None and t > self.latest):
+            return None
+        return t
 
     # -- the counters log ---------------------------------------------------
 
@@ -477,15 +491,15 @@ class StoreData:
     def _counter_index(self) -> tuple[dict[tuple[str, str], list[int]], int | None]:
         """Line times by (row, event), and the oldest line's time. The
         counters module's reader has already skipped lines with no
-        readable time."""
+        readable time; a line dated after `latest` isn't counted."""
         index: dict[tuple[str, str], list[int]] = {}
         oldest: int | None = None
         for ln in self.counter_lines or []:
-            times = index.setdefault((str(ln.get("feature")), str(ln.get("event"))), [])
-            t = _seconds(ln.get("ts"))
-            if t is not None:
-                times.append(t)
-                oldest = t if oldest is None else min(oldest, t)
+            t = self._time(ln.get("ts"))
+            if t is None:
+                continue
+            index.setdefault((str(ln.get("feature")), str(ln.get("event"))), []).append(t)
+            oldest = t if oldest is None else min(oldest, t)
         return index, oldest
 
     @property
@@ -522,7 +536,7 @@ class StoreData:
         for r in _read_jsonl(rotated) + _read_jsonl(path):
             if not _well_typed(r, _AUDIT_FIELDS):
                 continue
-            t = _seconds(r.get("ts"))
+            t = self._time(r.get("ts"))
             if t is not None:
                 timed.append((t, r))
         oldest = min((t for t, _ in timed), default=None)
@@ -541,15 +555,16 @@ class StoreData:
         """The log's `key` times: the lines `keep` takes, and every line.
         A line whose `fields` hold the wrong type is skipped."""
         rows = [r for r in _read_jsonl(path) if _well_typed(r, fields or {})]
-        return _source(path, path.exists(), _times((r for r in rows if keep(r)), key),
-                       _times(rows, key), off=off)
+        return _source(path, path.exists(),
+                       _times((r for r in rows if keep(r)), key, self.latest),
+                       _times(rows, key, self.latest), off=off)
 
     def folder_source(self, folder: Path) -> Source:
         rows: list[dict[str, Any]] = []
         if folder.is_dir():
             for p in _jsonl_files(folder):
                 rows.extend(_read_jsonl(p))
-        times = _times(rows)
+        times = _times(rows, latest=self.latest)
         return _source(folder, folder.is_dir(), times, times)
 
     # -- store tables -------------------------------------------------------
@@ -585,7 +600,7 @@ class StoreData:
             return []
 
     def _column_times(self, sql: str, params: Sequence[object] = ()) -> list[int]:
-        return [t for (v, *_) in self.query(sql, params) if (t := _seconds(v)) is not None]
+        return [t for (v, *_) in self.query(sql, params) if (t := self._time(v)) is not None]
 
     def table_source(self, table: str, column: str, where: str = "",
                      params: Sequence[object] = ()) -> Source:
@@ -1007,6 +1022,11 @@ class Clock:
     def to_date(self) -> str:
         return _utc_date(self.now_s)
 
+    @property
+    def day_end(self) -> int:
+        """The last second of the current UTC day; later records don't count."""
+        return self.now_s - self.now_s % _DAY_S + _DAY_S - 1
+
 
 def _count_token(n: int, frm: int, clock: Clock) -> str:
     if frm == clock.window_start:
@@ -1174,7 +1194,7 @@ class GroupRenderer:
     """The cells of one store's group."""
 
     def __init__(self, store_path: Path, states: Mapping[str, str], ctx: Context) -> None:
-        self.data = StoreData(store_path)
+        self.data = StoreData(store_path, latest=ctx.clock.day_end)
         self.states = states
         self.ctx = ctx
         self.clock = ctx.clock
@@ -1279,7 +1299,9 @@ class GroupRenderer:
                 self.ctx.turn_rows[f] = _turn_rows(Path(f))
             rows.extend(r for r in self.ctx.turn_rows[f] if _well_typed(r, _TURN_FIELDS))
         kept = (r for r in rows if r.get("role") == "user" and r.get("session_id") in sessions)
-        return _source(ordered[0] if ordered else "", True, _times(kept), _times(rows))
+        latest = self.clock.day_end
+        return _source(ordered[0] if ordered else "", True,
+                       _times(kept, latest=latest), _times(rows, latest=latest))
 
     # -- the row ------------------------------------------------------------
 
