@@ -216,10 +216,8 @@ def test_s0_20_f_store_list_hold_counts_in_join_ms(
     t.join(timeout=s.CMD_TIMEOUT)
     s.setup_ok("r" in box, f"{stage}: the fired run finished")
     assert reached, f"{stage}: the hook exited without waiting on the store-list lock"
-    rows = s.jsonl(timing)
-    assert rows and float(rows[-1].get("join_ms") or 0) >= 20, (
-        f"{stage}: join_ms {rows[-1:]}"
-    )
+    row = s.hook_timing_row(timing, stage)
+    assert float(row.get("join_ms") or 0) >= 20, f"{stage}: join_ms {row}"
 
 
 @pytest.mark.stage0_case("S0-20")

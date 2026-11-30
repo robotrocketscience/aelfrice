@@ -51,6 +51,12 @@ def _on_fire(c: s.Case, stage: str, n: int = 0, **kw: Any) -> Any:
     return sc.stage_fire(c, stage, n, over=over, **kw)
 
 
+def _hook_lines(c: s.Case, stage: str, start: int) -> int:
+    """Timing lines after line `start` written by the stage's hook, not its helpers."""
+    rows = s.jsonl(_timing(c))[start:]
+    return sum(1 for r in rows if r.get("hook") == s.STAGE_BIN[stage])
+
+
 def _nowrite(c: s.Case, stage: str, before_lines: int, before_timing: int) -> list[str]:
     out = []
     lines = [
@@ -60,7 +66,7 @@ def _nowrite(c: s.Case, stage: str, before_lines: int, before_timing: int) -> li
     ]
     if not lines:
         out.append(f"NOWRITE {stage} counters line")
-    if len(s.jsonl(_timing(c))) <= before_timing:
+    if _hook_lines(c, stage, before_timing) != 1:
         out.append(f"NOWRITE {stage} timing line")
     return out
 
@@ -203,18 +209,17 @@ def test_s0_20_j_marker_has_join_ms(run: s.RunFolder, stage: str) -> None:
     marker = c.store_dir / "feature_counters.joined"
     s.setup_ok(not marker.exists(), "no join marker before the first call")
     _on_fire(c, stage, 0, sid="j0")
-    rows = s.jsonl(_timing(c))
-    assert rows, f"NOWRITE {stage} timing line"
+    row = s.hook_timing_row(_timing(c), stage)
     joined = marker.exists()
     # A stage whose first calls never make the marker appear
     # has J = 0; the harness reports which stages joined.
     report = os.environ.get("AELF_S0_JOIN_REPORT")
     if report:
         with open(report, "a") as fh:
-            fh.write(f"{stage} joined={joined} join_ms={rows[-1].get('join_ms')}\n")
+            fh.write(f"{stage} joined={joined} join_ms={row.get('join_ms')}\n")
     print(f"J: {stage} joined={joined}")
     if joined:
-        assert rows[-1].get("join_ms") is not None, (
+        assert row.get("join_ms") is not None, (
             f"{stage}: marker appeared with join_ms null"
         )
 
@@ -226,8 +231,8 @@ def test_s0_20_t_trim_call_reports_trim_ms(run: s.RunFolder, stage: str) -> None
     c.ups(f"{s.QUERY} old", shift_days=-8)
     s.wait_next_utc_second()
     _on_fire(c, stage, 0, sid="t0")
-    rows = s.jsonl(_timing(c))
-    assert rows and rows[-1].get("trim_ms") is not None, (
+    row = s.hook_timing_row(_timing(c), stage)
+    assert row.get("trim_ms") is not None, (
         f"{stage}: the day's first call reported no trim_ms"
     )
     assert s.utc_date_days_ago(8) not in [
@@ -254,7 +259,7 @@ def test_s0_20_e_no_store_path_precondition_and_lines(run: s.RunFolder) -> None:
     for stage in ("K02", "K05", "K06", "K07", "K08"):
         t0 = len(s.jsonl(_timing(c)))
         _on_fire(c, stage, 0, sid=f"e{stage}", cwd=repo, unset=("AELFRICE_DB",))
-        if len(s.jsonl(_timing(c))) <= t0:
+        if _hook_lines(c, stage, t0) != 1:
             misses.append(f"NOWRITE {stage}")
     assert not misses, misses
 
@@ -301,10 +306,8 @@ def test_s0_20_f_lock_hold_counts_in_counter_ms(run: s.RunFolder, stage: str) ->
         fcntl.flock(fh, fcntl.LOCK_UN)
     t.join(timeout=120)
     s.setup_ok("r" in box, "the fired run finished")
-    rows = s.jsonl(_timing(c))[t0:]
-    assert rows and float(rows[-1].get("counter_ms") or 0) >= 20, (
-        f"{stage}: counter_ms {rows[-1:]}"
-    )
+    row = s.hook_timing_row(_timing(c), stage, t0)
+    assert float(row.get("counter_ms") or 0) >= 20, f"{stage}: counter_ms {row}"
 
 
 @pytest.mark.stage0_case("S0-20")
@@ -328,10 +331,8 @@ def test_s0_20_g_load_delay_counts_in_counter_ms(run: s.RunFolder, stage: str) -
             "R16_DELAY_MS": "20",
         },
     )
-    rows = s.jsonl(_timing(c))[t0:]
-    assert rows and float(rows[-1].get("counter_ms") or 0) >= 20, (
-        f"{stage}: counter_ms {rows[-1:]}"
-    )
+    row = s.hook_timing_row(_timing(c), stage, t0)
+    assert float(row.get("counter_ms") or 0) >= 20, f"{stage}: counter_ms {row}"
 
 
 REAL_COPY_PARTS = [
