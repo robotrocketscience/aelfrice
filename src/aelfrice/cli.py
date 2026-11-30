@@ -757,6 +757,7 @@ class _PeerReadLines:
         self.queried = False
         self.delivered = False
         self._run: CounterRun | None = None
+        self._begun = False
 
     def note_query(self, store: MemoryStore) -> None:
         """Record a peer read. Call it while `store` is open."""
@@ -799,12 +800,17 @@ class _PeerReadLines:
         if not self.queried or self.store_path is None:
             return
         try:
-            if self._run is None:
+            if not self._begun:
+                # Begin at most once: a begin that failed, for example on
+                # the lock wait, isn't tried again for `delivered`.
+                self._begun = True
                 from aelfrice import feature_counters
 
                 self._run = feature_counters.begin_command_run(
                     self.command, store_path=self.store_path,
                 )
+            if self._run is None:
+                return
             self._run.record("L15", event, once=True)
             self._run.flush()
         except Exception:  # noqa: BLE001 - counting never changes the command
