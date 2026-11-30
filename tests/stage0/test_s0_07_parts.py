@@ -196,6 +196,47 @@ def test_s0_07_free_phase_finished_equals_ran_then_log_missing(
 
 
 @pytest.mark.stage0_case("S0-07")
+def test_s0_07_failed_helper_run_writes_no_b01_finished(run: s.RunFolder) -> None:
+    """A B01 helper run that fails after it starts isn't finished.
+
+    Ruling on r21 QUESTION.md (reading A): B01's `finished` line is its
+    delivered number (DESIGN.md:434), and delivered means the output reached
+    the agent or the store (ACCEPTANCE.md:132). A helper run that fails after
+    it starts delivered nothing, so it writes no `finished` line. A build that
+    writes the line when the helper starts fails here.
+    """
+    c = run.case("s0_07fail").seeded()
+    sc.logger_turn(c, "fh1", 0, over=FLUSH)
+    c.wait_no_cwd_procs(limit=120)
+    s.setup_ok(
+        len(s.counter_lines(c.store_dir, "B01", "finished")) == 1
+        and _transcript_rows(c) > 0,
+        "the logger's helper ran, ingested its turns, and finished once",
+    )
+    rows0 = _transcript_rows(c)
+    turns = c.tx / "turns.jsonl"
+    s.setup_ok(turns.exists(), "the logger wrote a turn log")
+    bad = c.dir / "unreadable.jsonl"
+    bad.write_bytes(turns.read_bytes())
+    bad.chmod(0o000)
+    try:
+        r = c.aelf("ingest-transcript", "--counters-helper", str(bad))
+    finally:
+        bad.chmod(0o600)
+    s.setup_ok(
+        r.returncode != 0 and "PermissionError" in r.stderr,
+        f"the helper run failed reading its turns: exit {r.returncode}",
+    )
+    s.setup_ok(_transcript_rows(c) == rows0, "the failed run ingested nothing")
+    assert len(s.counter_lines(c.store_dir, "B01", "finished")) == 1, (
+        "the failed helper run wrote a B01 finished line"
+    )
+    g = c.status().group
+    s.assert_count(g.cell("B01", "finished"), 1, "B01 finished after a failed run")
+    s.assert_count(g.cell("B01", "delivered"), 1, "B01 delivered after a failed run")
+
+
+@pytest.mark.stage0_case("S0-07")
 def test_s0_07_b05_outcome_and_ran_line_before_helper(run: s.RunFolder) -> None:
     c = run.case("s0_07b05").seeded()
     r = c.fire("aelf-session-start-hook", "SessionStart", sid="w1")
