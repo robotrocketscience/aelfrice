@@ -488,6 +488,20 @@ def jsonl(path: Path) -> list[dict[str, Any]]:
     return out
 
 
+def hook_timing_row(path: Path, stage: str, start: int = 0) -> dict[str, Any]:
+    """The one timing line the stage's hook run wrote after line `start`.
+
+    Detached helpers (sidecar_warm and the others) write their own lines to
+    the same file, with `join_ms` and `trim_ms` always null, and a helper's
+    line can land after the hook's, so the last line isn't always the hook's.
+    A missing hook line fails the test.
+    """
+    name = STAGE_BIN[stage]
+    rows = [r for r in jsonl(path)[start:] if r.get("hook") == name]
+    assert len(rows) == 1, f"{stage}: {len(rows)} {name} timing lines, want 1: {rows}"
+    return rows[0]
+
+
 def audit_rows(
     store_dir: Path, hook: str | None = None, *, with_rotated: bool = True
 ) -> list[dict[str, Any]]:
