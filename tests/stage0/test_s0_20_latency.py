@@ -277,15 +277,20 @@ def _fire_in_thread(
     return t, box
 
 
-def _lsof_has(path: Path) -> bool:
+def _child_has(path: Path) -> bool:
+    """A child of this test, the fired hook, has `path` open.
+
+    This test holds the file open itself, and a detached helper from an
+    earlier call can have it open too; neither one's parent is this test.
+    """
     r = subprocess.run(
-        ["/usr/sbin/lsof", str(path)],
+        ["/usr/sbin/lsof", "-F", "pR", str(path)],
         capture_output=True,
         text=True,
         timeout=30,
         check=False,
     )
-    return len(r.stdout.splitlines()) > 1
+    return f"R{os.getpid()}" in r.stdout.split()
 
 
 @pytest.mark.stage0_case("S0-20")
@@ -300,12 +305,17 @@ def test_s0_20_f_lock_hold_counts_in_counter_ms(run: s.RunFolder, stage: str) ->
         fcntl.flock(fh, fcntl.LOCK_EX)
         t, box = _fire_in_thread(c, stage, {})
         deadline = time.monotonic() + 30
-        while not _lsof_has(lock) and time.monotonic() < deadline:
+        while not _child_has(lock) and t.is_alive():
+            assert time.monotonic() < deadline, (
+                f"{stage}: the hook never opened the lock"
+            )
             time.sleep(0.01)
+        reached = t.is_alive()
         time.sleep(0.02)
         fcntl.flock(fh, fcntl.LOCK_UN)
     t.join(timeout=120)
     s.setup_ok("r" in box, "the fired run finished")
+    assert reached, f"{stage}: the hook exited without waiting on the counters lock"
     row = s.hook_timing_row(_timing(c), stage, t0)
     assert float(row.get("counter_ms") or 0) >= 20, f"{stage}: counter_ms {row}"
 
