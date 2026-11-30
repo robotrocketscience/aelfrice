@@ -754,25 +754,17 @@ def _skip_headless(payload: dict[str, object]) -> bool:
             is_print_mode_capture_enabled,
         )
 
-        cwd = payload.get("cwd")
-        start = Path(cwd) if isinstance(cwd, str) and cwd else None
-        # Stage 0, W04 ran: the switch is read on every run that reaches
-        # this check, so the ran line follows the switch (ruling 78). Only
-        # while the run writes W04; otherwise main's order stands.
-        capture: bool | None = None
-        if feature_sites.record_check("W04"):
-            with feature_sites.counting():
-                capture = is_print_mode_capture_enabled(start=start)
-            if capture:
-                feature_sites.step_ran("W04")
         if not is_headless_hook_env():
             return False
-        if capture is None:
-            capture = is_print_mode_capture_enabled(start=start)
-        skip = not capture
-        if not skip:
-            _headless_captured = True
-        return skip
+        cwd = payload.get("cwd")
+        start = Path(cwd) if isinstance(cwd, str) and cwd else None
+        if not is_print_mode_capture_enabled(start=start):
+            return True
+        # Stage 0, W04 ran: a headless run read the switch and found it on.
+        # The switch is read only where the logger always read it.
+        feature_sites.step_ran("W04")
+        _headless_captured = True
+        return False
     except Exception:
         return False
 
