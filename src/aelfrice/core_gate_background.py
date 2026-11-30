@@ -819,7 +819,8 @@ def _counters_finished(store_path: str) -> None:
     """Write B02's `finished` line after the child's own log record.
 
     A K11 helper run: B02 follows the Stop hook's setting (C04). The clock
-    starts before the counter module's first import (DESIGN.md section 3).
+    starts before the counter module's first import, so the import counts
+    as counter time.
     """
     import time  # noqa: PLC0415
 

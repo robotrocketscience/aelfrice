@@ -338,8 +338,7 @@ def _counters_begin(stage: str) -> None:
     """Begin this hook process's counter run. Fail-soft.
 
     The counter module resolves the store, so the lookup is timed as
-    counter code (DESIGN.md section 3); the clock starts before its first
-    import.
+    counter code; the clock starts before its first import.
     """
     try:
         from aelfrice import feature_sites  # noqa: PLC0415
@@ -7611,7 +7610,7 @@ def session_start(
             )
             if _ss_row_written:
                 # Stage 0: H02's first-delivery line comes with every
-                # `session_start` row (ruling 84 re-ask).
+                # `session_start` row.
                 _count("H02", "first_delivery")
         # #1031: carry the context-rebuilder block on the post-compaction
         # SessionStart, the channel the harness honors (PreCompact cannot
@@ -8615,8 +8614,7 @@ def stop(
         except Exception:
             store = None
         # Stage 0: H03's delivered line counts a Stop fire that delivered
-        # anything, once (ruling 26): an auto-lock write or the core-gate
-        # continuation.
+        # anything, once: an auto-lock write or the core-gate continuation.
         stop_delivered = False
         if store is not None:
             try:
@@ -9744,7 +9742,7 @@ def _maybe_run_wonder_autogc(stderr: IO[str]) -> None:
                     trigger="sessionstart_autogc",
                 )
                 # Stage 0: B06's first-delivery line comes with every
-                # `wonder.gc` row (ruling 84 re-ask).
+                # `wonder.gc` row.
                 if _count_check("B06") and feed_log.is_enabled():
                     _count("B06", "first_delivery")
             except Exception:

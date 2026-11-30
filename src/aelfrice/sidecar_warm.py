@@ -271,7 +271,7 @@ def _counters_finished(outcome: str | None) -> None:
 
     A K11 helper run: B05 follows the SessionStart hook's setting (C03).
     The counter module resolves the store, and the clock starts before
-    its first import (DESIGN.md section 3).
+    its first import, so the lookup and the import count as counter time.
     """
     import time  # noqa: PLC0415
 
