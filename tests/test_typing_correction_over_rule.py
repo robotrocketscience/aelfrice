@@ -32,6 +32,10 @@ from pathlib import Path
 
 import pytest
 
+# #1307: every test here spawns `aelf`, directly or through the module
+# fixture, so each carries its own budget.
+pytestmark = pytest.mark.timeout(300)
+
 _BIN = Path(sys.executable).parent
 _EXE = ".exe" if os.name == "nt" else ""
 _AELF = _BIN / f"aelf{_EXE}"
