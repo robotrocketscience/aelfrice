@@ -1117,8 +1117,9 @@ def read_store_list() -> StoreList:
 def read_counter_lines(store_path: StrPath) -> list[dict[str, object]] | None:
     """Every parsable line of the store's counters log, in file order.
 
-    Returns None when the log doesn't exist or can't be read. Lines that aren't JSON
-    objects with string `feature` and `event` are skipped.
+    Returns None when the log doesn't exist or can't be read. Lines that
+    aren't JSON objects with string `feature` and `event` and a `ts` that
+    `parse_ts` reads are skipped; the next trim drops them.
     """
 
     try:
@@ -1133,6 +1134,7 @@ def read_counter_lines(store_path: StrPath) -> list[dict[str, object]] | None:
             rec is not None
             and isinstance(rec.get("feature"), str)
             and isinstance(rec.get("event"), str)
+            and parse_ts(rec.get("ts")) is not None
         ):
             out.append(rec)
     return out
