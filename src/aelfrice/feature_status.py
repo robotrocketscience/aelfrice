@@ -395,6 +395,21 @@ def _read_jsonl(path: Path) -> list[dict[str, Any]]:
     return out
 
 
+def _well_typed(r: Mapping[str, Any], fields: Mapping[str, type]) -> bool:
+    """False when a field status reads holds a value of the wrong type.
+
+    A field that is absent or null is fine; `int` excludes `bool`. A line
+    that fails is a bad line, skipped like one status can't parse.
+    """
+    for key, want in fields.items():
+        value: object = r.get(key)
+        if value is None:
+            continue
+        if not isinstance(value, want) or (want is int and isinstance(value, bool)):
+            return False
+    return True
+
+
 def _jsonl_files(folder: Path) -> list[Path]:
     """The `.jsonl` files in `folder`, in byte order of name; [] when unreadable."""
     try:
@@ -505,6 +520,8 @@ class StoreData:
         rotated = path.with_name(path.name + AUDIT_ROTATED_SUFFIX)
         timed: list[tuple[int, dict[str, Any]]] = []
         for r in _read_jsonl(rotated) + _read_jsonl(path):
+            if not _well_typed(r, _AUDIT_FIELDS):
+                continue
             t = _seconds(r.get("ts"))
             if t is not None:
                 timed.append((t, r))
@@ -519,8 +536,11 @@ class StoreData:
     # -- other logs beside the store ----------------------------------------
 
     def jsonl_source(self, path: Path, keep: Callable[[Mapping[str, Any]], bool],
-                     *, key: str = "ts", off: bool = False) -> Source:
-        rows = _read_jsonl(path)
+                     *, key: str = "ts", off: bool = False,
+                     fields: Mapping[str, type] | None = None) -> Source:
+        """The log's `key` times: the lines `keep` takes, and every line.
+        A line whose `fields` hold the wrong type is skipped."""
+        rows = [r for r in _read_jsonl(path) if _well_typed(r, fields or {})]
         return _source(path, path.exists(), _times((r for r in rows if keep(r)), key),
                        _times(rows, key), off=off)
 
@@ -1051,6 +1071,24 @@ def _block_lists(r: Mapping[str, Any], row: str) -> bool:
     return isinstance(steps, list) and row in cast(list[object], steps)
 
 
+_AUDIT_FIELDS: Final[Mapping[str, type]] = {
+    "hook": str,
+    "rendered_block": str,
+    "beliefs": list,
+    BLOCK_STEPS_KEY: list,
+    "n_beliefs": int,
+    "n_locked": int,
+    "sentiment": str,
+    "abstained": str,
+    "expansion_gate_skipped_bfs": bool,
+    "prompt_shape_gate_skip": str,
+}
+"""The `hook_audit.jsonl` fields status reads, with the type each must hold."""
+
+_TURN_FIELDS: Final[Mapping[str, type]] = {"role": str, "session_id": str}
+"""The turn-log fields status reads, with the type each must hold."""
+
+
 def _int(value: object) -> int:
     return value if isinstance(value, int) and not isinstance(value, bool) else 0
 
@@ -1184,6 +1222,7 @@ class GroupRenderer:
                 d.folder / "telemetry" / "search_tool_hook.jsonl",
                 lambda r: _int(r.get("injected_l0")) + _int(r.get("injected_l1")) > 0,
                 key="timestamp",
+                fields={"injected_l0": int, "injected_l1": int},
             )
         if row == "L09":
             return d.table_source("exploration_events", "created_at")
@@ -1212,7 +1251,8 @@ class GroupRenderer:
 
             return d.jsonl_source(d.folder / FEED_FILENAME,
                                   lambda r: r.get("event") == "wonder.gc",
-                                  off=self.states["G03"] == "off")
+                                  off=self.states["G03"] == "off",
+                                  fields={"event": str})
         return d.counter_source(row, _EVENT_DELIVERED)
 
     def turn_log_source(self) -> Source:
@@ -1237,7 +1277,7 @@ class GroupRenderer:
         for f in ordered:
             if f not in self.ctx.turn_rows:
                 self.ctx.turn_rows[f] = _turn_rows(Path(f))
-            rows.extend(self.ctx.turn_rows[f])
+            rows.extend(r for r in self.ctx.turn_rows[f] if _well_typed(r, _TURN_FIELDS))
         kept = (r for r in rows if r.get("role") == "user" and r.get("session_id") in sessions)
         return _source(ordered[0] if ordered else "", True, _times(kept), _times(rows))
 
