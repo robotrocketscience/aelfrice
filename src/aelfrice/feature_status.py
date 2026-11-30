@@ -35,6 +35,7 @@ The mark is `suspect` when the row's state is on and its ran cell is
 """
 from __future__ import annotations
 
+import contextlib
 import io
 import json
 import math
@@ -1418,7 +1419,10 @@ def render_features(
 
     folder = start if start is not None else Path.cwd()
     env: Mapping[str, str] = dict(os.environ)
-    with config_discovery_scope():
+    # Each row's own resolver may warn on stderr about a config file it
+    # can't read; status reads every setting quietly, so its stderr
+    # stays what it was before the table.
+    with config_discovery_scope(), contextlib.redirect_stderr(io.StringIO()):
         ctx = build_context(folder, env, time.time(), Path.home())
         lines = ["", f"features: last {WINDOW_DAYS} days to {ctx.clock.to_date} UTC"]
         if all_stores:
