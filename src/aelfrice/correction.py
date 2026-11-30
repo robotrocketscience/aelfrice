@@ -256,11 +256,12 @@ def detect_correction(text: str) -> CorrectionResult:
 
     # #1162 §5: a seventh `directive` category used to fire here off
     # `_DIRECTIVE_TERMS`, a strict subset of
-    # `classification_core._REQUIREMENT_KEYWORDS`. Because
-    # `classify_sentence` returns `requirement` at step 3, before it ever
-    # calls `detect_correction` at step 4, no text that could set
-    # `directive` reached this line through the production path. Deleted
-    # per operator ruling rather than reordered.
+    # `classification_core._REQUIREMENT_KEYWORDS`. It was deleted per
+    # operator ruling rather than reordered. `classify_sentence` now
+    # calls this function before its requirement check, but a
+    # requirement sentence is typed correction there only when
+    # `announces_correction` also holds, so requirement keywords still
+    # add no signal of their own here.
 
     is_correction: bool = len(signals) >= CORRECTION_SIGNAL_THRESHOLD
     confidence: float = min(1.0, len(signals) * _CONFIDENCE_PER_SIGNAL)
