@@ -1,4 +1,4 @@
-# Stage 0 row list from DESIGN.md draft 14 section 10.0, unsigned (84 rows).
+# Stage 0 row list, unsigned (84 rows).
 # Columns: id, printed name, printed default state. Tab separated.
 H01	UserPromptSubmit retrieval hook	set on, registered
 H02	SessionStart hook	set on, registered

@@ -137,8 +137,8 @@ def test_quickstart_status_sample_has_the_labels_status_prints(
     MemoryStore(str(store)).close()
     buf = io.StringIO()
     assert cli._cmd_stats(argparse.Namespace(), buf) == 0
-    # Today's lines come first, then one empty line and the features table
-    # (stage 0 DESIGN.md section 10.11, "Head"); the sample shows today's lines.
+    # Today's lines come first, then one empty line and the features table;
+    # the sample shows today's lines.
     printed = _labels(buf.getvalue().split("\n\n", 1)[0].splitlines())
     assert "store" in printed and "store rule" in printed, printed
 
