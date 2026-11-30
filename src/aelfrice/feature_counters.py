@@ -27,7 +27,9 @@ Files beside the store (`<store folder>` is the folder holding
 * `feature_counters.jsonl.lock`: the lock file every append and the trim
   take. Fast-path stages lock it through `aelfrice.file_lock`; the other
   stages through `session_ring.exclusive_file_lock`, which locks the same
-  file, so the two exclude each other.
+  file, so the two exclude each other. Every wait for this lock, and for
+  the store list's lock, is bounded at `LOCK_WAIT_S`. When the wait runs
+  out, the run skips that append, trim, or join and carries on.
 * `feature_counters.joined`: the join marker. Its presence means the store
   is in the store list.
 * `feature_counters.trimmed`: the trim stamp, the UTC date of the last
@@ -103,6 +105,13 @@ Only a run that carries it writes K11 lines."""
 
 RETENTION_DAYS: Final[int] = 7
 """The trim drops lines whose `ts` is more than this many days old."""
+
+LOCK_WAIT_S: Final[float] = 1.0
+"""The longest a run waits for the counters log's or the store list's
+lock. Past it, the run skips that counter work rather than stall a hook."""
+
+_LOCK_POLL_S: Final[float] = 0.005
+"""The fast path's poll interval while another process holds the lock."""
 
 # ---------------------------------------------------------------------------
 # Events
@@ -793,18 +802,19 @@ def _write_atomic(path: str, data: bytes) -> None:
 
 @contextmanager
 def _counters_lock(target: str, *, fast: bool) -> Generator[None]:
-    """The lock on `<target>.lock`, waiting with no timeout.
+    """The lock on `<target>.lock`, waiting at most `LOCK_WAIT_S`.
 
     Fast-path stages take `file_lock`'s lock directly; the rest take
     `session_ring.exclusive_file_lock`, which is built on it, so both
-    exclude each other on the same file.
+    exclude each other on the same file. A wait that runs out raises
+    `TimeoutError`, an `OSError`, so every caller skips its counter work.
     """
     if not fast:
         from pathlib import Path
 
         from aelfrice.session_ring import exclusive_file_lock
 
-        with exclusive_file_lock(Path(target)):
+        with exclusive_file_lock(Path(target), timeout=LOCK_WAIT_S):
             yield
         return
     from aelfrice import file_lock
@@ -813,11 +823,18 @@ def _counters_lock(target: str, *, fast: bool) -> Generator[None]:
     fd: int | None = None
     try:
         fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
-        file_lock.lock_exclusive(fd)
     except OSError:
-        # Unlocked fall-through, as exclusive_file_lock does: a write is
-        # not dropped because the lock can't be taken.
         pass
+    if fd is not None:
+        try:
+            _lock_until(fd, time.monotonic() + LOCK_WAIT_S)
+        except TimeoutError:
+            os.close(fd)
+            raise
+        except OSError:
+            # Unlocked fall-through, as exclusive_file_lock does: a write
+            # is not dropped because this file system can't lock.
+            pass
     try:
         yield
     finally:
@@ -830,6 +847,21 @@ def _counters_lock(target: str, *, fast: bool) -> Generator[None]:
                 os.close(fd)
             except OSError:
                 pass
+
+
+def _lock_until(fd: int, deadline: float) -> None:
+    """Take the exclusive lock on `fd`, or raise `TimeoutError` once
+    `time.monotonic()` passes `deadline`. Tries at least once."""
+    from aelfrice import file_lock
+
+    while True:
+        try:
+            file_lock.try_lock_exclusive(fd)
+            return
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                raise TimeoutError("counters lock held past the wait bound") from None
+            time.sleep(_LOCK_POLL_S)
 
 
 def _read_stamp(stamp: str) -> str | None:
