@@ -61,7 +61,7 @@ USER_SOURCE: Final[str] = "user"
 #
 # Not `core_gate.CLASSIFIER_VERSION` (#1638): that one versions the
 # post-ingest core-admission rubric, which never derives an ingest row.
-INGEST_CLASSIFIER_VERSION: Final[str] = "1.0.0"
+INGEST_CLASSIFIER_VERSION: Final[str] = "1.1.0"
 
 # --- Heuristic keyword sets ---------------------------------------------
 
@@ -333,8 +333,10 @@ def classify_sentence(text: str, source: str) -> ClassificationResult:
     Pipeline (in evaluation order):
     1. Empty / whitespace-only -> factual, persist=False.
     2. Question form -> factual, persist=False.
-    3. User source + requirement keywords -> requirement.
-    4. User source + correction-detector positive -> correction.
+    3. Correction-detector positive -> correction. Runs before the
+       requirement check, so a sentence that corrects and states a
+       rule is a correction.
+    4. Requirement keywords -> requirement.
     5. Preference keywords -> preference.
     6. Speculative float (hedged musing, #1081) -> factual, persist=False.
     7. Default -> factual.
@@ -369,7 +371,24 @@ def classify_sentence(text: str, source: str) -> ClassificationResult:
             pending_classification=True,
         )
 
-    # 3. Requirement keywords (must, mandatory, hard rule, ...)
+    # 3. Correction (per the no-LLM detector). Runs before the
+    #    requirement check: a sentence that corrects and also states
+    #    a rule is typed correction (ruled 2026-11-29). Same #226
+    #    reasoning as below: the user-only gate suppressed
+    #    onboard-extracted corrections; deflated alpha at non-user
+    #    sources handles the false-positive concern.
+    cresult = detect_correction(text)
+    if cresult.is_correction:
+        alpha, beta = get_source_adjusted_prior(BELIEF_CORRECTION, source)
+        return ClassificationResult(
+            belief_type=BELIEF_CORRECTION,
+            alpha=alpha,
+            beta=beta,
+            persist=True,
+            pending_classification=True,
+        )
+
+    # 4. Requirement keywords (must, mandatory, hard rule, ...)
     #    Originally gated on `source == USER_SOURCE` to suppress
     #    document-text false positives. Per #226: that gate caused
     #    every onboard-extracted requirement (source = `doc:…`,
@@ -383,21 +402,6 @@ def classify_sentence(text: str, source: str) -> ClassificationResult:
         alpha, beta = get_source_adjusted_prior(BELIEF_REQUIREMENT, source)
         return ClassificationResult(
             belief_type=BELIEF_REQUIREMENT,
-            alpha=alpha,
-            beta=beta,
-            persist=True,
-            pending_classification=True,
-        )
-
-    # 4. Correction (per the no-LLM detector). Same #226 reasoning
-    #    — the user-only gate suppressed onboard-extracted
-    #    corrections; deflated alpha at non-user sources handles
-    #    the false-positive concern.
-    cresult = detect_correction(text)
-    if cresult.is_correction:
-        alpha, beta = get_source_adjusted_prior(BELIEF_CORRECTION, source)
-        return ClassificationResult(
-            belief_type=BELIEF_CORRECTION,
             alpha=alpha,
             beta=beta,
             persist=True,
