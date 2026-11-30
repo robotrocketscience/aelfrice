@@ -325,8 +325,11 @@ def _has_any(text_lower: str, keywords: tuple[str, ...]) -> bool:
 
 
 # The steps of `classify_sentence`, in evaluation order. The rule-set
-# digest hashes this tuple so that reordering the steps changes the
-# digest and `aelf doctor` counts rows typed under an earlier order.
+# digest hashes this tuple and the pattern tables, so it changes when
+# one of them changes. It doesn't see an edit to the logic of
+# `classify_sentence` or `announces_correction`: when you reorder the
+# steps, update this tuple so that `aelf doctor` counts the rows typed
+# under the earlier order.
 _STEP_ORDER: Final[tuple[str, ...]] = (
     "empty",
     "question",
