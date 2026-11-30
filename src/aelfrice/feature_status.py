@@ -289,7 +289,7 @@ def host_entries() -> tuple[EntryTable, EntryTable]:
 
 def escape_cell(text: str) -> str:
     """Escape a cell: backslash, bar, tab, newline, carriage return, and a
-    space at either end (DESIGN.md section 10.11)."""
+    space at either end, so every cell stays on one line and one column."""
     out = (
         text.replace("\\", "\\\\")
         .replace("|", "\\|")
@@ -1103,9 +1103,8 @@ def _audit_delivery_rule(row: str) -> Callable[[Mapping[str, Any]], bool] | None
 
 
 def _left_out_stages() -> frozenset[str]:
-    """The counter stages the build leaves out (decision 107: each such
-    stage's rows show `no counter`); empty while the interface predates the
-    constant."""
+    """The counter stages the build leaves out, whose rows show
+    `no counter`; empty while the interface predates the constant."""
     none: frozenset[str] = frozenset()
     stages: object = getattr(_counters(), "LEFT_OUT_STAGES", none)
     return cast(frozenset[str], stages)
@@ -1402,7 +1401,7 @@ def render_features(
 
     Starts with the empty line before `features: ...`, and in the
     all-stores view ends with the `user store: ...` line, every line
-    ending in a newline (DESIGN.md section 10.11). Opens no store for
+    ending in a newline. Opens no store for
     writing and creates no file.
 
     Args:

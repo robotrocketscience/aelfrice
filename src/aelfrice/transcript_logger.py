@@ -1073,9 +1073,9 @@ def _spawn_background_ingest(archive_file: Path) -> bool:
     argv = ["aelf", "ingest-transcript", str(archive_file)]
     if feature_sites.record_check("B01"):
         # Stage 0: B01's ran line goes to disk before the helper starts,
-        # and the helper flag marks the run as a K11 helper run (ruling 57).
-        # The starting hook's setting governs the row (ruling 48), so the
-        # flag goes only to a helper this run may count.
+        # and the helper flag marks the run as a K11 helper run. The
+        # starting hook's setting governs the row, so the flag goes only
+        # to a helper this run may count.
         feature_sites.ran("B01")
         feature_sites.flush()
         argv.append(feature_sites.HELPER_FLAG)

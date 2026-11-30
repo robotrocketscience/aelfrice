@@ -821,7 +821,7 @@ def _append_telemetry(
                     tmp_path.unlink(missing_ok=True)
                 raise
         # Stage 0: H07's first-delivery line comes with every row this
-        # log gets (ruling 84 re-ask).
+        # log gets.
         feature_sites.first_delivery("H07")
     except Exception as exc:  # fail-soft contract
         serr = stderr if stderr is not None else sys.stderr

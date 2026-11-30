@@ -67,7 +67,7 @@ def begin_payload_hook(stage: str, payload: Mapping[str, object]) -> bool:
     """Begin a fast-path hook's counter run (K02, K05 to K08). Fail-soft.
 
     The counter module finds the store from the payload's `cwd`, with no
-    `db_paths` or `session_ring` import (DESIGN.md section 3). The clock
+    `db_paths` or `session_ring` import, to keep the fast path fast. The clock
     starts here, before the counter module's first import. Returns True
     when a run began.
     """
