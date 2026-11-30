@@ -1,4 +1,4 @@
-"""Tests for #816 hot-path touch state (DESIGN.md v1 test plan)."""
+"""Tests for #816 hot-path touch state."""
 
 from __future__ import annotations
 
@@ -35,7 +35,7 @@ def _new_belief(bid: str) -> Belief:
 
 
 def test_default_window_k_is_50() -> None:
-    """R2c canonical-cell window — DESIGN.md v1 §"Decay shape"."""
+    """R2c canonical-cell window: the decay shape's default touch window."""
     assert DEFAULT_TOUCH_WINDOW_K == 50
 
 

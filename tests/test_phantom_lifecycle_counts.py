@@ -69,8 +69,8 @@ def _store_file_at_status_path(
     """Put a store file where `aelf status` looks before it opens one.
 
     Status prints `store missing` and stops when no file exists at the
-    store path (stage 0 DESIGN.md "No store file", ruling 68), so the
-    phantom line needs a file there; the open itself stays patched.
+    store path, so the phantom line needs a file there; the open itself
+    stays patched.
     """
     path = tmp_path / "memory.db"
     MemoryStore(str(path)).close()
