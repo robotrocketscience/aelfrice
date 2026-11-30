@@ -1,6 +1,6 @@
 """Stage 0 checks S0-07b (per-row run state) and S0-07c (source census).
 
-ACCEPTANCE.md draft 14. Cases (c), (e), and (e F02 F03) fire main
+Cases (c), (e), and (e F02 F03) fire main
 a1087964a's hooks first. Main's hooks are the installed binaries of a
 second environment named by `AELF_S0_MAIN_BIN`, which must be set; with it
 unset these cases fail with a message saying so.
@@ -138,9 +138,7 @@ def test_s0_07b_e_cutoff_from_first_run(run: s.RunFolder) -> None:
         and build_rows
         and s.ts_seconds(ran[0]["ts"]) != s.ts_seconds(build_rows[0]["ts"])
     ):
-        pytest.fail(
-            "case void: no build record shares its ran line's second (rerun, R8 review C27)"
-        )
+        pytest.fail("case void: no build record shares its ran line's second (rerun)")
     g = c.status().group
     s.assert_count(g.cell("H01", "ran"), 1, "H01 ran")
     s.assert_count(
@@ -227,7 +225,7 @@ SOURCES = {
     "scenario", ["prompt", "sessionstart", "stop", "logger", "bash", "agent", "grep"]
 )
 def test_s0_07c_source_census_on_main(run: s.RunFolder, scenario: str) -> None:
-    """Census, a setup step for S0-07 run on main by design (G-main's must-fail rule not applied)."""
+    """Census, a setup step for S0-07 run on main by design (exempt from the rule that every check fails on main)."""
     from test_s0_04_07_counts import SCENARIOS  # pyright: ignore[reportMissingImports]
 
     fn, k = SCENARIOS[scenario]

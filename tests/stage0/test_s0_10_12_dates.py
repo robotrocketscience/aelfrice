@@ -1,6 +1,6 @@
 """Stage 0 checks S0-10 (dates), S0-11 (the 7-day window), and S0-12 (audit off).
 
-ACCEPTANCE.md draft 14. The clock shim (tests/stage0/shim) moves each
+The clock shim (tests/stage0/shim) moves each
 shifted fire's clock by `R11C_SHIFT_DAYS` days.
 """
 

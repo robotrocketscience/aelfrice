@@ -1,6 +1,5 @@
 """Stage 0 check S0-03: the State column, non-hook rows and the earlier-lines case.
 
-ACCEPTANCE.md draft 14 S0-03; DESIGN.md sections 10.0, 10.7b, 10.11.
 The sealed setup case for hook rows is in test_s0_03_sealed.py.
 """
 
@@ -115,8 +114,7 @@ def test_s0_03_toml_key_flips_each_row_and_env_wins(run: s.RunFolder) -> None:
             f"{rid} with TOML {rows[rid]}: {g.cell(rid, 'state')!r}"
         )
     assert g.cell("L06", "state") == "off", "L06 has no TOML key on the hook path"
-    # Env set against TOML wins (ruling 5; DESIGN.md section 10.7b), where the
-    # code gives env precedence (ACCEPTANCE.md:157).
+    # Env set against TOML wins, where the code gives env precedence.
     back: dict[str, str] = {}
     for rid, (env, _val, _sec, _key, _tv) in SWITCHES.items():
         if rid in rows and env is not None and rid != "B02" and rid not in OFF_ONLY_ENV:
@@ -129,8 +127,7 @@ def test_s0_03_toml_key_flips_each_row_and_env_wins(run: s.RunFolder) -> None:
         if env in back and g2.cell(rid, "state") != defaults[rid]
     ]
     assert not wrong, wrong
-    # Rulings "Stage 0 L01 env switch in S0-03" ("Fix the test") and "Stage 0
-    # G01 and G02 env switches in S0-03" ("Apply the L01 fix"): the code reads
+    # L01, G01, and G02: the code reads
     # these env switches only as off switches, so env 0 is set against a
     # settings-file true and the row reads off.
     off_pairs = {sec: dict(kv) for sec, kv in pairs.items()}
@@ -151,7 +148,7 @@ def test_s0_03_toml_key_flips_each_row_and_env_wins(run: s.RunFolder) -> None:
 
 
 OFF_ONLY_ENV = frozenset({"L01", "G01", "G02"})
-"""Rows whose env switch the code reads only as an off switch (rulings above)."""
+"""Rows whose env switch the code reads only as an off switch."""
 
 
 def _env_value_for(rid: str, state: str) -> str:
@@ -205,7 +202,7 @@ def test_s0_03_p09_mode_l15_peers_and_w05_flush(run: s.RunFolder) -> None:
 
 @pytest.mark.stage0_case("S0-03")
 def test_s0_03_rows_with_unnamed_switches(run: s.RunFolder) -> None:
-    """Fails by design: these rows' switch names aren't given outside src/ (R2-09)."""
+    """Fails by design: these rows' switch names aren't given outside src/, and an untested row counts as failed."""
     c = _fresh(run, "s0_03un")
     c.status()
     pytest.fail(f"setup can't run: no switch name for {sorted(UNNAMED)}: {UNNAMED}")
@@ -318,8 +315,7 @@ def test_s0_03_earlier_lines_c12_search_leaves_l15_never_fired(
 def test_s0_03_c01_off_writes_no_step_labels(run: s.RunFolder) -> None:
     """With C01 off, the prompt hook's audit row carries neither step-label key.
 
-    Ruling "Stage 0 step label names and format": `steps` and `block_steps`
-    are written only with that counter on (CONTRACT.md "Step tags"). The on
+    `steps` and `block_steps` are written only with that counter on. The on
     arm is the control that keeps the off arm from passing on a build that
     writes no labels at all.
     """

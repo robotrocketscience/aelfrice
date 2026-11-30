@@ -1,11 +1,11 @@
 """Stage 0 checks S0-04, S0-05, S0-06, and S0-07's seeded scenarios.
 
-ACCEPTANCE.md draft 14. Each scenario fires the shipped binaries k times
-with a known number of delivering outcomes (ruling R2-10), seeds ran and
+Each scenario fires the shipped binaries k times
+with a known number of delivering outcomes, seeds ran and
 delivered at different counts where the feature allows it, and runs again
 on a fresh store with k + 2 fires. Rows a scenario doesn't fire show
-`never fired` (ruling 16). The per-row scenario scripts are new in this
-file; ACCEPTANCE.md marks them "setup not run on main".
+`never fired`. The per-row scenario scripts are new in this
+file and were never run on main.
 """
 
 from __future__ import annotations
@@ -166,7 +166,7 @@ def _on_env(rid: str) -> tuple[dict[str, str], str | None]:
 
 
 ALWAYS_COUNTING = {"H01", "F01", "F05", *DEFAULT_ON_K01}
-"""Rows every prompt fire counts (DESIGN.md:550; CHECK_1), fired in each on_* scenario."""
+"""Rows every prompt fire counts, fired in each on_* scenario."""
 
 
 def scen_step_on(rid: str) -> Callable[[s.Case, int], tuple[ex.Expect, set[str]]]:
@@ -380,10 +380,9 @@ def _peer_commands(c: s.Case, k: int) -> dict[str, dict[str, int | str]]:
         r = c.aelf(*cmd)
         s.setup_ok(r.returncode == 0, f"aelf {cmd[0]} exits 0")
         dl += 1 if "[scope:peer]" in r.stdout else 0
-        # Ruling "No, only peer reads": a graph or export-canvas run on a local
+        # Only peer reads count: a graph or export-canvas run on a local
         # seed id reads no peer. An export-canvas query picks its seeds the way
-        # search does and reads the peer (ruling 48 part 3: "reads peers the
-        # same way"), so ran counts search, reason, and that canvas run. Its
+        # search does and reads the peer the same way, so ran counts search, reason, and that canvas run. Its
         # canvas shows the peer's belief under the local copy's id, so it
         # carries no peer-only belief and adds no delivered line.
         ran += 1 if cmd[0] in ("search", "reason") or cmd[1:] == ["migration check"] else 0
@@ -457,10 +456,9 @@ def _twin_rows(
 ) -> tuple[s.Case, list[dict[str, Any]], list[dict[str, Any]]]:
     """The same prompts on two copies of one seeded store, the step on and off.
 
-    The step's own switch (DESIGN.md sections 10.2 and 10.3) is the only
+    The step's own switch is the only
     difference, so a prompt whose audit row differs between the copies is a
-    prompt where the step added, moved, or changed something (ruling 3; ruling
-    41). The expected count comes from that difference, not from the tags.
+    prompt where the step added, moved, or changed something. The expected count comes from that difference, not from the tags.
     """
     out: list[list[dict[str, Any]]] = []
     cases: list[s.Case] = []
@@ -546,11 +544,9 @@ def test_s0_04_a03_delivered_from_no_match_twin(run: s.RunFolder) -> None:
 
     Two copies of one seeded store get the same session: a typed
     `/aelf:scope-out` whose pattern matches the planted postgres note, or one
-    that matches no belief (ACCEPTANCE.md S0-04, "A03 with a typed
-    `/aelf:scope-out` whose pattern matches at least one belief and with
-    none"), then the same prompts. The pattern is the only difference, so a
+    that matches no belief, then the same prompts. The pattern is the only difference, so a
     fire whose no-match copy shows a belief the matching copy doesn't is a
-    fire where the exclusion dropped a belief (ruling 43). The expected count
+    fire where the exclusion dropped a belief. The expected count
     comes from that difference, not from the build's `block_steps`.
     """
     miss = LONG_MISS.split()[0]

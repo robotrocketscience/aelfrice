@@ -1,11 +1,10 @@
 """Stage 0 check S0-03, sealed setup case: hook rows' State text.
 
-ACCEPTANCE.md draft 14 S0-03 (sealed setup case) and harness rules
-(ruling 4, "Setup in a sealed fake home"). `aelf setup` runs with HOME,
+S0-03's sealed setup case: setup runs in a sealed fake home.
+`aelf setup` runs with HOME,
 CODEX_HOME, UV_TOOL_DIR, and UV_TOOL_BIN_DIR inside the case, ~/.local/bin
 off PATH, and a `uv` stub first on PATH that must see only
-`tool install --force aelfrice`. Setup not run on main before draft 14;
-this file runs it.
+`tool install --force aelfrice`.
 """
 
 from __future__ import annotations

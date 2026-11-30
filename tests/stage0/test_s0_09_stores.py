@@ -1,7 +1,7 @@
 """Stage 0 check S0-09: one store per view, the all-stores option, and the user store line.
 
-ACCEPTANCE.md draft 14 S0-09. The list file is `<HOME>/.aelfrice/stores.jsonl`
-and the join marker `feature_counters.joined` (DESIGN.md section 3).
+The list file is `<HOME>/.aelfrice/stores.jsonl`
+and the join marker `feature_counters.joined` beside the store.
 """
 
 from __future__ import annotations
@@ -125,8 +125,8 @@ def test_s0_09_commands_only_store_not_listed(run: s.RunFolder) -> None:
     )
     for argv in (["ingest-transcript", str(arch)],):
         c.aelf(*argv)
-    # One run of the ingest helper on C (DESIGN.md section 10.9, K11: the
-    # logger passes `--counters-helper`; CONTRACT.md "Helper flag"). The warm
+    # One run of the ingest helper on C (K11: the logger passes
+    # `--counters-helper`). The warm
     # and core-gate children start only from K03 and K04 fires, which join C.
     r = c.aelf("ingest-transcript", "--counters-helper", str(arch))
     s.setup_ok(
@@ -212,7 +212,7 @@ def test_s0_09_user_store_file_unchanged_by_status(run: s.RunFolder) -> None:
     listing0 = {d: set(os.listdir(d)) for d in dirs}
     a.status("--all-stores")
     assert a.user_db.read_bytes() == before
-    # Ruling "Don't count, both stores": the -shm and -wal side files of the
+    # The -shm and -wal side files of the
     # project store and the user store aren't new files.
     side = {f"{db.name}-{x}" for db in (a.user_db, a.db) for x in ("shm", "wal")}
     for d in dirs:
@@ -281,7 +281,7 @@ def test_s0_09_list_cases(run: s.RunFolder) -> None:
     st = root.status("--all-stores")
     assert "store list lines skipped: 2" in st.text
     assert [g.path for g in st.groups].count(str(stores[0].db)) == 1
-    # Ruling 79: the view continues after `store missing`, so the moved store
+    # The view continues after `store missing`, so the moved store
     # is the one that sorts first and the next group must still print.
     s.move_out(stores[0].db, root.dir / "aside")
     st = root.status("--all-stores")

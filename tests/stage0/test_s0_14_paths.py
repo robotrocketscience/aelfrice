@@ -1,7 +1,7 @@
 """Stage 0 checks S0-14, S0-14b, and S0-14c: which store and which logs status reads.
 
-ACCEPTANCE.md draft 14. Every git folder sits under the run folder's `git/`
-subfolder (ruling 96). Marker syntax is from docs/user/CONFIG.md `[store]`.
+Every git folder sits under the run folder's `git/`
+subfolder. Marker syntax is from docs/user/CONFIG.md `[store]`.
 """
 
 from __future__ import annotations
@@ -395,8 +395,8 @@ def _main_git_calls(
     real = s.BIN
     try:
         s.BIN = s.main_bin()  # fire() builds argv from s.BIN
-        # Distinct K02 text: the logger drops a repeat line within 2 seconds
-        # (merge_check_2026-11-29 CHECK_2), so main's fire mustn't make the build's a repeat.
+        # Distinct K02 text: the logger drops a repeat line within 2 seconds,
+        # so main's fire mustn't make the build's a repeat.
         fire(c, cwd, {"unset": unset, "tag": " (main's fire)"})
     finally:
         s.BIN = real
@@ -441,7 +441,7 @@ def test_s0_14c_marker_errors_write_no_line(run: s.RunFolder, n: int) -> None:
         )
         assert not _counter_files(c.run.root), f"case {n} {stage} wrote a counters line"
         calls = len(git_log.read_text().splitlines())
-        if calls > main_calls:  # ACCEPTANCE.md:186: no more than main's same fire
+        if calls > main_calls:  # no more than main's same fire
             over.append(
                 f"{stage}/{rid}: {calls} git calls, main's same fire {main_calls}"
             )

@@ -1,8 +1,8 @@
 """Stage 0 check S0-13: the mark column.
 
-ACCEPTANCE.md draft 14 S0-13; mark rule in DESIGN.md section 10.11. Each
+Each
 case runs on a fresh store whose fake home holds a copy of the settings
-file a sealed `aelf setup` wrote (ruling 4; R9 review C42).
+file a sealed `aelf setup` wrote.
 """
 
 from __future__ import annotations

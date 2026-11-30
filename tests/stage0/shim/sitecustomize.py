@@ -1,14 +1,13 @@
 """Test-only shims, loaded only when this folder is on PYTHONPATH.
 
-Clock shift (ruling 1): R11C_SHIFT_DAYS days added to datetime.now, utcnow,
-today and time.time, time_ns. Same code as harness/r15_2026-11-28/shim.
+Clock shift: R11C_SHIFT_DAYS days added to datetime.now, utcnow,
+today and time.time, time_ns.
 
-Load delay (ruling 101): R16_DELAY_MODULE names one module; its first
+Load delay: R16_DELAY_MODULE names one module; its first
 exec in the process sleeps R16_DELAY_MS milliseconds (default 20) before
 the module body runs, so the delay sits inside that import and nothing
-else. Draft 14 runs it on main against a module that exists there
-(harness/r16_2026-11-28/out_main.txt shim101); the build's run names
-aelfrice.feature_counters.
+else. A run on main names a module that exists there; the build's run
+names aelfrice.feature_counters.
 """
 
 import datetime as _dt

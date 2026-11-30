@@ -3,7 +3,7 @@
 `run` gives each test its own run folder under `tmp_path`, checks the
 launcher refusals before the test, and after it checks the seal (no `.git`
 outside the run folder's `git/` subfolder) and the locks in every temp
-store the test used (gate G-locks): any lock the test didn't seed fails
+store the test used: any lock the test didn't seed fails
 the teardown. Set `AELF_S0_LOCK_REPORT` to an absolute file path to append
 each test's `aelf locked` listing there.
 """
@@ -33,7 +33,7 @@ GATE_REASON = (
 def pytest_configure(config: pytest.Config) -> None:
     config.addinivalue_line(
         "markers",
-        "stage0_case(case_id): the ACCEPTANCE.md stage 0 check this test runs",
+        "stage0_case(case_id): the stage 0 check this test runs",
     )
 
 
@@ -74,5 +74,5 @@ def run(tmp_path: Path, request: pytest.FixtureRequest) -> Iterator[_s0.RunFolde
                 )
                 + "\n"
             )
-    assert not findings, f"G-seal: .git outside the git/ subfolder: {findings}"
-    assert not stray, f"G-locks: locks the test didn't seed: {stray}"
+    assert not findings, f"seal: .git outside the git/ subfolder: {findings}"
+    assert not stray, f"locks: locks the test didn't seed: {stray}"

@@ -1,6 +1,6 @@
 """Stage 0 S0-20 follow-up: a held counters lock can't stall a hook.
 
-REVIEW_FINAL_B.md (2026-11-30), Rulings: every counters lock wait is
+Every counters lock wait is
 bounded at 1 second; when the wait runs out, the run skips that counter
 work (line flush, join, or trim) and the hook carries on with its normal
 output and exit code. The logger reads the print-mode setting only where
@@ -12,7 +12,7 @@ fired run exits or when the hold time runs out. Main's stdout and exit
 code come from main's binaries (`AELF_S0_MAIN_BIN`) on a copy of the store
 made just before the held fire.
 
-Limit and hold: the review's 2 s limit and 3 s hold assume an unheld run
+Limit and hold: a 2 s limit and a 3 s hold assume an unheld run
 of about 0.5 s. Each case times the tree's own unheld run on another copy
 of the store (`base`); the limit is the larger of 2 s and base + 1.5 s
 (the 1 s bound plus 0.5 s), and the hold lasts 1 s past the limit, so a
@@ -146,7 +146,7 @@ def test_s0_20_counters_lock_hold_is_bounded(run: s.RunFolder, stage: str) -> No
         got = len(s.counter_lines(c.store_dir)) - before
         assert got == 0, (
             f"{stage}: the run wrote {got} counter lines after its wait ran out "
-            "(the ruling skips the line flush)"
+            "(a run skips the line flush when its wait runs out)"
         )
 
 
@@ -168,7 +168,7 @@ def test_s0_20_store_list_lock_hold_is_bounded(run: s.RunFolder, stage: str) -> 
         )
         assert not _store_list_lines(c) and not marker.exists(), (
             f"{stage}: the run joined after its wait ran out "
-            "(the ruling skips the join)"
+            "(a run skips the join when its wait runs out)"
         )
 
 

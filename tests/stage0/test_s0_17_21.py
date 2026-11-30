@@ -1,8 +1,7 @@
 """Stage 0 checks S0-17 (counters change no hook output) and S0-21 (retention).
 
-ACCEPTANCE.md draft 14. The stamp file is `feature_counters.trimmed` beside
-the store, holding the UTC date of the day's first hook run (DESIGN.md
-section 3).
+The stamp file is `feature_counters.trimmed` beside
+the store, holding the UTC date of the day's first hook run.
 """
 
 from __future__ import annotations
@@ -56,7 +55,7 @@ def test_s0_17_counters_change_no_hook_output(run: s.RunFolder, stage: str) -> N
     outs = {x[:3] for arm in arms.values() for x in arm}
     assert len(outs) == 1, f"{stage}: counters on and off give different output"
     for _, _, _, c in arms[False]:
-        # DESIGN.md section 10.9: `finished` lines are K11's, written by the
+        # `finished` lines are K11's, written by the
         # helpers, so only the stage's own events count here (B05's warm-child
         # `finished` line isn't a K03 line).
         lines = [
@@ -188,6 +187,6 @@ def test_s0_21_k10_trims(run: s.RunFolder) -> None:
 @pytest.mark.stage0_case("S0-21")
 def test_s0_21_concurrent_part_reported_only(run: s.RunFolder) -> None:
     pytest.fail(
-        "setup not run: two processes of 1,500 or more build fires each, a reported-only part (ACCEPTANCE.md S0-21); "
+        "setup not run: two processes of 1,500 or more build fires each, a reported-only part; "
         "the harness has no Popen (repo policy), so the two writers need a build-time driver"
     )
