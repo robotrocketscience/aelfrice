@@ -387,7 +387,9 @@ def test_s0_07_first_delivery_writes_then_log_missing(run: s.RunFolder) -> None:
         g.cell("H07", "delivered")
         == f"log missing: {c.store_dir / 'telemetry' / 'search_tool_hook.jsonl'}"
     )
-    gd = d.status().group
+    # The sweep ran 2 days ahead, and status counts no record dated after the
+    # current UTC day, so status reads on the sweep's clock.
+    gd = d.status(shift_days=2).group
     assert gd.cell("B06", "delivered") == f"log missing: {d.store_dir / 'feed.jsonl'}"
 
 
