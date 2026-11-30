@@ -27,9 +27,10 @@ Files beside the store (`<store folder>` is the folder holding
 * `feature_counters.jsonl.lock`: the lock file every append and the trim
   take. Fast-path stages lock it through `aelfrice.file_lock`; the other
   stages through `session_ring.exclusive_file_lock`, which locks the same
-  file, so the two exclude each other. Every wait for this lock, and for
-  the store list's lock, is bounded at `LOCK_WAIT_S`. When the wait runs
-  out, the run skips that append, trim, or join and carries on.
+  file, so the two exclude each other. A run's waits for this lock and
+  for the store list's lock share one budget of `LOCK_WAIT_S` in total.
+  Once it runs out, each later lock in the run gets one try, and a run
+  that can't take a lock skips that append, trim, or join and carries on.
 * `feature_counters.joined`: the join marker. Its presence means the store
   is in the store list.
 * `feature_counters.trimmed`: the trim stamp, the UTC date of the last
@@ -107,8 +108,9 @@ RETENTION_DAYS: Final[int] = 7
 """The trim drops lines whose `ts` is more than this many days old."""
 
 LOCK_WAIT_S: Final[float] = 1.0
-"""The longest a run waits for the counters log's or the store list's
-lock. Past it, the run skips that counter work rather than stall a hook."""
+"""The longest a run waits, in total, for the counters log's and the store
+list's locks. Past it, the run skips that counter work rather than stall a
+hook."""
 
 _LOCK_POLL_S: Final[float] = 0.005
 """The fast path's poll interval while another process holds the lock."""
@@ -498,6 +500,7 @@ class CounterRun:
         self._joined = True
         self._done = False
         self._started = started
+        _reset_lock_budget()
         self._open(store_path, start)
 
     # -- timing ---------------------------------------------------------
@@ -775,6 +778,15 @@ _KIND_COMMAND: Final[str] = "command"
 
 _current: CounterRun | None = None
 
+_lock_wait_left: float = LOCK_WAIT_S
+"""What is left of the current run's lock-wait budget."""
+
+
+def _reset_lock_budget() -> None:
+    """Give a new run the whole lock-wait budget."""
+    global _lock_wait_left
+    _lock_wait_left = LOCK_WAIT_S
+
 
 def _append(path: str, data: bytes) -> None:
     """Append `data` with one `write` on an `O_APPEND` descriptor."""
@@ -802,20 +814,29 @@ def _write_atomic(path: str, data: bytes) -> None:
 
 @contextmanager
 def _counters_lock(target: str, *, fast: bool) -> Generator[None]:
-    """The lock on `<target>.lock`, waiting at most `LOCK_WAIT_S`.
+    """The lock on `<target>.lock`, waiting at most what is left of the
+    run's `LOCK_WAIT_S` budget, and trying once when none is left.
 
     Fast-path stages take `file_lock`'s lock directly; the rest take
     `session_ring.exclusive_file_lock`, which is built on it, so both
     exclude each other on the same file. A wait that runs out raises
     `TimeoutError`, an `OSError`, so every caller skips its counter work.
     """
+    global _lock_wait_left
+    t0 = time.monotonic()
+    budget = _lock_wait_left
     if not fast:
         from pathlib import Path
 
         from aelfrice.session_ring import exclusive_file_lock
 
-        with exclusive_file_lock(Path(target), timeout=LOCK_WAIT_S):
-            yield
+        try:
+            with exclusive_file_lock(Path(target), timeout=budget):
+                _lock_wait_left = max(0.0, budget - (time.monotonic() - t0))
+                yield
+        except TimeoutError:
+            _lock_wait_left = 0.0
+            raise
         return
     from aelfrice import file_lock
 
@@ -827,8 +848,10 @@ def _counters_lock(target: str, *, fast: bool) -> Generator[None]:
         pass
     if fd is not None:
         try:
-            _lock_until(fd, time.monotonic() + LOCK_WAIT_S)
+            _lock_until(fd, t0 + budget)
+            _lock_wait_left = max(0.0, budget - (time.monotonic() - t0))
         except TimeoutError:
+            _lock_wait_left = 0.0
             os.close(fd)
             raise
         except OSError:
