@@ -500,6 +500,10 @@ class CounterRun:
         self._joined = True
         self._done = False
         self._started = started
+        # The previous run's last flush spends its own budget, not this
+        # run's, so it finishes before this run's budget is set.
+        if _current is not None:
+            _current.finish()
         _reset_lock_budget()
         self._open(store_path, start)
 
@@ -982,9 +986,9 @@ def _resolve_store(start: StrPath | None, *, fast: bool) -> str | None:
 
 
 def _begin(run: CounterRun) -> CounterRun:
+    """Set `run` as `current_run()`; its constructor has finished the
+    previous one."""
     global _current
-    if _current is not None and _current is not run:
-        _current.finish()
     _current = run
     atexit.register(run._finish_at_exit)  # pyright: ignore[reportPrivateUsage]
     return run
