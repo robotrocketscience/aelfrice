@@ -324,6 +324,21 @@ def _has_any(text_lower: str, keywords: tuple[str, ...]) -> bool:
     return any(kw in text_lower for kw in keywords)
 
 
+# The steps of `classify_sentence`, in evaluation order. The rule-set
+# digest hashes this tuple so that reordering the steps changes the
+# digest and `aelf doctor` counts rows typed under an earlier order.
+_STEP_ORDER: Final[tuple[str, ...]] = (
+    "empty",
+    "question",
+    "announced_correction",
+    "requirement",
+    "correction",
+    "preference",
+    "speculative_float",
+    "factual",
+)
+
+
 # --- Public API -----------------------------------------------------------
 
 
@@ -341,6 +356,9 @@ def classify_sentence(text: str, source: str) -> ClassificationResult:
     6. Preference keywords -> preference.
     7. Speculative float (hedged musing, #1081) -> factual, persist=False.
     8. Default -> factual.
+
+    `_STEP_ORDER` names these steps in this order for the rule-set
+    digest; keep the two in step.
 
     Always sets pending_classification=True in v1.0; the host-handshake
     path that flips it to False ships at v0.6.0.
@@ -500,6 +518,7 @@ def _rule_set_payload() -> dict[str, object]:
             "float_leading_hedges": list(_FLOAT_LEADING_HEDGES),
             "float_internal_hedges": list(_FLOAT_INTERNAL_HEDGES),
             "sentence_boundary_re": _pattern_entry(_SENTENCE_BOUNDARY_RE),
+            "step_order": list(_STEP_ORDER),
         },
         "correction": {
             "imperative_re": _pattern_entry(c._IMPERATIVE_RE),  # pyright: ignore[reportPrivateUsage]
@@ -510,6 +529,7 @@ def _rule_set_payload() -> dict[str, object]:
             "negation_re": _pattern_entry(c._NEGATION_RE),  # pyright: ignore[reportPrivateUsage]
             "emphasis_re": _pattern_entry(c._EMPHASIS_RE),  # pyright: ignore[reportPrivateUsage]
             "prior_ref_re": _pattern_entry(c._PRIOR_REF_RE),  # pyright: ignore[reportPrivateUsage]
+            "announcement_lead_re": _pattern_entry(c._ANNOUNCEMENT_LEAD_RE),  # pyright: ignore[reportPrivateUsage]
             "signal_threshold": c.CORRECTION_SIGNAL_THRESHOLD,
             "confidence_per_signal": c._CONFIDENCE_PER_SIGNAL,  # pyright: ignore[reportPrivateUsage]
         },
