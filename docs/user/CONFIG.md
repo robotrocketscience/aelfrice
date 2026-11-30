@@ -1359,6 +1359,34 @@ The hook doesn't ask while the host reports that a Stop hook is already continui
 
 Both the variable and the key apply from the next Stop.
 
+## `[feature_counters]` (#2034)
+
+This table switches the counter lines that hooks, background helpers, and some commands append to `feature_counters.jsonl` in the store's folder. `aelf status` reads those lines for its feature table. Each key is a boolean, default `true`, and switches one counter stage:
+
+| Key | Environment variable | Lines it switches |
+|---|---|---|
+| `k01` | `AELFRICE_COUNTERS_K01` | `aelf-hook`, the UserPromptSubmit hook, and the valence lines of `aelf confirm` |
+| `k02` | `AELFRICE_COUNTERS_K02` | `aelf-transcript-logger` |
+| `k03` | `AELFRICE_COUNTERS_K03` | `aelf-session-start-hook` |
+| `k04` | `AELFRICE_COUNTERS_K04` | `aelf-stop-hook` |
+| `k05` | `AELFRICE_COUNTERS_K05` | `aelf-search-tool-hook` |
+| `k06` | `AELFRICE_COUNTERS_K06` | `aelf-agent-context-hook` |
+| `k07` | `AELFRICE_COUNTERS_K07` | `aelf-pre-issue-hook` |
+| `k08` | `AELFRICE_COUNTERS_K08` | `aelf-claude-memory-mirror` |
+| `k09` | `AELFRICE_COUNTERS_K09` | `aelf-pre-compact-hook` |
+| `k10` | `AELFRICE_COUNTERS_K10` | `aelf-commit-ingest` |
+| `k11` | `AELFRICE_COUNTERS_K11` | the store-writer lines of the background ingest helper |
+| `l15` | `AELFRICE_COUNTERS_L15` | the peer-read lines of `search`, `reason`, `graph`, and `export-canvas` |
+
+```toml
+[feature_counters]
+k05 = false
+```
+
+Precedence (the first decisive tier applies): the environment variable > the TOML key > default `true`. `1`, `true`, `yes`, and `on` turn a stage on, and `0`, `false`, `no`, and `off` turn it off, with case and spaces ignored; any other value falls through to the TOML key. A TOML value that isn't a boolean falls through to the default.
+
+With a stage off, its rows write no counter lines, and `aelf status` shows `never fired` for them. A hook still adds its store to the store list and runs the day's first trim whatever these settings say. Each setting also has its own row in the feature table, `C01` to `C12`.
+
 ## `[store]` (#1796)
 
 This table gives a folder its own store. Use it when one git repository holds several projects that shouldn't share beliefs, locks, or feedback, such as `monorepo/project-a/` and `monorepo/project-b/`. Without it, every folder in a repository uses the repository's one store.
