@@ -160,8 +160,8 @@ Every belief has one type. A rule-based classifier types transcript text; `/aelf
 | Type | Holds | Assigned when |
 |---|---|---|
 | `factual` | A statement about the project or world. | No other rule matches. |
-| `requirement` | A rule that has to hold. | Contains "must", "required", or similar. |
-| `correction` | A fix to something said earlier. | The correction detector matches it. |
+| `correction` | A fix to something said earlier. | The correction detector matches it, even when the sentence also states a rule. |
+| `requirement` | A rule that has to hold. | Contains "must", "required", or similar, and the correction detector doesn't match it. |
 | `preference` | How you like things done. | Contains "I prefer", "always use", or similar. |
 | `speculative` | A phantom: a guess that isn't trusted yet. | `/aelf:wonder` writes it. |
 
