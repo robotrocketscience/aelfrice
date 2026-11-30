@@ -107,6 +107,7 @@ _INPUTS: dict[str, tuple[object, str]] = {
     "classification_core.sentence_boundary_re": (
         classification_core, "_SENTENCE_BOUNDARY_RE",
     ),
+    "classification_core.step_order": (classification_core, "_STEP_ORDER"),
     "correction.imperative_re": (correction, "_IMPERATIVE_RE"),
     "correction.correction_anchor_re": (correction, "_CORRECTION_ANCHOR_RE"),
     "correction.requirement_anchor_re": (correction, "_REQUIREMENT_ANCHOR_RE"),
@@ -115,6 +116,7 @@ _INPUTS: dict[str, tuple[object, str]] = {
     "correction.negation_re": (correction, "_NEGATION_RE"),
     "correction.emphasis_re": (correction, "_EMPHASIS_RE"),
     "correction.prior_ref_re": (correction, "_PRIOR_REF_RE"),
+    "correction.announcement_lead_re": (correction, "_ANNOUNCEMENT_LEAD_RE"),
     "correction.signal_threshold": (correction, "CORRECTION_SIGNAL_THRESHOLD"),
     "correction.confidence_per_signal": (correction, "_CONFIDENCE_PER_SIGNAL"),
     "llm_classifier.system_prompt": (llm_prompt, "SYSTEM_PROMPT"),
