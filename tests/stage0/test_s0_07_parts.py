@@ -1,9 +1,9 @@
 """Stage 0 check S0-07's named parts, and the S0-04 cases that need their own stores.
 
-ACCEPTANCE.md draft 14 S0-07 (marker case, held and free phases, first
+S0-07 (marker case, held and free phases, first
 delivery, B05 outcome, ran-line order, B03's three cases, F02's cases) and
-S0-04 (W04, P18, B04, F03, B07, and ruling 78's switched-off cases).
-Several setups are new here ("setup not run on main" in ACCEPTANCE.md).
+S0-04 (W04, P18, B04, F03, B07, and W04's switched-off cases).
+Several setups are new here and were never run on main.
 """
 
 from __future__ import annotations
@@ -77,7 +77,7 @@ def test_s0_07_marker_case_command_ingest_writes_no_counter_line(
 
 
 def _held_stubs(c: s.Case, release: Path) -> Path:
-    """`claude` and `aelf` stubs that wait for `release` (harness rules)."""
+    """`claude` and `aelf` stubs that wait for `release`."""
     c.write_claude_stub('{"labels": []}', hold_file=release)
     log = c.dir / "aelf_wrapper.log"
     real = s.BIN / "aelf"
@@ -140,7 +140,7 @@ def test_s0_07_held_phase_b01_b02_finished_zero_while_running(run: s.RunFolder) 
     s.assert_count(
         g.cell("B02", "delivered"),
         0,
-        "B02 delivered while its record is absent (ruling 66)",
+        "B02 delivered while its record is absent",
     )
 
 
@@ -199,9 +199,8 @@ def test_s0_07_free_phase_finished_equals_ran_then_log_missing(
 def test_s0_07_failed_helper_run_writes_no_b01_finished(run: s.RunFolder) -> None:
     """A B01 helper run that fails after it starts isn't finished.
 
-    Ruling on r21 QUESTION.md (reading A): B01's `finished` line is its
-    delivered number (DESIGN.md:434), and delivered means the output reached
-    the agent or the store (ACCEPTANCE.md:132). A helper run that fails after
+    B01's `finished` line is its delivered number, and delivered means the
+    output reached the agent or the store. A helper run that fails after
     it starts delivered nothing, so it writes no `finished` line. A build that
     writes the line when the helper starts fails here.
     """
@@ -321,7 +320,7 @@ def test_s0_07_first_delivery_zero_before_first_write(run: s.RunFolder) -> None:
 
 
 def _deleting_sweep(c: s.Case) -> None:
-    """ingest-transcript, wonder --persist, then a sweep 2 days ahead (ruling 94)."""
+    """ingest-transcript, wonder --persist, then a sweep 2 days ahead."""
     arch = c.dir / "arch.jsonl"
     _ingest_lines(arch, 3)
     r = c.aelf("ingest-transcript", str(arch))
@@ -449,7 +448,7 @@ def test_s0_07_first_delivery_trim_case(run: s.RunFolder, rid: str) -> None:
         )
         log = c.store_dir / "hook_audit.jsonl"
         quiet = c.store_dir / "unused"
-        # ACCEPTANCE.md:166: the quiet fire emits no block. The lock is what makes
+        # The quiet fire emits no block. The lock is what makes
         # SessionStart emit one, so it is dropped after the day -7 write.
         for (bid,) in s.db_query(
             c.db, "select id from beliefs where locked_at is not null"
@@ -714,7 +713,7 @@ def test_s0_04_w04_off_never_fired_then_keeps_on_counts(run: s.RunFolder) -> Non
     on = b.status(over={"AELFRICE_CAPTURE_PRINT_MODE": "1"}).group
     sc.logger_turn(b, "hl2", 1, over={"CLAUDE_CODE_ENTRYPOINT": "sdk-cli"})
     g = b.status().group
-    # Ruling "The old count" (W04 off): status keeps the switch-on count.
+    # W04 off: status keeps the switch-on count.
     assert (g.cell("W04", "ran"), g.cell("W04", "delivered")) == (
         on.cell("W04", "ran"),
         on.cell("W04", "delivered"),
@@ -957,7 +956,7 @@ def test_s0_04_p18_auto_promote_counts_promotions(run: s.RunFolder) -> None:
     )[0][0]
     s.setup_ok(
         promos > 0,
-        "P18 setup: at least one promotion on main's pipeline (else delivered untested, R2-09)",
+        "P18 setup: at least one promotion on main's pipeline (else delivered untested, which counts as failed)",
     )
     g = c.status(over=on).group
     s.assert_count(g.cell("P18", "delivered"), int(promos), "P18 delivered: promotions")
@@ -966,7 +965,7 @@ def test_s0_04_p18_auto_promote_counts_promotions(run: s.RunFolder) -> None:
 @pytest.mark.stage0_case("S0-04")
 def test_s0_04_p18_dropped_notice_still_counts(run: s.RunFolder) -> None:
     pytest.fail(
-        "setup can't run: no shipped setting found that drops P18's notice for room (R12 review D19); counts as failed (R2-09)"
+        "setup can't run: no shipped setting found that drops P18's notice for room; counts as failed"
     )
 
 
@@ -1019,10 +1018,10 @@ def test_s0_04_f05_confirm_and_prompt_path(run: s.RunFolder) -> None:
 
 
 def _strong_link_store(c: s.Case) -> None:
-    """Ruling 99's fixture: one SUPPORTS link by a direct insert, a test fixture.
+    """One SUPPORTS link by a direct insert, a test fixture.
 
-    The link starts at a shown belief that isn't locked (the ruling: "from a
-    shown belief whose confidence is at least 0.5"); the lock renders as a
+    The link starts at a shown belief that isn't locked and whose
+    confidence is at least 0.5; the lock renders as a
     lock, not as an exposure.
     """
     c.seeded()

@@ -1,11 +1,11 @@
-"""Row switches for S0-03, from DESIGN.md sections 10.1 to 10.7b.
+"""Row switches for S0-03: the setting that turns each row on or off.
 
 Each entry is (row, env name, env value that flips the default, TOML
-section, TOML key, TOML value that flips the default). A name DESIGN.md
-cites only as `file:line` is taken from the repo's own docs
+section, TOML key, TOML value that flips the default). A name the design
+names only by source line is taken from the repo's own docs
 (docs/user/CONFIG.md and docs/*.md); the tests don't read src/. Rows whose
 env name or TOML key neither source gives are listed in UNNAMED and their
-flip case fails with that reason (ACCEPTANCE.md S0-03; R2-09).
+flip case fails with that reason: an untested row counts as failed.
 """
 
 from __future__ import annotations
@@ -157,7 +157,7 @@ for _i in range(1, 12):
     )
 SWITCHES["C12"] = ("AELFRICE_COUNTERS_L15", "0", "feature_counters", "l15", "false")
 
-# Rows DESIGN.md gives a switch for whose name neither DESIGN.md nor the
+# Rows with a switch whose name neither the design nor the
 # repo docs give: the env name or the TOML key, as noted.
 UNNAMED: dict[str, str] = {
     "L11": "TOML key expansion_gate_enabled has no documented section",

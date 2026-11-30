@@ -1,6 +1,5 @@
 """Stage 0 checks S0-01, S0-02, and S0-16: the table's text and layout.
 
-ACCEPTANCE.md draft 14 (stage 0); exact text from DESIGN.md section 10.11.
 Each test fails on main a1087964a, where `aelf status` prints no table.
 """
 

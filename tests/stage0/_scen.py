@@ -182,7 +182,7 @@ def b02_candidate(c: s.Case, sid: str, n: int) -> str:
     s.setup_ok(r.returncode == 0, f"onboard candidate note: {r.stderr}")
     new = [b for b in c.belief_ids() if b not in before]
     s.setup_ok(new, "the candidate note made a belief")
-    # ACCEPTANCE.md:163 (r19): `aelf onboard` doesn't take AELF_SESSION_ID, so the
+    # `aelf onboard` doesn't take AELF_SESSION_ID, so the
     # harness sets the new belief's session to the Stop session in the temp store.
     con = sqlite3.connect(str(c.db))
     try:
@@ -197,7 +197,7 @@ def b02_candidate(c: s.Case, sid: str, n: int) -> str:
 
 
 def sealed_setup(c: s.Case, *args: str, cwd: Path | None = None) -> Any:
-    """`aelf setup` in the sealed fake home with a `uv` stub (ruling 4)."""
+    """`aelf setup` in the sealed fake home with a `uv` stub."""
     log = c.write_uv_stub()
     r = c.aelf("setup", *args, cwd=cwd)
     calls = log.read_text().splitlines() if log.exists() else []

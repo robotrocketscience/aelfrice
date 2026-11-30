@@ -1,10 +1,10 @@
 """Expected cell values for the stage 0 count checks (S0-04, S0-07).
 
 Ran counts for K01 step rows come from the audit rows main's code writes
-for the same fires (prompt-shape gate skips), as ACCEPTANCE.md S0-04 says.
-Delivered counts come from the source DESIGN.md section 10 names for each
-row. Step rows read each belief record's `steps` list and block rows the
-audit row's `block_steps` list (RULINGS_R3.md, step label names ruling).
+for the same fires (prompt-shape gate skips).
+Delivered counts come from each row's delivered source. Step rows read
+each belief record's `steps` list and block rows the audit row's
+`block_steps` list.
 """
 
 from __future__ import annotations
@@ -17,7 +17,7 @@ import _s0 as s  # pyright: ignore[reportMissingImports]
 TAG_ROWS = {f"L{i:02d}" for i in range(1, 11)} - {"L07"} | {"L13", "L16", "L17", "L18"}
 TAG_ROWS |= {"P02", "P03", "P04", "P05", "P06", "P07", "P08", "P11"}
 BLOCK_FIELD_ROWS = {"L14", "P01", "P12", "P14", "P16", "P17", "A03"}
-GATE_ALWAYS = {"A02", "A04", "L12", "P14"}  # P14: ACCEPTANCE.md:160, r19
+GATE_ALWAYS = {"A02", "A04", "L12", "P14"}  # P14 counts every gated prompt
 
 
 @dataclass
@@ -86,7 +86,7 @@ def check(g: s.Group, e: Expect, what: str) -> None:
 
 
 def never_fired_except(g: s.Group, fired: set[str], what: str) -> None:
-    """Rows a scenario doesn't fire show never fired (ruling 16), OOR rows aside."""
+    """Rows a scenario doesn't fire show never fired, out-of-reach rows aside."""
     for rid in g.order:
         if rid in fired:
             continue

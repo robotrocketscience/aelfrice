@@ -1,9 +1,9 @@
 """Stage 0 check S0-20: the latency profile's structural parts.
 
-ACCEPTANCE.md draft 14 S0-20. The timed batches, J's 60 first calls, T's
+The timed batches, J's 60 first calls, T's
 projected weeks, and the first-delivery split run on the real store copies,
 which this pass may not open; those parts fail here as setups that can't
-run (DESIGN.md:125, ACCEPTANCE.md:153). The parts that need no real copy
+run. The parts that need no real copy
 run on temp stores: NOWRITE per stage, the helper timing lines, the import
 part, J's marker rule, (e)'s precondition, (f), and (g).
 
@@ -100,7 +100,7 @@ def test_s0_20_helper_timing_lines(run: s.RunFolder) -> None:
     hooks = [str(r.get("hook")) for r in s.jsonl(_timing(c))]
     missing = [f"NOWRITE {h}" for h in HELPERS if h not in hooks]
     # S0-20: every K11 on-arm call also writes a counters line carrying a K11
-    # feature ID: each helper's own `finished` line (DESIGN.md section 10.9).
+    # feature ID: each helper's own `finished` line.
     finished = {
         str(ln.get("feature"))
         for ln in s.counter_lines(c.store_dir, event="finished")
@@ -171,7 +171,7 @@ def test_s0_20_import_part(run: s.RunFolder, stage: str) -> None:
     try:
         s.BIN = s.main_bin()
         # Distinct K02 text keeps the build's fire out of the logger's
-        # 2-second repeat window (merge_check_2026-11-29 CHECK_2).
+        # 2-second repeat window.
         m = IMPORT_PAYLOADS[stage](
             c, {"over": {"PYTHONPROFILEIMPORTTIME": "1"}, "tag": " (main's fire)"}
         )
@@ -206,7 +206,7 @@ def test_s0_20_j_marker_has_join_ms(run: s.RunFolder, stage: str) -> None:
     rows = s.jsonl(_timing(c))
     assert rows, f"NOWRITE {stage} timing line"
     joined = marker.exists()
-    # ACCEPTANCE.md:193: a stage whose first calls never make the marker appear
+    # A stage whose first calls never make the marker appear
     # has J = 0; the harness reports which stages joined.
     report = os.environ.get("AELF_S0_JOIN_REPORT")
     if report:
@@ -338,9 +338,9 @@ REAL_COPY_PARTS = [
     "timed batches: M2 with its interval, J, T, P_off, P_on per stage per store copy",
     "first-delivery part: M2 split for K03 and K05",
     "J: 60 first calls per stage per store copy",
-    # Decision 112, "No limit, report it": K10's T is reported with no limit.
+    # K10's T is reported with no limit.
     "T: 60 trim calls on each copy's projected week, K10's reported with no limit",
-    # Decision 111, "Check first, swap or drop": the census lists each copy's transcripts and
+    # The census lists each copy's transcripts and
     # the main session replaces or drops a copy without them before the timing plan is locked.
     "inputs: K01 and K02 prompts from each copy's transcripts, copies without them swapped or dropped at the census",
 ]
@@ -350,5 +350,5 @@ REAL_COPY_PARTS = [
 @pytest.mark.parametrize("part", REAL_COPY_PARTS)
 def test_s0_20_real_store_copy_parts(part: str) -> None:
     pytest.fail(
-        f"setup can't run: {part} needs the real store copies, which this pass may not open (ACCEPTANCE.md S0-20)"
+        f"setup can't run: {part} needs the real store copies, which this pass may not open"
     )

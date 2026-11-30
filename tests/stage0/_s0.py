@@ -1,7 +1,6 @@
 """Shared harness for the stage 0 feature status acceptance tests.
 
-The checks live in ACCEPTANCE.md (stage 0, draft 14) and the exact output
-text in DESIGN.md section 10.11. Every command here runs a shipped entry
+Every command here runs a shipped entry
 point (the `aelf` CLI or a hook console script from `[project.scripts]`)
 as a subprocess, on a temp store under the test's `tmp_path`.
 
@@ -9,7 +8,7 @@ Each subprocess gets an environment built from nothing: HOME, the store
 paths, the transcripts folder, TMPDIR, CODEX_HOME, CLAUDE_CONFIG_DIR, the
 uv tool folders, and the XDG folders all sit inside the case folder. No
 GIT_* variable and no PYTHONPATH is passed, except PYTHONPATH for the
-clock-shim fires the harness rules name. HOME is never unset.
+fires that load the test shim. HOME is never unset.
 """
 
 from __future__ import annotations
@@ -125,7 +124,7 @@ def utc_date_days_ago(days: float) -> str:
 
 
 def pick_tz() -> str:
-    """A zone whose local date differs from the UTC date now (harness rules)."""
+    """A zone whose local date differs from the UTC date now."""
     return "Etc/GMT+12" if dt.datetime.now(dt.UTC).hour < 12 else "Pacific/Kiritimati"
 
 
@@ -539,11 +538,11 @@ def ts_seconds(value: Any) -> int:
 
 STEPS_KEY = "steps"
 BLOCK_STEPS_KEY = "block_steps"
-"""Step-label keys, ratified as built (RULINGS_R3.md, "Stage 0 step label names and format").
+"""Step-label keys, as the build writes them.
 
 `steps` sits on each record of a `user_prompt_submit` row's `beliefs` list and
 `block_steps` on the row; both are sorted lists of row ID strings, written
-only with C01 on (CONTRACT.md "Step tags").
+only with C01 on.
 """
 
 
@@ -620,7 +619,7 @@ class RunFolder:
         return d
 
     def preflight(self) -> None:
-        """Launcher refusals from the harness rules, as asserts."""
+        """The run folder's launch refusals, as asserts."""
         r = subprocess.run(
             ["/usr/bin/git", "-C", str(self.root), "rev-parse", "--git-dir"],
             capture_output=True,
