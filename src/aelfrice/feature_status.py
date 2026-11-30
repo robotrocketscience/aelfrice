@@ -42,7 +42,7 @@ import math
 import os
 import sqlite3
 import tomllib
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from functools import cache, cached_property
@@ -583,15 +583,19 @@ class StoreData:
 
 
 def _toml_document(start: Path) -> dict[str, Any]:
-    """The nearest `.aelfrice.toml`, parsed, or {} (the hooks' own reading)."""
+    """The nearest `.aelfrice.toml`, parsed, or {} (the hooks' own reading).
+
+    A file that can't be found, read, or parsed, or is nested too deeply
+    to parse, reads as {}, the same as a malformed one.
+    """
     from aelfrice.config_discovery import discover_config
 
-    candidate = discover_config(start)
-    if candidate is None:
-        return {}
     try:
+        candidate = discover_config(start)
+        if candidate is None:
+            return {}
         return tomllib.loads(candidate.read_bytes().decode("utf-8", errors="replace"))
-    except (OSError, tomllib.TOMLDecodeError):
+    except (OSError, ValueError, RecursionError):
         return {}
 
 
@@ -1392,6 +1396,30 @@ def _all_store_groups(ctx: Context) -> list[str]:
     return lines
 
 
+@contextlib.contextmanager
+def _deep_toml_reads_as_malformed() -> Generator[None]:
+    """While status reads settings, a TOML file nested too deeply to parse
+    raises `TOMLDecodeError`, so every resolver treats it as malformed.
+
+    The resolvers status calls parse with `tomllib.loads` and catch
+    `TOMLDecodeError`; most don't catch `RecursionError`. Status runs in
+    one thread, and the original function is restored on exit.
+    """
+    original = tomllib.loads
+
+    def loads(s: str, /, **kwargs: Any) -> dict[str, Any]:
+        try:
+            return original(s, **kwargs)
+        except RecursionError:
+            raise tomllib.TOMLDecodeError("nested too deeply to parse", s, 0) from None
+
+    tomllib.loads = loads
+    try:
+        yield
+    finally:
+        tomllib.loads = original
+
+
 def render_features(
     store_path: Path,
     *,
@@ -1422,7 +1450,11 @@ def render_features(
     # Each row's own resolver may warn on stderr about a config file it
     # can't read; status reads every setting quietly, so its stderr
     # stays what it was before the table.
-    with config_discovery_scope(), contextlib.redirect_stderr(io.StringIO()):
+    with (
+        config_discovery_scope(),
+        contextlib.redirect_stderr(io.StringIO()),
+        _deep_toml_reads_as_malformed(),
+    ):
         ctx = build_context(folder, env, time.time(), Path.home())
         lines = ["", f"features: last {WINDOW_DAYS} days to {ctx.clock.to_date} UTC"]
         if all_stores:
