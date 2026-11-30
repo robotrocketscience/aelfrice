@@ -290,13 +290,18 @@ def host_entries() -> tuple[EntryTable, EntryTable]:
 
 def escape_cell(text: str) -> str:
     """Escape a cell: backslash, bar, tab, newline, carriage return, and a
-    space at either end, so every cell stays on one line and one column."""
+    space at either end, so every cell stays on one line and one column.
+    A character UTF-8 can't encode, such as a lone surrogate from a path's
+    undecodable byte, is written as its `\\uXXXX` escape, so the cell
+    always prints."""
     out = (
         text.replace("\\", "\\\\")
         .replace("|", "\\|")
         .replace("\t", "\\t")
         .replace("\n", "\\n")
         .replace("\r", "\\r")
+        .encode("utf-8", "backslashreplace")
+        .decode("utf-8")
     )
     if out.startswith(" "):
         out = "\\x20" + out[1:]
