@@ -294,7 +294,11 @@ def tag(row: str, beliefs: Iterable[Any]) -> None:
     """Tag each belief (anything with an `id`) with `row`."""
     if _tags is None:
         return
-    tag_ids(row, (b.id for b in beliefs))
+    try:
+        ids = (b.id for b in beliefs)
+    except Exception:
+        return
+    tag_ids(row, ids)
 
 
 def block_step(row: str) -> None:
@@ -302,7 +306,10 @@ def block_step(row: str) -> None:
     block = _block
     if block is None:
         return
-    block.add(row)
+    try:
+        block.add(row)
+    except Exception:
+        return
 
 
 def belief_steps(belief_id: str) -> list[str] | None:
