@@ -264,14 +264,18 @@ def _count_line(row: str, event: str) -> None:
     Shared code never imports `aelfrice.feature_counters`: it reads the
     module only when counter code has already loaded it, and the run's
     `writes` check keeps the line to the stages and commands the design
-    names. At most one line per run for each row and event.
+    names. At most one line per run for each row and event. Any error
+    from counter code is dropped, so counting never changes the caller.
     """
     fc = sys.modules.get("aelfrice.feature_counters")
     if fc is None:
         return
-    run: CounterRun | None = fc.current_run()
-    if run is not None and run.writes(row):
-        run.record(row, event, once=True)
+    try:
+        run: CounterRun | None = fc.current_run()
+        if run is not None and run.writes(row):
+            run.record(row, event, once=True)
+    except Exception:  # noqa: BLE001 - counting never changes the caller
+        return
 
 
 def log_reworded_support(
