@@ -80,3 +80,52 @@ if _fail:
                 raise ImportError(f"S0_FAIL_IMPORT: {name}")
 
     sys.meta_path.insert(0, _FailFinder())
+
+# Counter fault: S0_FC_RAISE is a comma list of names in
+# aelfrice.feature_counters (`Class.method` allowed). Right after that
+# module runs, each name is replaced by a function that raises
+# RuntimeError, so every caller meets the fault.
+_raise = [n for n in os.environ.get("S0_FC_RAISE", "").split(",") if n]
+if _raise:
+    import importlib.abc as _rabc
+    import importlib.machinery as _rmach
+
+    def _boom(*args, **kwargs):
+        raise RuntimeError("S0_FC_RAISE")
+
+    class _RaiseFinder(_rabc.MetaPathFinder):
+        def find_spec(self, name, path=None, target=None):
+            if name != "aelfrice.feature_counters":
+                return None
+            spec = _rmach.PathFinder.find_spec(name, path)
+            if spec is None or spec.loader is None:
+                return None
+            inner = spec.loader.exec_module
+
+            def exec_module(module, _inner=inner):
+                _inner(module)
+                for n in _raise:
+                    owner, _, attr = n.rpartition(".")
+                    setattr(getattr(module, owner) if owner else module, attr, _boom)
+
+            spec.loader.exec_module = exec_module
+            return spec
+
+    sys.meta_path.insert(0, _RaiseFinder())
+
+# Print fault: S0_PRINT_RAISE names a text; a print whose output holds it
+# raises BrokenPipeError before writing anything, as a closed reader would.
+_print_raise = os.environ.get("S0_PRINT_RAISE", "")
+if _print_raise:
+    import builtins as _builtins
+
+    _real_print = _builtins.print
+
+    def _print(*args, **kwargs):
+        sep = kwargs.get("sep")
+        text = (" " if sep is None else sep).join(str(a) for a in args)
+        if _print_raise in text:
+            raise BrokenPipeError(32, "S0_PRINT_RAISE")
+        _real_print(*args, **kwargs)
+
+    _builtins.print = _print
