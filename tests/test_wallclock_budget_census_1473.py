@@ -86,6 +86,10 @@ KNOWN: frozenset[str] = frozenset(
         # counters lock, and its 20 is the build's reported counter_ms, not a
         # wall-clock budget; ACCEPTANCE.md S0-20 (f) requires the case.
         "tests/stage0/test_s0_20_latency.py::test_s0_20_f_lock_hold_counts_in_counter_ms",
+        # Runs only under the stage 0 harness (the folder's conftest skips it
+        # unless AELF_S0_MAIN_BIN is set); its floor of 20 checks that the
+        # store-list lock wait is counted in join_ms, not a speed budget.
+        "tests/stage0/test_s0_20b_lock_bound.py::test_s0_20_f_store_list_hold_counts_in_join_ms",
     }
 )
 
