@@ -503,11 +503,9 @@ class CounterRun:
         # The previous run's last flush spends its own budget and time, not
         # this run's: it finishes before this run's budget is set, and the
         # time it takes is left out of this run's `counter_ms`.
-        if _current is not None:
-            t0 = time.perf_counter()
-            _current.finish()
-            if self._started is not None:
-                self._started += time.perf_counter() - t0
+        spent = _finish_current()
+        if self._started is not None:
+            self._started += spent
         _reset_lock_budget()
         self._open(store_path, start)
 
@@ -796,6 +794,25 @@ _current: CounterRun | None = None
 
 _lock_wait_left: float = LOCK_WAIT_S
 """What is left of the current run's lock-wait budget."""
+
+
+def _finish_current() -> float:
+    """Finish and clear `current_run()`, if any; return the seconds spent.
+
+    Any error from its finish is dropped and the run is cleared anyway, so
+    the run being built always begins and no later begin meets the stale
+    run.
+    """
+    global _current
+    if _current is None:
+        return 0.0
+    t0 = time.perf_counter()
+    try:
+        _current.finish()
+    except Exception:  # noqa: BLE001 - a counter error never stops the next run
+        pass
+    _current = None
+    return time.perf_counter() - t0
 
 
 def _reset_lock_budget() -> None:
