@@ -297,12 +297,13 @@ def test_pinned_output_names_but_never_prints_caller_values(
         assert "SOME_TOKEN" in json.loads(done.stdout)["kept"]
 
 
-@pytest.mark.parametrize("sub", ["home", "work"])
+@pytest.mark.parametrize("sub", ["home", "work", "home/user", "home/transcripts"])
 def test_pinned_symlinked_subfolder_refused(root: Path, tmp_path: Path, caller_cwd: Path, sub: str) -> None:
     outside = tmp_path / "outside"
     outside.mkdir()
-    (root / "default").mkdir()
-    (root / "default" / sub).symlink_to(outside, target_is_directory=True)
+    link = root / "default" / sub
+    link.parent.mkdir(parents=True)
+    link.symlink_to(outside, target_is_directory=True)
     done = _pinned(["run", "--root", str(root), "--write", "--", sys.executable, "-c", "pass"], _caller(tmp_path), caller_cwd)
     assert done.returncode == 2
     assert "outside the allowed root" in done.stderr
