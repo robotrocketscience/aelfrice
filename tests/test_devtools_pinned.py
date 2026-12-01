@@ -224,7 +224,8 @@ def test_pinned_tree_venv_first_on_path(root: Path, tmp_path: Path) -> None:
     assert built.env["PATH"].split(os.pathsep) == [str(tree / ".venv" / "bin"), built.env["UV_TOOL_BIN_DIR"], "/usr/bin"]
 
 
-def test_pinned_installed_tool_found_by_name(root: Path, tmp_path: Path) -> None:
+@pytest.mark.parametrize("var", ["UV_TOOL_BIN_DIR", "XDG_BIN_HOME"])
+def test_pinned_installed_tool_found_by_name(root: Path, tmp_path: Path, var: str) -> None:
     # A tool the child installs lands in the pinned UV_TOOL_BIN_DIR; the caller's tool bin is dropped.
     caller_bin = tmp_path / "caller_bin"
     for folder in (caller_bin, root / "n" / "home" / ".local" / "bin"):
@@ -232,7 +233,7 @@ def test_pinned_installed_tool_found_by_name(root: Path, tmp_path: Path) -> None
         tool = folder / "sometool"
         tool.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         tool.chmod(0o755)
-    caller = {"PATH": os.pathsep.join([str(caller_bin), "/usr/bin"]), "UV_TOOL_BIN_DIR": str(caller_bin)}
+    caller = {"PATH": os.pathsep.join([str(caller_bin), "/usr/bin"]), var: str(caller_bin)}
     built = pinned_env.build(root, "n", caller)
     assert shutil.which("sometool", path=built.env["PATH"]) == str(root / "n" / "home" / ".local" / "bin" / "sometool")
     assert str(caller_bin) not in built.env["PATH"].split(os.pathsep)

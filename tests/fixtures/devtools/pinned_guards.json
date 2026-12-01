@@ -354,7 +354,7 @@
       "break": "call site",
       "kind": "anchor",
       "file": "scripts/devtools/_lib/env.py",
-      "old": "    env[\"PATH\"] = _path(caller, tree)\n",
+      "old": "    env[\"PATH\"] = _path(caller, tree, pins[\"UV_TOOL_BIN_DIR\"])\n",
       "new": "",
       "tests": [
         "tests/test_devtools_pinned.py::test_pinned_real_local_bin_dropped"
@@ -502,6 +502,42 @@
       "new": "",
       "tests": [
         "tests/test_devtools_pinned.py::test_pinned_host_dirs_under_root"
+      ]
+    },
+    {
+      "id": "tool-bin-not-on-path",
+      "row": "leave the pinned UV_TOOL_BIN_DIR off PATH",
+      "break": "call site",
+      "kind": "anchor",
+      "file": "scripts/devtools/_lib/env.py",
+      "old": "    entries.insert(0, tool_bin)\n",
+      "new": "",
+      "tests": [
+        "tests/test_devtools_pinned.py::test_pinned_installed_tool_found_by_name"
+      ]
+    },
+    {
+      "id": "caller-tool-bin-kept",
+      "row": "keep the caller's tool bin on PATH",
+      "break": "computation",
+      "kind": "anchor",
+      "file": "scripts/devtools/_lib/env.py",
+      "old": "for var in (\"UV_TOOL_BIN_DIR\", \"XDG_BIN_HOME\") if caller.get(var)]\n",
+      "new": "for var in () if caller.get(var)]\n",
+      "tests": [
+        "tests/test_devtools_pinned.py::test_pinned_installed_tool_found_by_name"
+      ]
+    },
+    {
+      "id": "caller-xdg-bin-kept",
+      "row": "keep the caller's tool bin on PATH",
+      "break": "computation",
+      "kind": "anchor",
+      "file": "scripts/devtools/_lib/env.py",
+      "old": "for var in (\"UV_TOOL_BIN_DIR\", \"XDG_BIN_HOME\") if caller.get(var)]\n",
+      "new": "for var in (\"UV_TOOL_BIN_DIR\",) if caller.get(var)]\n",
+      "tests": [
+        "tests/test_devtools_pinned.py::test_pinned_installed_tool_found_by_name"
       ]
     }
   ]

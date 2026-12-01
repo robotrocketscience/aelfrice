@@ -14,8 +14,10 @@ there that leads out of the root is refused.
 
 It removes git's location and config variables and every other `AELFRICE_*`,
 `AELF_*`, and `CLAUDE_CODE_*` variable unless `keep` names it. PATH starts
-with `TREE/.venv/bin` when a tree is given, and loses every entry that is the
-real home's `.local/bin`. `UV_CACHE_DIR` keeps the cache the caller uses.
+with `TREE/.venv/bin` when a tree is given, then the pinned `UV_TOOL_BIN_DIR`,
+and loses every entry that is the real home's `.local/bin` or the caller's
+`UV_TOOL_BIN_DIR` or `XDG_BIN_HOME`. `UV_CACHE_DIR` keeps the cache the caller
+uses.
 `tests/test_devtools_pinned.py::test_pinned_matches_conftest` fails when
 conftest's `_sandbox_real_home` or `_no_background_labeler` sets a name this
 module leaves unset, or `GIT_LOCATION_VARS` or `GIT_CONFIG_CLEARED_VARS`
@@ -86,9 +88,13 @@ def _same_dir(entry: str, target: Path) -> bool:
         return False
 
 
-def _path(caller: Mapping[str, str], tree: Path | None) -> str:
-    local_bin = paths.real_home() / ".local" / "bin"
-    entries = [e for e in caller.get("PATH", os.defpath).split(os.pathsep) if e and not _same_dir(e, local_bin)]
+def _path(caller: Mapping[str, str], tree: Path | None, tool_bin: str) -> str:
+    dropped = [paths.real_home() / ".local" / "bin"]
+    dropped += [Path(caller[var]) for var in ("UV_TOOL_BIN_DIR", "XDG_BIN_HOME") if caller.get(var)]
+    entries = [
+        e for e in caller.get("PATH", os.defpath).split(os.pathsep) if e and not any(_same_dir(e, d) for d in dropped)
+    ]
+    entries.insert(0, tool_bin)
     if tree is not None:
         venv_bin = tree / ".venv" / "bin"
         if not venv_bin.is_dir():
@@ -145,7 +151,7 @@ def build(
     for k in [k for k in env if k.startswith(STRIP_PREFIXES) and k not in keep]:
         del env[k]
     env.update(pins)
-    env["PATH"] = _path(caller, tree)
+    env["PATH"] = _path(caller, tree, pins["UV_TOOL_BIN_DIR"])
     work = paths.resolve_under(root, cwd if cwd is not None else os.path.join(name, "work"))
     return Pinned(env=env, pins=pins, root=root, home=home, cwd=work)
 
