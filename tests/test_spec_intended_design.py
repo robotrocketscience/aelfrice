@@ -689,11 +689,7 @@ def test_deterministic_code_gives_byte_identical_output_on_two_runs(
     assert (runs[0] == runs[1], len(set(runs[0][1:3])), len(set(runs[0][3:5]))) == (True, 1, 1)
 
 
-# -------------------------------------------------------------- unmet rows
-
-
 @spec("IB-02")
-@unmet(issue=2029, reason="the API-key classifier routes still ship")
 @pytest.mark.source_scan
 @pytest.mark.timeout(120)
 def test_the_api_key_classifier_routes_are_gone(tmp_path: Path) -> None:
@@ -711,6 +707,9 @@ def test_the_api_key_classifier_routes_are_gone(tmp_path: Path) -> None:
         if isinstance(node, ast.Constant) and node.value == "ANTHROPIC_API_KEY"
     )
     assert (onboard, orphans, key_reads) == (2, 2, [])
+
+
+# -------------------------------------------------------------- unmet rows
 
 
 @spec("IB-04c")
