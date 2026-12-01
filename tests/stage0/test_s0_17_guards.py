@@ -15,7 +15,9 @@ the module's own begin functions in the build's Python. The new run's
 `counter_ms` leaves out the time spent finishing the previous run; the
 previous run's last flush spends the previous run's lock-wait budget, so
 the new run keeps its whole budget; and a previous run whose `finish`
-raises doesn't stop the new run from writing its lines.
+raises doesn't stop the new run from writing its lines. That previous
+run is no longer the current run even when the new run's begin then
+fails, so a later counted event writes no line through it.
 """
 
 from __future__ import annotations
@@ -170,6 +172,75 @@ def test_s0_17_previous_finish_raising_doesnt_stop_the_next_run(
     s.setup_ok(_calls(log), "the shim's finish fault was reached")
     assert len(_b05(c, "finish_raises")) == 1, (
         "the helper run wrote no B05 line after the hook run's finish raised"
+    )
+
+
+# A hook run whose finish raises, then a helper run whose begin raises
+# after finishing it; then a counted event for one of the hook run's rows
+# (B06), through `feature_sites.record` as shipped callers count. Mode
+# `live` skips both faults and counts through the live hook run.
+STALE_DRIVER = r"""
+import json, sys, time
+from aelfrice import feature_counters as fc, feature_sites as fs
+
+mode, store = sys.argv[1], sys.argv[2]
+fc.begin_hook_run("K03", started=time.perf_counter(), store_path=store)
+out = {}
+if mode == "stale":
+    finish, calls = fc.CounterRun.finish, []
+
+    def finish_once(self):
+        calls.append(1)
+        if len(calls) == 1:
+            raise RuntimeError("driver fault: finish")
+        return finish(self)
+
+    def reset_fails():
+        raise RuntimeError("driver fault: budget reset")
+
+    fc.CounterRun.finish = finish_once
+    reset = fc._reset_lock_budget
+    fc._reset_lock_budget = reset_fails
+    try:
+        fc.begin_helper_run(
+            fc.HELPER_SIDECAR_WARM, started=time.perf_counter(), store_path=store
+        )
+        out["began"] = True
+    except RuntimeError:
+        out["began"] = False
+    fc._reset_lock_budget = reset
+    out["finish_calls"] = len(calls)
+out["recorded"] = fs.record("B06")
+print(json.dumps(out))
+"""
+
+
+def _stale_drive(c: s.Case, mode: str) -> dict[str, Any]:
+    r = c.run_cmd([str(s.BIN / "python"), "-c", STALE_DRIVER, mode, str(c.db)])
+    s.setup_ok(r.returncode == 0, f"driver exits 0: {r.stderr[-600:]}")
+    return json.loads(r.stdout.strip().splitlines()[-1])
+
+
+@pytest.mark.stage0_case("S0-17")
+def test_s0_17_previous_run_is_cleared_when_the_next_begin_fails(
+    run: s.RunFolder,
+) -> None:
+    live = run.case("s0_g_stale_live").seeded()
+    _stale_drive(live, "live")
+    s.setup_ok(
+        len(s.counter_lines(live.store_dir, "B06", "ran")) == 1,
+        "a B06 event counted through the live hook run writes one line",
+    )
+    c = run.case("s0_g_stale").seeded()
+    out = _stale_drive(c, "stale")
+    s.setup_ok(
+        out["began"] is False and out["finish_calls"] >= 1,
+        f"the hook run's finish raised and the helper's begin failed: {out}",
+    )
+    b06 = s.counter_lines(c.store_dir, "B06", "ran")
+    assert not b06, (
+        f"{len(b06)} B06 line(s) written through the hook run after its "
+        "finish raised and the next begin failed"
     )
 
 
