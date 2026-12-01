@@ -11610,20 +11610,20 @@ def build_parser(*, show_advanced: bool = False) -> argparse.ArgumentParser:
         "status",
         help="summary of belief / lock / history counts",
     )
-    p_status.add_argument(
-        "--all-stores",
-        action="store_true",
-        default=False,
-        help=(
-            "show the feature table for every store in the store list, "
-            "then the user store's path and lock count"
-        ),
-    )
-    p_status.set_defaults(func=_cmd_stats)
-
     # Deprecated alias of `status`. Hidden from --help; deleted at v1.4.
+    # It takes the same arguments, so both names run the same command.
     p_stats = sub.add_parser("stats", help=argparse.SUPPRESS)
-    p_stats.set_defaults(func=_cmd_stats)
+    for p_view in (p_status, p_stats):
+        p_view.add_argument(
+            "--all-stores",
+            action="store_true",
+            default=False,
+            help=(
+                "show the feature table for every store in the store list, "
+                "then the user store's path and lock count"
+            ),
+        )
+        p_view.set_defaults(func=_cmd_stats)
 
     # Deprecated alias of `doctor graph`. Hidden from --help; deleted at v1.4.
     p_health = sub.add_parser("health", help=argparse.SUPPRESS)
