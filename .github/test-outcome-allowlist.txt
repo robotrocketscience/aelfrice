@@ -58,8 +58,6 @@ tests.test_spec_intended_design::test_every_public_claim_links_to_a_test_that_pa
 tests.test_spec_intended_design::test_status_shows_each_feature_state_and_its_fires_over_seven_days
 # #2035: known failure, IB-16
 tests.test_spec_intended_design::test_pr_bodies_and_changelog_entries_state_the_fixed_lines
-# #2000: known failure, IB-17
-tests.test_spec_intended_design::test_the_turn_logger_keeps_a_turn_whose_prompt_id_differs
 # #2037: known failure, IB-22
 tests.test_spec_intended_design::test_session_start_carries_locked_rules_then_the_most_trusted_memories
 # #2038: known failure, IB-24

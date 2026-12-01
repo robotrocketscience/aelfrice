@@ -815,7 +815,6 @@ def test_pr_bodies_and_changelog_entries_state_the_fixed_lines(tmp_path: Path) -
 
 
 @spec("IB-17")
-@unmet(issue=2000, reason="the turn logger drops a turn whose host prompt id differs")
 @pytest.mark.timeout(120)
 def test_the_turn_logger_keeps_a_turn_whose_prompt_id_differs(tmp_path: Path) -> None:
     counts = []
