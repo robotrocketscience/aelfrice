@@ -93,6 +93,20 @@ def test_paths_wide_root_refused(tmp_path: Path, fake_home: Path, which: str) ->
     assert "wide root" in why
 
 
+_ABOVE_TEMP = sorted(
+    {str(p) for t in _TEMP_TOPS for p in Path(os.path.realpath(t)).parents if p != Path(p.anchor)}
+)
+
+
+@pytest.mark.parametrize("above", _ABOVE_TEMP)
+def test_paths_root_above_temp_top_refused(monkeypatch: pytest.MonkeyPatch, above: str) -> None:
+    # The account home sits elsewhere, so only the temp rule can refuse these roots.
+    monkeypatch.setattr(pwd, "getpwuid", lambda _uid: _Passwd(Path("/nonexistent-account-home")))  # pyright: ignore[reportUnknownLambdaType]
+    why = _refusal(paths.allowed_root, above)
+    assert why is not None
+    assert "above a system temp folder" in why
+
+
 def test_paths_wide_root_in_another_case_refused(fake_home: Path) -> None:
     upper = Path(str(fake_home).upper())
     if not upper.is_dir():
