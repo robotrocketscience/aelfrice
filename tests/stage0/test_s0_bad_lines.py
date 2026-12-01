@@ -28,6 +28,7 @@ import datetime as dt
 import json
 import os
 from pathlib import Path
+from typing import Any
 
 import _s0 as s  # pyright: ignore[reportMissingImports]
 import _scen as sc  # pyright: ignore[reportMissingImports]
@@ -471,6 +472,48 @@ def test_s0_09_paths_outside_cells_print_as_main_does(run: s.RunFolder) -> None:
     if not any(ln.startswith(head) for ln in lines):
         diffs.append("no user store line with the path in its cell escapes")
     assert not diffs, f"store and rule lines or added lines differ: {diffs}"
+
+
+@pytest.mark.stage0_case("S0-09")
+def test_s0_09_marker_rule_line_prints_as_main_does(run: s.RunFolder) -> None:
+    """A `.aelfrice.toml` marker picks the store, so `store rule:` names the
+    marker file; in a folder holding a backslash and a bar, the `store:`
+    and `store rule:` lines match main's, with and without `--all-stores`.
+    """
+    c = run.case("s0_bl_marker")
+    proj = c.dir / "s4_a\\b|c"
+    proj.mkdir()
+    marker = c.write_toml('[store]\npath = "store"\n', folder=proj)
+    store = proj / "store" / "memory.db"
+    kw: dict[str, Any] = {"cwd": proj, "unset": ("AELFRICE_DB",)}
+    r = c.aelf("onboard", str(c.fix), **kw)
+    s.setup_ok(r.returncode == 0, f"aelf onboard: {r.stderr[-400:]}")
+    s.setup_ok(store.is_file(), "the marker's store was created")
+    c.stores_used.add(store)
+    real = s.BIN
+    try:
+        s.BIN = s.main_bin()  # c.aelf builds argv from s.BIN
+        ref = c.aelf("status", **kw)
+    finally:
+        s.BIN = real
+    s.setup_ok(ref.returncode == 0, f"main's status exits 0: {ref.stderr[-400:]}")
+    want = _head_lines(ref.stdout)
+    s.setup_ok(
+        len(want) == 2
+        and want[0].endswith(str(store))
+        and want[1].endswith(f"({marker})"),
+        f"main prints the store and marker rule lines: {want}",
+    )
+    diffs: list[str] = []
+    for args in ((), ("--all-stores",)):
+        r = c.aelf("status", *args, **kw)
+        assert r.returncode == 0, (
+            f"aelf status {args} exited {r.returncode}: {r.stderr[-400:]}"
+        )
+        got = _head_lines(r.stdout)
+        if got != want:
+            diffs.append(f"status {' '.join(args)}: {got}, main {want}")
+    assert not diffs, f"store and rule lines differ from main's: {diffs}"
 
 
 @pytest.mark.stage0_case("S0-01")
