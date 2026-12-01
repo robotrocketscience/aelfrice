@@ -412,11 +412,11 @@ def _head_lines(text: str) -> list[str]:
 
 @pytest.mark.stage0_case("S0-09")
 def test_s0_09_paths_outside_cells_print_as_main_does(run: s.RunFolder) -> None:
-    """A path UTF-8 can encode prints as is outside the table's cells.
+    """The lines main prints, `store:` and `store rule:`, print main's text.
 
-    The `store:` and `store rule:` lines match main's, and the `user
-    store:` line and an all-stores group header print the path with its
-    backslash and bar unescaped.
+    With a backslash and a bar in the store path, both lines match main's,
+    with and without `--all-stores`. The lines stage 0 adds, the all-stores
+    group header and the `user store:` line, keep the table cells' escapes.
     """
     c = run.case("s0_bl_rawpath")
     store = c.dir / "s3_a\\b|c" / "memory.db"
@@ -454,11 +454,12 @@ def test_s0_09_paths_outside_cells_print_as_main_does(run: s.RunFolder) -> None:
         if got != want:
             diffs.append(f"status {' '.join(args)}: {got}, main {want}")
     lines = r.stdout.splitlines()
-    if f"== {store} ==" not in lines:
-        diffs.append(f"no group header naming {store} as is")
-    if not any(ln.startswith(f"user store: {user} | locks: ") for ln in lines):
-        diffs.append(f"no user store line naming {user} as is")
-    assert not diffs, f"paths printed outside cells differ: {diffs}"
+    if f"== {s.escape(str(store))} ==" not in lines:
+        diffs.append("no group header with the store path in its cell escapes")
+    head = f"user store: {s.escape(str(user))} | locks: "
+    if not any(ln.startswith(head) for ln in lines):
+        diffs.append("no user store line with the path in its cell escapes")
+    assert not diffs, f"store and rule lines or added lines differ: {diffs}"
 
 
 @pytest.mark.stage0_case("S0-01")
