@@ -11743,8 +11743,8 @@ def build_parser(*, show_advanced: bool = False) -> argparse.ArgumentParser:
             "#2023 counts as a file's version when the mirror stored it and "
             "its first line matches exactly one fact file's current first "
             "line. A locked belief is kept. Bypasses the hooks/graph checks. "
-            "Combine with --apply to store each file's current version and "
-            "retire the earlier ones, with one feedback_history row of "
+            "Combine with --apply to store, or restore, each file's current "
+            "version and retire the earlier ones, with one feedback_history row of "
             "valence 0 under claude_memory:retire per belief; aelf restore "
             "<id> brings one back. Default is dry-run."
         ),

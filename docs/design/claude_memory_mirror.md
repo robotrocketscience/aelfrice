@@ -163,12 +163,19 @@ several ids.
   version when the mirror minted it and its first line matches exactly one fact
   file's current first line. A mirrored belief that matches no file, or more
   than one, is listed and kept, and so is a belief that is still the current
-  version of a fact file outside the directory the pass reads. `--apply`
-  retires exactly the beliefs the dry run lists.
+  version of a fact file outside the directory the pass reads, another
+  project's fact file included, as one store can hold several projects'
+  beliefs. A current version the mirror retired is restored, and one you or
+  another pass retired stays retired; the dry run marks both. `--apply` takes
+  the write lock before it reads the fact files and retires exactly the
+  beliefs the dry run lists.
 
 The prompt hook also drops a belief whose capped text repeats the text of a
 higher-ranked hit, so two beliefs that differ only past the cap emit one
-element. This runs whatever `collapse_duplicate_hashes` is set to.
+element. This runs whatever `collapse_duplicate_hashes` is set to. Two hits
+with the same stored text are left to that option, so with it off, its
+default, an exact repeat still emits twice, as before #2023. The exploration
+slot skips a drawn belief that would render as a hit's element.
 
 `SUPERSEDES` edges are still out of scope.
 
