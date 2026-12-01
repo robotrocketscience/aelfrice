@@ -13,6 +13,7 @@ conftest stays the one reference for the pins.
 from __future__ import annotations
 
 import ast
+import fcntl
 import json
 import os
 import pwd
@@ -353,6 +354,22 @@ def test_pinned_make_folders_refuses_a_later_symlink(root: Path, tmp_path: Path,
     with pytest.raises(paths.PathRefused):
         pinned_env.make_folders(built)
     assert list(outside.iterdir()) == []
+
+
+def test_pinned_write_refuses_a_name_in_use(root: Path, tmp_path: Path, caller_cwd: Path) -> None:
+    # Another write run holds ROOT/NAME/pinned.lock; a second one must not share its folders.
+    (root / "default").mkdir()
+    sentinel = tmp_path / "sentinel"
+    code = f"open({str(sentinel)!r}, 'w').close()"
+    with open(root / "default" / "pinned.lock", "w", encoding="utf-8") as held:
+        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        done = _pinned(["run", "--root", str(root), "--write", "--", sys.executable, "-c", code], _caller(tmp_path), caller_cwd)
+    assert done.returncode == 2, done.stderr
+    assert "another pinned run" in done.stderr
+    assert not sentinel.exists()
+    again = _pinned(["run", "--root", str(root), "--write", "--", sys.executable, "-c", code], _caller(tmp_path), caller_cwd)
+    assert again.returncode == 0, again.stderr
+    assert sentinel.exists()
 
 
 def test_pinned_missing_command_exits_1(root: Path, tmp_path: Path, caller_cwd: Path) -> None:
