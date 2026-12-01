@@ -2137,6 +2137,11 @@ def _repeats_rendered_text(h: Belief, seen: dict[str, set[str]]) -> bool:
     return contents is not None and h.content not in contents
 
 
+def _add_rendered(seen: dict[str, set[str]], h: Belief) -> None:
+    """Record `h` in `seen`, as `_repeats_rendered_text` reads it."""
+    seen.setdefault(_rendered_content(h), set()).add(h.content)
+
+
 def _dedup_by_rendered_text(hits: list[Belief]) -> list[Belief]:
     """Drop each hit whose rendered text repeats an earlier hit's (#2023).
 
@@ -2152,7 +2157,7 @@ def _dedup_by_rendered_text(hits: list[Belief]) -> list[Belief]:
     result: list[Belief] = []
     for h in hits:
         if _is_user_locked(h) or not _repeats_rendered_text(h, seen):
-            seen.setdefault(_rendered_content(h), set()).add(h.content)
+            _add_rendered(seen, h)
             result.append(h)
     return result
 
@@ -4508,7 +4513,17 @@ def _substitute_exploration_slots(
         slots = resolve_exploration_slots(start=cwd)
         seed = derive_seed(session_id, fire_idx, query)
         drawn_ids = draw_uniform(pool, seed=seed, count=slots)
-        drawn = [b for b in (store.get_belief(i) for i in drawn_ids) if b is not None]
+        # #2023: a drawn belief that renders as a hit's element with other
+        # stored text would emit the copy the rendered-text dedup dropped.
+        rendered: dict[str, set[str]] = {}
+        for h in hits:
+            _add_rendered(rendered, h)
+        drawn: list[Belief] = []
+        for b in (store.get_belief(i) for i in drawn_ids):
+            if b is None or _repeats_rendered_text(b, rendered):
+                continue
+            drawn.append(b)
+            _add_rendered(rendered, b)
         if not drawn:
             return hits
 
