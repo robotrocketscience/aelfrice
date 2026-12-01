@@ -30,5 +30,5 @@ Every new retirement records its reason, and every retirement can be undone.
 ## Consequences
 
 - **Positive:** every new retirement can be explained and undone.
-- **Negative:** retirements from before #2019 stay unexplained. `aelf retire` and `aelf review` commit the row and the retirement separately, so a failure between the two commits leaves one without the other; a tracking issue is drafted and cited once filed.
+- **Negative:** retirements from before #2019 stay unexplained. `aelf retire` and `aelf review` commit the row and the retirement separately, so a failure between the two commits leaves one without the other; tracked by #TBD-retire-one-transaction.
 - **Neutral:** supersession isn't retirement and writes no `valid_to`; ADR 0014 records where it lives.
