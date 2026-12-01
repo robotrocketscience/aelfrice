@@ -38,7 +38,8 @@ Behavior contract:
   mode reviews the call before PreToolUse runs and can deny a call whose
   input a hook changed after that review; a subagent that reads the
   denial as "I can't start agents" stops its team. Field semantics from
-  the Claude Code hooks reference, common input fields.
+  the host's hooks reference, common input fields
+  (https://code.claude.com/docs/en/hooks).
 - Deterministic: the L0 lock listing only; no ranking machinery (#605).
 
 Local-only: brain-graph reads never cross the git boundary or any
