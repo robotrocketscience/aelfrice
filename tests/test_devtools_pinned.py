@@ -161,7 +161,9 @@ def test_pinned_git_config_vars_removed(root: Path, tmp_path: Path, caller_cwd: 
     assert child["env"]["GIT_CONFIG_NOSYSTEM"] == "1"
 
 
-_HOST_DIRS = ["CODEX_HOME", "CLAUDE_CONFIG_DIR", "XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME"]
+_HOST_DIRS = [
+    "CODEX_HOME", "CLAUDE_CONFIG_DIR", "XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "XDG_BIN_HOME",
+]
 
 
 @pytest.mark.parametrize("name", _HOST_DIRS)
