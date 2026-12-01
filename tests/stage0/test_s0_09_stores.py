@@ -308,3 +308,22 @@ def test_s0_09_switches_aside_store_still_joins(run: s.RunFolder) -> None:
     d.ups(s.QUERY, over={"AELFRICE_COUNTERS_K01": "0"})
     assert str(d.db) in _listed(d)
     assert (d.store_dir / MARKER).exists()
+
+
+@pytest.mark.stage0_case("S0-09")
+def test_s0_09_stats_alias_takes_all_stores(run: s.RunFolder) -> None:
+    """`aelf stats`, the hidden alias, runs the same command as `aelf status`."""
+    a, _ = _pair(run, "s0_09st")
+    a.ups(s.QUERY)
+    ref = a.aelf("status", "--all-stores")
+    s.setup_ok(ref.returncode == 0, f"aelf status --all-stores: {ref.stderr[-400:]}")
+    r = a.aelf("stats", "--all-stores")
+    assert r.returncode == 0, (
+        f"aelf stats --all-stores exited {r.returncode}: {r.stderr[-400:]}"
+    )
+    mark = "features: last 7 days to "
+    s.setup_ok(mark in ref.stdout, "status --all-stores printed the feature table")
+    assert mark in r.stdout, "aelf stats --all-stores printed no feature table"
+    assert r.stdout[r.stdout.index(mark) :] == ref.stdout[ref.stdout.index(mark) :], (
+        "aelf stats --all-stores prints other tables than aelf status --all-stores"
+    )
