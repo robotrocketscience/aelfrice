@@ -281,6 +281,18 @@
       "tests": [
         "tests/test_devtools_paths.py::test_paths_root_above_temp_top_refused"
       ]
+    },
+    {
+      "id": "host-xdg-dropped",
+      "row": "refuse_live returns early (host folders)",
+      "break": "computation",
+      "kind": "anchor",
+      "file": "scripts/devtools/_lib/paths.py",
+      "old": ", \".config\", \".local\")\n",
+      "new": ")\n",
+      "tests": [
+        "tests/test_devtools_paths.py::test_paths_host_xdg_folder_refused"
+      ]
     }
   ]
 }

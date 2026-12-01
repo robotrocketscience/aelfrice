@@ -25,7 +25,7 @@ from . import census
 from .cli import UsageError
 
 ROOT_ENV = "AELF_TOOLS_ROOT"
-HOST_DIRS = (".aelfrice", ".claude", ".codex", ".gemini", ".agents")
+HOST_DIRS = (".aelfrice", ".claude", ".codex", ".gemini", ".agents", ".config", ".local")
 TEMP_TOPS = ("/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp")
 
 
