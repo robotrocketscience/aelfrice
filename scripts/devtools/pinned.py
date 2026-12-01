@@ -15,7 +15,8 @@ Usage:
                   [--write | --dry-run] [--json] -- CMD...
 
 Output shows the pinned values and PATH, and only the names of the
-variables passed through from the caller, so no caller secret is printed.
+variables passed through from the caller, so no caller secret is printed. A
+write run prints it on stderr, so stdout carries only the child's output.
 
 Exit 0 on success, 1 when the child exits non-zero or can't start, 2 on a
 wrong command line, a refused path, or a Python older than 3.12.
@@ -68,6 +69,12 @@ def _run(args: argparse.Namespace) -> int:
             f"{_text(pinned)}\nwould run: {shlex.join(command)}",
         )
         return cli.EXIT_OK
+    cli.emit(
+        {**env.report(pinned), "command": command, "write": True},
+        args.json,
+        f"{_text(pinned)}\nrunning: {shlex.join(command)}",
+        file=sys.stderr,
+    )
     try:
         env.make_folders(pinned)
         held = env.lock(pinned)

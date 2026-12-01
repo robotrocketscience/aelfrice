@@ -10,6 +10,7 @@ import argparse
 import json
 import sys
 from collections.abc import Callable, Mapping, Sequence
+from typing import TextIO
 
 EXIT_OK = 0
 EXIT_FAIL = 1
@@ -46,6 +47,6 @@ def run(parser: argparse.ArgumentParser, argv: Sequence[str] | None = None) -> i
         return EXIT_USAGE
 
 
-def emit(data: Mapping[str, object], as_json: bool, text: str) -> None:
-    """Print `data` as JSON, or `text` when JSON was not asked for."""
-    print(json.dumps(data, sort_keys=True) if as_json else text)
+def emit(data: Mapping[str, object], as_json: bool, text: str, *, file: TextIO | None = None) -> None:
+    """Print `data` as JSON, or `text` when JSON was not asked for, to `file` (stdout by default)."""
+    print(json.dumps(data, sort_keys=True) if as_json else text, file=file or sys.stdout)

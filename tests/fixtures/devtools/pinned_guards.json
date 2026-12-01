@@ -563,6 +563,30 @@
       "tests": [
         "tests/test_devtools_pinned.py::test_pinned_write_refuses_a_name_in_use"
       ]
+    },
+    {
+      "id": "write-plan-deleted",
+      "row": "a write run hides its plan",
+      "break": "call site",
+      "kind": "anchor",
+      "file": "scripts/devtools/pinned.py",
+      "old": "        f\"{_text(pinned)}\\nrunning: {shlex.join(command)}\",\n",
+      "new": "        \"\",\n",
+      "tests": [
+        "tests/test_devtools_pinned.py::test_pinned_write_prints_the_plan_on_stderr"
+      ]
+    },
+    {
+      "id": "write-plan-on-stdout",
+      "row": "a write run hides its plan",
+      "break": "computation",
+      "kind": "anchor",
+      "file": "scripts/devtools/pinned.py",
+      "old": "        file=sys.stderr,\n",
+      "new": "        file=sys.stdout,\n",
+      "tests": [
+        "tests/test_devtools_pinned.py::test_pinned_write_prints_the_plan_on_stderr"
+      ]
     }
   ]
 }
