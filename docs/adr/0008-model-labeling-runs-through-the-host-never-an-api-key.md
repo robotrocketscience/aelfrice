@@ -6,7 +6,7 @@
 
 ## Context
 
-The classifier routes `aelf onboard --llm-classify` and `aelf doctor --classify-orphans` ask the user for a separate, paid API key, though every user already runs an agent host with a subscription. Onboarding through `/aelf:onboard` already labels beliefs with the host's own agents and needs no key.
+The classifier routes `aelf onboard --llm-classify` and `aelf doctor --classify-orphans` asked the user for a separate, paid API key, though every user already runs an agent host with a subscription. Onboarding through `/aelf:onboard` labels beliefs with the host's own agents and needs no key.
 
 ## Decision
 
@@ -26,4 +26,5 @@ All small-model labeling runs through the host's own agents or CLI, on the user'
 
 - **Positive:** no key handling and no second bill.
 - **Negative:** a host with no CLI child, or a user whose only login is an API-key variable, gets no background labels.
-- **Neutral:** the `[onboard-llm]` extra and its SDK pin go with the removed routes. Background labeling runs on Windows since PR #1833; #1761 stays open for one run on a real Windows host. Not built: both options still parse on main, the two routes read the key at `src/aelfrice/cli.py:918` and `src/aelfrice/cli.py:9038`, and the classifier's gate reads it at `src/aelfrice/llm_classifier.py:754-755`. #2029 removes them.
+- **Neutral:** the `[onboard-llm]` extra and its SDK pin went with the removed routes. Background labeling runs on Windows since PR #1833; #1761 stays open for one run on a real Windows host.
+- **Built:** PR #2064 removed both options, the `[onboard-llm]` extra, the `[onboard.llm]` table, and the classifier module that read the key, and closed #2029. No code under `src/` reads an API-key variable.
