@@ -404,6 +404,63 @@ def test_s0_09_status_prints_a_store_path_it_cannot_encode(
     )
 
 
+def _head_lines(text: str) -> list[str]:
+    return [
+        ln for ln in text.splitlines() if ln.startswith(("store: ", "store rule: "))
+    ]
+
+
+@pytest.mark.stage0_case("S0-09")
+def test_s0_09_paths_outside_cells_print_as_main_does(run: s.RunFolder) -> None:
+    """A path UTF-8 can encode prints as is outside the table's cells.
+
+    The `store:` and `store rule:` lines match main's, and the `user
+    store:` line and an all-stores group header print the path with its
+    backslash and bar unescaped.
+    """
+    c = run.case("s0_bl_rawpath")
+    store = c.dir / "s3_a\\b|c" / "memory.db"
+    user = c.dir / "s3_u\\v|w" / "user.db"
+    store.parent.mkdir()
+    user.parent.mkdir()
+    over = {"AELFRICE_DB": str(store), "AELFRICE_USER_DB": str(user)}
+    r = c.aelf("onboard", str(c.fix), over=over)
+    s.setup_ok(r.returncode == 0, f"aelf onboard: {r.stderr[-400:]}")
+    r = sc.stage_fire(c, "K01", 0, sid="bl", over=over)
+    s.setup_ok(r.returncode == 0, f"aelf-hook exits 0: {r.stderr[-400:]}")
+    listed = [
+        str(x.get("path")) for x in s.jsonl(c.home / ".aelfrice" / "stores.jsonl")
+    ]
+    s.setup_ok(str(store) in listed, f"the fire joined the store list: {listed}")
+    real = s.BIN
+    try:
+        s.BIN = s.main_bin()  # c.aelf builds argv from s.BIN
+        ref = c.aelf("status", over=over)
+    finally:
+        s.BIN = real
+    s.setup_ok(ref.returncode == 0, f"main's status exits 0: {ref.stderr[-400:]}")
+    want = _head_lines(ref.stdout)
+    s.setup_ok(
+        len(want) == 2 and want[0].endswith(str(store)),
+        f"main prints the store and rule lines: {want}",
+    )
+    diffs: list[str] = []
+    for args in ((), ("--all-stores",)):
+        r = c.aelf("status", *args, over=over)
+        assert r.returncode == 0, (
+            f"aelf status {args} exited {r.returncode}: {r.stderr}"
+        )
+        got = _head_lines(r.stdout)
+        if got != want:
+            diffs.append(f"status {' '.join(args)}: {got}, main {want}")
+    lines = r.stdout.splitlines()
+    if f"== {store} ==" not in lines:
+        diffs.append(f"no group header naming {store} as is")
+    if not any(ln.startswith(f"user store: {user} | locks: ") for ln in lines):
+        diffs.append(f"no user store line naming {user} as is")
+    assert not diffs, f"paths printed outside cells differ: {diffs}"
+
+
 @pytest.mark.stage0_case("S0-01")
 def test_s0_01_status_skips_a_wrong_typed_audit_line(run: s.RunFolder) -> None:
     c = run.case("s0_bl_audtype").seeded()
