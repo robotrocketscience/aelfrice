@@ -324,6 +324,20 @@ def test_pinned_symlinked_pin_refused(root: Path, tmp_path: Path, caller_cwd: Pa
     assert list(outside.iterdir()) == []
 
 
+@pytest.mark.parametrize("sub", ["", "home", "home/user", "work"])
+def test_pinned_make_folders_refuses_a_later_symlink(root: Path, tmp_path: Path, sub: str) -> None:
+    # A symlink planted after build() checked the paths and before the folders exist.
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    built = pinned_env.build(root, "n", {"PATH": "/usr/bin"})
+    link = root / "n" / sub
+    link.parent.mkdir(parents=True, exist_ok=True)
+    link.symlink_to(outside, target_is_directory=True)
+    with pytest.raises(paths.PathRefused):
+        pinned_env.make_folders(built)
+    assert list(outside.iterdir()) == []
+
+
 def test_pinned_missing_command_exits_1(root: Path, tmp_path: Path, caller_cwd: Path) -> None:
     missing = str(tmp_path / "no-such-command")
     done = _pinned(["run", "--root", str(root), "--write", "--", missing], _caller(tmp_path), caller_cwd)
