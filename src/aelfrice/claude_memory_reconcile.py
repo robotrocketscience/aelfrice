@@ -339,6 +339,20 @@ def _fact_files(memory_dir: Path) -> list[tuple[Path, str]]:
     return files
 
 
+def _other_projects_current_ids(memory_dir: Path) -> set[str]:
+    """The current version's id of each fact file in the other projects'
+    claude-memory directories beside ``memory_dir``."""
+    ids: set[str] = set()
+    for other in sorted(memory_dir.parent.parent.glob("*/memory")):
+        if other == memory_dir or not other.is_dir():
+            continue
+        for _, text in _fact_files(other):
+            belief = derive_memory_belief(text)
+            if belief is not None:
+                ids.add(belief.id)
+    return ids
+
+
 def retire_mirror_versions(
     store: "MemoryStore", memory_dir: Path, *, dry_run: bool = True,
 ) -> MirrorVersionReport:
@@ -353,7 +367,9 @@ def retire_mirror_versions(
     exactly one fact file's current body. A mirrored belief that matches
     no file, or more than one, is listed and kept, and so is one that
     :func:`_kept_reason` keeps, with ``memory_dir``'s files as the files
-    read.
+    read. A belief without an anchor that is the current version of a fact
+    file in another project's claude-memory directory is kept too, since a
+    store can hold more than one project's beliefs.
 
     With ``dry_run=False`` it stores each file's current version as
     :func:`store_current_version` does, restore included, then retires
@@ -420,6 +436,7 @@ def _plan_mirror_versions(
         if is_claude_memory_id(bid, content)
     }
     pool = sorted((set(mirrored) | anchored_ids) - current_ids)
+    other_ids: set[str] | None = None
     anchors = store.get_doc_anchors_batch(pool)
     for bid in pool:
         mirror_uris = [
@@ -443,6 +460,11 @@ def _plan_mirror_versions(
             continue
         entry = (", ".join(owners), bid)
         reason = _kept_reason(store, belief, name_by_uri)
+        if reason is None and not mirror_uris:
+            if other_ids is None:
+                other_ids = _other_projects_current_ids(memory_dir)
+            if bid in other_ids:
+                reason = "elsewhere"
         if reason == "locked":
             report.locked.append(entry)
         elif reason == "elsewhere":
