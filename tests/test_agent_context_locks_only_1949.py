@@ -6,7 +6,7 @@ child process, with a temp repository store and a temp user store. The
 stores hold locks and non-lock beliefs whose words match the dispatch
 prompt, so a block that still ran keyword retrieval would carry them.
 
-Payload fields come from the Claude Code hooks reference
+Payload fields come from the host's hooks reference
 (https://code.claude.com/docs/en/hooks): `permission_mode` is a common
 input field whose values include `"auto"`, and a tool event fired inside a
 subagent carries `agent_id` and `agent_type`. A top-level session started
