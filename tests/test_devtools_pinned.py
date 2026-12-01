@@ -214,14 +214,28 @@ def test_pinned_real_local_bin_dropped(root: Path, tmp_path: Path, monkeypatch: 
     caller = {"PATH": os.pathsep.join([str(local_bin), "/usr/bin", str(fake_home / ".local" / "." / "bin")])}
     built = pinned_env.build(root, "n", caller)
     assert shutil.which("claude", path=built.env["PATH"]) is None
-    assert built.env["PATH"].split(os.pathsep) == ["/usr/bin"]
+    assert built.env["PATH"].split(os.pathsep) == [built.env["UV_TOOL_BIN_DIR"], "/usr/bin"]
 
 
 def test_pinned_tree_venv_first_on_path(root: Path, tmp_path: Path) -> None:
     tree = tmp_path / "tree"
     (tree / ".venv" / "bin").mkdir(parents=True)
     built = pinned_env.build(root, "n", {"PATH": "/usr/bin"}, tree=tree)
-    assert built.env["PATH"].split(os.pathsep) == [str(tree / ".venv" / "bin"), "/usr/bin"]
+    assert built.env["PATH"].split(os.pathsep) == [str(tree / ".venv" / "bin"), built.env["UV_TOOL_BIN_DIR"], "/usr/bin"]
+
+
+def test_pinned_installed_tool_found_by_name(root: Path, tmp_path: Path) -> None:
+    # A tool the child installs lands in the pinned UV_TOOL_BIN_DIR; the caller's tool bin is dropped.
+    caller_bin = tmp_path / "caller_bin"
+    for folder in (caller_bin, root / "n" / "home" / ".local" / "bin"):
+        folder.mkdir(parents=True)
+        tool = folder / "sometool"
+        tool.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        tool.chmod(0o755)
+    caller = {"PATH": os.pathsep.join([str(caller_bin), "/usr/bin"]), "UV_TOOL_BIN_DIR": str(caller_bin)}
+    built = pinned_env.build(root, "n", caller)
+    assert shutil.which("sometool", path=built.env["PATH"]) == str(root / "n" / "home" / ".local" / "bin" / "sometool")
+    assert str(caller_bin) not in built.env["PATH"].split(os.pathsep)
 
 
 def test_pinned_tree_without_venv_refused(root: Path, tmp_path: Path) -> None:
