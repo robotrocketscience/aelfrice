@@ -11,7 +11,8 @@ ran, delivered, finished, and matched-while-off cells, then a mark:
     == <absolute store path> ==
     id  | name | state | ran | delivered | finished | matched while off | mark
 
-A cell is a count over the last 7 days (dated when the logs cover less),
+A cell is a count over the last 7 days (dated when it starts later, at the
+row's first ran record or the source's oldest record),
 `0`, `never fired`, `log missing: <path>`, `log off`, `no counter`,
 `out of reach: <reason>`, `blocked by B02`, or `-` where the column does
 not apply to the row.
