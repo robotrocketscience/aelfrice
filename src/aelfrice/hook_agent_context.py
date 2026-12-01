@@ -187,9 +187,8 @@ def _do_inject(
 ) -> None:
     """Core hook body. Returns silently (passthrough) on any miss.
 
-    Lazy imports keep the cold-start path light: retrieval / store
-    import cost is paid only on an actual Agent dispatch with a
-    resolvable store.
+    Lazy imports keep the cold-start path light: store import cost is
+    paid only on an actual Agent dispatch with a resolvable store.
     """
     if _is_disabled() or _skips_payload(payload):
         return
@@ -241,7 +240,7 @@ def _do_inject(
         hits = l0_lock_set(
             store, user_locks=read_user_locks(store.db_path, stderr=stderr),
         )
-        # Same post-retrieve filters as the UserPromptSubmit lane: the
+        # Same filters as the UserPromptSubmit lane applies: the
         # worker inherits the parent session's project-context scoping
         # (#858) and session scope-outs (#856). Intra-package private
         # reuse, same precedent as hook_search_tool -> retrieval._lock_topic.
