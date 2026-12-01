@@ -378,9 +378,9 @@ def test_s0_01_status_survives_a_turn_log_dir_it_cannot_encode(
     _append(_log(c), _h04_ran(_stamp(), str(c.dir / "s2_x\ud800y"), "s1"))
     st = _status_ok(c, "an H04 turn_log_dir holding a lone surrogate")
     cell = st.group.cell("H04", "delivered")
-    assert cell.startswith("log missing: ") and "s2_x" in cell, (
-        f"H04 delivered doesn't name the missing folder: {cell!r}"
-    )
+    # The surrogate prints as its backslash escape, `\ud800`.
+    want = f"log missing: {s.escape(str(c.dir))}/s2_x\\ud800y"
+    assert cell == want, f"H04 delivered: {cell!r}, want {want!r}"
 
 
 @pytest.mark.stage0_case("S0-09")
@@ -392,16 +392,27 @@ def test_s0_09_status_prints_a_store_path_it_cannot_encode(
     # The environment carries the path's 0xff byte as is. APFS refuses a
     # folder name that isn't UTF-8, so the store is missing.
     path = c.dir / ("s3_x" + os.fsdecode(b"\xff") + "y") / "memory.db"
+    # The byte decodes to the lone surrogate U+DCFF, printed as `\udcff`.
+    shown = f"{c.dir}/s3_x\\udcffy/memory.db"
+    if args:
+        # The store list names it too, so it gets a group.
+        listing = c.home / ".aelfrice" / "stores.jsonl"
+        listing.parent.mkdir(parents=True, exist_ok=True)
+        listing.write_text(json.dumps({"path": str(path)}) + "\n", encoding="utf-8")
     over = {"AELFRICE_DB": str(path), "LC_ALL": "en_US.UTF-8"}
     r = c.aelf("status", *args, over=over)
     assert r.returncode == 0, (
         f"aelf status {' '.join(args)} exited {r.returncode}: {r.stderr[-400:]}"
     )
     assert "Traceback" not in r.stderr, f"traceback on stderr: {r.stderr[-400:]}"
-    heads = [ln for ln in r.stdout.splitlines() if ln.startswith("store: ")]
-    assert any("s3_x" in ln for ln in heads), (
-        f"no store line naming the store:\n{r.stdout[:600]}"
-    )
+    lines = r.stdout.splitlines()
+    want = f"store:             {shown}"
+    assert want in lines, f"no line {want!r}:\n{r.stdout[:600]}"
+    if args:
+        head = f"== {s.escape(str(c.dir))}/s3_x\\udcffy/memory.db =="
+        assert head in lines, f"no group header {head!r}:\n{r.stdout[:900]}"
+        nxt = lines[lines.index(head) + 1]
+        assert nxt == "store missing", f"the store's group reads {nxt!r}"
 
 
 def _head_lines(text: str) -> list[str]:
