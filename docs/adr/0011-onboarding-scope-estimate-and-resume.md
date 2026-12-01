@@ -29,5 +29,5 @@ Onboarding is the one point where host agents label a whole corpus. Each label c
 ## Consequences
 
 - **Positive:** the user sees the cost before any agent runs, and an interrupted run loses no labels.
-- **Negative:** reading past transcripts is not built; tracked by #2030. The backfill command is not built; tracked by #2031. `aelf doctor --classify-orphans` can still type beliefs outside onboarding through an API key; its removal is tracked by #2029.
-- **Neutral:** the rest is built: reading docs, code, git history, and a named folder, the estimate, resume, and the corroboration (#1615), size (#1616), and retired-content (#1673) rules. Labeling edges at onboarding was reopened as a separate question and isn't part of this decision.
+- **Negative:** reading past transcripts is not built; tracked by #2030. The backfill command is not built; tracked by #2031.
+- **Neutral:** the rest is built: reading docs, code, git history, and a named folder, the estimate, resume, and the corroboration (#1615), size (#1616), and retired-content (#1673) rules. Onboarding also has host agents label candidate pairs of beliefs as edges (PR #2064), and that labeling isn't part of this decision. Each such edge carries `edges.writer = "onboard"`, and the default readers skip it.
