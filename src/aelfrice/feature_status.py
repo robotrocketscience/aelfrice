@@ -324,7 +324,13 @@ def format_table(rows: Sequence[Sequence[str]]) -> list[str]:
 
 
 def _byte_key(text: str) -> bytes:
-    return text.encode("utf-8", "surrogateescape")
+    """`text` as the bytes it was decoded from, for sorting names and paths
+    in byte order. A lone surrogate that surrogateescape can't map back to a
+    byte sorts by its UTF-8 form instead, so any string gets a key."""
+    try:
+        return text.encode("utf-8", "surrogateescape")
+    except UnicodeEncodeError:
+        return text.encode("utf-8", "surrogatepass")
 
 
 def _utc_date(seconds: int) -> str:
