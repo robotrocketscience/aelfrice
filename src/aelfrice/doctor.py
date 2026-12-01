@@ -984,7 +984,7 @@ def diagnose(
         report.search_tool_telemetry_path = tel_path
         try:
             report.search_tool_telemetry = diagnose_search_tool_telemetry(tel_path)
-        except ValueError:
+        except (ValueError, TypeError, OSError):
             report.search_tool_telemetry_corrupt = True
     # #1652: a per-user config the bounded walk no longer reads.
     try:
@@ -1030,7 +1030,7 @@ def diagnose(
             report.user_prompt_submit_telemetry = (
                 diagnose_user_prompt_submit_telemetry(ups_tel_path)
             )
-        except ValueError:
+        except (ValueError, TypeError, OSError):
             report.user_prompt_submit_telemetry_corrupt = True
     # #696: HRR persist-state block — populate when hrr_store_path is
     # provided. Uses a transient HRRStructIndexCache instance (read-only,
@@ -2382,7 +2382,7 @@ def _format_telemetry_section(report: DoctorReport, lines: list[str]) -> None:
     lines.append(f"  file: {report.search_tool_telemetry_path}")
     if report.search_tool_telemetry_corrupt:
         lines.append(
-            "  status: CORRUPT — file exists but contains malformed JSON; "
+            "  status: CORRUPT (the file exists but cannot be read as telemetry); "
             "delete it to reset the ring buffer."
         )
     elif report.search_tool_telemetry is None:
@@ -2409,7 +2409,7 @@ def _format_user_prompt_submit_telemetry_section(
     lines.append(f"  file: {report.user_prompt_submit_telemetry_path}")
     if report.user_prompt_submit_telemetry_corrupt:
         lines.append(
-            "  status: CORRUPT — file exists but contains malformed JSON; "
+            "  status: CORRUPT (the file exists but cannot be read as telemetry); "
             "delete it to reset the ring buffer."
         )
     elif report.user_prompt_submit_telemetry is None:
