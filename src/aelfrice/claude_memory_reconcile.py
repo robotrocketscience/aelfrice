@@ -290,20 +290,28 @@ def _holds(store: "MemoryStore", source_uri: str, belief_id: str) -> bool:
     return True
 
 
+# What the repair's ``--apply`` does to a fact file's current version.
+CURRENT_KEEP: Final[str] = "keep"
+CURRENT_STORE: Final[str] = "store"
+CURRENT_RESTORE: Final[str] = "restore"
+CURRENT_ANCHOR: Final[str] = "anchor"
+CURRENT_STAYS_RETIRED: Final[str] = "stays retired"
+
+
 @dataclass
 class MirrorVersionReport:
     """Outcome of :func:`retire_mirror_versions` (#2023).
 
-    Each list entry pairs fact file names with a belief id. ``current``
-    holds ``None`` for a file whose belief isn't stored yet.
-    ``retired_current`` maps each current id that is retired to whether
-    ``--apply`` restores it.
+    Each list entry pairs fact file names with a belief id. Each
+    ``current`` entry also names what ``--apply`` does to the file's
+    current version: one of the ``CURRENT_*`` values. Its id is ``None``
+    for a version a dry run finds not stored yet.
     """
 
     dry_run: bool
     files_read: int = 0
-    current: list[tuple[str, str | None]] = field(
-        default_factory=list[tuple[str, str | None]],
+    current: list[tuple[str, str | None, str]] = field(
+        default_factory=list[tuple[str, str | None, str]],
     )
     candidates: list[tuple[str, str]] = field(
         default_factory=list[tuple[str, str]],
@@ -314,7 +322,6 @@ class MirrorVersionReport:
     elsewhere: list[tuple[str, str]] = field(
         default_factory=list[tuple[str, str]],
     )
-    retired_current: dict[str, bool] = field(default_factory=dict[str, bool])
     unattributed: list[str] = field(default_factory=list[str])
     ambiguous: list[str] = field(default_factory=list[str])
     retired: int = 0
@@ -396,6 +403,28 @@ def retire_mirror_versions(
     return report
 
 
+def _current_action(
+    store: "MemoryStore", stored: Belief | None, belief: Belief,
+    source_uri: str,
+) -> str:
+    """What :func:`store_current_version` does to the file at
+    ``source_uri`` whose body derives ``belief``, with ``stored`` the
+    belief that holds its text now. A belief another source stored is
+    never anchored, so it is kept as it is.
+    """
+    if stored is None:
+        return CURRENT_STORE
+    if stored.valid_to is not None:
+        if _mirror_retired(store, stored.id):
+            return CURRENT_RESTORE
+        return CURRENT_STAYS_RETIRED
+    if stored.id == belief.id and all(
+        a.doc_uri != source_uri for a in store.get_doc_anchors(stored.id)
+    ):
+        return CURRENT_ANCHOR
+    return CURRENT_KEEP
+
+
 def _plan_mirror_versions(
     store: "MemoryStore", memory_dir: Path, *, dry_run: bool,
 ) -> tuple[MirrorVersionReport, list[tuple[str, Belief]]]:
@@ -419,13 +448,12 @@ def _plan_mirror_versions(
         stored = store.get_belief_by_content_hash(
             belief.content_hash, include_retired=True,
         )
-        report.current.append((path.name, stored.id if stored else None))
+        report.current.append((
+            path.name, stored.id if stored else None,
+            _current_action(store, stored, belief, source_uri),
+        ))
         if stored is not None:
             current_ids.add(stored.id)
-            if stored.valid_to is not None:
-                report.retired_current[stored.id] = _mirror_retired(
-                    store, stored.id,
-                )
         anchored_ids.update(store.list_active_belief_ids_for_document(source_uri))
         by_first_line.setdefault(_first_line(belief.content), []).append(
             path.name,
@@ -474,6 +502,18 @@ def _plan_mirror_versions(
     return report, derived
 
 
+_CURRENT_WRITES: Final[frozenset[str]] = frozenset(
+    {CURRENT_STORE, CURRENT_RESTORE, CURRENT_ANCHOR},
+)
+_CURRENT_NOTES: Final[dict[str, str]] = {
+    CURRENT_KEEP: "",
+    CURRENT_STORE: "",
+    CURRENT_RESTORE: "retired; --apply restores it",
+    CURRENT_ANCHOR: "not anchored; --apply anchors it",
+    CURRENT_STAYS_RETIRED: "retired outside the mirror; stays retired",
+}
+
+
 def format_mirror_version_report(report: MirrorVersionReport) -> str:
     """Human-readable rendering of :func:`retire_mirror_versions`.
 
@@ -481,20 +521,12 @@ def format_mirror_version_report(report: MirrorVersionReport) -> str:
     """
     verb = "would retire" if report.dry_run else "retired"
     lines = [f"claude-memory fact files read: {report.files_read}"]
-    for name, bid in report.current:
+    for name, bid, action in report.current:
         if bid is None:
             lines.append(f"  {name}: current version not stored yet")
-        elif bid not in report.retired_current:
-            lines.append(f"  {name}: current {bid}")
-        elif report.retired_current[bid]:
-            lines.append(
-                f"  {name}: current {bid} (retired; --apply restores it)",
-            )
         else:
-            lines.append(
-                f"  {name}: current {bid} "
-                "(retired outside the mirror; stays retired)",
-            )
+            note = _CURRENT_NOTES[action]
+            lines.append(f"  {name}: current {bid}{note and f' ({note})'}")
     lines.append(f"earlier versions: {len(report.candidates)}")
     for name, bid in report.candidates:
         lines.append(f"  {name}: {verb} {bid}")
@@ -513,14 +545,13 @@ def format_mirror_version_report(report: MirrorVersionReport) -> str:
             lines.extend(f"  {e}" for e in entries)
     if not report.dry_run:
         lines.append(f"retired {report.retired} belief(s).")
-    elif (
-        report.candidates or any(report.retired_current.values())
-        or any(b is None for _, b in report.current)
+    elif report.candidates or any(
+        action in _CURRENT_WRITES for _, _, action in report.current
     ):
         lines.append(
-            "dry run: re-run with --apply to store or restore each current "
-            "version and retire the earlier ones (`aelf restore <id>` undoes "
-            "one)."
+            "dry run: re-run with --apply to store, restore or anchor each "
+            "current version and retire the earlier ones (`aelf restore <id>` "
+            "undoes one)."
         )
     else:
         lines.append("nothing to do.")
