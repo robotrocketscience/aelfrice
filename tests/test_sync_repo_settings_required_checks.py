@@ -79,7 +79,11 @@ def _stage(tmp_path: Path, rules: list[dict[str, object]] | None = None) -> Path
 
 
 def _run(
-    tmp_path: Path, answers: Path, *args: str, ruleset_id: str | None = None
+    tmp_path: Path,
+    answers: Path,
+    *args: str,
+    ruleset_id: str | None = None,
+    repo: str | None = None,
 ) -> tuple[subprocess.CompletedProcess[str], list[list[str]]]:
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
@@ -98,6 +102,8 @@ def _run(
     }
     if ruleset_id is not None:
         env["RULESET_ID"] = ruleset_id
+    if repo is not None:
+        env["REPO"] = repo
     proc = subprocess.run(
         ["bash", str(_SCRIPT), *args],
         capture_output=True,
@@ -230,3 +236,16 @@ def test_a_ruleset_id_that_is_not_a_number_exits_2_before_any_call(
     assert proc.returncode == 2, proc
     assert calls == []
     assert "RULESET_ID" in proc.stderr
+
+
+def test_another_repo_without_a_ruleset_id_exits_2_before_any_call(tmp_path: Path) -> None:
+    proc, calls = _run(tmp_path, _stage(tmp_path), "--dry-run", repo="someone/fork")
+    assert proc.returncode == 2, proc
+    assert calls == []
+    assert "RULESET_ID" in proc.stderr
+
+
+def test_another_repo_with_a_ruleset_id_reads_that_repo(tmp_path: Path) -> None:
+    proc, calls = _run(tmp_path, _stage(tmp_path), "--dry-run", repo="someone/fork", ruleset_id="7")
+    assert proc.returncode != 2, proc
+    assert calls[0][:3] == ["repo", "view", "someone/fork"]
