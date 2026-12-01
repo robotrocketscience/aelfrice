@@ -374,24 +374,38 @@ def test_onboarding_reads_any_folder_it_is_given(tmp_path: Path) -> None:
 def test_onboarding_shows_the_usage_estimate_before_any_subagent_runs(
     tmp_path: Path,
 ) -> None:
-    """The shipped `/aelf:onboard` command prints the estimate in step 3,
-    before step 4 dispatches the batches, and `--emit-candidates` prints
-    what the estimate is computed from: each sentence's text and source."""
+    """The shipped `/aelf:onboard` command shows the `--check` estimate and
+    waits for confirmation before the step that emits the work, which comes
+    before the first step that starts a subagent. `--emit-candidates`
+    without `--yes` prints the estimate and hands out nothing, and with
+    `--yes` it prints what the estimate is computed from: each sentence's
+    text and source."""
     command = (_REPO / "src" / "aelfrice" / "slash_commands" / "onboard.md").read_text(
         encoding="utf-8",
     )
-    steps = {
-        m.group(1): m.start()
-        for m in re.finditer(r"^(\d+[a-z]?)\. ", command, flags=re.MULTILINE)
-    }
-    estimate = command.index("**Token estimate.**")
-    block = command.index("**Print exactly one block**")
-    dispatch = steps["4"]
+    starts = [
+        (m.start(), m.group(1))
+        for m in re.finditer(r"^(\d+)\. ", command, flags=re.MULTILINE)
+    ]
+
+    def step_of(text: str) -> int:
+        """The number of the step whose body first holds `text`."""
+        at = command.find(text)
+        if at < 0 or not starts or at < starts[0][0]:
+            raise SetupError(f"onboard.md has no step holding {text!r}")
+        return int([n for start, n in starts if start <= at][-1])
+
+    estimate = step_of("**Show the estimate and ask for confirmation.**")
+    check = step_of("--check")
+    emit = step_of("--emit-candidates --yes")
+    dispatch = step_of("start a subagent")
     env = _store(tmp_path)
-    sentences = _sentences(_emit(env, _corpus_repo(tmp_path / "repo")))
+    repo = _corpus_repo(tmp_path / "repo")
+    unconfirmed = _ok(_run(env, "aelf", "onboard", str(repo), "--emit-candidates")).stdout
+    sentences = _sentences(_emit(env, repo))
     assert (
-        steps["3"] < estimate < block < dispatch,
-        "subagent" in command[dispatch:command.index("\n", dispatch)].lower(),
+        estimate == check < emit < dispatch,
+        "estimated subagent calls:" in unconfirmed and '"sentences"' not in unconfirmed,
         bool(sentences) and all({"text", "source"} <= s.keys() for s in sentences),
     ) == (True, True, True)
 
