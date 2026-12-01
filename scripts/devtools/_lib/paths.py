@@ -7,6 +7,7 @@ tree. `resolve_under` resolves a path with `os.path.realpath`, refuses it
 outside the root, and passes it to `refuse_live`, which refuses:
 
   * whatever the census guard `guard.live_reason` refuses;
+  * the folder `AELFRICE_TRANSCRIPTS_DIR` names, and anything below it;
   * a path when it, or a folder between it and the root, holds a `.git`
     entry, so a repository inside the root stays out of reach;
   * anything under the real home's host config folders.
@@ -79,6 +80,9 @@ def refuse_live(path: Path, root: Path) -> None:
     why = census.guard.live_reason(path)
     if why:
         raise PathRefused(f"the path is a live store location ({why})")
+    transcripts = os.environ.get("AELFRICE_TRANSCRIPTS_DIR")
+    if transcripts and (_real(path).is_relative_to(_real(transcripts)) or census.guard.inside(path, Path(transcripts))):
+        raise PathRefused("the path is in the transcripts folder AELFRICE_TRANSCRIPTS_DIR names")
     for folder in (path, *path.parents):
         if folder == root:
             break

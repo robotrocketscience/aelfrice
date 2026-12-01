@@ -293,6 +293,30 @@
       "tests": [
         "tests/test_devtools_paths.py::test_paths_host_xdg_folder_refused"
       ]
+    },
+    {
+      "id": "transcripts-check-deleted",
+      "row": "refuse_live returns early (transcripts folder)",
+      "break": "call site",
+      "kind": "anchor",
+      "file": "scripts/devtools/_lib/paths.py",
+      "old": "        raise PathRefused(\"the path is in the transcripts folder AELFRICE_TRANSCRIPTS_DIR names\")\n",
+      "new": "        pass\n",
+      "tests": [
+        "tests/test_devtools_paths.py::test_paths_transcripts_folder_refused"
+      ]
+    },
+    {
+      "id": "transcripts-unread",
+      "row": "refuse_live returns early (transcripts folder)",
+      "break": "computation",
+      "kind": "anchor",
+      "file": "scripts/devtools/_lib/paths.py",
+      "old": "    transcripts = os.environ.get(\"AELFRICE_TRANSCRIPTS_DIR\")\n",
+      "new": "    transcripts = None\n",
+      "tests": [
+        "tests/test_devtools_paths.py::test_paths_transcripts_folder_refused"
+      ]
     }
   ]
 }
