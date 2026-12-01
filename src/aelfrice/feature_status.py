@@ -362,6 +362,11 @@ def _env_bool(env: Mapping[str, str], name: str) -> bool | None:
 # ---------------------------------------------------------------------------
 # Reading sources
 # ---------------------------------------------------------------------------
+#
+# Paths read from a log or the store list are checked with `os.path.exists`,
+# `isdir`, and `isfile`, which return False on any OSError. On Python 3.12
+# and 3.13, `Path.exists`, `is_dir`, and `is_file` raise for a name that is
+# too long or a folder that can't be searched, which would stop the table.
 
 
 def _counters():
@@ -566,7 +571,7 @@ class StoreData:
             if t is not None:
                 timed.append((t, r))
         oldest = min((t for t, _ in timed), default=None)
-        return path, path.exists(), timed, oldest
+        return path, os.path.exists(path), timed, oldest
 
     def audit_source(self, keep: Callable[[Mapping[str, Any]], bool], *, off: bool) -> Source:
         path, exists, timed, oldest = self._audit
@@ -581,17 +586,18 @@ class StoreData:
         """The log's `key` times: the lines `keep` takes, and every line.
         A line whose `fields` hold the wrong type is skipped."""
         rows = [r for r in _read_jsonl(path) if _well_typed(r, fields or {})]
-        return _source(path, path.exists(),
+        return _source(path, os.path.exists(path),
                        _times((r for r in rows if keep(r)), key, self.latest),
                        _times(rows, key, self.latest), off=off)
 
     def folder_source(self, folder: Path) -> Source:
         rows: list[dict[str, Any]] = []
-        if folder.is_dir():
+        exists = os.path.isdir(folder)
+        if exists:
             for p in _jsonl_files(folder):
                 rows.extend(_read_jsonl(p))
         times = _times(rows, latest=self.latest)
-        return _source(folder, folder.is_dir(), times, times)
+        return _source(folder, exists, times, times)
 
     # -- store tables -------------------------------------------------------
 
@@ -635,7 +641,7 @@ class StoreData:
         every = self._column_times(f"SELECT {column} FROM {table}")
         kept = (self._column_times(f"SELECT {column} FROM {table} WHERE {where}", params)
                 if where else every)
-        return _source(self.store_path, self.store_path.exists(), kept, every)
+        return _source(self.store_path, os.path.exists(self.store_path), kept, every)
 
 
 # ---------------------------------------------------------------------------
@@ -1214,7 +1220,7 @@ def _turn_rows(folder: Path) -> list[dict[str, Any]]:
 
     rows = _read_jsonl(folder / TURNS_FILENAME)
     archive = folder / ARCHIVE_DIRNAME
-    if archive.is_dir():
+    if os.path.isdir(archive):
         for p in _jsonl_files(archive):
             rows.extend(_read_jsonl(p))
     return rows
@@ -1321,7 +1327,7 @@ class GroupRenderer:
                 sessions.add(session)
         ordered = sorted(folders, key=_byte_key)
         for f in ordered:
-            if not Path(f).is_dir():
+            if not os.path.isdir(f):
                 return Source(path=f, exists=False)
         rows: list[dict[str, Any]] = []
         for f in ordered:
@@ -1432,14 +1438,14 @@ def render_group(store_path: Path, ctx: Context) -> list[str]:
     from aelfrice.claude_memory import reconcile_sentinel_path
 
     head = f"== {escape_cell(str(store_path))} =="
-    if not store_path.is_file():
+    if not os.path.isfile(store_path):
         return [head, STORE_MISSING]
     states = dict(ctx.states)
     for row, (set_on, registered) in ctx.hooks.items():
         if row == "H09":
             mirror = ctx.mirror_setting
             if mirror is None:
-                mirror = reconcile_sentinel_path(store_path).exists()
+                mirror = os.path.exists(reconcile_sentinel_path(store_path))
             set_on = set_on and mirror
         states[row] = _hook_state_text(set_on, registered)
     group = GroupRenderer(store_path, states, ctx)
