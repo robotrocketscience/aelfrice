@@ -102,10 +102,15 @@ want_checks() {
 matches_desired() {
   jq --argjson names "$desired_names" 'map(.context) | sort == ($names | sort)' <<<"$1"
 }
-# --paginate prints one array per page; jq -s joins them.
-rules=$(gh api "repos/$REPO/rules/branches/main" --paginate)
-cur_checks=$(jq -cs --argjson id "$RULESET_ID" \
-  '[.[][] | select(.type == "required_status_checks" and .ruleset_id == $id) | .parameters.required_status_checks[]]' <<<"$rules")
+# checks_on_main: the required checks from ruleset RULESET_ID that apply
+# to main. GitHub lists only the rules of active rulesets that target the
+# branch. --paginate prints one array per page; jq -s joins them.
+rules_path="repos/$REPO/rules/branches/main"
+checks_on_main() {
+  gh api "$rules_path" --paginate | jq -cs --argjson id "$RULESET_ID" \
+    '[.[][] | select(.type == "required_status_checks" and .ruleset_id == $id) | .parameters.required_status_checks[]]'
+}
+cur_checks=$(checks_on_main)
 checks_match=$(matches_desired "$cur_checks")
 if [ "$cur_checks" = "[]" ]; then
   echo "warning: no required checks from ruleset $RULESET_ID apply to main. It may be" >&2
@@ -119,17 +124,18 @@ jq -rn --argjson cur "$cur_checks" --argjson names "$desired_names" '
   ($cur | map(.context)) as $c
   | ($names[] | (if IN($c[]) then "    " else "  + " end) + .),
     ($c[] | select(IN($names[]) | not) | "  - " + .)'
+echo "API calls --apply makes for the required checks, before any other write:"
+echo "  gh api $ruleset_path"
 if [ "$checks_match" = true ]; then
-  echo "API calls --apply makes for the required checks: none, they match."
+  echo "  (no PUT while the ruleset's list matches)"
 else
-  echo "API calls --apply makes for the required checks:"
-  echo "  gh api $ruleset_path"
   echo "  gh api -X PUT $ruleset_path --input -"
   echo "    body: the GET's name, target, enforcement, conditions, bypass_actors, and rules,"
   echo "    with the required_status_checks rule's list set to:"
   echo "    $(want_checks "$cur_checks")"
   echo "  gh api $ruleset_path"
 fi
+echo "  gh api $rules_path --paginate"
 
 if [ "$APPLY" -ne 1 ]; then
   bold "\nDry-run only. Re-run with --apply to write."
@@ -138,26 +144,54 @@ fi
 
 bold "\nApplying..."
 
-# Read the ruleset before any write, so a token that can't write it stops
-# the run here. A token without admin rights gets no bypass_actors, and a
-# PUT built from that response would drop the bypass list. The write
-# decision then comes from this read, the one the PUT body is built from.
+# Required checks first, so a failed write further down never leaves them
+# stale. Read the ruleset before any write, so a token that can't write it
+# stops the run here. A token without admin rights gets no bypass_actors,
+# and a PUT built from that response would drop the bypass list. The
+# write decision comes from this read, the one the PUT body is built
+# from, not from the rules read above.
 checks_rule='[.rules[] | select(.type == "required_status_checks")]'
 checks_list="$checks_rule | .[0].parameters.required_status_checks"
-if [ "$checks_match" != true ]; then
-  ruleset=$(gh api "$ruleset_path")
-  if ! jq -e '.bypass_actors | type == "array"' >/dev/null <<<"$ruleset"; then
-    echo "error: ruleset $RULESET_ID came back without bypass_actors." >&2
-    echo "  --apply needs an admin token to write it." >&2
+ruleset=$(gh api "$ruleset_path")
+if ! jq -e '.bypass_actors | type == "array"' >/dev/null <<<"$ruleset"; then
+  echo "error: ruleset $RULESET_ID came back without bypass_actors." >&2
+  echo "  --apply needs an admin token to write it." >&2
+  exit 1
+fi
+if ! jq -e "$checks_rule | length == 1" >/dev/null <<<"$ruleset"; then
+  echo "error: ruleset $RULESET_ID has no required_status_checks rule, or more than one." >&2
+  echo "  This script only edits an existing rule; add it in the web UI first." >&2
+  exit 1
+fi
+ruleset_checks=$(jq -c "$checks_list" <<<"$ruleset")
+
+# PUT the ruleset read above with only the check list changed, then read
+# it back and compare.
+if [ "$(matches_desired "$ruleset_checks")" != true ]; then
+  jq --argjson want "$(want_checks "$ruleset_checks")" \
+    '{name, target, enforcement, conditions, bypass_actors,
+      rules: (.rules | map(if .type == "required_status_checks"
+        then .parameters.required_status_checks = $want else . end))}' <<<"$ruleset" \
+    | gh api -X PUT "$ruleset_path" --input - >/dev/null
+  after=$(gh api "$ruleset_path")
+  after_checks=$(jq -c "$checks_list" <<<"$after")
+  if [ "$(matches_desired "$after_checks")" != true ] \
+    || ! jq -en --argjson a "$ruleset" --argjson b "$after" \
+      '($a.bypass_actors | sort) == ($b.bypass_actors | sort)' >/dev/null; then
+    echo "error: ruleset $RULESET_ID after the PUT has required checks $after_checks" >&2
+    echo "  or a changed bypass_actors. Read it with: gh api $ruleset_path" >&2
     exit 1
   fi
-  if ! jq -e "$checks_rule | length == 1" >/dev/null <<<"$ruleset"; then
-    echo "error: ruleset $RULESET_ID has no required_status_checks rule, or more than one." >&2
-    echo "  This script only edits an existing rule; add it in the web UI first." >&2
-    exit 1
-  fi
-  ruleset_checks=$(jq -c "$checks_list" <<<"$ruleset")
-  checks_match=$(matches_desired "$ruleset_checks")
+fi
+
+# The list in the ruleset counts only when main enforces it. This script
+# never changes the ruleset's enforcement or its target branches.
+main_checks=$(checks_on_main)
+if [ "$(matches_desired "$main_checks")" != true ]; then
+  echo "error: the rules on main carry required checks $main_checks from ruleset $RULESET_ID." >&2
+  echo "  Its enforcement is $(jq -r .enforcement <<<"$ruleset") and it targets" >&2
+  echo "  $(jq -c .conditions.ref_name.include <<<"$ruleset"); it must be active on main." >&2
+  exit 1
 fi
 
 # About blurb + homepage + features in one call.
@@ -186,25 +220,6 @@ if [ -n "$to_add" ]; then
     [ -z "$t" ] && continue
     gh repo edit "$REPO" --add-topic "$t" >/dev/null
   done <<<"$to_add"
-fi
-
-# Required checks: PUT the ruleset read above with only the check list
-# changed, then read it back and compare.
-if [ "$checks_match" != true ]; then
-  jq --argjson want "$(want_checks "$ruleset_checks")" \
-    '{name, target, enforcement, conditions, bypass_actors,
-      rules: (.rules | map(if .type == "required_status_checks"
-        then .parameters.required_status_checks = $want else . end))}' <<<"$ruleset" \
-    | gh api -X PUT "$ruleset_path" --input - >/dev/null
-  after=$(gh api "$ruleset_path")
-  after_checks=$(jq -c "$checks_list" <<<"$after")
-  if [ "$(matches_desired "$after_checks")" != true ] \
-    || ! jq -en --argjson a "$ruleset" --argjson b "$after" \
-      '($a.bypass_actors | sort) == ($b.bypass_actors | sort)' >/dev/null; then
-    echo "error: ruleset $RULESET_ID after the PUT has required checks $after_checks" >&2
-    echo "  or a changed bypass_actors. Read it with: gh api $ruleset_path" >&2
-    exit 1
-  fi
 fi
 
 bold "Done."
