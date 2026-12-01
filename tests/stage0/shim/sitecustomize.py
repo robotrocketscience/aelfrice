@@ -221,33 +221,59 @@ if _targets:
 
     sys.meta_path.insert(0, _PatchFinder())
 
-# Stat fault: S0_OSERROR_PATHS is an os.pathsep list of paths. For each,
-# Path.is_dir and Path.is_file raise OSError (name too long), as Python
-# 3.12 and 3.13 do for a path too long for the OS or one under a folder
-# with mode 000, where 3.14 returns False. S0_CALL_LOG, as above, gets
-# one `<method> <path>` line per raise.
+# Stat fault: S0_OSERROR_PATHS is an os.pathsep list of paths. os.stat
+# and os.lstat raise OSError (name too long) for each, as the OS does for
+# a name too long for it, and S0_CALL_LOG, as above, gets one
+# `<function> <path>` line per raise. Path.exists, is_dir, and is_file
+# behave as on Python 3.12: they call stat and re-raise any OSError but
+# ENOENT, ENOTDIR, EBADF, and ELOOP, where 3.14 returns False.
+# os.path.exists, isdir, and isfile return False on any OSError.
 _stat_marked = {
     p for p in os.environ.get("S0_OSERROR_PATHS", "").split(os.pathsep) if p
 }
 if _stat_marked:
     import errno as _errno
     import pathlib as _pathlib
+    import stat as _stat
 
     def _stat_fault(name):
-        orig = getattr(_pathlib.Path, name)
+        orig = getattr(os, name)
 
-        def wrapped(self, *a, _o=orig, **k):
-            text = os.fspath(self)
-            if text in _stat_marked:
-                log = os.environ.get("S0_CALL_LOG", "")
-                if log and os.path.isabs(log):
-                    with open(log, "a", encoding="utf-8", errors="backslashreplace") as fh:
-                        fh.write(f"{name} {text}\n")
-                code = _errno.ENAMETOOLONG
-                raise OSError(code, os.strerror(code), text)
-            return _o(self, *a, **k)
+        def wrapped(path, *a, _o=orig, **k):
+            if not isinstance(path, int):
+                text = os.fsdecode(os.fspath(path))
+                if text in _stat_marked:
+                    log = os.environ.get("S0_CALL_LOG", "")
+                    if log and os.path.isabs(log):
+                        with open(
+                            log, "a", encoding="utf-8", errors="backslashreplace"
+                        ) as fh:
+                            fh.write(f"{name} {text}\n")
+                    code = _errno.ENAMETOOLONG
+                    raise OSError(code, os.strerror(code), text)
+            return _o(path, *a, **k)
 
-        setattr(_pathlib.Path, name, wrapped)
+        setattr(os, name, wrapped)
 
-    _stat_fault("is_dir")
-    _stat_fault("is_file")
+    _stat_fault("stat")
+    _stat_fault("lstat")
+
+    _ignored = (_errno.ENOENT, _errno.ENOTDIR, _errno.EBADF, _errno.ELOOP)
+
+    def _as_312(test):
+        def check(self, *, follow_symlinks=True):
+            try:
+                st = self.stat(follow_symlinks=follow_symlinks)
+            except OSError as e:
+                if getattr(e, "errno", None) not in _ignored:
+                    raise
+                return False
+            except ValueError:
+                return False
+            return test(st.st_mode)
+
+        return check
+
+    _pathlib.Path.exists = _as_312(lambda _mode: True)
+    _pathlib.Path.is_dir = _as_312(_stat.S_ISDIR)
+    _pathlib.Path.is_file = _as_312(_stat.S_ISREG)

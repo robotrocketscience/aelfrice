@@ -1,15 +1,20 @@
 """Stage 0: a path `aelf status` can't stat reads as not there.
 
-On Python 3.12 and 3.13, `Path.is_dir` and `Path.is_file` raise OSError
-for a path too long for the OS or one under a folder with mode 000; 3.14
-returns False. Status takes such a path, read from a counters line, the
-store list, or `AELFRICE_USER_DB`, as one that isn't there: a turn log
-folder reads `log missing: <path>`, a listed store `store missing`, an
-archive folder as no archive, and the user store `locks: 0`.
+On Python 3.12 and 3.13, `Path.exists`, `Path.is_dir`, and `Path.is_file`
+raise OSError for a path too long for the OS or one under a folder with
+mode 000; 3.14 returns False. Status takes such a path, read from a
+counters line, the store list, `AELFRICE_USER_DB`, or a log beside the
+store, as one that isn't there: a turn log folder reads `log missing:
+<path>`, a listed store `store missing`, an archive folder as no archive,
+the user store `locks: 0`, and a log beside the store `log missing:
+<path>`. An absent reconcile sentinel it can't stat leaves the table as
+a run with no fault prints it.
 
-Each case builds the real path and also names it to the test shim's stat
-fault (S0_OSERROR_PATHS), which makes both methods raise for it, so the
-case fails on every Python where status lets the error through.
+Each stat case names its path to the test shim's stat fault
+(S0_OSERROR_PATHS): `os.stat` and `os.lstat` raise for it, and the Path
+methods behave as on Python 3.12, so the case fails on every Python where
+status lets the error through, whether it checks with a Path method or
+with `os.path`.
 """
 
 from __future__ import annotations
@@ -82,7 +87,7 @@ def _mode_000(folder: Path) -> Generator[None]:
 def _status(c: s.Case, *args: str, over: dict[str, str]) -> list[str]:
     r = c.aelf("status", *args, over=over)
     assert r.returncode == 0, (
-        f"aelf status {' '.join(args)} exited {r.returncode}: {r.stderr[-600:]}"
+        f"aelf status {' '.join(args)} exited {r.returncode}: {r.stderr[-2000:]}"
     )
     assert "Traceback" not in r.stderr, f"traceback on stderr: {r.stderr[-600:]}"
     return r.stdout.splitlines()
@@ -173,3 +178,44 @@ def test_s0_09_user_store_status_cant_stat_reads_no_locks(
     assert want in lines, (
         f"no `locks: 0` user store line: {[ln for ln in lines if 'user' in ln]}"
     )
+
+
+def _rows(lines: list[str]) -> list[str]:
+    g = s.parse_status("\n".join(lines), "", 0).group
+    return [g.rows[rid].raw for rid in g.order]
+
+
+@pytest.mark.stage0_case("S0-01")
+@pytest.mark.parametrize(
+    ("log", "row"), [("hook_audit.jsonl", "H01"), ("feed.jsonl", "B06")]
+)
+def test_s0_01_log_beside_store_status_cant_stat_reads_log_missing(
+    run: s.RunFolder, log: str, row: str
+) -> None:
+    c = run.case(f"s0_st_log_{row}").seeded()
+    _fired(c)
+    # B06's ran and first delivery lines make status read the feed log for
+    # its delivered cell, with no zero for a missing log.
+    for event in ("ran", "first_delivery"):
+        line = {"feature": "B06", "event": event, "ts": _stamp()}
+        _append(c.store_dir / "feature_counters.jsonl", json.dumps(line))
+    path = c.store_dir / log
+    s.setup_ok(path.is_file(), f"{log} exists beside the store")
+    lines = _status(c, over=_fault(c, path))
+    _reached(c, path)
+    cell = s.parse_status("\n".join(lines), "", 0).group.cell(row, "delivered")
+    want = f"log missing: {s.escape(str(path))}"
+    assert cell == want, f"{row} delivered for a log status can't stat: {cell!r}"
+
+
+@pytest.mark.stage0_case("S0-01")
+def test_s0_01_sentinel_status_cant_stat_reads_as_absent(run: s.RunFolder) -> None:
+    c = run.case("s0_st_sentinel").seeded()
+    _fired(c)
+    # The sentinel is absent, so reading it as absent leaves the table as is.
+    path = c.store_dir / "claude-memory-reconciled"
+    s.setup_ok(not path.exists(), "the reconcile sentinel is absent")
+    want = _rows(_status(c, over={}))
+    got = _rows(_status(c, over=_fault(c, path)))
+    _reached(c, path)
+    assert got == want, "the table changed with a sentinel status can't stat"
