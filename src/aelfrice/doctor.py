@@ -1114,9 +1114,11 @@ def _telemetry_store(
     """Return the store whose folder holds the hooks' telemetry (#2055).
 
     With `project_root`, that is the store `db_path()` resolves from there,
-    where a hook fired in that project writes. Without it, `store_path`,
-    else the store resolved from the cwd. None for an in-memory store,
-    which has no folder, and when the store cannot be resolved.
+    where a hook fired in that project writes; a relative `AELFRICE_DB`
+    is taken from `project_root`, the folder that hook runs in. Without
+    it, `store_path`, else the store resolved from the cwd. None for an
+    in-memory store, which has no folder, and when the store cannot be
+    resolved.
     """
     if project_root is None and store_path is not None:
         store = Path(store_path)
@@ -1127,7 +1129,11 @@ def _telemetry_store(
             store = db_path(project_root)
         except Exception:  # noqa: BLE001 - fail-soft section
             return None
-    return None if str(store) == ":memory:" else store
+    if str(store) == ":memory:":
+        return None
+    if project_root is not None and not store.is_absolute():
+        store = project_root / store
+    return store
 
 
 def _tail_log(path: Path, n: int) -> tuple[str, ...]:
