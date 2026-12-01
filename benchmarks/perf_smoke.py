@@ -556,17 +556,17 @@ def main(argv: list[str] | None = None) -> int:
         finally:
             if args.work_dir is None:
                 shutil.rmtree(work, ignore_errors=True)
+        _write_json(
+            args.out,
+            {
+                "first": first,
+                "second": second,
+                "cells": [asdict(c) for c in verdict.cells],
+            },
+        )
     except (HarnessError, OSError, sqlite3.Error) as exc:
         print(f"perf-smoke: error: {exc}", file=sys.stderr)
         return EXIT_ERROR
-    _write_json(
-        args.out,
-        {
-            "first": first,
-            "second": second,
-            "cells": [asdict(c) for c in verdict.cells],
-        },
-    )
     print(_report(verdict))
     return verdict.exit_code
 
