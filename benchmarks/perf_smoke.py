@@ -533,7 +533,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--recorded", type=Path, default=DEFAULT_RECORDED)
     parser.add_argument(
         "--work-dir", type=Path, default=None,
-        help="where stores and fires live (default: a new temp dir, removed after)",
+        help=(
+            "keep each run's stores and fires in a new folder inside this one "
+            "(default: a new temp dir, removed after)"
+        ),
     )
     parser.add_argument(
         "--sizes", type=int, nargs="+", default=list(SIZES),
@@ -549,7 +552,14 @@ def main(argv: list[str] | None = None) -> int:
         recorded = load_recorded(args.recorded) if args.mode == "check" else {}
         if args.dry_run:
             return _dry_run(args.sizes, recorded, check=args.mode == "check")
-        work = args.work_dir or Path(tempfile.mkdtemp(prefix="aelf-perf-smoke-"))
+        if args.work_dir is None:
+            work = Path(tempfile.mkdtemp(prefix="aelf-perf-smoke-"))
+        else:
+            # A new private folder per run, so the run never follows, deletes,
+            # or reuses an entry it did not create, and runs never share one.
+            args.work_dir.mkdir(parents=True, exist_ok=True)
+            work = Path(tempfile.mkdtemp(prefix="run-", dir=args.work_dir))
+            print(f"perf-smoke: work dir {work}", file=sys.stderr)
         try:
             bench = Bench(work, args.sizes)
             if args.mode == "record":
