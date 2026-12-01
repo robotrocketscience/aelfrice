@@ -881,11 +881,16 @@ def _read_json_file(path: Path) -> dict[str, Any]:
 
 def _opt_outs(home: Path) -> tuple[frozenset[str], frozenset[str]]:
     """(hook names, host names) the opt-out file lists; both empty when the
-    file is missing, unreadable, or malformed."""
+    file is missing, unreadable, or malformed, or when checking for it
+    raises OSError, as `Path.exists` does on Python 3.12 and 3.13 under a
+    folder that can't be searched."""
     from aelfrice.auto_install import read_host_opt_outs, read_opt_outs
 
     path = home / ".aelfrice" / "opt-out-hooks.json"
-    return read_opt_outs(path), read_host_opt_outs(path)
+    try:
+        return read_opt_outs(path), read_host_opt_outs(path)
+    except OSError:
+        return frozenset(), frozenset()
 
 
 def _entry_present(settings: Sequence[Mapping[str, Any]], want: HookEntry) -> bool:
