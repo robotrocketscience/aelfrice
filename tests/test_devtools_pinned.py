@@ -310,6 +310,20 @@ def test_pinned_symlinked_subfolder_refused(root: Path, tmp_path: Path, caller_c
     assert list(outside.iterdir()) == []
 
 
+@pytest.mark.parametrize("sub", [".gitconfig", "memory.db", ".config", ".codex", ".claude", ".local", ".cache"])
+def test_pinned_symlinked_pin_refused(root: Path, tmp_path: Path, caller_cwd: Path, sub: str) -> None:
+    # Each pin under the home, file or folder, symlinked out of the root.
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    link = root / "default" / "home" / sub
+    link.parent.mkdir(parents=True)
+    link.symlink_to(outside / "target")
+    done = _pinned(["run", "--root", str(root), "--write", "--", sys.executable, "-c", "pass"], _caller(tmp_path), caller_cwd)
+    assert done.returncode == 2, done.stderr
+    assert "outside the allowed root" in done.stderr
+    assert list(outside.iterdir()) == []
+
+
 def test_pinned_missing_command_exits_1(root: Path, tmp_path: Path, caller_cwd: Path) -> None:
     missing = str(tmp_path / "no-such-command")
     done = _pinned(["run", "--root", str(root), "--write", "--", missing], _caller(tmp_path), caller_cwd)
