@@ -33,8 +33,8 @@ Rules, in the order they are tried for a row:
   log's oldest line instead.
 
 The mark is `suspect` when the row's state is on and its ran cell is
-`never fired` or zero, except on the rows above that show `out of reach`,
-`no counter`, or `blocked by B02`, or whose counter setting is off.
+`never fired` or zero, except on the rows above that show `out of reach`
+or `blocked by B02`, or whose counter setting is off.
 """
 from __future__ import annotations
 
