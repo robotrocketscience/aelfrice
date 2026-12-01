@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import os
 import re
+import stat
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -59,6 +60,7 @@ _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 class Pinned:
     env: dict[str, str]
     pins: dict[str, str]
+    root: Path
     home: Path
     cwd: Path
 
@@ -144,7 +146,7 @@ def build(
     env.update(pins)
     env["PATH"] = _path(caller, tree)
     work = paths.resolve_under(root, cwd if cwd is not None else os.path.join(name, "work"))
-    return Pinned(env=env, pins=pins, home=home, cwd=work)
+    return Pinned(env=env, pins=pins, root=root, home=home, cwd=work)
 
 
 def report(pinned: Pinned) -> dict[str, object]:
@@ -154,6 +156,19 @@ def report(pinned: Pinned) -> dict[str, object]:
 
 
 def make_folders(pinned: Pinned) -> None:
-    """Create the home, the store folders, and the working folder."""
+    """Create the home, the store folders, and the working folder.
+
+    Each folder is made one level at a time from the root, and each level
+    is checked with `os.lstat`, so a symlink planted after `build` is
+    refused instead of followed.
+    """
     for folder in (pinned.home / "user", pinned.home / "transcripts", pinned.cwd):
-        folder.mkdir(parents=True, exist_ok=True)
+        level = pinned.root
+        for part in folder.relative_to(pinned.root).parts:
+            level = level / part
+            try:
+                os.mkdir(level)
+            except FileExistsError:
+                pass
+            if not stat.S_ISDIR(os.lstat(level).st_mode):
+                raise paths.PathRefused("a folder under the root is a symlink or a file")

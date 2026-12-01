@@ -467,6 +467,30 @@
       "tests": [
         "tests/test_devtools_pinned.py::test_pinned_root_required"
       ]
+    },
+    {
+      "id": "make-folders-check-deleted",
+      "row": "make_folders follows a symlink planted after build",
+      "break": "call site",
+      "kind": "anchor",
+      "file": "scripts/devtools/_lib/env.py",
+      "old": "            if not stat.S_ISDIR(os.lstat(level).st_mode):\n                raise paths.PathRefused(\"a folder under the root is a symlink or a file\")\n",
+      "new": "",
+      "tests": [
+        "tests/test_devtools_pinned.py::test_pinned_make_folders_refuses_a_later_symlink"
+      ]
+    },
+    {
+      "id": "make-folders-follows-links",
+      "row": "make_folders follows a symlink planted after build",
+      "break": "computation",
+      "kind": "anchor",
+      "file": "scripts/devtools/_lib/env.py",
+      "old": "os.lstat(level)",
+      "new": "os.stat(level)",
+      "tests": [
+        "tests/test_devtools_pinned.py::test_pinned_make_folders_refuses_a_later_symlink"
+      ]
     }
   ]
 }
