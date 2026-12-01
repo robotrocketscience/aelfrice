@@ -196,3 +196,68 @@ def test_an_in_memory_store_has_no_telemetry_sections(
     )
     assert report.search_tool_telemetry_path is None
     assert report.user_prompt_submit_telemetry_path is None
+
+
+def test_project_root_anchors_a_relative_env_store(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A relative `AELFRICE_DB` names a store under the folder a hook runs
+    in, so `--project-root` from another folder reads the telemetry under
+    the project folder, not under doctor's own cwd."""
+    work = tmp_path / "work"
+    tel = work / "rel" / "telemetry"
+    tel.mkdir(parents=True)
+    (tel / "user_prompt_submit.jsonl").write_text(
+        json.dumps({"total_chars": 10, "n_returned": 1,
+                    "n_unique_content_hashes": 1}) + "\n",
+        encoding="utf-8",
+    )
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("AELFRICE_DB", "rel/memory.db")
+    report = diagnose(
+        user_settings=tmp_path / "no-user.json",
+        project_root=work,
+        hook_failures_log=tmp_path / "none.log",
+        aelfrice_projects_dir=tmp_path / "none",
+        store_path="rel/memory.db",
+    )
+    assert report.user_prompt_submit_telemetry_path == (
+        tel / "user_prompt_submit.jsonl"
+    )
+    assert report.user_prompt_submit_telemetry is not None
+    assert report.user_prompt_submit_telemetry.fire_count == 1
+
+
+@pytest.mark.parametrize(("name", "row"), [
+    ("search_tool_hook.jsonl", {"latency_ms": [], "injected_l0": 1}),
+    ("user_prompt_submit.jsonl", {"total_chars": [], "n_returned": 1}),
+])
+@pytest.mark.parametrize("unreadable", [False, True])
+def test_unusable_telemetry_is_reported_not_raised(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    name: str, row: dict[str, object], unreadable: bool,
+) -> None:
+    """A telemetry file doctor cannot read, or a row whose number field
+    holds a list, marks that section corrupt; doctor still returns a
+    report."""
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    store = tmp_path / "store" / "memory.db"
+    path = store.parent / "telemetry" / name
+    if unreadable:
+        path.mkdir(parents=True)
+    else:
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps(row) + "\n", encoding="utf-8")
+    report = diagnose(
+        user_settings=tmp_path / "no-user.json",
+        hook_failures_log=tmp_path / "none.log",
+        aelfrice_projects_dir=tmp_path / "none",
+        store_path=str(store),
+    )
+    if name.startswith("search"):
+        assert report.search_tool_telemetry_corrupt
+    else:
+        assert report.user_prompt_submit_telemetry_corrupt
