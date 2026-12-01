@@ -3,8 +3,9 @@
 The test shim's named faults (S0_RAISE, S0_RAISE_ONCE, S0_TAG_FAULT) reach
 code the counter-module fault can't: `MemoryStore.peer_deps`, which L15's
 peer check calls only to count, and the prompt hook's step-tag map or its
-block-level set. With one raising, `aelf search` and the prompt hook
-exit, print, and write stderr exactly as a run with no fault does. A
+block-level set. With one raising, `aelf search`, `aelf reason`, `aelf
+graph`, `aelf export-canvas`, and the prompt hook exit, print, and write
+stderr exactly as a run with no fault does. A
 search whose first command-run begin fails begins no second run.
 
 The run handover is checked on one process that begins a hook run and
@@ -219,18 +220,27 @@ def _same_as_no_fault(
     assert not diffs, f"{name}: {diffs}"
 
 
-def _search(c: s.Case, over: dict[str, str]) -> Any:
-    # A reachable peer is what makes search call the peer check (L15).
-    pe = sc.peer_env(sc.peer_store(c))
-    return c.aelf("search", "migration check", over={**pe, **over})
+def _peer_command(command: str) -> Callable[[s.Case, dict[str, str]], Any]:
+    def go(c: s.Case, over: dict[str, str]) -> Any:
+        # A reachable peer is what makes the command call the peer check (L15).
+        pe = sc.peer_env(sc.peer_store(c))
+        return c.aelf(command, "migration check", over={**pe, **over})
+
+    return go
+
+
+_search = _peer_command("search")
 
 
 @pytest.mark.stage0_case("S0-17")
-def test_s0_17_peer_deps_fault_changes_no_search_output(run: s.RunFolder) -> None:
+@pytest.mark.parametrize("command", ["search", "reason", "graph", "export-canvas"])
+def test_s0_17_peer_deps_fault_changes_no_peer_command_output(
+    run: s.RunFolder, command: str
+) -> None:
     _same_as_no_fault(
         run,
-        "s0_g_peerdeps",
-        _search,
+        f"s0_g_peerdeps_{command.replace('-', '_')}",
+        _peer_command(command),
         {"S0_RAISE": "aelfrice.store:MemoryStore.peer_deps"},
         lambda calls: bool(calls),
     )

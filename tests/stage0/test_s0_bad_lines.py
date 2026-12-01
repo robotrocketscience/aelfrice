@@ -516,6 +516,22 @@ def test_s0_09_marker_rule_line_prints_as_main_does(run: s.RunFolder) -> None:
     assert not diffs, f"store and rule lines differ from main's: {diffs}"
 
 
+@pytest.mark.stage0_case("S0-09")
+@pytest.mark.parametrize("state", ["missing", "unreadable"])
+def test_s0_09_store_list_line_escapes_its_path(run: s.RunFolder, state: str) -> None:
+    c = run.case(f"s0_bl_list_{state}").seeded()
+    home = c.dir / "s5_h\\o|me"
+    listing = home / ".aelfrice" / "stores.jsonl"
+    listing.parent.mkdir(parents=True)
+    if state == "unreadable":
+        listing.write_bytes(b"\xff\n")  # not UTF-8
+    r = c.aelf("status", "--all-stores", over={"HOME": str(home)})
+    assert r.returncode == 0, f"aelf status exited {r.returncode}: {r.stderr[-400:]}"
+    want = f"store list {state}: {s.escape(str(listing))}"
+    got = [ln for ln in r.stdout.splitlines() if ln.startswith("store list")]
+    assert got == [want], f"store list lines {got}, want [{want!r}]"
+
+
 @pytest.mark.stage0_case("S0-01")
 def test_s0_01_status_skips_a_wrong_typed_audit_line(run: s.RunFolder) -> None:
     c = run.case("s0_bl_audtype").seeded()
