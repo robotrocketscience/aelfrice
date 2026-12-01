@@ -763,13 +763,14 @@ class _PeerReadLines:
         """Record a peer read. Call it while `store` is open."""
         if self.queried:
             return
-        # `MemoryStore.peer_deps` is annotated as a bare `list`. An error
-        # here isn't counter code, so it reaches the command.
-        deps = cast("list[PeerDep]", store.peer_deps())  # pyright: ignore[reportUnknownMemberType]
-        if not any(dep.reachable for dep in deps):
-            return
-        self.queried = True
         try:
+            # Read only for counting, so an error here is dropped and the
+            # command behaves as it would with no counters. `peer_deps`
+            # is annotated as a bare `list`.
+            deps = cast("list[PeerDep]", store.peer_deps())  # pyright: ignore[reportUnknownMemberType]
+            if not any(dep.reachable for dep in deps):
+                return
+            self.queried = True
             self.store_path = _counted_store_path(store)
         except Exception:  # noqa: BLE001 - counting never changes the command
             return
