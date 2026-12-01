@@ -23,8 +23,8 @@ issue #1068 for the probe record):
   ``permissionDecision`` is deliberately NOT emitted — the probe
   confirmed ``updatedInput`` applies without it, and emitting
   ``"allow"`` would silently bypass stricter permission modes.
-- ``SubagentStart`` cannot serve this lane: its payload carries no
-  prompt text, so it cannot do query-aware retrieval.
+- ``SubagentStart`` is not used for this lane: its payload carries no
+  prompt text to rewrite.
 
 Behavior contract:
 

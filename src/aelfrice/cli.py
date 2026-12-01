@@ -12314,8 +12314,8 @@ def build_parser(*, show_advanced: bool = False) -> argparse.ArgumentParser:
         action=argparse.BooleanOptionalAction, default=True,
         help=(
             "wire the PreToolUse:Agent hook so dispatched subagent prompts "
-            "carry the L0 locked beliefs plus prompt-relevant memory context "
-            "(injected via updatedInput). Default: ON. Pass "
+            "carry the L0 locked beliefs (injected via updatedInput); auto "
+            "mode and nested agent calls pass unchanged. Default: ON. Pass "
             "--no-agent-context to skip. Disable at runtime with "
             "AELFRICE_AGENT_CONTEXT=0."
         ),
