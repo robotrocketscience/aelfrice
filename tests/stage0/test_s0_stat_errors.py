@@ -7,8 +7,8 @@ counters line, the store list, `AELFRICE_USER_DB`, or a log beside the
 store, as one that isn't there: a turn log folder reads `log missing:
 <path>`, a listed store `store missing`, an archive folder as no archive,
 the user store `locks: 0`, and a log beside the store `log missing:
-<path>`. An absent reconcile sentinel it can't stat leaves the table as
-a run with no fault prints it.
+<path>`. An absent reconcile sentinel or opt-out file it can't stat
+leaves the table as a run with no fault prints it.
 
 Each stat case names its path to the test shim's stat fault
 (S0_OSERROR_PATHS): `os.stat` and `os.lstat` raise for it, and the Path
@@ -219,3 +219,19 @@ def test_s0_01_sentinel_status_cant_stat_reads_as_absent(run: s.RunFolder) -> No
     got = _rows(_status(c, over=_fault(c, path)))
     _reached(c, path)
     assert got == want, "the table changed with a sentinel status can't stat"
+
+
+@pytest.mark.stage0_case("S0-01")
+def test_s0_01_opt_out_file_status_cant_stat_reads_as_no_opt_outs(
+    run: s.RunFolder,
+) -> None:
+    c = run.case("s0_st_optout").seeded()
+    _fired(c)
+    # With the CLI-entry auto-install off, which reads the same file, only
+    # status's own read of it is in the run.
+    s.setup_ok(c.env().get("AELFRICE_NO_AUTO_INSTALL") == "1", "auto-install is off")
+    path = c.home / ".aelfrice" / "opt-out-hooks.json"
+    want = _rows(_status(c, over={}))
+    got = _rows(_status(c, over=_fault(c, path)))
+    _reached(c, path)
+    assert got == want, "the table changed with an opt-out file status can't stat"
