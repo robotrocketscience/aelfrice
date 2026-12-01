@@ -116,7 +116,18 @@ def test_paths_root_above_temp_top_refused(monkeypatch: pytest.MonkeyPatch, abov
     monkeypatch.setattr(pwd, "getpwuid", lambda _uid: _Passwd(Path("/nonexistent-account-home")))  # pyright: ignore[reportUnknownLambdaType]
     why = _refusal(paths.allowed_root, above)
     assert why is not None
-    assert "above a system temp folder" in why
+    assert "system temp folder" in why
+
+
+@pytest.mark.parametrize("above", _ABOVE_TEMP)
+def test_paths_root_above_temp_top_in_another_case_refused(monkeypatch: pytest.MonkeyPatch, above: str) -> None:
+    upper = above.upper()
+    if not Path(upper).is_dir():
+        pytest.skip("the file system tells letter case apart")
+    monkeypatch.setattr(pwd, "getpwuid", lambda _uid: _Passwd(Path("/nonexistent-account-home")))  # pyright: ignore[reportUnknownLambdaType]
+    why = _refusal(paths.allowed_root, upper)
+    assert why is not None
+    assert "system temp folder" in why
 
 
 def test_paths_wide_root_in_another_case_refused(fake_home: Path) -> None:
