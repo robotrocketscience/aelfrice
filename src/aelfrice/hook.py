@@ -2127,21 +2127,32 @@ def _dedup_by_content_hash(hits: list[Belief]) -> list[Belief]:
     return result
 
 
+def _repeats_rendered_text(h: Belief, seen: dict[str, set[str]]) -> bool:
+    """Whether `h` renders as a `seen` element whose stored text differs.
+
+    `seen` maps each rendered text to the stored contents that rendered as
+    it. An exact repeat is left to `collapse_duplicate_hashes`.
+    """
+    contents = seen.get(_rendered_content(h))
+    return contents is not None and h.content not in contents
+
+
 def _dedup_by_rendered_text(hits: list[Belief]) -> list[Belief]:
     """Drop each hit whose rendered text repeats an earlier hit's (#2023).
 
     Keyed on the content `_belief_element_line` emits, after
     `_cap_belief_content`, so two stored beliefs that share their first
     `BELIEF_CONTENT_CHAR_CAP` characters emit one element. The first in
-    retrieval order, the higher-ranked hit, is kept. A user lock is never dropped, as locks are never
-    trimmed (#379), but its text still drops a later unlocked repeat.
+    retrieval order, the higher-ranked hit, is kept. A user lock is never
+    dropped, as locks are never trimmed (#379), but its text still drops a
+    later unlocked repeat. Two hits with the same stored text both stay:
+    `collapse_duplicate_hashes` decides an exact repeat.
     """
-    seen: set[str] = set()
+    seen: dict[str, set[str]] = {}
     result: list[Belief] = []
     for h in hits:
-        rendered = _rendered_content(h)
-        if _is_user_locked(h) or rendered not in seen:
-            seen.add(rendered)
+        if _is_user_locked(h) or not _repeats_rendered_text(h, seen):
+            seen.setdefault(_rendered_content(h), set()).add(h.content)
             result.append(h)
     return result
 
@@ -3594,6 +3605,7 @@ def user_prompt_submit(
                 hits = _dedup_by_content_hash(hits)
             # #2023: two beliefs whose text differs only past the cap
             # render as the same element, so drop by the rendered text.
+            # An exact repeat stays with the option above.
             hits = _dedup_by_rendered_text(hits)
             # #1279: the exploration slot substitutes a never-injected
             # belief into the non-locked tail. Placed here, upstream of
