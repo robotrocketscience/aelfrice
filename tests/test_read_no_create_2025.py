@@ -456,6 +456,84 @@ def test_a_non_database_store_file_is_one_line(
     assert sandbox.store.read_bytes() == _NOT_A_DATABASE
 
 
+# Files shorter than the 16-byte SQLite header. SQLite opens a 1-byte
+# file as an empty database and writes a store into it, so the check
+# can't be left to the open; the 15-byte one is the header without its
+# closing NUL.
+_SHORT_NON_DATABASES = (b"\n", b"x", b"xy", b"SQLite format 3")
+
+
+def _payload_id(payload: bytes) -> str:
+    return f"{len(payload)}B-{payload[:4].hex()}"
+
+
+@pytest.mark.parametrize("payload", _SHORT_NON_DATABASES, ids=_payload_id)
+@pytest.mark.parametrize("case", _READ_COMMANDS, ids=_command_id)
+def test_a_short_non_database_store_file_is_one_line(
+    sandbox: Sandbox, case: tuple[tuple[str, ...], int], payload: bytes,
+) -> None:
+    """A non-empty file too short to hold a database gets the same line."""
+    argv, _ = case
+    sandbox.store.parent.mkdir(parents=True)
+    sandbox.store.write_bytes(payload)
+    proc = sandbox.aelf(*argv)
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert "Traceback" not in proc.stderr, proc.stderr
+    lines = [ln for ln in proc.stderr.splitlines() if ln.strip()]
+    assert lines == [
+        f"aelf {argv[0]}: cannot open the store at {sandbox.store}: "
+        "file is not a database",
+    ], proc.stderr
+    assert sandbox.store.read_bytes() == payload
+    assert sorted(f.name for f in sandbox.store.parent.iterdir()) == [sandbox.store.name]
+
+
+_USER_STORE_READERS: tuple[tuple[tuple[str, ...], int, str, str], ...] = (
+    # argv, exit, the warning's prefix, and its end after the reason.
+    (("locked",), 0, "aelf locked", "; listing repository locks only."),
+    (("locked", "--json"), 0, "aelf locked", "; listing repository locks only."),
+    (("show", "deadbeef"), 1, "aelf", ""),
+    (("core",), 0, "aelfrice", "; listing repository locks only."),
+    (("search", "needle"), 0, "aelfrice", "; injecting repository locks only."),
+    (("unlock", "--user", "deadbeef"), 1, "aelf unlock", "; nothing was unlocked."),
+    (("delete", "--user", "deadbeef", "--yes"), 1, "aelf delete", "; nothing was deleted."),
+    (("retire", "--user", "deadbeef"), 1, "aelf retire", "; nothing was retired."),
+    (("restore", "--user", "deadbeef"), 1, "aelf restore", "; nothing was restored."),
+)
+
+
+@pytest.mark.parametrize(
+    "payload", (_NOT_A_DATABASE, *_SHORT_NON_DATABASES), ids=_payload_id,
+)
+@pytest.mark.parametrize(
+    "case", _USER_STORE_READERS, ids=lambda c: " ".join(c[0]),
+)
+def test_a_non_database_user_store_is_one_warning(
+    sandbox: Sandbox, case: tuple[tuple[str, ...], int, str, str], payload: bytes,
+) -> None:
+    """Any non-empty user store file that holds no database reads the same.
+
+    Each command prints the line it prints for a 39-byte one, exits as it
+    does there, and leaves the file as it found it.
+    """
+    argv, expected_rc, prefix, tail = case
+    sandbox.store.parent.mkdir(parents=True)
+    MemoryStore(str(sandbox.store)).close()
+    sandbox.user_store.parent.mkdir(parents=True)
+    sandbox.user_store.write_bytes(payload)
+    proc = sandbox.aelf(*argv)
+    assert proc.returncode == expected_rc, proc.stdout + proc.stderr
+    assert "Traceback" not in proc.stderr, proc.stderr
+    warning = (
+        f"{prefix}: cannot read the user lock store at {sandbox.user_store}: "
+        f"file is not a database{tail}"
+    )
+    lines = [ln for ln in proc.stderr.splitlines() if ln.strip()]
+    assert [ln for ln in lines if _USER_STORE_WARNING in ln] == [warning], proc.stderr
+    assert sandbox.user_store.read_bytes() == payload
+    assert sorted(f.name for f in sandbox.user_store.parent.iterdir()) == ["memory.db"]
+
+
 def test_lock_still_creates_the_store(sandbox: Sandbox) -> None:
     proc = sandbox.aelf("lock", "repo scope rule for 2025")
     assert proc.returncode == 0, proc.stdout + proc.stderr
