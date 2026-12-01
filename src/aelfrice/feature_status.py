@@ -12,7 +12,8 @@ ran, delivered, finished, and matched-while-off cells, then a mark:
     id  | name | state | ran | delivered | finished | matched while off | mark
 
 A cell is a count over the last 7 days (dated when it starts later, at the
-row's first ran record or the source's oldest record),
+row's first ran record, or for F02 and F03 the counters log's oldest line,
+or at the source's oldest record),
 `0`, `never fired`, `log missing: <path>`, `log off`, `no counter`,
 `out of reach: <reason>`, `blocked by B02`, or `-` where the column does
 not apply to the row.
@@ -28,7 +29,8 @@ Rules, in the order they are tried for a row:
   process's `PATH`, and the store is a file.
 * A row with no ran record shows `never fired`. Otherwise each cell counts
   the records its source holds that are inside the window and dated at or
-  after the row's first ran record.
+  after the row's first ran record; F02 and F03 count from the counters
+  log's oldest line instead.
 
 The mark is `suspect` when the row's state is on and its ran cell is
 `never fired` or zero, except on the rows above that show `out of reach`,
