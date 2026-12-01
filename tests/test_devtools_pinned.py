@@ -17,6 +17,7 @@ import fcntl
 import json
 import os
 import pwd
+import shlex
 import shutil
 import subprocess
 import sys
@@ -298,7 +299,7 @@ def test_pinned_root_from_environment(root: Path, tmp_path: Path, caller_cwd: Pa
     assert "AELF_TOOLS_ROOT" not in shown["kept"]
 
 
-@pytest.mark.parametrize("command", ["env", "env-json", "dry-run", "dry-run-json"])
+@pytest.mark.parametrize("command", ["env", "env-json", "dry-run", "dry-run-json", "write", "write-json"])
 def test_pinned_output_names_but_never_prints_caller_values(
     root: Path, tmp_path: Path, caller_cwd: Path, command: str
 ) -> None:
@@ -306,13 +307,27 @@ def test_pinned_output_names_but_never_prints_caller_values(
     args = ["env", "--root", str(root)] if command.startswith("env") else ["run", "--root", str(root)]
     if command.endswith("json"):
         args.append("--json")
-    if command.startswith("dry-run"):
+    if command.startswith("write"):
+        args.append("--write")
+    if not command.startswith("env"):
         args += ["--", "true"]
     done = _pinned(args, _caller(tmp_path, SOME_TOKEN=marker), caller_cwd)
     assert done.returncode == 0, done.stderr
     assert marker not in done.stdout
+    assert marker not in done.stderr
     if command.endswith("json"):
-        assert "SOME_TOKEN" in json.loads(done.stdout)["kept"]
+        # A write run prints its plan on stderr, so the child's stdout stays its own.
+        shown = done.stderr.splitlines()[0] if command.startswith("write") else done.stdout
+        assert "SOME_TOKEN" in json.loads(shown)["kept"]
+
+
+def test_pinned_write_prints_the_plan_on_stderr(root: Path, tmp_path: Path, caller_cwd: Path) -> None:
+    done = _pinned(["run", "--root", str(root), "--write", "--", sys.executable, "-c", "pass"], _caller(tmp_path), caller_cwd)
+    assert done.returncode == 0, done.stderr
+    assert done.stdout == ""
+    lines = done.stderr.splitlines()
+    assert f"HOME={root / 'default' / 'home'}" in lines
+    assert f"running: {shlex.join([sys.executable, '-c', 'pass'])}" in lines
 
 
 @pytest.mark.parametrize("sub", ["home", "work", "home/user", "home/transcripts"])
