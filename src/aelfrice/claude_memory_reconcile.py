@@ -184,39 +184,42 @@ def ingest_memory_text(
 
 
 def store_current_version(
-    store: "MemoryStore", belief: Belief, source_uri: str, *,
-    restore: bool = True,
+    store: "MemoryStore", belief: Belief, source_uri: str,
 ) -> str:
     """Store ``belief`` as the current version of the file at ``source_uri``.
 
     ``insert_or_corroborate`` it, then anchor it to the file when the mirror
     minted it (#2023). A belief that another source stored with the same
     text is corroborated and never anchored, so no edit of the file retires
-    it. With ``restore``, a version this mirror retired, because the file
-    went back to that text, is restored under ``claude_memory:restore``. A
-    version that a person or another pass retired stays retired. Returns
-    the stored id.
+    it. A version this mirror retired, because the file went back to that
+    text, is restored under ``claude_memory:restore``. A version that a
+    person or another pass retired stays retired. Returns the stored id.
     """
     belief_id, inserted = store.insert_or_corroborate(
         belief, source_type=CORROBORATION_SOURCE_CLAUDE_MEMORY,
     )
     if belief_id != belief.id:
         return belief_id
-    if restore and not inserted:
-        last = store.list_feedback_events(belief_id, limit=1)
-        if (
-            last and last[0].source == FEEDBACK_SOURCE_CLAUDE_MEMORY_RETIRE
-            and store.restore_belief(belief_id)
-        ):
-            store.insert_feedback_event(
-                belief_id, 0.0, FEEDBACK_SOURCE_CLAUDE_MEMORY_RESTORE,
-                datetime.now(timezone.utc).isoformat(),
-            )
+    if (
+        not inserted and _mirror_retired(store, belief_id)
+        and store.restore_belief(belief_id)
+    ):
+        store.insert_feedback_event(
+            belief_id, 0.0, FEEDBACK_SOURCE_CLAUDE_MEMORY_RESTORE,
+            datetime.now(timezone.utc).isoformat(),
+        )
     store.link_belief_to_document(
         belief_id=belief_id, doc_uri=source_uri,
         anchor_type=ANCHOR_INGEST, position_hint=None,
     )
     return belief_id
+
+
+def _mirror_retired(store: "MemoryStore", belief_id: str) -> bool:
+    """Whether the latest ``feedback_history`` row of ``belief_id`` is this
+    mirror's retire, the case :func:`store_current_version` restores."""
+    last = store.list_feedback_events(belief_id, limit=1)
+    return bool(last) and last[0].source == FEEDBACK_SOURCE_CLAUDE_MEMORY_RETIRE
 
 
 def retire_other_versions(
@@ -293,6 +296,8 @@ class MirrorVersionReport:
 
     Each list entry pairs fact file names with a belief id. ``current``
     holds ``None`` for a file whose belief isn't stored yet.
+    ``retired_current`` maps each current id that is retired to whether
+    ``--apply`` restores it.
     """
 
     dry_run: bool
@@ -309,6 +314,7 @@ class MirrorVersionReport:
     elsewhere: list[tuple[str, str]] = field(
         default_factory=list[tuple[str, str]],
     )
+    retired_current: dict[str, bool] = field(default_factory=dict[str, bool])
     unattributed: list[str] = field(default_factory=list[str])
     ambiguous: list[str] = field(default_factory=list[str])
     retired: int = 0
@@ -350,7 +356,7 @@ def retire_mirror_versions(
     read.
 
     With ``dry_run=False`` it stores each file's current version as
-    :func:`store_current_version` does, without the restore, then retires
+    :func:`store_current_version` does, restore included, then retires
     exactly the candidates the dry run lists, under
     ``claude_memory:retire``. ``aelf restore <id>`` undoes one. The dry
     run writes nothing. The apply takes the write lock before it reads a
@@ -364,7 +370,7 @@ def retire_mirror_versions(
             store, memory_dir, dry_run=False,
         )
         for source_uri, belief in derived:
-            store_current_version(store, belief, source_uri, restore=False)
+            store_current_version(store, belief, source_uri)
         report.retired = sum(
             store.retire_belief_with_feedback(
                 bid, FEEDBACK_SOURCE_CLAUDE_MEMORY_RETIRE,
@@ -400,6 +406,10 @@ def _plan_mirror_versions(
         report.current.append((path.name, stored.id if stored else None))
         if stored is not None:
             current_ids.add(stored.id)
+            if stored.valid_to is not None:
+                report.retired_current[stored.id] = _mirror_retired(
+                    store, stored.id,
+                )
         anchored_ids.update(store.list_active_belief_ids_for_document(source_uri))
         by_first_line.setdefault(_first_line(belief.content), []).append(
             path.name,
@@ -452,8 +462,17 @@ def format_mirror_version_report(report: MirrorVersionReport) -> str:
     for name, bid in report.current:
         if bid is None:
             lines.append(f"  {name}: current version not stored yet")
-        else:
+        elif bid not in report.retired_current:
             lines.append(f"  {name}: current {bid}")
+        elif report.retired_current[bid]:
+            lines.append(
+                f"  {name}: current {bid} (retired; --apply restores it)",
+            )
+        else:
+            lines.append(
+                f"  {name}: current {bid} "
+                "(retired outside the mirror; stays retired)",
+            )
     lines.append(f"earlier versions: {len(report.candidates)}")
     for name, bid in report.candidates:
         lines.append(f"  {name}: {verb} {bid}")
@@ -472,10 +491,14 @@ def format_mirror_version_report(report: MirrorVersionReport) -> str:
             lines.extend(f"  {e}" for e in entries)
     if not report.dry_run:
         lines.append(f"retired {report.retired} belief(s).")
-    elif report.candidates or any(b is None for _, b in report.current):
+    elif (
+        report.candidates or any(report.retired_current.values())
+        or any(b is None for _, b in report.current)
+    ):
         lines.append(
-            "dry run: re-run with --apply to store each current version and "
-            "retire the earlier ones (`aelf restore <id>` undoes one)."
+            "dry run: re-run with --apply to store or restore each current "
+            "version and retire the earlier ones (`aelf restore <id>` undoes "
+            "one)."
         )
     else:
         lines.append("nothing to do.")
