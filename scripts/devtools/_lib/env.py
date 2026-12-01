@@ -9,6 +9,9 @@ sets is under `ROOT/NAME/`, in conftest's layout:
     `GIT_CEILING_DIRECTORIES` at the root;
   * the four kill switches conftest sets, with conftest's values.
 
+Every pin under that home goes through `paths.resolve_under`, so a symlink
+there that leads out of the root is refused.
+
 It removes git's location and config variables and every other `AELFRICE_*`,
 `AELF_*`, and `CLAUDE_CODE_*` variable unless `keep` names it. PATH starts
 with `TREE/.venv/bin` when a tree is given, and loses every entry that is the
@@ -128,9 +131,10 @@ def build(
         raise UsageError("--name must be one folder name of letters, digits, '.', '_', or '-'")
     paths.resolve_under(root, name)
     home = paths.resolve_under(root, os.path.join(name, "home"))
-    paths.resolve_under(root, home / "user")
-    paths.resolve_under(root, home / "transcripts")
     pins = _pins(root, home, caller)
+    for value in pins.values():
+        if Path(value).is_relative_to(home):
+            paths.resolve_under(root, value)
     for var in keep:
         if var in pins or _git_removed(var):
             raise UsageError(f"--keep can't name {var}: pinned sets or removes it")
