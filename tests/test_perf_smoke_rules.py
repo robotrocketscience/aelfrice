@@ -349,6 +349,47 @@ def test_check_exits_2_when_the_report_cannot_be_written(
     assert "perf-smoke: error:" in capsys.readouterr().err
 
 
+def _record(work: Path, out: Path) -> int:
+    return ps.main([
+        "--mode", "record", "--out", str(out), "--work-dir", str(work), "--sizes", "50",
+    ])
+
+
+def test_a_run_leaves_the_work_dir_entries_it_found_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(ps, "fire", lambda *_a, **_k: 1.0)
+    work = tmp_path / "work"
+    victim = tmp_path / "victim.txt"
+    victim.write_text("precious", encoding="utf-8")
+    (work / "fixtures").mkdir(parents=True)
+    try:
+        (work / "fixtures" / "turns.jsonl").symlink_to(victim)
+    except OSError:
+        pytest.skip("this platform cannot create a symlink")
+    seed = work / "seed-50"
+    seed.mkdir()
+    (seed / "keep.txt").write_text("mine", encoding="utf-8")
+    (seed / "memory.db").write_bytes(b"left by an interrupted run")
+
+    assert _record(work, tmp_path / "out.json") == ps.EXIT_OK
+    assert victim.read_text(encoding="utf-8") == "precious"
+    assert (seed / "keep.txt").read_text(encoding="utf-8") == "mine"
+    assert (seed / "memory.db").read_bytes() == b"left by an interrupted run"
+
+
+def test_two_runs_on_one_work_dir_use_separate_folders(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(ps, "fire", lambda *_a, **_k: 1.0)
+    work = tmp_path / "work"
+    assert _record(work, tmp_path / "a.json") == ps.EXIT_OK
+    assert _record(work, tmp_path / "b.json") == ps.EXIT_OK
+    runs = [p for p in work.iterdir() if p.is_dir()]
+    assert len(runs) == 2
+    assert all((p / "seed-50" / "memory.db").is_file() for p in runs)
+
+
 def test_dry_run_seeds_and_fires_nothing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
