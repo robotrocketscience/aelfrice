@@ -1174,7 +1174,9 @@ def read_counter_lines(store_path: StrPath) -> list[dict[str, object]] | None:
 
     Returns None when the log doesn't exist or can't be read. Lines that
     aren't JSON objects with string `feature` and `event` and a `ts` that
-    `parse_ts` reads are skipped; the next trim drops them.
+    `parse_ts` reads are skipped. The next trim drops a line with no such
+    `ts`; it keeps a line with a readable `ts` and no string `feature` or
+    `event` until the line is more than 7 days old.
     """
 
     try:
