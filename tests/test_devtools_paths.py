@@ -242,6 +242,18 @@ def test_paths_host_xdg_folder_refused(root: Path, fake_home: Path, name: str) -
     assert name in why
 
 
+@pytest.mark.parametrize("sub", ["", "session", "session/deep"])
+def test_paths_transcripts_folder_refused(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sub: str
+) -> None:
+    transcripts = tmp_path / "active-transcripts"
+    (transcripts / "session").mkdir(parents=True)
+    monkeypatch.setenv("AELFRICE_TRANSCRIPTS_DIR", str(transcripts))
+    why = _refusal(paths.refuse_live, transcripts / sub, root)
+    assert why is not None
+    assert "AELFRICE_TRANSCRIPTS_DIR" in why
+
+
 def test_paths_refusal_message_carries_no_path(root: Path, tmp_path: Path) -> None:
     why = _refusal(paths.resolve_under, root, str(tmp_path / "outside-marker"))
     assert why is not None
