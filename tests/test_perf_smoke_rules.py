@@ -178,6 +178,15 @@ def test_fire_raises_when_the_expected_stream_is_empty(tmp_path: Path) -> None:
     assert isinstance(ps.fire(talks, b"", tmp_path, tmp_path, expect="stderr"), float)
 
 
+@pytest.mark.timeout(60)
+def test_fire_raises_when_a_quiet_target_writes_to_stderr(tmp_path: Path) -> None:
+    # The transcript logger exits 0 after printing a traceback on an internal
+    # error, so stderr output is its only failure signal.
+    noisy = [sys.executable, "-c", "import sys; sys.stderr.write('Traceback')"]
+    with pytest.raises(ps.HarnessError, match="wrote to stderr"):
+        ps.fire(noisy, b"", tmp_path, tmp_path, expect=None)
+
+
 def test_every_target_but_the_logger_must_write(tmp_path: Path) -> None:
     expects = {t.name: t.expect for t in ps.targets(tmp_path, tmp_path)}
     stop = expects.pop("aelf-stop-hook")
