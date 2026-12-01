@@ -257,6 +257,30 @@
       "tests": [
         "tests/test_devtools_paths.py::test_paths_real_home_ignores_home"
       ]
+    },
+    {
+      "id": "above-temp-deleted",
+      "row": "skip the wide-root check (above a temp top)",
+      "break": "call site",
+      "kind": "anchor",
+      "file": "scripts/devtools/_lib/paths.py",
+      "old": "    if any(_real(top).is_relative_to(root) for top in TEMP_TOPS + (tempfile.gettempdir(),)):\n        raise PathRefused(\"wide root: the root is above a system temp folder\")\n",
+      "new": "",
+      "tests": [
+        "tests/test_devtools_paths.py::test_paths_root_above_temp_top_refused"
+      ]
+    },
+    {
+      "id": "above-temp-empty",
+      "row": "skip the wide-root check (above a temp top)",
+      "break": "computation",
+      "kind": "anchor",
+      "file": "scripts/devtools/_lib/paths.py",
+      "old": "for top in TEMP_TOPS + (tempfile.gettempdir(),)):\n",
+      "new": "for top in ()):\n",
+      "tests": [
+        "tests/test_devtools_paths.py::test_paths_root_above_temp_top_refused"
+      ]
     }
   ]
 }

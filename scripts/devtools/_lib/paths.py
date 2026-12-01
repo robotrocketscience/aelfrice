@@ -2,7 +2,7 @@
 
 A tool writes only under an allowed root, from `--root` or `AELF_TOOLS_ROOT`.
 `allowed_root` refuses a root that is `/`, the real home or a folder above
-it, a system temp top, a live store location, or a folder inside a git work
+it, a system temp top or a folder above one, a live store location, or a folder inside a git work
 tree. `resolve_under` resolves a path with `os.path.realpath`, refuses it
 outside the root, and passes it to `refuse_live`, which refuses:
 
@@ -55,6 +55,8 @@ def allowed_root(given: str | None) -> Path:
         raise PathRefused("wide root: the root is /, the real home, or a folder above it")
     if any(census.guard.same(root, Path(top)) for top in (*TEMP_TOPS, tempfile.gettempdir())):
         raise PathRefused("wide root: the root is a system temp folder; use a folder below it")
+    if any(_real(top).is_relative_to(root) for top in TEMP_TOPS + (tempfile.gettempdir(),)):
+        raise PathRefused("wide root: the root is above a system temp folder")
     why = census.guard.live_reason(root)
     if why:
         raise PathRefused(f"the root is a live store location ({why})")
