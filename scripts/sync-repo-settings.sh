@@ -36,7 +36,12 @@ DESIRED_TOPICS=(
   semantic-memory sqlite
 )
 # Required status checks on main, in ruleset "Default". Append a name only
-# after its throwaway-branch proof.
+# after its throwaway-branch proof. The default id belongs to the default
+# REPO, so a REPO override needs its own RULESET_ID.
+if [ "$REPO" != "robotrocketscience/aelfrice" ] && [ -z "${RULESET_ID:-}" ]; then
+  echo "RULESET_ID must be set when REPO is $REPO" >&2
+  exit 2
+fi
 RULESET_ID="${RULESET_ID:-15575532}"
 DESIRED_REQUIRED_CHECKS=(
   secrets-scan pattern-scan history-scan "pytest (3.12)" "pytest (3.13)" test-outcomes
