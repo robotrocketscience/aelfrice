@@ -81,3 +81,49 @@ tests.test_spec_intended_design::test_lock_overflow_keeps_the_closest_rules_a_ho
 tests.test_spec_intended_design::test_unseen_memories_are_tried_only_after_confidence_moves
 # #2043: known failure, IB-29
 tests.test_spec_intended_design::test_a_lock_trigger_fires_on_its_prompt_words_and_prints_once
+
+# Stage 0 (#2034): runs main a1087964a's `aelf status` for the stderr to match, through AELF_S0_MAIN_BIN, which only the stage 0 harness sets.
+tests.stage0.test_s0_bad_lines::test_s0_01_malformed_config_status_stderr_matches_main
+
+# Stage 0 (#2034): runs main a1087964a's `aelf status` for the lines to match, through AELF_S0_MAIN_BIN, which only the stage 0 harness sets.
+tests.stage0.test_s0_bad_lines::test_s0_09_paths_outside_cells_print_as_main_does
+
+# Stage 0 (#2034): runs main a1087964a's `aelf status` for the rule line to match, through AELF_S0_MAIN_BIN, which only the stage 0 harness sets.
+tests.stage0.test_s0_bad_lines::test_s0_09_marker_rule_line_prints_as_main_does
+
+# Stage 0 (#2034): main a1087964a's prompt fires make the fixture's propagation rows, through AELF_S0_MAIN_BIN, which only the stage 0 harness sets.
+tests.stage0.test_s0_07_parts::test_s0_04_f05_prompt_path_with_strong_link_fixture
+
+# Stage 0 (#2034): main a1087964a's hooks write the store before the build runs, through AELF_S0_MAIN_BIN, which only the stage 0 harness sets.
+tests.stage0.test_s0_07b_runstate::test_s0_07b_c_store_used_before_the_build
+
+# Stage 0 (#2034): main a1087964a's hooks write the records before the cutoff, through AELF_S0_MAIN_BIN, which only the stage 0 harness sets.
+tests.stage0.test_s0_07b_runstate::test_s0_07b_e_cutoff_from_first_run
+
+# Stage 0 (#2034): main a1087964a's hooks write the records before the cutoff, through AELF_S0_MAIN_BIN, which only the stage 0 harness sets.
+tests.stage0.test_s0_07b_runstate::test_s0_07b_e_f02_f03_one_cutoff
+
+# Stage 0 (#2034): cases 1 to 8 count main a1087964a's git calls for the same fire, through AELF_S0_MAIN_BIN, which only the stage 0 harness sets. Case 17 runs in CI.
+tests.stage0.test_s0_14_paths::test_s0_14c_counters_line_beside_the_named_store[1]
+tests.stage0.test_s0_14_paths::test_s0_14c_counters_line_beside_the_named_store[2]
+tests.stage0.test_s0_14_paths::test_s0_14c_counters_line_beside_the_named_store[3]
+tests.stage0.test_s0_14_paths::test_s0_14c_counters_line_beside_the_named_store[4]
+tests.stage0.test_s0_14_paths::test_s0_14c_counters_line_beside_the_named_store[5]
+tests.stage0.test_s0_14_paths::test_s0_14c_counters_line_beside_the_named_store[6]
+tests.stage0.test_s0_14_paths::test_s0_14c_counters_line_beside_the_named_store[7]
+tests.stage0.test_s0_14_paths::test_s0_14c_counters_line_beside_the_named_store[8]
+
+# Stage 0 (#2034): counts main a1087964a's git calls for the same fire, through AELF_S0_MAIN_BIN, which only the stage 0 harness sets.
+tests.stage0.test_s0_14_paths::test_s0_14c_marker_errors_write_no_line[*]
+
+# Stage 0 (#2034): reads main a1087964a's import list for the same fire, through AELF_S0_MAIN_BIN, which only the stage 0 harness sets.
+tests.stage0.test_s0_20_latency::test_s0_20_import_part[*]
+
+# Stage 0 (#2034): compares the build's lock hold with main a1087964a's same fire, through AELF_S0_MAIN_BIN, which only the stage 0 harness sets.
+tests.stage0.test_s0_20b_lock_bound::test_s0_20_counters_lock_hold_is_bounded[*]
+
+# Stage 0 (#2034): compares the build's lock hold with main a1087964a's same fire, through AELF_S0_MAIN_BIN, which only the stage 0 harness sets.
+tests.stage0.test_s0_20b_lock_bound::test_s0_20_store_list_lock_hold_is_bounded[*]
+
+# Stage 0 (#2034): compares the logger's stderr with main a1087964a's, through AELF_S0_MAIN_BIN, which only the stage 0 harness sets.
+tests.stage0.test_s0_20b_lock_bound::test_s0_20_malformed_toml_leaves_logger_stderr_empty
