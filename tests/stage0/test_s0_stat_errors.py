@@ -8,9 +8,10 @@ store, as one that isn't there: a turn log folder reads `log missing:
 <path>`, a listed store `store missing`, an archive folder as no archive,
 the user store `locks: 0`, and a log beside the store `log missing:
 <path>`. An absent reconcile sentinel or opt-out file it can't stat
-leaves the table as a run with no fault prints it.
-A `core.hooksPath` or peer config path naming a user with no home folder
-reads as not there.
+leaves the table as a run with no fault prints it. A `core.hooksPath` or
+peer config path naming a user with no home folder reads as not there,
+and a working folder that was deleted or whose path can't be read still
+lets status print the table and exit 0.
 
 Each stat case names its path to the test shim's stat fault
 (S0_OSERROR_PATHS): `os.stat` and `os.lstat` raise for it, and the Path
@@ -262,3 +263,29 @@ def _table(r: Any) -> None:
     assert r.returncode == 0, f"aelf status exited {r.returncode}: {r.stderr[-2000:]}"
     assert "Traceback" not in r.stderr, f"traceback on stderr: {r.stderr[-600:]}"
     s.parse_status(r.stdout, r.stderr, r.returncode).group.row("H01")
+
+
+@pytest.mark.stage0_case("S0-01")
+@pytest.mark.parametrize("cwd", ["deleted", "unreadable"])
+def test_s0_01_working_folder_status_cant_read_still_prints(
+    run: s.RunFolder, cwd: str
+) -> None:
+    c = run.case(f"s0_st_cwd_{cwd}").seeded()
+    _fired(c)
+    if cwd == "deleted":
+        gone = c.dir / "gone"
+        gone.mkdir()
+        # The shell removes its own working folder, then runs status in it.
+        script = 'rmdir "$PWD" && exec "$0" status'
+        r = c.run_cmd(["/bin/sh", "-c", script, str(s.BIN / "aelf")], cwd=gone)
+        s.setup_ok(not gone.exists(), "the working folder was removed")
+    else:
+        log = c.dir / "cwd.log"
+        over = {
+            "PYTHONPATH": str(s.SHIM),
+            "S0_GETCWD_FAULT": "1",
+            "S0_CALL_LOG": str(log),
+        }
+        r = c.aelf("status", over=over)
+        s.setup_ok(log.exists(), "the shim's getcwd fault was reached")
+    _table(r)

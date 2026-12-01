@@ -277,3 +277,23 @@ if _stat_marked:
     _pathlib.Path.exists = _as_312(lambda _mode: True)
     _pathlib.Path.is_dir = _as_312(_stat.S_ISDIR)
     _pathlib.Path.is_file = _as_312(_stat.S_ISREG)
+
+# Working folder fault: S0_GETCWD_FAULT=1 makes os.getcwd and os.getcwdb
+# raise PermissionError, as they do when an ancestor of the working folder
+# can't be searched. S0_CALL_LOG, as above, gets one line per raise.
+if os.environ.get("S0_GETCWD_FAULT") == "1":
+    import errno as _cwd_errno
+
+    def _cwd_fault(name):
+        def wrapped():
+            log = os.environ.get("S0_CALL_LOG", "")
+            if log and os.path.isabs(log):
+                with open(log, "a", encoding="utf-8") as fh:
+                    fh.write(f"{name}\n")
+            code = _cwd_errno.EACCES
+            raise PermissionError(code, os.strerror(code))
+
+        setattr(os, name, wrapped)
+
+    _cwd_fault("getcwd")
+    _cwd_fault("getcwdb")
