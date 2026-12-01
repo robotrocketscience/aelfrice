@@ -1,14 +1,16 @@
-"""The dry-run of `scripts/sync-repo-settings.sh` for required checks on `main`.
+"""Required checks on `main` in `scripts/sync-repo-settings.sh`.
 
 The script manages the required status checks in the ruleset that guards
 `main`. Its dry-run reads the rules on `main`, which needs only read
 access, prints each required check against the desired list, and prints
-the API calls `--apply` would make. These tests run the dry-run against
-recorded API responses through a stand-in `gh` that logs every call and
-answers only the two reads, so no test reaches the network or writes
-anything. `--apply` never runs here. Both fixtures were recorded on
-2026-11-26; `repo_view.json` has one topic removed, and no test reads
-the topics.
+the API calls `--apply` would make. These tests run the script against
+recorded API responses through a stand-in `gh` that logs every call, so
+no test reaches the network. The `--apply` tests give the stand-in a
+ruleset of their own: it answers the ruleset read from that file, applies
+a PUT to it, and derives the rules on `main` from it the way GitHub does,
+with only an active ruleset that targets `main` contributing rules. Both
+recorded fixtures date from 2026-11-26; `repo_view.json` has one topic
+removed.
 """
 from __future__ import annotations
 
@@ -44,25 +46,76 @@ _DESIRED = [
     "pytest (3.12)", "pytest (3.13)", "test-outcomes",
 ]
 
-_FAKE_GH = """\
+_FAKE_GH = r"""
 import json
 import os
+import subprocess
 import sys
 
 args = sys.argv[1:]
-with open(os.environ["FAKE_GH_LOG"], "a", encoding="utf-8") as log:
-    log.write(json.dumps(args) + "\\n")
-answers = {
-    ("repo", "view"): "repo_view.json",
-    ("api", "repos/robotrocketscience/aelfrice/rules/branches/main"):
-        "rules_branches_main.json",
-}
-name = answers.get(tuple(args[:2]))
-if name is None:
-    sys.stderr.write("stand-in gh: unexpected call\\n")
+folder = os.environ["FAKE_GH_DIR"]
+log_path = os.environ["FAKE_GH_LOG"]
+with open(log_path, encoding="utf-8") if os.path.exists(log_path) else open(os.devnull) as f:
+    earlier = [json.loads(line) for line in f]
+with open(log_path, "a", encoding="utf-8") as log:
+    log.write(json.dumps(args) + "\n")
+slug = "robotrocketscience/aelfrice"
+rules_path = f"repos/{slug}/rules/branches/main"
+ruleset_file = os.path.join(folder, "ruleset.json")
+
+
+def answer(name):
+    with open(os.path.join(folder, name), encoding="utf-8") as f:
+        return f.read()
+
+
+def ruleset():
+    with open(ruleset_file, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def rules_on_main():
+    # GitHub returns only the rules of active rulesets that target the branch.
+    state = ruleset()
+    if state["enforcement"] != "active":
+        return []
+    if "refs/heads/main" not in state["conditions"]["ref_name"]["include"]:
+        return []
+    source = {"ruleset_source_type": "Repository", "ruleset_source": slug, "ruleset_id": state["id"]}
+    return [{**rule, **source} for rule in state["rules"]]
+
+
+key = tuple(args[:2])
+if key == ("repo", "view"):
+    if "--jq" in args:
+        expr = args[args.index("--jq") + 1]
+        out = subprocess.run(["jq", "-r", expr], input=answer("repo_view.json"),
+                             capture_output=True, text=True, check=True, timeout=30)
+        sys.stdout.write(out.stdout)
+    else:
+        sys.stdout.write(answer("repo_view.json"))
+elif key == ("repo", "edit"):
+    if os.environ.get("FAKE_GH_FAIL_EDIT"):
+        sys.stderr.write("stand-in gh: repo edit failed\n")
+        sys.exit(1)
+elif key == ("api", rules_path):
+    first_read = not any(call[:2] == list(key) for call in earlier)
+    stale = first_read and os.environ.get("FAKE_GH_STALE_FIRST_READ")
+    if os.path.exists(ruleset_file) and not stale:
+        sys.stdout.write(json.dumps(rules_on_main()))
+    else:
+        sys.stdout.write(answer("rules_branches_main.json"))
+elif key == ("api", f"repos/{slug}/rulesets/15575532") and os.path.exists(ruleset_file):
+    sys.stdout.write(json.dumps(ruleset()))
+elif args[:3] == ["api", "-X", "PUT"] and os.path.exists(ruleset_file):
+    state = ruleset()
+    state.update(json.load(sys.stdin))
+    with open(ruleset_file, "w", encoding="utf-8") as f:
+        json.dump(state, f)
+    sys.stdout.write(json.dumps(state))
+else:
+    sys.stderr.write("stand-in gh: unexpected call\n")
     sys.exit(99)
-with open(os.path.join(os.environ["FAKE_GH_DIR"], name), encoding="utf-8") as f:
-    sys.stdout.write(f.read())
 """
 
 
@@ -84,11 +137,12 @@ def _run(
     *args: str,
     ruleset_id: str | None = None,
     repo: str | None = None,
+    extra_env: dict[str, str] | None = None,
 ) -> tuple[subprocess.CompletedProcess[str], list[list[str]]]:
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     gh = bin_dir / "gh"
-    gh.write_text(f"#!{sys.executable}\n{_FAKE_GH}", encoding="utf-8")
+    gh.write_text(f"#!{sys.executable}{_FAKE_GH}", encoding="utf-8")
     gh.chmod(0o755)
     home = tmp_path / "home"
     home.mkdir()
@@ -104,6 +158,7 @@ def _run(
         env["RULESET_ID"] = ruleset_id
     if repo is not None:
         env["REPO"] = repo
+    env.update(extra_env or {})
     proc = subprocess.run(
         ["bash", str(_SCRIPT), *args],
         capture_output=True,
@@ -152,7 +207,10 @@ def test_dry_run_on_the_recorded_ruleset_shows_no_change(tmp_path: Path, flags: 
     assert _checks_section(proc.stdout) == [
         f"Required status checks on main (ruleset {_RULESET_ID}):",
         *(f"    {name}" for name in _DESIRED),
-        "API calls --apply makes for the required checks: none, they match.",
+        "API calls --apply makes for the required checks, before any other write:",
+        f"  gh api {_RULESET}",
+        "  (no PUT while the ruleset's list matches)",
+        f"  gh api repos/{_SLUG}/rules/branches/main --paginate",
     ]
 
 
@@ -171,13 +229,14 @@ def test_dry_run_prints_the_diff_and_the_exact_calls(tmp_path: Path) -> None:
         "  + pytest (3.13)",
         "    test-outcomes",
         "  - retired-check",
-        "API calls --apply makes for the required checks:",
+        "API calls --apply makes for the required checks, before any other write:",
         f"  gh api {_RULESET}",
         f"  gh api -X PUT {_RULESET} --input -",
         "    body: the GET's name, target, enforcement, conditions, bypass_actors, and rules,",
         "    with the required_status_checks rule's list set to:",
         f"    {want}",
         f"  gh api {_RULESET}",
+        f"  gh api repos/{_SLUG}/rules/branches/main --paginate",
     ]
 
 
@@ -210,7 +269,7 @@ def test_dry_run_reads_only_the_rules_of_the_managed_ruleset(tmp_path: Path) -> 
     assert proc.returncode == 0, proc
     assert "org-wide-check" not in proc.stdout
     assert "other-ruleset-check" not in proc.stdout
-    assert "API calls --apply makes for the required checks: none, they match." in proc.stdout
+    assert "  (no PUT while the ruleset's list matches)" in proc.stdout.splitlines()
 
 
 def test_unknown_argument_exits_2_before_any_call(tmp_path: Path) -> None:
@@ -249,3 +308,81 @@ def test_another_repo_with_a_ruleset_id_reads_that_repo(tmp_path: Path) -> None:
     proc, calls = _run(tmp_path, _stage(tmp_path), "--dry-run", repo="someone/fork", ruleset_id="7")
     assert proc.returncode != 2, proc
     assert calls[0][:3] == ["repo", "view", "someone/fork"]
+
+
+def _ruleset(
+    checks: list[str], *, enforcement: str = "active", include: tuple[str, ...] = ("refs/heads/main",)
+) -> dict[str, object]:
+    """A ruleset read for the managed id: the recorded rules with the given check list."""
+    rules: list[dict[str, object]] = []
+    for rule in _recorded_rules():
+        entry = {k: v for k, v in rule.items() if not k.startswith("ruleset_")}
+        if entry["type"] == "required_status_checks":
+            params = entry["parameters"]
+            assert isinstance(params, dict)
+            entry["parameters"] = {**params, "required_status_checks": [{"context": c} for c in checks]}
+        rules.append(entry)
+    return {
+        "id": int(_RULESET_ID),
+        "name": "Default",
+        "target": "branch",
+        "enforcement": enforcement,
+        "conditions": {"ref_name": {"include": list(include), "exclude": []}},
+        "bypass_actors": [{"actor_id": 5, "actor_type": "RepositoryRole", "bypass_mode": "always"}],
+        "rules": rules,
+    }
+
+
+def _stage_apply(tmp_path: Path, ruleset: dict[str, object]) -> Path:
+    answers = _stage(tmp_path)
+    (answers / "ruleset.json").write_text(json.dumps(ruleset), encoding="utf-8")
+    return answers
+
+
+def _checks_in(answers: Path) -> list[str]:
+    state = json.loads((answers / "ruleset.json").read_text(encoding="utf-8"))
+    rule = next(r for r in state["rules"] if r["type"] == "required_status_checks")
+    return [c["context"] for c in rule["parameters"]["required_status_checks"]]
+
+
+def _index(calls: list[list[str]], prefix: list[str]) -> int:
+    return next(i for i, call in enumerate(calls) if call[: len(prefix)] == prefix)
+
+
+def test_apply_writes_the_checks_before_any_other_write(tmp_path: Path) -> None:
+    answers = _stage_apply(tmp_path, _ruleset(_DESIRED[:-1]))
+    proc, calls = _run(tmp_path, answers, "--apply", extra_env={"FAKE_GH_FAIL_EDIT": "1"})
+    assert proc.returncode != 0, proc
+    assert _checks_in(answers) == _DESIRED
+    assert _index(calls, ["api", "-X", "PUT"]) < _index(calls, ["repo", "edit"])
+
+
+@pytest.mark.parametrize(
+    "ruleset",
+    [_ruleset(_DESIRED, enforcement="disabled"), _ruleset(_DESIRED, include=("refs/heads/dev",))],
+    ids=["disabled", "not-on-main"],
+)
+def test_apply_fails_when_the_checks_are_not_enforced_on_main(
+    tmp_path: Path, ruleset: dict[str, object]
+) -> None:
+    proc, calls = _run(tmp_path, _stage_apply(tmp_path, ruleset), "--apply")
+    assert proc.returncode == 1, proc
+    assert "Done." not in proc.stdout
+    assert f"ruleset {_RULESET_ID}" in proc.stderr
+    assert not any(call[:2] == ["repo", "edit"] for call in calls)
+
+
+def test_apply_decides_from_a_fresh_read_of_the_ruleset(tmp_path: Path) -> None:
+    answers = _stage_apply(tmp_path, _ruleset(_DESIRED[:-1]))
+    proc, calls = _run(tmp_path, answers, "--apply", extra_env={"FAKE_GH_STALE_FIRST_READ": "1"})
+    assert proc.returncode == 0, proc
+    assert _checks_in(answers) == _DESIRED
+    assert "Done." in proc.stdout
+
+
+def test_apply_on_a_matching_ruleset_makes_no_put(tmp_path: Path) -> None:
+    answers = _stage_apply(tmp_path, _ruleset(_DESIRED))
+    proc, calls = _run(tmp_path, answers, "--apply")
+    assert proc.returncode == 0, proc
+    assert not any(call[:3] == ["api", "-X", "PUT"] for call in calls)
+    assert "Done." in proc.stdout
