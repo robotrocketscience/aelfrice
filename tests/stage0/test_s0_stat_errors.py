@@ -9,6 +9,8 @@ store, as one that isn't there: a turn log folder reads `log missing:
 the user store `locks: 0`, and a log beside the store `log missing:
 <path>`. An absent reconcile sentinel or opt-out file it can't stat
 leaves the table as a run with no fault prints it.
+A `core.hooksPath` or peer config path naming a user with no home folder
+reads as not there.
 
 Each stat case names its path to the test shim's stat fault
 (S0_OSERROR_PATHS): `os.stat` and `os.lstat` raise for it, and the Path
@@ -25,6 +27,7 @@ import os
 from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Any
 
 import _s0 as s  # pyright: ignore[reportMissingImports]
 import _scen as sc  # pyright: ignore[reportMissingImports]
@@ -235,3 +238,27 @@ def test_s0_01_opt_out_file_status_cant_stat_reads_as_no_opt_outs(
     got = _rows(_status(c, over=_fault(c, path)))
     _reached(c, path)
     assert got == want, "the table changed with an opt-out file status can't stat"
+
+
+@pytest.mark.stage0_case("S0-01")
+@pytest.mark.parametrize("setting", ["hooks_path", "peer_config"])
+def test_s0_01_path_under_a_missing_users_home_reads_as_not_there(
+    run: s.RunFolder, setting: str
+) -> None:
+    c = run.case(f"s0_st_tilde_{setting}").seeded()
+    repo = run.git_dir(f"s0_st_tilde_{setting}")
+    c.git_init(repo)
+    over: dict[str, str] = {}
+    if setting == "hooks_path":
+        git = ["/usr/bin/git", "-C", str(repo), "config"]
+        r = c.run_cmd([*git, "core.hooksPath", "~nosuchuserzz/hooks"], cwd=repo)
+        s.setup_ok(r.returncode == 0, f"git config: {r.stderr}")
+    else:
+        over["AELFRICE_KNOWLEDGE_DEPS"] = "~nosuchuserzz/deps.toml"
+    _table(c.aelf("status", over=over, cwd=repo))
+
+
+def _table(r: Any) -> None:
+    assert r.returncode == 0, f"aelf status exited {r.returncode}: {r.stderr[-2000:]}"
+    assert "Traceback" not in r.stderr, f"traceback on stderr: {r.stderr[-600:]}"
+    s.parse_status(r.stdout, r.stderr, r.returncode).group.row("H01")
