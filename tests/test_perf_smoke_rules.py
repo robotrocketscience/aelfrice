@@ -320,6 +320,24 @@ def test_main_exits_2_on_a_file_error(tmp_path: Path) -> None:
     assert code == ps.EXIT_ERROR
 
 
+def test_check_exits_2_when_the_report_cannot_be_written(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    rec = tmp_path / "rec.json"
+    rec.write_text(json.dumps({CELL: 100.0}), encoding="utf-8")
+    not_a_dir = tmp_path / "not_a_dir"
+    not_a_dir.write_text("", encoding="utf-8")
+    monkeypatch.setattr(_FakeBench, "timings", {CELL: 100.0})
+    monkeypatch.setattr(_FakeBench, "rerun", {})
+    monkeypatch.setattr(ps, "Bench", _FakeBench)
+    code = ps.main([
+        "--mode", "check", "--recorded", str(rec), "--out", str(not_a_dir / "out.json"),
+        "--work-dir", str(tmp_path / "work"),
+    ])
+    assert code == ps.EXIT_ERROR
+    assert "perf-smoke: error:" in capsys.readouterr().err
+
+
 def test_dry_run_seeds_and_fires_nothing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
