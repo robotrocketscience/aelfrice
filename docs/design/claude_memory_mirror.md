@@ -146,11 +146,17 @@ several ids.
 - **Retire.** The ingest then retires each other active belief anchored to the
   file, with the soft-delete `aelf retire` uses, so the evidence trail stays.
   Each retired belief gets one `feedback_history` row of valence 0 under
-  `claude_memory:retire`. `aelf restore <id>` brings one back.
+  `claude_memory:retire`. `aelf restore <id>` brings one back. A version
+  ingested before #2023 has no anchor, so neither the mirror nor
+  `aelf reconcile-claude-memory` retires it; the repair below does.
 - **Kept.** A locked belief stays active. So does a belief that is still the
   current version of another fact file with the same body. A file's current
   version is the one active version left once its locked versions, and the
-  versions another fact file anchors, are set aside.
+  versions another fact file anchors, are set aside. The keep reads anchors,
+  so it misses a version another file, in this project or another, stored
+  before #2023: once this file stores the same text, the version is anchored
+  to this file alone, and this file's next edit retires it. The repair run in
+  the project that holds the other file restores it.
 - **Revert.** When a file goes back to a version the mirror retired, the ingest
   restores that version and writes a valence 0 row under
   `claude_memory:restore`. A version that you or another pass retired stays
@@ -165,12 +171,14 @@ several ids.
   than one, is listed and kept, and so is a belief that is still the current
   version of a fact file outside the directory the pass reads, another
   project's fact file included, as one store can hold several projects'
-  beliefs. A current version the mirror retired is restored, and one you or
-  another pass retired stays retired; the dry run marks both. A current
-  version stored before #2023 without an anchor is marked too, and `--apply`
-  anchors it, so the file's next edit retires it. `--apply` takes
-  the write lock before it reads the fact files and retires exactly the
-  beliefs the dry run lists.
+  beliefs, with the exception the **Kept** bullet names: a belief this
+  directory's file has anchored is retired even when another file's version
+  stored before #2023 still says it. A current version the mirror retired is
+  restored, and one you or another pass retired stays retired; the dry run
+  marks both. A current version stored before #2023 without an anchor is
+  marked too, and `--apply` anchors it, so the file's next edit retires it.
+  `--apply` takes the write lock before it reads the fact files and retires
+  exactly the beliefs the dry run lists.
 
 The prompt hook also drops a belief whose capped text repeats the text of a
 higher-ranked hit, so two beliefs that differ only past the cap emit one
