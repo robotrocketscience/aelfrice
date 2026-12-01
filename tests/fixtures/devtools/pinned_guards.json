@@ -491,6 +491,18 @@
       "tests": [
         "tests/test_devtools_pinned.py::test_pinned_make_folders_refuses_a_later_symlink"
       ]
+    },
+    {
+      "id": "host-dir-unpinned-xdg_bin_home",
+      "row": "leave CODEX_HOME, CLAUDE_CONFIG_DIR, or an XDG_* unpinned",
+      "break": "call site",
+      "kind": "anchor",
+      "file": "scripts/devtools/_lib/env.py",
+      "old": "        \"XDG_BIN_HOME\": str(home / \".local\" / \"bin\"),\n",
+      "new": "",
+      "tests": [
+        "tests/test_devtools_pinned.py::test_pinned_host_dirs_under_root"
+      ]
     }
   ]
 }
