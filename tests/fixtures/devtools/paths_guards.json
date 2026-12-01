@@ -168,10 +168,11 @@
       "break": "call site",
       "kind": "anchor",
       "file": "scripts/devtools/_lib/paths.py",
-      "old": "    if any(census.guard.same(root, Path(top)) for top in (*TEMP_TOPS, tempfile.gettempdir())):\n        raise PathRefused(\"wide root: the root is a system temp folder; use a folder below it\")\n",
+      "old": "    if any(census.guard.inside(Path(top), root) for top in (*TEMP_TOPS, tempfile.gettempdir())):\n        raise PathRefused(\"wide root: the root is a system temp folder or a folder above one; use a folder below it\")\n",
       "new": "",
       "tests": [
-        "tests/test_devtools_paths.py::test_paths_wide_root_refused"
+        "tests/test_devtools_paths.py::test_paths_wide_root_refused",
+        "tests/test_devtools_paths.py::test_paths_root_above_temp_top_refused"
       ]
     },
     {
@@ -183,7 +184,8 @@
       "old": "for top in (*TEMP_TOPS, tempfile.gettempdir())):\n",
       "new": "for top in ()):\n",
       "tests": [
-        "tests/test_devtools_paths.py::test_paths_wide_root_refused"
+        "tests/test_devtools_paths.py::test_paths_wide_root_refused",
+        "tests/test_devtools_paths.py::test_paths_root_above_temp_top_refused"
       ]
     },
     {
@@ -256,30 +258,6 @@
       "new": "    return Path(os.environ[\"HOME\"])\n",
       "tests": [
         "tests/test_devtools_paths.py::test_paths_real_home_ignores_home"
-      ]
-    },
-    {
-      "id": "above-temp-deleted",
-      "row": "skip the wide-root check (above a temp top)",
-      "break": "call site",
-      "kind": "anchor",
-      "file": "scripts/devtools/_lib/paths.py",
-      "old": "    if any(_real(top).is_relative_to(root) for top in TEMP_TOPS + (tempfile.gettempdir(),)):\n        raise PathRefused(\"wide root: the root is above a system temp folder\")\n",
-      "new": "",
-      "tests": [
-        "tests/test_devtools_paths.py::test_paths_root_above_temp_top_refused"
-      ]
-    },
-    {
-      "id": "above-temp-empty",
-      "row": "skip the wide-root check (above a temp top)",
-      "break": "computation",
-      "kind": "anchor",
-      "file": "scripts/devtools/_lib/paths.py",
-      "old": "for top in TEMP_TOPS + (tempfile.gettempdir(),)):\n",
-      "new": "for top in ()):\n",
-      "tests": [
-        "tests/test_devtools_paths.py::test_paths_root_above_temp_top_refused"
       ]
     },
     {

@@ -57,10 +57,8 @@ def allowed_root(given: str | None) -> Path:
     home = real_home()
     if root == Path(root.anchor) or _real(home).is_relative_to(root) or census.guard.inside(home, root):
         raise PathRefused("wide root: the root is /, the real home, or a folder above it")
-    if any(census.guard.same(root, Path(top)) for top in (*TEMP_TOPS, tempfile.gettempdir())):
-        raise PathRefused("wide root: the root is a system temp folder; use a folder below it")
-    if any(_real(top).is_relative_to(root) for top in TEMP_TOPS + (tempfile.gettempdir(),)):
-        raise PathRefused("wide root: the root is above a system temp folder")
+    if any(census.guard.inside(Path(top), root) for top in (*TEMP_TOPS, tempfile.gettempdir())):
+        raise PathRefused("wide root: the root is a system temp folder or a folder above one; use a folder below it")
     why = census.guard.live_reason(root)
     if why:
         raise PathRefused(f"the root is a live store location ({why})")
