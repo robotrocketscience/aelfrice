@@ -24,8 +24,9 @@ Exit codes:
 - 0: every cell is at or under `FACTOR` times its recorded median, on the
   first measurement or on its re-measure.
 - 1: a cell is over `FACTOR` on both measurements, or has no recorded time.
-- 2: a usage or harness error: a fire exited non-zero, timed out, or wrote
-  nothing where its target always writes, the recorded file is unreadable or
+- 2: a usage or harness error: a fire exited non-zero, timed out, wrote
+  nothing where its target always writes, or wrote to stderr where its target
+  writes nothing, the recorded file is unreadable or
   holds a value that is not a positive number, or a file operation failed.
 
 `--dry-run` prints the targets and cells, reads the recorded file in `check`
@@ -228,7 +229,8 @@ class Target:
     expect: str | None
     """The stream the target always writes to on this store ("stdout" or
     "stderr"), so a fire that fails open and writes nothing is an error, not a
-    fast time. None when the target writes nothing on success."""
+    fast time. None when the target writes nothing on success, so any stderr
+    output is an error."""
 
 
 def targets(fixtures: Path, cwd: Path) -> tuple[Target, ...]:
@@ -384,8 +386,8 @@ def fire(
 ) -> float:
     """Run one cold process; return its wall time in ms.
 
-    Raise HarnessError on a non-zero exit, a timeout, or nothing written to
-    the `expect` stream.
+    Raise HarnessError on a non-zero exit, a timeout, nothing written to the
+    `expect` stream, or, with no `expect`, anything written to stderr.
     """
     env = child_env(fire_dir)
     try:
@@ -407,6 +409,9 @@ def fire(
         raise HarnessError(f"{argv[0]} exited {proc.returncode}: {tail}")
     if expect is not None and not getattr(proc, expect).strip():
         raise HarnessError(f"{argv[0]} wrote nothing to {expect}")
+    if expect is None and proc.stderr.strip():
+        tail = proc.stderr.decode("utf-8", "replace").strip()[-400:]
+        raise HarnessError(f"{argv[0]} wrote to stderr: {tail}")
     return elapsed / 1e6
 
 
