@@ -233,6 +233,15 @@ def test_paths_host_folder_refused_when_absent(root: Path, fake_home: Path, name
     assert name in why
 
 
+@pytest.mark.parametrize("name", [".config", ".local"])
+def test_paths_host_xdg_folder_refused(root: Path, fake_home: Path, name: str) -> None:
+    # The XDG config, data, and state defaults under the real home.
+    (fake_home / name / "devtools").mkdir(parents=True)
+    why = _refusal(paths.refuse_live, fake_home / name / "devtools" / "x", root)
+    assert why is not None
+    assert name in why
+
+
 def test_paths_refusal_message_carries_no_path(root: Path, tmp_path: Path) -> None:
     why = _refusal(paths.resolve_under, root, str(tmp_path / "outside-marker"))
     assert why is not None
