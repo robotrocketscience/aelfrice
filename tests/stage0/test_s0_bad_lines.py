@@ -13,12 +13,20 @@ audit line dated past year 9999, and a config file nested too deeply to
 parse as bad input. It counts no line dated after the current UTC day,
 prints every store-list path even when it can't be encoded, and under a
 malformed config prints main's stderr.
+
+Every counters line status reads, for counting or for finding the turn
+log, gets the same type check and the same end-of-day date filter, so an
+H04 line it can't use leaves the table as if the line were absent. A turn
+log folder or a store path it can't encode doesn't stop status. The hook
+audit, search telemetry, and feed logs each skip a line whose fields have
+the wrong type.
 """
 
 from __future__ import annotations
 
 import datetime as dt
 import json
+import os
 from pathlib import Path
 
 import _s0 as s  # pyright: ignore[reportMissingImports]
@@ -305,4 +313,147 @@ def test_s0_01_malformed_config_status_stderr_matches_main(run: s.RunFolder) -> 
     assert r.returncode == 0, f"aelf status exited {r.returncode}: {r.stderr[-400:]}"
     assert r.stderr == ref.stderr, (
         f"status stderr under a malformed config differs from main's: {r.stderr!r}"
+    )
+
+
+def _h04_ran(ts: str, folder: object, session: object) -> str:
+    return json.dumps(
+        {
+            "feature": "H04",
+            "event": "ran",
+            "ts": ts,
+            "turn_log_dir": folder,
+            "session": session,
+        }
+    )
+
+
+def _user_turn(session: str, ts: str) -> str:
+    return json.dumps({"role": "user", "session_id": session, "ts": ts})
+
+
+@pytest.mark.stage0_case("S0-01")
+def test_s0_01_status_skips_h04_lines_it_cant_use(run: s.RunFolder) -> None:
+    c = run.case("s0_bl_h04bad").seeded()
+    _fired(c)
+    turns = c.dir / "turns"
+    other = c.dir / "turns2"
+    turns.mkdir()
+    other.mkdir()
+    now = _stamp()
+    _append(_log(c), _h04_ran(now, str(turns), "s1"))
+    _append(turns / "turns.jsonl", _user_turn("s1", now))
+    _append(other / "turns.jsonl", _user_turn("s1", now), _user_turn("s2", now))
+    base = _log(c).read_text(encoding="utf-8")
+    first = _status_ok(c, "before the H04 lines status can't use")
+    s.assert_count(first.group.cell("H04", "ran"), 1, "SETUP: H04 ran")
+    s.assert_count(first.group.cell("H04", "delivered"), 1, "SETUP: H04 delivered")
+    before = _rows(first)
+    later = _stamp(2)
+    bad = {
+        "a list session": _h04_ran(now, str(other), ["s2"]),
+        "a list turn_log_dir": _h04_ran(now, [str(other)], "s2"),
+        "dated after today, a missing folder": _h04_ran(
+            later, str(c.dir / "gone"), "s1"
+        ),
+        "dated after today, another folder": _h04_ran(later, str(other), "s2"),
+    }
+    diffs: list[str] = []
+    for what, line in bad.items():
+        _log(c).write_text(base + line + "\n", encoding="utf-8")
+        st = _status_ok(c, f"an H04 ran line with {what}")
+        if _rows(st) != before:
+            diffs.append(f"{what}: H04 row {st.group.row('H04').raw!r}")
+    _log(c).write_text(base, encoding="utf-8")
+    assert not diffs, f"status used an H04 line it should skip: {diffs}"
+
+
+@pytest.mark.stage0_case("S0-01")
+def test_s0_01_status_survives_a_turn_log_dir_it_cannot_encode(
+    run: s.RunFolder,
+) -> None:
+    c = run.case("s0_bl_h04surrogate").seeded()
+    _fired(c)
+    # json.dumps writes the lone surrogate as the six-character escape.
+    _append(_log(c), _h04_ran(_stamp(), str(c.dir / "s2_x\ud800y"), "s1"))
+    st = _status_ok(c, "an H04 turn_log_dir holding a lone surrogate")
+    cell = st.group.cell("H04", "delivered")
+    assert cell.startswith("log missing: ") and "s2_x" in cell, (
+        f"H04 delivered doesn't name the missing folder: {cell!r}"
+    )
+
+
+@pytest.mark.stage0_case("S0-09")
+@pytest.mark.parametrize("args", [(), ("--all-stores",)], ids=["default", "all"])
+def test_s0_09_status_prints_a_store_path_it_cannot_encode(
+    run: s.RunFolder, args: tuple[str, ...]
+) -> None:
+    c = run.case(f"s0_bl_ffpath_{len(args)}")
+    # The environment carries the path's 0xff byte as is. APFS refuses a
+    # folder name that isn't UTF-8, so the store is missing.
+    path = c.dir / ("s3_x" + os.fsdecode(b"\xff") + "y") / "memory.db"
+    over = {"AELFRICE_DB": str(path), "LC_ALL": "en_US.UTF-8"}
+    r = c.aelf("status", *args, over=over)
+    assert r.returncode == 0, (
+        f"aelf status {' '.join(args)} exited {r.returncode}: {r.stderr[-400:]}"
+    )
+    assert "Traceback" not in r.stderr, f"traceback on stderr: {r.stderr[-400:]}"
+    heads = [ln for ln in r.stdout.splitlines() if ln.startswith("store: ")]
+    assert any("s3_x" in ln for ln in heads), (
+        f"no store line naming the store:\n{r.stdout[:600]}"
+    )
+
+
+@pytest.mark.stage0_case("S0-01")
+def test_s0_01_status_skips_a_wrong_typed_audit_line(run: s.RunFolder) -> None:
+    c = run.case("s0_bl_audtype").seeded()
+    _fired(c)
+    before = _rows(_status_ok(c, "before the wrong-typed audit line"))
+    # A delivering prompt-hook row but for n_beliefs, which must be an int.
+    line = {
+        "hook": "user_prompt_submit",
+        "ts": _stamp(),
+        "rendered_block": "x",
+        "n_beliefs": "3",
+    }
+    _append(c.store_dir / "hook_audit.jsonl", json.dumps(line))
+    after = _rows(_status_ok(c, "a hook audit line with a wrong-typed field"))
+    assert after == before, "status counted a hook audit line with a wrong-typed field"
+
+
+@pytest.mark.stage0_case("S0-01")
+def test_s0_01_status_skips_a_wrong_typed_telemetry_line(run: s.RunFolder) -> None:
+    c = run.case("s0_bl_teltype").seeded()
+    _fired(c)
+    r = sc.stage_fire(c, "K05", 0, sid="bl")
+    s.setup_ok(r.returncode == 0, f"aelf-search-tool-hook exits 0: {r.stderr}")
+    tel = c.store_dir / "telemetry" / "search_tool_hook.jsonl"
+    tel.parent.mkdir(exist_ok=True)
+    tel.touch()
+    before = _rows(_status_ok(c, "before the wrong-typed telemetry line"))
+    # injected_l1 must be an int; read as 0, the line would count.
+    line = {"timestamp": _stamp(), "injected_l0": 1, "injected_l1": "2"}
+    _append(tel, json.dumps(line))
+    after = _rows(_status_ok(c, "a telemetry line with a wrong-typed field"))
+    assert after == before, "status counted a telemetry line with a wrong-typed field"
+
+
+@pytest.mark.stage0_case("S0-01")
+def test_s0_01_status_skips_a_wrong_typed_feed_line(run: s.RunFolder) -> None:
+    c = run.case("s0_bl_feedtype").seeded()
+    _fired(c)
+    # A B06 ran line 3 days back starts B06's count then, and an empty feed
+    # log has no oldest line, so a feed line's date can move the cell's
+    # <from>. The seeding lock wrote today's line to the feed log.
+    _append(_log(c), json.dumps({"feature": "B06", "event": "ran", "ts": _stamp(-3)}))
+    feed = c.store_dir / "feed.jsonl"
+    feed.write_text("")
+    first = _status_ok(c, "before the wrong-typed feed line")
+    b06 = first.group.cell("B06", "delivered")
+    s.setup_ok(s.cell_dates(b06) is not None, f"B06 delivered is dated: {b06!r}")
+    before = _rows(first)
+    _append(feed, json.dumps({"event": ["wonder.gc"], "ts": _stamp()}))
+    after = _rows(_status_ok(c, "a feed line with a wrong-typed event"))
+    assert after == before, (
+        "status read the date of a feed line with a wrong-typed event"
     )
