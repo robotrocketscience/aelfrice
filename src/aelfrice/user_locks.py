@@ -153,10 +153,13 @@ def open_user_store_for_read() -> MemoryStore | None:
 
     For commands that look a user lock up by id (`aelf show`,
     `aelf feedback`). Never creates the file. Raises what the read-only
-    open raises when the file exists but can't be opened, and the
-    `OSError` of a path it can't check (`db_paths.store_file_present`).
+    open raises when the file exists but can't be opened, `SQLITE_NOTADB`
+    for any non-empty file that holds no database
+    (`db_paths.check_database_header`), and the `OSError` of a path it
+    can't check (`db_paths.store_file_present`).
     """
     from aelfrice.db_paths import (  # noqa: PLC0415
+        check_database_header,
         store_file_present,
         user_db_path,
     )
@@ -165,6 +168,7 @@ def open_user_store_for_read() -> MemoryStore | None:
     path = user_db_path()
     if str(path) == ":memory:" or not store_file_present(path):
         return None
+    check_database_header(path)
     return MemoryStore(str(path), project_context_default="", read_only=True)
 
 
@@ -193,6 +197,7 @@ def read_user_locks(
     so the next fire reads it.
     """
     from aelfrice.db_paths import (  # noqa: PLC0415
+        check_database_header,
         store_file_present,
         user_db_path,
     )
@@ -220,6 +225,7 @@ def read_user_locks(
         rows = cached[1]
     else:
         try:
+            check_database_header(path)
             store = MemoryStore(
                 str(path), project_context_default="", read_only=True,
                 busy_timeout_ms=USER_STORE_BUSY_TIMEOUT_MS,

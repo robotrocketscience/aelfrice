@@ -838,6 +838,34 @@ def store_file_size(path: Path | str) -> int | None:
         return None
 
 
+_SQLITE_HEADER: Final[bytes] = b"SQLite format 3\x00"
+
+
+def check_database_header(path: Path | str) -> None:
+    """Raise `SQLITE_NOTADB` when the file at `path` holds no database (#2025).
+
+    A database file starts with the 16-byte SQLite header. A non-empty
+    file that starts with anything else, including one shorter than the
+    header, raises the `sqlite3.DatabaseError` an open of a larger such
+    file raises. SQLite can't be left to decide: it opens a 1-byte file
+    as an empty database, and a writable open then writes a store into
+    it. An empty file, or one this can't read, is left to the caller and
+    its open.
+    """
+    import sqlite3
+
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(len(_SQLITE_HEADER))
+    except OSError:
+        return
+    if head and head != _SQLITE_HEADER:
+        exc = sqlite3.DatabaseError("file is not a database")
+        exc.sqlite_errorcode = sqlite3.SQLITE_NOTADB
+        exc.sqlite_errorname = "SQLITE_NOTADB"
+        raise exc
+
+
 def open_user_store_if_present() -> MemoryStore | None:
     """Open the user-scope store when it exists, else return None.
 
@@ -880,9 +908,10 @@ def _open_existing_store(
     A path that can't be checked, such as under a folder without search
     permission, raises its `OSError`, or what `unreadable` makes of it.
     A store that is there but won't open raises
-    `ReadOnlyStoreUnavailable`, except a file that holds no SQLite
-    database, which raises its `sqlite3.DatabaseError`
-    (`SQLITE_NOTADB`) for the caller to word. A store truncated to 0 bytes after the
+    `ReadOnlyStoreUnavailable`, except a non-empty file that holds no
+    SQLite database, even one too short for SQLite to refuse, which raises
+    `sqlite3.DatabaseError` (`SQLITE_NOTADB`, `check_database_header`)
+    for the caller to word. A store truncated to 0 bytes after the
     check is still opened, and the open writes the schema into it.
     """
     import sqlite3
@@ -901,6 +930,7 @@ def _open_existing_store(
 
     if not present():
         return None
+    check_database_header(p)
     ident = identity() if identity is not None else ""
     try:
         return MemoryStore(str(p), project_context_default=ident, create=False)
