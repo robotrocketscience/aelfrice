@@ -696,7 +696,7 @@ def _git_folder(start: Path) -> Path | None:
         here = here.parent
 
 
-def _knowledge_deps_present(start: Path, env: Mapping[str, str]) -> bool:
+def _knowledge_deps_present(start: Path | None, env: Mapping[str, str]) -> bool:
     """Whether a peer config file exists, found as the federation code finds
     it, with the repository top found by walking up instead of running git."""
     from aelfrice.federation import ENV_KNOWLEDGE_DEPS, KNOWLEDGE_DEPS_FILENAME
@@ -705,7 +705,7 @@ def _knowledge_deps_present(start: Path, env: Mapping[str, str]) -> bool:
     if override:
         path = _expand_user(override)
         return path is not None and os.path.isfile(path)
-    top = _git_folder(start)
+    top = None if start is None else _git_folder(start)
     return top is not None and os.path.isfile(top / KNOWLEDGE_DEPS_FILENAME)
 
 
@@ -714,9 +714,11 @@ def _on(value: bool) -> str:
 
 
 def feature_states(start: Path, env: Mapping[str, str],
-                   settings: Mapping[str, bool]) -> dict[str, str]:
+                   settings: Mapping[str, bool], *, project: Path | None) -> dict[str, str]:
     """The State text of every row but H01 to H11, read through each row's
-    own resolver, in the precedence its code gives env, TOML, and default."""
+    own resolver, in the precedence its code gives env, TOML, and default.
+    `start` is where TOML discovery starts; `project` is the working folder
+    for the peer config lookup, None when it can't be read."""
     from aelfrice import (
         cadence,
         category,
@@ -785,7 +787,7 @@ def feature_states(start: Path, env: Mapping[str, str],
         "L12": ups.prompt_shape_gate_enabled,
         "L13": ups.conversation_aware_query_enabled,
         "L14": active_project_context() != "",
-        "L15": _knowledge_deps_present(start, env),
+        "L15": _knowledge_deps_present(project, env),
         "L16": r.is_meta_belief_half_life_enabled(),
         "L17": r.is_meta_belief_bm25f_anchor_weight_enabled(),
         "L18": r.is_meta_belief_bfs_depth_budget_enabled(),
@@ -999,15 +1001,16 @@ def _git_block_present(start: Path) -> bool:
     return GIT_HOOK_BEGIN in lines and GIT_HOOK_END in lines
 
 
-def registration(start: Path, home: Path) -> dict[str, bool]:
+def registration(start: Path | None, home: Path) -> dict[str, bool]:
     """Whether each hook row is registered: for at least one host, every
-    entry that host's installer writes for the row is present."""
+    entry that host's installer writes for the row is present. With no
+    working folder (`start` None), the project settings file and the git
+    hook read as not there."""
     from aelfrice.host_codex import CodexHomeError, codex_hooks_path
 
-    claude = [
-        _read_json_file(home / ".claude" / "settings.json"),
-        _read_json_file(start / ".claude" / "settings.json"),
-    ]
+    claude = [_read_json_file(home / ".claude" / "settings.json")]
+    if start is not None:
+        claude.append(_read_json_file(start / ".claude" / "settings.json"))
     try:
         codex = [_read_json_file(codex_hooks_path())]
     except (CodexHomeError, OSError):
@@ -1016,7 +1019,7 @@ def registration(start: Path, home: Path) -> dict[str, bool]:
     out: dict[str, bool] = {}
     for row in HOOK_ROWS:
         if row == "H11":
-            on_claude = _git_block_present(start)
+            on_claude = start is not None and _git_block_present(start)
         else:
             on_claude = all(_entry_present(claude, e) for e in claude_entries[row])
         codex_want = codex_entries.get(row, ())
@@ -1031,12 +1034,15 @@ def _hosts_installing(row: str) -> frozenset[str]:
     return frozenset({_HOST_CLAUDE})
 
 
-def hook_states(start: Path, home: Path, env: Mapping[str, str]) -> dict[str, tuple[bool, bool]]:
+def hook_states(start: Path, home: Path, env: Mapping[str, str], *,
+                project: Path | None) -> dict[str, tuple[bool, bool]]:
     """H01 to H11 as (set on, registered), with H09's set-on left for the
     store and taken as on here. A row the opt-out file lists, or that only
-    opted-out hosts install, is set off."""
+    opted-out hosts install, is set off. `start` is where TOML discovery
+    starts; `project` is the working folder for registration, None when it
+    can't be read."""
     names, hosts = _opt_outs(home)
-    reg = registration(start, home)
+    reg = registration(project, home)
     out: dict[str, tuple[bool, bool]] = {}
     for row in HOOK_ROWS:
         listed = OPT_OUT_NAMES.get(row) in names or _hosts_installing(row) <= hosts
@@ -1434,16 +1440,21 @@ class Context:
     """Turn log lines by folder, for stores that share a folder."""
 
 
-def build_context(start: Path, env: Mapping[str, str], now: float, home: Path) -> Context:
+def build_context(start: Path | None, env: Mapping[str, str], now: float,
+                  home: Path) -> Context:
+    """`start` is the working folder, or None when it can't be read. Then
+    TOML discovery starts at `home`, where it stops before reading a file,
+    and the git and project settings lookups read as not there."""
     from aelfrice.core_gate_background import find_claude
 
-    settings = _counters().settings_state(start, env=env)
+    toml_start = home if start is None else start
+    settings = _counters().settings_state(toml_start, env=env)
     return Context(
         clock=Clock(now_s=math.floor(now)),
-        states=feature_states(start, env, settings),
-        hooks=hook_states(start, home, env),
+        states=feature_states(toml_start, env, settings, project=start),
+        hooks=hook_states(toml_start, home, env, project=start),
         settings=settings,
-        mirror_setting=_mirror_setting(start, env),
+        mirror_setting=_mirror_setting(toml_start, env),
         claude_found=find_claude() is not None,
         turn_rows={},
     )
@@ -1554,13 +1565,20 @@ def render_features(
         all_stores: Render the all-stores view: a group per listed store,
             then the user store line.
         start: The working folder for TOML discovery, the project settings
-            file, and the git hook; None for the cwd.
+            file, and the git hook; None for the cwd. When the cwd can't
+            be read, because it was deleted or sits under a folder that
+            can't be searched, those lookups read as not there.
     """
     import time
 
     from aelfrice.config_discovery import config_discovery_scope
 
-    folder = start if start is not None else Path.cwd()
+    folder = start
+    if folder is None:
+        try:
+            folder = Path.cwd()
+        except OSError:
+            folder = None  # deleted, or under a folder that can't be searched
     env: Mapping[str, str] = dict(os.environ)
     # Each row's own resolver may warn on stderr about a config file it
     # can't read; status reads every setting quietly, so its stderr
