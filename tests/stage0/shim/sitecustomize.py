@@ -8,6 +8,8 @@ exec in the process sleeps R16_DELAY_MS milliseconds (default 20) before
 the module body runs, so the delay sits inside that import and nothing
 else. A run on main names a module that exists there; the build's run
 names aelfrice.feature_counters.
+
+Named faults and the stat fault are described where they are set up.
 """
 
 import datetime as _dt
@@ -218,3 +220,34 @@ if _targets:
             return spec
 
     sys.meta_path.insert(0, _PatchFinder())
+
+# Stat fault: S0_OSERROR_PATHS is an os.pathsep list of paths. For each,
+# Path.is_dir and Path.is_file raise OSError (name too long), as Python
+# 3.12 and 3.13 do for a path too long for the OS or one under a folder
+# with mode 000, where 3.14 returns False. S0_CALL_LOG, as above, gets
+# one `<method> <path>` line per raise.
+_stat_marked = {
+    p for p in os.environ.get("S0_OSERROR_PATHS", "").split(os.pathsep) if p
+}
+if _stat_marked:
+    import errno as _errno
+    import pathlib as _pathlib
+
+    def _stat_fault(name):
+        orig = getattr(_pathlib.Path, name)
+
+        def wrapped(self, *a, _o=orig, **k):
+            text = os.fspath(self)
+            if text in _stat_marked:
+                log = os.environ.get("S0_CALL_LOG", "")
+                if log and os.path.isabs(log):
+                    with open(log, "a", encoding="utf-8", errors="backslashreplace") as fh:
+                        fh.write(f"{name} {text}\n")
+                code = _errno.ENAMETOOLONG
+                raise OSError(code, os.strerror(code), text)
+            return _o(self, *a, **k)
+
+        setattr(_pathlib.Path, name, wrapped)
+
+    _stat_fault("is_dir")
+    _stat_fault("is_file")
