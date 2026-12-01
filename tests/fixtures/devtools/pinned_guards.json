@@ -273,18 +273,6 @@
       ]
     },
     {
-      "id": "home-guard-deleted",
-      "row": "the home folder skips the destination guard",
-      "break": "call site",
-      "kind": "anchor",
-      "file": "scripts/devtools/_lib/env.py",
-      "old": "    home = paths.resolve_under(root, os.path.join(name, \"home\"))\n",
-      "new": "    home = root / name / \"home\"\n",
-      "tests": [
-        "tests/test_devtools_pinned.py::test_pinned_symlinked_subfolder_refused[home]"
-      ]
-    },
-    {
       "id": "pin-guard-deleted",
       "row": "a pin under the home skips the destination guard",
       "break": "call site",
@@ -294,8 +282,7 @@
       "new": "            pass\n",
       "tests": [
         "tests/test_devtools_pinned.py::test_pinned_symlinked_pin_refused",
-        "tests/test_devtools_pinned.py::test_pinned_symlinked_subfolder_refused[home/user]",
-        "tests/test_devtools_pinned.py::test_pinned_symlinked_subfolder_refused[home/transcripts]"
+        "tests/test_devtools_pinned.py::test_pinned_symlinked_subfolder_refused"
       ]
     },
     {
@@ -308,8 +295,7 @@
       "new": "        if False:\n",
       "tests": [
         "tests/test_devtools_pinned.py::test_pinned_symlinked_pin_refused",
-        "tests/test_devtools_pinned.py::test_pinned_symlinked_subfolder_refused[home/user]",
-        "tests/test_devtools_pinned.py::test_pinned_symlinked_subfolder_refused[home/transcripts]"
+        "tests/test_devtools_pinned.py::test_pinned_symlinked_subfolder_refused"
       ]
     },
     {

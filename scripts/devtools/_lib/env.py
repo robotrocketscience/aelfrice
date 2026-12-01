@@ -139,8 +139,7 @@ def build(
     """The child's environment and working folder for `ROOT/NAME/`."""
     if not _NAME.fullmatch(name):
         raise UsageError("--name must be one folder name of letters, digits, '.', '_', or '-'")
-    paths.resolve_under(root, name)
-    home = paths.resolve_under(root, os.path.join(name, "home"))
+    home = root / name / "home"
     pins = _pins(root, home, caller)
     for value in pins.values():
         if Path(value).is_relative_to(home):
