@@ -69,6 +69,18 @@ def test_paths_real_home_ignores_home(fake_home: Path, tmp_path: Path, monkeypat
     assert paths.real_home() == fake_home
 
 
+def test_paths_missing_account_entry_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def no_entry(uid: int) -> object:
+        raise KeyError(uid)
+
+    monkeypatch.setattr(pwd, "getpwuid", no_entry)
+    r = tmp_path / "root"
+    r.mkdir()
+    why = _refusal(paths.allowed_root, str(r))
+    assert why is not None
+    assert "account database" in why
+
+
 def test_paths_root_required(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv(paths.ROOT_ENV, raising=False)
     with pytest.raises(paths.UsageError):
