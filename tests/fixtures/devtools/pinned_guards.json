@@ -539,6 +539,30 @@
       "tests": [
         "tests/test_devtools_pinned.py::test_pinned_installed_tool_found_by_name"
       ]
+    },
+    {
+      "id": "lock-call-deleted",
+      "row": "two write runs share a name",
+      "break": "call site",
+      "kind": "anchor",
+      "file": "scripts/devtools/pinned.py",
+      "old": "        held = env.lock(pinned)\n",
+      "new": "        held = os.open(os.devnull, os.O_RDONLY)\n",
+      "tests": [
+        "tests/test_devtools_pinned.py::test_pinned_write_refuses_a_name_in_use"
+      ]
+    },
+    {
+      "id": "lock-never-taken",
+      "row": "two write runs share a name",
+      "break": "computation",
+      "kind": "anchor",
+      "file": "scripts/devtools/_lib/env.py",
+      "old": "        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n",
+      "new": "        pass\n",
+      "tests": [
+        "tests/test_devtools_pinned.py::test_pinned_write_refuses_a_name_in_use"
+      ]
     }
   ]
 }

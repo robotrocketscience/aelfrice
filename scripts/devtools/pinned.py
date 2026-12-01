@@ -5,7 +5,9 @@
 the environment and the command, and with `--write` runs CMD with HOME, the
 aelfrice store variables, the uv install targets, the host config folders,
 and git's config all under `ROOT/NAME/home`, the kill switches set, and the
-working folder under the root. `_lib/env.py` lists every pin.
+working folder under the root. `_lib/env.py` lists every pin. A write run
+holds `ROOT/NAME/pinned.lock` while CMD runs, so a second write run with the
+same name exits 2 instead of sharing the folders.
 
 Usage:
     pinned.py env --root DIR [--name N] [--tree TREE] [--keep VAR]... [--json]
@@ -68,7 +70,11 @@ def _run(args: argparse.Namespace) -> int:
         return cli.EXIT_OK
     try:
         env.make_folders(pinned)
-        code = subprocess.run(command, env=pinned.env, cwd=pinned.cwd, check=False).returncode
+        held = env.lock(pinned)
+        try:
+            code = subprocess.run(command, env=pinned.env, cwd=pinned.cwd, check=False).returncode
+        finally:
+            os.close(held)
     except OSError as exc:
         print(f"pinned: could not start the command ({type(exc).__name__})", file=sys.stderr)
         return cli.EXIT_FAIL

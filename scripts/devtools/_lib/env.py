@@ -25,6 +25,7 @@ names one it keeps.
 """
 from __future__ import annotations
 
+import fcntl
 import os
 import re
 import stat
@@ -179,3 +180,21 @@ def make_folders(pinned: Pinned) -> None:
                 pass
             if not stat.S_ISDIR(os.lstat(level).st_mode):
                 raise paths.PathRefused("a folder under the root is a symlink or a file")
+
+
+def lock(pinned: Pinned) -> int:
+    """Hold `ROOT/NAME/pinned.lock` for this run, so two write runs never share a name.
+
+    Returns the open descriptor; the lock lasts until it is closed or the
+    process exits. Call it after `make_folders`, which made `ROOT/NAME`.
+    """
+    try:
+        fd = os.open(pinned.home.parent / "pinned.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    except OSError:
+        raise paths.PathRefused("the lock file under the root can't be opened") from None
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        raise UsageError("another pinned run is using this --name; wait for it or pass another --name") from None
+    return fd
