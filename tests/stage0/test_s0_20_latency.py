@@ -169,6 +169,7 @@ def _imports(stderr: str) -> set[str]:
     return mods
 
 
+@pytest.mark.stage0_main
 @pytest.mark.stage0_case("S0-20")
 @pytest.mark.parametrize("stage", sorted(IMPORT_PAYLOADS))
 def test_s0_20_import_part(run: s.RunFolder, stage: str) -> None:

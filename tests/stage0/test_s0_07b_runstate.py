@@ -69,6 +69,7 @@ def test_s0_07b_b_one_stop_fire(run: s.RunFolder) -> None:
     _all_never_fired(g, "(b)", {"H03"})
 
 
+@pytest.mark.stage0_main
 @pytest.mark.stage0_case("S0-07b")
 def test_s0_07b_c_store_used_before_the_build(run: s.RunFolder) -> None:
     c = run.case("s0_07bc").seeded()
@@ -108,6 +109,7 @@ def test_s0_07b_d_rotation_then_live_log_moved(run: s.RunFolder) -> None:
             )
 
 
+@pytest.mark.stage0_main
 @pytest.mark.stage0_case("S0-07b")
 def test_s0_07b_e_cutoff_from_first_run(run: s.RunFolder) -> None:
     c = run.case("s0_07be").seeded()
@@ -148,6 +150,7 @@ def test_s0_07b_e_cutoff_from_first_run(run: s.RunFolder) -> None:
     s.assert_count(g.cell("B05", "finished"), 1, "B05 finished")
 
 
+@pytest.mark.stage0_main
 @pytest.mark.stage0_case("S0-07b")
 def test_s0_07b_e_f02_f03_one_cutoff(run: s.RunFolder) -> None:
     c = run.case("s0_07bef").seeded()

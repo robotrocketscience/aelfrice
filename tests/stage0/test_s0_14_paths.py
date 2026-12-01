@@ -333,7 +333,11 @@ def _rule_case(
 
 
 @pytest.mark.stage0_case("S0-14c")
-@pytest.mark.parametrize("n", [1, 2, 3, 4, 5, 6, 7, 8, 17])
+@pytest.mark.parametrize(
+    "n",
+    # Case 17 has no git stub, so `_main_git_calls` never runs main.
+    [pytest.param(n, marks=pytest.mark.stage0_main) for n in range(1, 9)] + [17],
+)
 def test_s0_14c_counters_line_beside_the_named_store(run: s.RunFolder, n: int) -> None:
     c, cwd, unset, env, rule = _rule_case(run, n)
     c.extra_env.update(env)
@@ -417,6 +421,7 @@ MARKER_ERRORS = {
 }
 
 
+@pytest.mark.stage0_main
 @pytest.mark.stage0_case("S0-14c")
 @pytest.mark.parametrize("n", sorted(MARKER_ERRORS))
 def test_s0_14c_marker_errors_write_no_line(run: s.RunFolder, n: int) -> None:
