@@ -305,7 +305,8 @@ class MirrorVersionReport:
     Each list entry pairs fact file names with a belief id. Each
     ``current`` entry also names what ``--apply`` does to the file's
     current version: one of the ``CURRENT_*`` values. Its id is ``None``
-    for a version a dry run finds not stored yet.
+    for a version a dry run finds not stored yet; after ``--apply`` it is
+    the stored id.
     """
 
     dry_run: bool
@@ -392,8 +393,11 @@ def retire_mirror_versions(
         report, derived = _plan_mirror_versions(
             store, memory_dir, dry_run=False,
         )
-        for source_uri, belief in derived:
-            store_current_version(store, belief, source_uri)
+        for i, (source_uri, belief) in enumerate(derived):
+            name, _, action = report.current[i]
+            report.current[i] = (
+                name, store_current_version(store, belief, source_uri), action,
+            )
         report.retired = sum(
             store.retire_belief_with_feedback(
                 bid, FEEDBACK_SOURCE_CLAUDE_MEMORY_RETIRE,
@@ -512,6 +516,13 @@ _CURRENT_NOTES: Final[dict[str, str]] = {
     CURRENT_ANCHOR: "not anchored; --apply anchors it",
     CURRENT_STAYS_RETIRED: "retired outside the mirror; stays retired",
 }
+_CURRENT_DONE: Final[dict[str, str]] = {
+    CURRENT_KEEP: "",
+    CURRENT_STORE: "stored",
+    CURRENT_RESTORE: "restored",
+    CURRENT_ANCHOR: "anchored",
+    CURRENT_STAYS_RETIRED: "retired outside the mirror; stays retired",
+}
 
 
 def format_mirror_version_report(report: MirrorVersionReport) -> str:
@@ -521,11 +532,12 @@ def format_mirror_version_report(report: MirrorVersionReport) -> str:
     """
     verb = "would retire" if report.dry_run else "retired"
     lines = [f"claude-memory fact files read: {report.files_read}"]
+    notes = _CURRENT_NOTES if report.dry_run else _CURRENT_DONE
     for name, bid, action in report.current:
         if bid is None:
             lines.append(f"  {name}: current version not stored yet")
         else:
-            note = _CURRENT_NOTES[action]
+            note = notes[action]
             lines.append(f"  {name}: current {bid}{note and f' ({note})'}")
     lines.append(f"earlier versions: {len(report.candidates)}")
     for name, bid in report.candidates:
