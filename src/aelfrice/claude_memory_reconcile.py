@@ -353,7 +353,32 @@ def retire_mirror_versions(
     :func:`store_current_version` does, without the restore, then retires
     exactly the candidates the dry run lists, under
     ``claude_memory:retire``. ``aelf restore <id>`` undoes one. The dry
-    run writes nothing.
+    run writes nothing. The apply takes the write lock before it reads a
+    fact file, so a mirror write cannot land between the read and the
+    retire.
+    """
+    if dry_run:
+        return _plan_mirror_versions(store, memory_dir, dry_run=True)[0]
+    with store.transaction(immediate=True):
+        report, derived = _plan_mirror_versions(
+            store, memory_dir, dry_run=False,
+        )
+        for source_uri, belief in derived:
+            store_current_version(store, belief, source_uri, restore=False)
+        report.retired = sum(
+            store.retire_belief_with_feedback(
+                bid, FEEDBACK_SOURCE_CLAUDE_MEMORY_RETIRE,
+            )
+            for _, bid in report.candidates
+        )
+    return report
+
+
+def _plan_mirror_versions(
+    store: "MemoryStore", memory_dir: Path, *, dry_run: bool,
+) -> tuple[MirrorVersionReport, list[tuple[str, Belief]]]:
+    """The report :func:`retire_mirror_versions` prints, and each fact
+    file's source URI with its current version's belief. Writes nothing.
     """
     report = MirrorVersionReport(dry_run=dry_run)
     files = _fact_files(memory_dir) if memory_dir.is_dir() else []
@@ -414,19 +439,7 @@ def retire_mirror_versions(
             report.elsewhere.append(entry)
         else:
             report.candidates.append(entry)
-    if dry_run:
-        return report
-
-    with store.transaction(immediate=True):
-        for source_uri, belief in derived:
-            store_current_version(store, belief, source_uri, restore=False)
-        report.retired = sum(
-            store.retire_belief_with_feedback(
-                bid, FEEDBACK_SOURCE_CLAUDE_MEMORY_RETIRE,
-            )
-            for _, bid in report.candidates
-        )
-    return report
+    return report, derived
 
 
 def format_mirror_version_report(report: MirrorVersionReport) -> str:
