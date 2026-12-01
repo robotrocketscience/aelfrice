@@ -31,5 +31,5 @@ Locks are delivered by relevance when they overflow, can block an action, and ca
 
 - **Positive:** the rule that matches the task is present when it applies, and a forbidden action can be stopped.
 - **Negative:** blocking works only on hosts whose before-action hook can deny a tool call. A wrong block stops the agent, so blocks carry their own error count.
-- **Neutral:** belief categories become lock triggers. Category members that aren't locked have no trigger under this decision, and this ADR doesn't settle them.
+- **Neutral:** belief categories become lock triggers. Category members that aren't locked have no trigger under this decision, and this ADR doesn't settle them. Session start runs before any prompt, so the relevance rule can't rank locks there, and this ADR doesn't settle which locks stay when the session-start set overflows.
 - **Not built:** on main, locks overflow in render order, no hook blocks an action for a lock, and no lock carries a trigger. #2041 builds the overflow rule and blocking. #2043 builds triggers and the once-per-output rule. Session start already sends the lock set again, cut in render order past the payload bound.
