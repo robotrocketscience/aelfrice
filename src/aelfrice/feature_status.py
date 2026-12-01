@@ -490,17 +490,22 @@ class StoreData:
 
     @cached_property
     def counter_lines(self) -> list[dict[str, Any]] | None:
-        return _counters().read_counter_lines(self.store_path)
+        """The counters log's lines that status reads, for any purpose:
+        those whose fields have the right types and that are dated no
+        later than `latest`. None when the log is missing or unreadable."""
+        lines = _counters().read_counter_lines(self.store_path)
+        if lines is None:
+            return None
+        return [ln for ln in lines
+                if _well_typed(ln, _COUNTER_FIELDS) and self._time(ln.get("ts")) is not None]
 
     @cached_property
     def _counter_index(self) -> tuple[dict[tuple[str, str], list[int]], int | None]:
-        """Line times by (row, event), and the oldest line's time. The
-        counters module's reader has already skipped lines with no
-        readable time; a line dated after `latest` isn't counted."""
+        """Line times by (row, event), and the oldest line's time."""
         index: dict[tuple[str, str], list[int]] = {}
         oldest: int | None = None
         for ln in self.counter_lines or []:
-            t = self._time(ln.get("ts"))
+            t = _seconds(ln.get("ts"))
             if t is None:
                 continue
             index.setdefault((str(ln.get("feature")), str(ln.get("event"))), []).append(t)
@@ -1112,6 +1117,10 @@ _AUDIT_FIELDS: Final[Mapping[str, type]] = {
 
 _TURN_FIELDS: Final[Mapping[str, type]] = {"role": str, "session_id": str}
 """The turn-log fields status reads, with the type each must hold."""
+
+_COUNTER_FIELDS: Final[Mapping[str, type]] = {"session": str, "turn_log_dir": str}
+"""The counters-log fields status reads beyond `feature`, `event`, and `ts`,
+which the counters module's reader checks, with the type each must hold."""
 
 
 def _int(value: object) -> int:
