@@ -129,3 +129,92 @@ if _print_raise:
         _real_print(*args, **kwargs)
 
     _builtins.print = _print
+
+# Named faults: S0_RAISE and S0_RAISE_ONCE are comma lists of
+# `module:Name.attr` targets anywhere in the package. Right after the
+# module runs, each target is replaced by a function that raises
+# RuntimeError on every call (S0_RAISE), or on its first call only and
+# then calls the original (S0_RAISE_ONCE). S0_TAG_FAULT=map makes the
+# prompt hook's step-tag map, and S0_TAG_FAULT=block its block-level set,
+# raise on every write once
+# aelfrice.feature_sites.begin_tags has started collecting. S0_CALL_LOG, an
+# absolute file path, gets one line per call of a replaced target and per
+# write the tag fault meets. Don't name aelfrice.feature_counters here and
+# in S0_FC_RAISE at once: only one of the two would patch it.
+_targets: dict = {}
+for _mode, _var in (("raise", "S0_RAISE"), ("once", "S0_RAISE_ONCE")):
+    for _item in os.environ.get(_var, "").split(","):
+        if _item:
+            _mod, _, _attr = _item.partition(":")
+            _targets.setdefault(_mod, []).append((_attr, _mode))
+_tag_fault = os.environ.get("S0_TAG_FAULT", "")
+if _tag_fault in ("map", "block"):
+    _targets.setdefault("aelfrice.feature_sites", []).append(("begin_tags", "tags"))
+if _targets:
+    import importlib.abc as _pabc
+    import importlib.machinery as _pmach
+
+    _call_log = os.environ.get("S0_CALL_LOG", "")
+
+    def _note(label):
+        if _call_log and os.path.isabs(_call_log):
+            with open(_call_log, "a", encoding="utf-8") as fh:
+                fh.write(label + "\n")
+
+    class _BadTags(dict):
+        def setdefault(self, *a, **k):
+            _note("tag map")
+            raise RuntimeError("S0_TAG_FAULT: tag map")
+
+    class _BadBlock(set):
+        def add(self, *a, **k):
+            _note("block set")
+            raise RuntimeError("S0_TAG_FAULT: block set")
+
+    def _patch(module, attr, mode):
+        owner_path, _, name = attr.rpartition(".")
+        owner = module
+        for part in owner_path.split(".") if owner_path else ():
+            owner = getattr(owner, part)
+        orig = getattr(owner, name)
+        label = f"{module.__name__}:{attr}"
+        if mode == "tags":
+
+            def wrapped(*a, _o=orig, **k):
+                on = _o(*a, **k)
+                if _tag_fault == "map" and module._tags is not None:
+                    module._tags = _BadTags()
+                if _tag_fault == "block" and module._block is not None:
+                    module._block = _BadBlock()
+                return on
+
+        else:
+            calls = [0]
+
+            def wrapped(*a, _o=orig, _n=calls, **k):
+                _note(label)
+                _n[0] += 1
+                if mode == "raise" or _n[0] == 1:
+                    raise RuntimeError(f"S0 fault: {label}")
+                return _o(*a, **k)
+
+        setattr(owner, name, wrapped)
+
+    class _PatchFinder(_pabc.MetaPathFinder):
+        def find_spec(self, name, path=None, target=None):
+            if name not in _targets:
+                return None
+            spec = _pmach.PathFinder.find_spec(name, path)
+            if spec is None or spec.loader is None:
+                return None
+            inner = spec.loader.exec_module
+
+            def exec_module(module, _inner=inner, _name=name):
+                _inner(module)
+                for attr, mode in _targets[_name]:
+                    _patch(module, attr, mode)
+
+            spec.loader.exec_module = exec_module
+            return spec
+
+    sys.meta_path.insert(0, _PatchFinder())
