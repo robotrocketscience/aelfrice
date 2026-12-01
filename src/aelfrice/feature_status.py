@@ -365,10 +365,10 @@ def _env_bool(env: Mapping[str, str], name: str) -> bool | None:
 # Reading sources
 # ---------------------------------------------------------------------------
 #
-# Paths read from a log or the store list are checked with `os.path.exists`,
-# `isdir`, and `isfile`, which return False on any OSError. On Python 3.12
-# and 3.13, `Path.exists`, `is_dir`, and `is_file` raise for a name that is
-# too long or a folder that can't be searched, which would stop the table.
+# Every file system check here uses `os.path.exists`, `isdir`, or `isfile`,
+# which return False on any OSError. On Python 3.12 and 3.13, `Path.exists`,
+# `is_dir`, and `is_file` raise for a name that is too long or a folder that
+# can't be searched, which would stop the table.
 
 
 def _counters():
@@ -680,7 +680,7 @@ def _git_folder(start: Path) -> Path | None:
     """The nearest folder at or above `start` holding a `.git` entry."""
     here = start
     while True:
-        if (here / ".git").exists():
+        if os.path.exists(here / ".git"):
             return here
         if here.parent == here:
             return None
@@ -694,9 +694,9 @@ def _knowledge_deps_present(start: Path, env: Mapping[str, str]) -> bool:
 
     override = env.get(ENV_KNOWLEDGE_DEPS)
     if override:
-        return Path(override).expanduser().is_file()
+        return os.path.isfile(Path(override).expanduser())
     top = _git_folder(start)
-    return top is not None and (top / KNOWLEDGE_DEPS_FILENAME).is_file()
+    return top is not None and os.path.isfile(top / KNOWLEDGE_DEPS_FILENAME)
 
 
 def _on(value: bool) -> str:
@@ -919,7 +919,7 @@ def _post_commit_hook(start: Path) -> Path | None:
         return None
     dot = top / ".git"
     git_dir = dot
-    if dot.is_file():
+    if os.path.isfile(dot):
         try:
             text = dot.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
@@ -930,7 +930,7 @@ def _post_commit_hook(start: Path) -> Path | None:
         git_dir = target if target.is_absolute() else top / target
     common = git_dir
     commondir = git_dir / "commondir"
-    if commondir.is_file():
+    if os.path.isfile(commondir):
         try:
             raw = commondir.read_text(encoding="utf-8").strip()
         except (OSError, UnicodeDecodeError):
@@ -1468,7 +1468,7 @@ def user_store_line() -> str:
 
     path = user_db_path()
     n = 0
-    if path.is_file():
+    if os.path.isfile(path):
         data = StoreData(path)
         rows = data.query("SELECT COUNT(*) FROM beliefs WHERE lock_level != 'none'")
         data.close()
