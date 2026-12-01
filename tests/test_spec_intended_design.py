@@ -166,8 +166,12 @@ def _corpus_repo(root: Path) -> Path:
 
 
 def _emit(env: dict[str, str], path: Path) -> dict[str, object]:
-    out = _ok(_run(env, "aelf", "onboard", str(path), "--emit-candidates")).stdout
-    return json.loads(out)
+    """Hand out the work, as `/aelf:onboard` does after the user confirms."""
+    out = _ok(_run(env, "aelf", "onboard", str(path), "--emit-candidates", "--yes")).stdout
+    try:
+        return json.loads(out)
+    except json.JSONDecodeError as exc:
+        raise SetupError(f"--emit-candidates --yes printed no JSON: {out[:300]!r}") from exc
 
 
 def _sentences(emitted: dict[str, object]) -> list[dict[str, object]]:
