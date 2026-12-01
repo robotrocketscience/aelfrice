@@ -5751,19 +5751,19 @@ def _cmd_feedback(args: argparse.Namespace, out: object) -> int:
 
 def _cmd_stats(args: argparse.Namespace, out: object) -> int:
     from aelfrice import __version__ as _aelf_version  # noqa: PLC0415
-    from aelfrice.feature_status import escape_cell, render_features
+    from aelfrice.feature_status import printable_path, render_features
 
     all_stores = bool(getattr(args, "all_stores", False))
     # #1834: resolve once, so the store and rule lines name the store
     # the counts and the HRR line come from.
     selection = resolve_store()
-    # #1796: which store this is, and the rule that chose it. Escaped like
-    # the feature table's cells, so a path that can't be encoded prints
-    # instead of crashing.
+    # #1796: which store this is, and the rule that chose it. As main
+    # prints them, except a character UTF-8 can't encode, so a path from an
+    # undecodable byte prints instead of crashing.
     header = (
         f"version:           {_aelf_version}",
-        f"store:             {escape_cell(str(selection.path))}",
-        f"store rule:        {escape_cell(selection.describe())}",
+        f"store:             {printable_path(str(selection.path))}",
+        f"store rule:        {printable_path(selection.describe())}",
     )
     try:
         store = open_store_for_read(selection)
@@ -5772,7 +5772,7 @@ def _cmd_stats(args: argparse.Namespace, out: object) -> int:
         # not there. Nothing is opened or created. The default view ends
         # here; the all-stores view goes on with the listed stores and the
         # user store's line.
-        print("\n".join((*header, escape_cell(str(exc)))), file=out)  # type: ignore[arg-type]
+        print("\n".join((*header, printable_path(str(exc)))), file=out)  # type: ignore[arg-type]
         if all_stores:
             missing_view: str = render_features(selection.path, all_stores=True)
             print(missing_view, end="", file=out)  # type: ignore[arg-type]
