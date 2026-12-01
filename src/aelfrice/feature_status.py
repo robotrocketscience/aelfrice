@@ -311,6 +311,15 @@ def escape_cell(text: str) -> str:
     return out
 
 
+def printable_path(text: str) -> str:
+    """`text` as the `store:` and `store rule:` head lines print it: as
+    main does, except a character UTF-8 can't encode, such as a lone
+    surrogate from a path's undecodable byte, which is written as its
+    `\\uXXXX` escape, so the line always prints. Lines stage 0 adds use
+    `escape_cell`."""
+    return text.encode("utf-8", "backslashreplace").decode("utf-8")
+
+
 def format_table(rows: Sequence[Sequence[str]]) -> list[str]:
     """Join escaped cells with ` | `, padding every column but the last to
     its widest cell. `rows[0]` is the column header."""
