@@ -33,6 +33,12 @@ Behavior contract:
   broken (same non-blocking posture as ``hook_search_tool``).
 - Idempotent: a prompt already carrying the worker-context open tag
   (nested dispatch, retried tool call) passes through unchanged.
+- No rewrite in auto mode (``permission_mode == "auto"``), and none for
+  an Agent call a subagent makes (non-empty ``agent_id``), #1949. Auto
+  mode reviews the call before PreToolUse runs and can deny a call whose
+  input a hook changed after that review; a subagent that reads the
+  denial as "I can't start agents" stops its team. Field semantics from
+  the Claude Code hooks reference, common input fields.
 - Deterministic: the L0 lock listing only; no ranking machinery (#605).
 
 Local-only: brain-graph reads never cross the git boundary or any
@@ -74,8 +80,24 @@ ENV_AGENT_CONTEXT: Final[str] = "AELFRICE_AGENT_CONTEXT"
 _DISABLED_VALUES: Final[frozenset[str]] = frozenset({"0", "false", "no", "off"})
 
 
+AUTO_PERMISSION_MODE: Final[str] = "auto"
+"""`permission_mode` value of auto mode, per the hooks reference."""
+
+
 def _is_disabled() -> bool:
     return os.environ.get(ENV_AGENT_CONTEXT, "").strip().lower() in _DISABLED_VALUES
+
+
+def _skips_payload(payload: dict[str, object]) -> bool:
+    """True in auto mode or when a subagent made the call (#1949).
+
+    `agent_id` alone marks a subagent: `agent_type` is also set at top
+    level when the session runs with `--agent`.
+    """
+    if payload.get("permission_mode") == AUTO_PERMISSION_MODE:
+        return True
+    agent_id = payload.get("agent_id")
+    return isinstance(agent_id, str) and bool(agent_id)
 
 
 def _read_payload(
@@ -169,7 +191,7 @@ def _do_inject(
     import cost is paid only on an actual Agent dispatch with a
     resolvable store.
     """
-    if _is_disabled():
+    if _is_disabled() or _skips_payload(payload):
         return
     dispatch = _extract_dispatch(payload)
     if dispatch is None:
