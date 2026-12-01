@@ -128,6 +128,8 @@ def build(
         raise UsageError("--name must be one folder name of letters, digits, '.', '_', or '-'")
     paths.resolve_under(root, name)
     home = paths.resolve_under(root, os.path.join(name, "home"))
+    paths.resolve_under(root, home / "user")
+    paths.resolve_under(root, home / "transcripts")
     pins = _pins(root, home, caller)
     for var in keep:
         if var in pins or _git_removed(var):

@@ -285,6 +285,30 @@
       ]
     },
     {
+      "id": "user-store-guard-deleted",
+      "row": "the user store folder skips the destination guard",
+      "break": "call site",
+      "kind": "anchor",
+      "file": "scripts/devtools/_lib/env.py",
+      "old": "    paths.resolve_under(root, home / \"user\")\n",
+      "new": "",
+      "tests": [
+        "tests/test_devtools_pinned.py::test_pinned_symlinked_subfolder_refused[home/user]"
+      ]
+    },
+    {
+      "id": "transcripts-guard-deleted",
+      "row": "the transcripts folder skips the destination guard",
+      "break": "call site",
+      "kind": "anchor",
+      "file": "scripts/devtools/_lib/env.py",
+      "old": "    paths.resolve_under(root, home / \"transcripts\")\n",
+      "new": "",
+      "tests": [
+        "tests/test_devtools_pinned.py::test_pinned_symlinked_subfolder_refused[home/transcripts]"
+      ]
+    },
+    {
       "id": "report-call-prints-env",
       "row": "print a caller's value",
       "break": "call site",
