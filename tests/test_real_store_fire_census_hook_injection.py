@@ -906,7 +906,8 @@ def test_a123_session_end_batch_proves_listing(ps: PlantedStore,
 def test_a124_agent_context(ps: PlantedStore) -> None:
     other = ps.belief("Granary ledgers reconcile on the first of each month.")
     ps.injection(other, session_id="s0")
-    seed_topic(ps)
+    # #1949: the agent-context lane injects locks only.
+    seed_topic(ps, locked=True)
     assert ps.hook("agent_context", {
         "hook_event_name": "PreToolUse", "tool_name": "Agent", "session_id": "s1",
         "tool_input": {"prompt": "Investigate how the kumquat parser flushes batches"},

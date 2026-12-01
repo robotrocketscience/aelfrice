@@ -18,7 +18,7 @@ from pathlib import Path
 import pytest
 
 from aelfrice import hook_agent_context, hook_search_tool
-from aelfrice.models import BELIEF_FACTUAL, LOCK_NONE, Belief
+from aelfrice.models import BELIEF_FACTUAL, LOCK_NONE, LOCK_USER, Belief
 from aelfrice.store import MemoryStore
 
 
@@ -28,15 +28,17 @@ def _repo(root: Path) -> Path:
     return root
 
 
-def _seed(repo: Path, bid: str, content: str) -> None:
+def _seed(repo: Path, bid: str, content: str, *, locked: bool = False) -> None:
     db = repo / ".git" / "aelfrice" / "memory.db"
     db.parent.mkdir(parents=True, exist_ok=True)
     store = MemoryStore(str(db))
     try:
         store.insert_belief(Belief(
             id=bid, content=content, content_hash=f"h_{bid}", alpha=1.0,
-            beta=1.0, type=BELIEF_FACTUAL, lock_level=LOCK_NONE,
-            locked_at=None, created_at="2026-01-01T00:00:00Z",
+            beta=1.0, type=BELIEF_FACTUAL,
+            lock_level=LOCK_USER if locked else LOCK_NONE,
+            locked_at="2026-01-01T00:00:00Z" if locked else None,
+            created_at="2026-01-01T00:00:00Z",
             last_retrieved_at=None,
         ))
     finally:
@@ -82,11 +84,16 @@ def test_search_tool_hook_reads_the_process_cwd_store(
 def test_agent_context_hook_reads_the_process_cwd_store(
     two_repos: tuple[Path, Path],
 ) -> None:
-    _, b = two_repos
+    a, b = two_repos
+    # #1949: this lane injects locks only.
+    _seed(a, "A0000002", "widgetlock alpha lives in the process cwd store",
+          locked=True)
+    _seed(b, "B0000002", "widgetlock beta lives in the payload cwd store",
+          locked=True)
     out = _run(hook_agent_context, {
         "hook_event_name": "PreToolUse", "tool_name": "Agent",
         "tool_input": {"description": "d", "prompt": "check widgetprompt"},
         "cwd": str(b), "session_id": "s1701",
     })
-    assert "widgetprompt alpha" in out
-    assert "widgetprompt beta" not in out
+    assert "widgetlock alpha" in out
+    assert "widgetlock beta" not in out
