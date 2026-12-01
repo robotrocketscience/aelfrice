@@ -56,11 +56,11 @@ def _script() -> Path:
     turn every test here into a green skip.
     """
     scripts_dir = Path(sys.executable).parent
-    for suffix in ("", ".exe", ".cmd", ".bat"):
-        candidate = scripts_dir / f"{SCRIPT}{suffix}"
-        if candidate.exists():
-            return candidate
-    pytest.fail(f"console script {SCRIPT} is not installed in {scripts_dir}")
+    candidates = (scripts_dir / f"{SCRIPT}{suffix}" for suffix in ("", ".exe", ".cmd", ".bat"))
+    found = next((c for c in candidates if c.exists()), None)
+    if found is None:
+        pytest.fail(f"console script {SCRIPT} is not installed in {scripts_dir}")
+    return found
 
 
 def _belief(bid: str, content: str, *, locked: bool, origin: str) -> Belief:
