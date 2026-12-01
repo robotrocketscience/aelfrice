@@ -6,9 +6,9 @@
 
 ## Context
 
-Parts of the store design are being re-tested. Moving an existing store onto the re-tested design rewrites much of it at once, and a store holds a user's whole memory. `aelf migrate` copies beliefs from a legacy store only. It has no path that upgrades the current store on a copy, reports what changes, and waits for confirmation (#2032). One whole-store rewrite already ships: `aelf doctor` moves a pre-v1.x per-project store to a `.pre-v1x.bak` backup and rebuilds it under the current schema, with no prompt (#593, `src/aelfrice/doctor.py:2208-2246`, `src/aelfrice/migrate.py:499-557`).
+Parts of the store design are being re-tested. Moving an existing store onto the re-tested design rewrites much of it at once, and a store holds a user's whole memory. `aelf migrate` copies beliefs from a legacy store only. It has no path that upgrades the current store on a copy, reports what changes, and waits for confirmation (#2032). One whole-store rewrite already ships: `aelf doctor` moves a pre-v1.x per-project store to a `.pre-v1x.bak` backup and rebuilds it under the current schema, with no prompt (#593, `src/aelfrice/doctor.py:2203-2241`, `src/aelfrice/migrate.py:502-560`).
 
-Smaller schema changes already run when a store opens. The store runs its one-shot passes at open (`src/aelfrice/store.py:1818-1873`). Each pass checks a completion marker in `schema_meta` and does nothing once the marker is set, as the `project_context` backfill does (`src/aelfrice/store.py:2398-2430`). A pass that raises is recorded under a `migration_failed:<name>` key and retried on the next open, so the store still opens (`src/aelfrice/store.py:2138-2221`).
+Smaller schema changes already run when a store opens. The store runs its one-shot passes at open (`src/aelfrice/store.py:1875-1930`). Each pass checks a completion marker in `schema_meta` and does nothing once the marker is set, as the `project_context` backfill does (`src/aelfrice/store.py:2458-2490`). A pass that raises is recorded under a `migration_failed:<name>` key and retried on the next open, so the store still opens (`src/aelfrice/store.py:2195-2278`).
 
 Repairs of data already in stores are a third case. #1611 made the scanner write git dates as UTC for new rows. #1660 then rewrote the offset-form dates that stores already held, and it had to choose between an automatic migration and an explicit command.
 
@@ -18,7 +18,7 @@ The upgrade onto the re-tested design runs on a copy of the store, prints a befo
 
 This decision covers that one upgrade. Small automatic migrations keep running when a store opens, each gated by its `schema_meta` marker, and the pre-v1.x rebuild from #593 stays as it is.
 
-A repair of data already in stores ships first as an explicit `aelf doctor` command that reports counts before it writes. It becomes an automatic migration only after it has run on existing stores. `aelf doctor --repair-utc-created-at` (#1660) follows this rule: by default it reports the rows, the sessions, and the spine edges it would change, and it writes them only with `--apply` (`src/aelfrice/cli.py:9135-9152`).
+A repair of data already in stores ships first as an explicit `aelf doctor` command that reports counts before it writes. It becomes an automatic migration only after it has run on existing stores. `aelf doctor --repair-utc-created-at` (#1660) follows this rule: by default it reports the rows, the sessions, and the spine edges it would change, and it writes them only with `--apply` (`src/aelfrice/cli.py:8742-8759`).
 
 ## Alternatives considered
 
