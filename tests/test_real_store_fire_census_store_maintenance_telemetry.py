@@ -233,7 +233,9 @@ def test_a281_empty_legacy_schema_is_skipped(ps: PlantedStore) -> None:
 # --- A280 doctor telemetry stats, A293 / A299 / A303 hook audit ---------------
 
 
-def test_ups_hook_fires_audit_telemetry_and_rebuild_log(ps: PlantedStore) -> None:
+def test_ups_hook_fires_audit_telemetry_and_rebuild_log(
+    ps: PlantedStore, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     ps.ingest("We decided to always use uv for Python environments.", session_id="s1")
     ps.ingest("The census reads byte copies of each store read-only.", session_id="s1")
     rc = ps.hook("main", {"hook_event_name": "UserPromptSubmit",
@@ -254,6 +256,22 @@ def test_ups_hook_fires_audit_telemetry_and_rebuild_log(ps: PlantedStore) -> Non
     # Doctor reads the telemetry beside any store, not only the repo layout (#2055).
     n = run("A280", store_ctx(ps, "named"))
     assert n.status == "untraceable" and n.count is None and n.detail["doctor_reads"] == 1
+    # The probe's doctor_reads is its own constant; doctor itself, run from
+    # outside any git folder, must count the same rows beside the store.
+    from aelfrice.doctor import diagnose  # noqa: PLC0415
+
+    monkeypatch.chdir(ps.root)
+    report = diagnose(
+        user_settings=ps.root / "no-user.json",
+        hook_failures_log=ps.root / "none.log",
+        aelfrice_projects_dir=ps.root / "none",
+        store_path=str(ps.db_file),
+    )
+    assert report.user_prompt_submit_telemetry_path == (
+        ps.store_dir / "telemetry" / "user_prompt_submit.jsonl"
+    )
+    assert report.user_prompt_submit_telemetry is not None
+    assert report.user_prompt_submit_telemetry.fire_count == t.detail["ups_rows"]
 
 
 # --- A283 aelf migrate -------------------------------------------------------
