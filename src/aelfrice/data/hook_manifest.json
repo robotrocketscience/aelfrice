@@ -89,7 +89,7 @@
       "default_on": true,
       "since": "4.0.0",
       "timeout": 15,
-      "description": "PreToolUse:Agent worker-context injection — carry L0 locks into dispatched subagent prompts via updatedInput, except in auto mode or for a call a subagent makes (#1949); disable with AELFRICE_AGENT_CONTEXT=0 (#1068)."
+      "description": "PreToolUse:Agent worker-context injection: carry L0 locks into dispatched subagent prompts via updatedInput, except in auto mode or for a call a subagent makes (#1949); disable with AELFRICE_AGENT_CONTEXT=0 (#1068)."
     }
   ]
 }
