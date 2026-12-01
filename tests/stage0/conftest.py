@@ -24,9 +24,9 @@ import _s0  # pyright: ignore[reportMissingImports]
 
 HERE = Path(__file__).resolve().parent
 GATE_REASON = (
-    "tests/stage0 runs only under the stage 0 harness: set AELF_S0_MAIN_BIN to "
-    "the bin folder of an environment installed from main a1087964a (the "
-    "harness run scripts set it)"
+    "runs main a1087964a's binaries, so only under the stage 0 harness "
+    "(run_acceptance.sh), which sets AELF_S0_MAIN_BIN to the bin folder of an "
+    "environment installed from main a1087964a"
 )
 
 
@@ -35,17 +35,28 @@ def pytest_configure(config: pytest.Config) -> None:
         "markers",
         "stage0_case(case_id): the stage 0 check this test runs",
     )
+    config.addinivalue_line(
+        "markers",
+        "stage0_main: the test runs main a1087964a's binaries through "
+        "AELF_S0_MAIN_BIN; it skips when that is unset",
+    )
 
 
 def pytest_collection_modifyitems(
     config: pytest.Config, items: list[pytest.Item]
 ) -> None:
-    """Skip every test in this folder unless the harness set AELF_S0_MAIN_BIN."""
+    """Skip the `stage0_main` tests unless the harness set AELF_S0_MAIN_BIN.
+
+    Every other test here runs only the build's own commands, so it runs
+    wherever pytest does, CI included.
+    """
     if os.environ.get("AELF_S0_MAIN_BIN"):
         return
     skip = pytest.mark.skip(reason=GATE_REASON)
     for item in items:
-        if HERE in item.path.resolve().parents:
+        if HERE in item.path.resolve().parents and item.get_closest_marker(
+            "stage0_main"
+        ):
             item.add_marker(skip)
 
 

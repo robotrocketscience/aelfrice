@@ -568,7 +568,9 @@ def main_bin() -> Path:
             "AELF_S0_MAIN_BIN is unset: set it to the bin folder of an environment "
             "installed from main a1087964a, as in "
             "`AELF_S0_MAIN_BIN=<main venv>/bin uv run pytest tests/stage0`; "
-            "the main half of this check must not run through the build's binaries"
+            "the main half of this check must not run through the build's binaries; "
+            "a test that reaches this needs @pytest.mark.stage0_main, which skips it "
+            "when AELF_S0_MAIN_BIN is unset"
         )
     return Path(value)
 

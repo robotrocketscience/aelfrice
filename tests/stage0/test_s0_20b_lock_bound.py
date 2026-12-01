@@ -125,6 +125,7 @@ def _store_list_lines(c: s.Case) -> list[dict[str, Any]]:
     return s.jsonl(c.home / ".aelfrice" / "stores.jsonl")
 
 
+@pytest.mark.stage0_main
 @pytest.mark.stage0_case("S0-20")
 @pytest.mark.parametrize("stage", NAMED)
 def test_s0_20_counters_lock_hold_is_bounded(run: s.RunFolder, stage: str) -> None:
@@ -150,6 +151,7 @@ def test_s0_20_counters_lock_hold_is_bounded(run: s.RunFolder, stage: str) -> No
         )
 
 
+@pytest.mark.stage0_main
 @pytest.mark.stage0_case("S0-20")
 @pytest.mark.parametrize("stage", NAMED + JOINERS)
 def test_s0_20_store_list_lock_hold_is_bounded(run: s.RunFolder, stage: str) -> None:
@@ -220,6 +222,7 @@ def test_s0_20_f_store_list_hold_counts_in_join_ms(
     assert float(row.get("join_ms") or 0) >= 20, f"{stage}: join_ms {row}"
 
 
+@pytest.mark.stage0_main
 @pytest.mark.stage0_case("S0-20")
 def test_s0_20_malformed_toml_leaves_logger_stderr_empty(run: s.RunFolder) -> None:
     c = run.case("s0_20toml").seeded()

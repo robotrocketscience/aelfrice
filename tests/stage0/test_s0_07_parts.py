@@ -1071,6 +1071,7 @@ def _strong_link_fires(c: s.Case) -> int:
     return wrote
 
 
+@pytest.mark.stage0_main
 @pytest.mark.stage0_case("S0-04")
 def test_s0_04_f05_prompt_path_with_strong_link_fixture(run: s.RunFolder) -> None:
     m = run.case("s0_04f05p_main")

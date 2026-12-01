@@ -299,6 +299,7 @@ def test_s0_09_all_stores_prints_a_path_it_cannot_encode(run: s.RunFolder) -> No
     assert "o3_x" in r.stdout, "the listed store's path isn't printed"
 
 
+@pytest.mark.stage0_main
 @pytest.mark.stage0_case("S0-01")
 def test_s0_01_malformed_config_status_stderr_matches_main(run: s.RunFolder) -> None:
     c = run.case("s0_bl_cfgwarn").seeded()
@@ -422,6 +423,7 @@ def _head_lines(text: str) -> list[str]:
     ]
 
 
+@pytest.mark.stage0_main
 @pytest.mark.stage0_case("S0-09")
 def test_s0_09_paths_outside_cells_print_as_main_does(run: s.RunFolder) -> None:
     """The lines main prints, `store:` and `store rule:`, print main's text.
@@ -474,6 +476,7 @@ def test_s0_09_paths_outside_cells_print_as_main_does(run: s.RunFolder) -> None:
     assert not diffs, f"store and rule lines or added lines differ: {diffs}"
 
 
+@pytest.mark.stage0_main
 @pytest.mark.stage0_case("S0-09")
 def test_s0_09_marker_rule_line_prints_as_main_does(run: s.RunFolder) -> None:
     """A `.aelfrice.toml` marker picks the store, so `store rule:` names the
