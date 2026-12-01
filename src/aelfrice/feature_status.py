@@ -676,6 +676,15 @@ def _toml_bool(doc: Mapping[str, Any], section: str, key: str) -> bool | None:
     return value if isinstance(value, bool) else None
 
 
+def _expand_user(text: str) -> Path | None:
+    """`text` with a leading `~` or `~user` expanded, or None when the home
+    folder it names can't be found, so the lookup reads as not there."""
+    try:
+        return Path(text).expanduser()
+    except RuntimeError:
+        return None
+
+
 def _git_folder(start: Path) -> Path | None:
     """The nearest folder at or above `start` holding a `.git` entry."""
     here = start
@@ -694,7 +703,8 @@ def _knowledge_deps_present(start: Path, env: Mapping[str, str]) -> bool:
 
     override = env.get(ENV_KNOWLEDGE_DEPS)
     if override:
-        return os.path.isfile(Path(override).expanduser())
+        path = _expand_user(override)
+        return path is not None and os.path.isfile(path)
     top = _git_folder(start)
     return top is not None and os.path.isfile(top / KNOWLEDGE_DEPS_FILENAME)
 
@@ -968,7 +978,7 @@ def _local_hooks_path(config: Path) -> Path | None:
         key, sep, value = line.partition("=")
         if sep and section == "core" and key.strip().lower() == "hookspath":
             found = value.strip().strip('"')
-    return Path(found).expanduser() if found else None
+    return _expand_user(found) if found else None
 
 
 def _git_block_present(start: Path) -> bool:
