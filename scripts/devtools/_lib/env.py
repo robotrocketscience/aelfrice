@@ -176,6 +176,8 @@ def make_folders(pinned: Pinned) -> None:
             try:
                 os.mkdir(level)
             except FileExistsError:
+                # An existing level is fine; the lstat check below still
+                # refuses one that is a symlink or a file.
                 pass
             if not stat.S_ISDIR(os.lstat(level).st_mode):
                 raise paths.PathRefused("a folder under the root is a symlink or a file")
