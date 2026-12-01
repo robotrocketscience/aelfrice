@@ -36,7 +36,10 @@ class PathRefused(UsageError):
 
 def real_home() -> Path:
     """The account's home folder from the account database, not HOME."""
-    return Path(pwd.getpwuid(os.getuid()).pw_dir)
+    try:
+        return Path(pwd.getpwuid(os.getuid()).pw_dir)
+    except KeyError:
+        raise PathRefused("this uid has no account database entry, so the real home is unknown") from None
 
 
 def _real(path: str | os.PathLike[str]) -> Path:

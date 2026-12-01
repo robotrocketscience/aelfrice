@@ -317,6 +317,18 @@
       "tests": [
         "tests/test_devtools_paths.py::test_paths_transcripts_folder_refused"
       ]
+    },
+    {
+      "id": "account-entry-uncaught",
+      "row": "a uid with no account entry crashes",
+      "break": "call site",
+      "kind": "anchor",
+      "file": "scripts/devtools/_lib/paths.py",
+      "old": "    except KeyError:\n",
+      "new": "    except ImportError:\n",
+      "tests": [
+        "tests/test_devtools_paths.py::test_paths_missing_account_entry_refused"
+      ]
     }
   ]
 }
