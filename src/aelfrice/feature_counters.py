@@ -500,10 +500,14 @@ class CounterRun:
         self._joined = True
         self._done = False
         self._started = started
-        # The previous run's last flush spends its own budget, not this
-        # run's, so it finishes before this run's budget is set.
+        # The previous run's last flush spends its own budget and time, not
+        # this run's: it finishes before this run's budget is set, and the
+        # time it takes is left out of this run's `counter_ms`.
         if _current is not None:
+            t0 = time.perf_counter()
             _current.finish()
+            if self._started is not None:
+                self._started += time.perf_counter() - t0
         _reset_lock_budget()
         self._open(store_path, start)
 
