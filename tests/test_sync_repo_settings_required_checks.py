@@ -37,6 +37,8 @@ _RULESET_ID = "15575532"
 _RULESET = f"repos/{_SLUG}/rulesets/{_RULESET_ID}"
 # The first two arguments of each call a dry-run makes: both are reads.
 _READS = [["repo", "view"], ["api", f"repos/{_SLUG}/rules/branches/main"]]
+# The rules read in full: one array per page, so it must ask for every page.
+_RULES_READ = ["api", f"repos/{_SLUG}/rules/branches/main", "--paginate"]
 _DESIRED = [
     "secrets-scan", "pattern-scan", "history-scan",
     "pytest (3.12)", "pytest (3.13)", "test-outcomes",
@@ -105,7 +107,12 @@ def _run(
         timeout=CLI_TIMEOUT,
     )
     lines = log.read_text(encoding="utf-8").splitlines() if log.exists() else []
-    return proc, [json.loads(line)[:2] for line in lines]
+    return proc, [json.loads(line) for line in lines]
+
+
+def _assert_dry_run_reads(calls: list[list[str]]) -> None:
+    assert [call[:2] for call in calls] == _READS
+    assert calls[1] == _RULES_READ
 
 
 def _checks_section(stdout: str) -> list[str]:
@@ -135,7 +142,7 @@ def _with_checks(entries: list[dict[str, object]]) -> list[dict[str, object]]:
 def test_dry_run_on_the_recorded_ruleset_shows_no_change(tmp_path: Path, flags: tuple[str, ...]) -> None:
     proc, calls = _run(tmp_path, _stage(tmp_path), *flags)
     assert proc.returncode == 0, proc
-    assert calls == _READS
+    _assert_dry_run_reads(calls)
     assert _checks_section(proc.stdout) == [
         f"Required status checks on main (ruleset {_RULESET_ID}):",
         *(f"    {name}" for name in _DESIRED),
@@ -147,7 +154,7 @@ def test_dry_run_prints_the_diff_and_the_exact_calls(tmp_path: Path) -> None:
     current = [c for c in _DESIRED if c != "pytest (3.13)"] + ["retired-check"]
     proc, calls = _run(tmp_path, _stage(tmp_path, _with_checks([{"context": c} for c in current])), "--dry-run")
     assert proc.returncode == 0, proc
-    assert calls == _READS
+    _assert_dry_run_reads(calls)
     want = json.dumps([{"context": c} for c in _DESIRED], separators=(",", ":"))
     assert _checks_section(proc.stdout) == [
         f"Required status checks on main (ruleset {_RULESET_ID}):",
@@ -186,9 +193,17 @@ def test_dry_run_reads_only_the_rules_of_the_managed_ruleset(tmp_path: Path) -> 
         "ruleset_source": "robotrocketscience",
         "ruleset_id": 1,
     })
+    rules.append({
+        "type": "required_status_checks",
+        "parameters": {"required_status_checks": [{"context": "other-ruleset-check"}]},
+        "ruleset_source_type": "Repository",
+        "ruleset_source": _SLUG,
+        "ruleset_id": 2,
+    })
     proc, _ = _run(tmp_path, _stage(tmp_path, rules), "--dry-run")
     assert proc.returncode == 0, proc
     assert "org-wide-check" not in proc.stdout
+    assert "other-ruleset-check" not in proc.stdout
     assert "API calls --apply makes for the required checks: none, they match." in proc.stdout
 
 
