@@ -180,8 +180,10 @@ def test_fire_raises_when_the_expected_stream_is_empty(tmp_path: Path) -> None:
 
 def test_every_target_but_the_logger_must_write(tmp_path: Path) -> None:
     expects = {t.name: t.expect for t in ps.targets(tmp_path, tmp_path)}
-    assert expects.pop("aelf-stop-hook") == "stderr"
-    assert expects.pop("aelf-transcript-logger") is None
+    stop = expects.pop("aelf-stop-hook")
+    logger = expects.pop("aelf-transcript-logger")
+    assert stop == "stderr"
+    assert logger is None
     assert set(expects.values()) == {"stdout"}
 
 
