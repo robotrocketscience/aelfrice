@@ -6,7 +6,7 @@
 
 ## Context
 
-Users can't tell which features are on or whether a feature ever fires. `aelf status` prints the version, the store and the rule that chose it, and counts of beliefs, threads, locks, feedback events, and phantoms. One feature has a state line, `hrr.persist_state` (`src/aelfrice/cli.py:5209`), and no feature shows a fire count.
+Users can't tell which features are on or whether a feature ever fires. `aelf status` prints the version, the store and the rule that chose it, and counts of beliefs, threads, locks, feedback events, and phantoms. One feature has a state line, `hrr.persist_state` (`src/aelfrice/cli.py:4936`), and no feature shows a fire count.
 
 ## Decision
 
