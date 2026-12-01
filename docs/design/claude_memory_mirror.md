@@ -166,7 +166,9 @@ several ids.
   version of a fact file outside the directory the pass reads, another
   project's fact file included, as one store can hold several projects'
   beliefs. A current version the mirror retired is restored, and one you or
-  another pass retired stays retired; the dry run marks both. `--apply` takes
+  another pass retired stays retired; the dry run marks both. A current
+  version stored before #2023 without an anchor is marked too, and `--apply`
+  anchors it, so the file's next edit retires it. `--apply` takes
   the write lock before it reads the fact files and retires exactly the
   beliefs the dry run lists.
 
