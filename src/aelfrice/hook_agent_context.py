@@ -3,10 +3,15 @@ subagent prompts (#1068).
 
 Dispatched subagents receive none of the parent
 session's injection lanes — no SessionStart baseline, no per-prompt
-retrieval, no locked constraints. This hook closes that gap: on an
-Agent dispatch it rewrites ``tool_input.prompt`` through the PreToolUse
-``updatedInput`` channel, prepending a bounded, tagged block containing
-the L0 locked beliefs plus hits relevant to the worker's prompt.
+retrieval, no locked constraints. This hook closes the locked-constraint
+gap: on an Agent dispatch it rewrites ``tool_input.prompt`` through the
+PreToolUse ``updatedInput`` channel, prepending a tagged block of the L0
+locked beliefs (repository and user locks).
+
+Locks only (#1949): the block used to carry keyword hits too, and on real
+stores most of them were fragments of the user's own past messages.
+In front of a worker's task they read as instructions with no stated
+source, and auto mode's reviewer denied a dispatch over them.
 
 Hook contract (probed live on the target harness, 2026-07-03 — see
 issue #1068 for the probe record):
@@ -28,12 +33,7 @@ Behavior contract:
   broken (same non-blocking posture as ``hook_search_tool``).
 - Idempotent: a prompt already carrying the worker-context open tag
   (nested dispatch, retried tool call) passes through unchanged.
-- Deterministic: L0 lock listing + the existing ``retrieve()`` path
-  only; no new ranking machinery (#605).
-
-Latency: the block is built from one ``retrieve()`` call at a reduced
-auxiliary budget (same convention as the search-tool lane); dispatch
-itself — spawning a whole worker session — dwarfs the hook cost.
+- Deterministic: the L0 lock listing only; no ranking machinery (#605).
 
 Local-only: brain-graph reads never cross the git boundary or any
 network boundary.
@@ -58,26 +58,14 @@ WORKER_CONTEXT_OPEN_TAG: Final[str] = "<aelfrice-worker-context>"
 WORKER_CONTEXT_CLOSE_TAG: Final[str] = "</aelfrice-worker-context>"
 
 INJECTED_TOKEN_BUDGET: Final[int] = 600
-"""Token budget for retrieve() — same reduced auxiliary allowance as the
-search-tool lane. The worker's own task prompt is the primary
-content; memory context must not crowd it out.
+"""The retrieval budget this lane used before #1949 made it locks only.
 
-**#1526 did not move this number, and it changed what the number buys.**
-This lane renders through `hook._split_belief_lines`, the same `<belief …>`
-shape the UserPromptSubmit block uses, so it is charged the corrected
-`retrieval._belief_tokens` and the block now fits inside this cap rather
-than overrunning it by the elements around the content. It shares the
-search-tool lane's number but not its cost function: that lane emits
-`[L0] <prefix>: <content>` capped at 200 characters and passes its own
-`belief_cost_fn`."""
+The hook no longer reads it. `benchmarks/injection_budget_bytes.py` and
+`scripts/budget_discriminability_census.py` still model the pre-#1949
+lane with it and with `INJECTED_L1_LIMIT`."""
 
 INJECTED_L1_LIMIT: Final[int] = 10
-"""L1 result cap, mirroring the search-tool lane."""
-
-QUERY_CHAR_CAP: Final[int] = 2000
-"""Cap on how much of the worker prompt feeds the retrieval query.
-Bounds FTS5 query-construction cost on very long dispatch prompts;
-the opening of a task prompt carries its topical signal."""
+"""L1 result cap of the pre-#1949 lane; see `INJECTED_TOKEN_BUDGET`."""
 
 ENV_AGENT_CONTEXT: Final[str] = "AELFRICE_AGENT_CONTEXT"
 """Kill switch: set to 0/false/no/off to disable injection entirely
@@ -198,7 +186,6 @@ def _do_inject(
     # Guard against stale installs missing a runtime dep (issue #236).
     try:
         from aelfrice.db_paths import db_path  # noqa: PLC0415
-        from aelfrice.retrieval import retrieve  # noqa: PLC0415
         from aelfrice.store import MemoryStore  # noqa: PLC0415
     except ImportError as _ie:
         missing = getattr(_ie, "name", None) or str(_ie)
@@ -222,19 +209,15 @@ def _do_inject(
 
     store = MemoryStore(str(p))
     try:
-        # #1681: read the user locks with this hook's stderr, so an
-        # unreadable user store warns there, and hand them to retrieve().
-        from aelfrice.user_locks import read_user_locks  # noqa: PLC0415
+        # #1949: locks only. #1681: read the user locks with this hook's
+        # stderr, so an unreadable user store warns there.
+        from aelfrice.user_locks import (  # noqa: PLC0415
+            l0_lock_set,
+            read_user_locks,
+        )
 
-        hits = retrieve(
-            store,
-            prompt[:QUERY_CHAR_CAP],
-            user_locks=read_user_locks(store.db_path, stderr=stderr),
-            token_budget=INJECTED_TOKEN_BUDGET,
-            l1_limit=INJECTED_L1_LIMIT,
-            # #1016-B: reference-tier locks render as a bounded manifest
-            # line in this lane too, so budget them at manifest size.
-            manifest_reference_locks=True,
+        hits = l0_lock_set(
+            store, user_locks=read_user_locks(store.db_path, stderr=stderr),
         )
         # Same post-retrieve filters as the UserPromptSubmit lane: the
         # worker inherits the parent session's project-context scoping
