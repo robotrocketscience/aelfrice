@@ -27,6 +27,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+#: lsof's path: /usr/sbin on macOS, /usr/bin on Ubuntu, so look it up.
+LSOF = shutil.which("lsof") or "/usr/sbin/lsof"
+
 HERE = Path(__file__).resolve().parent
 BIN = Path(sys.executable).parent
 SHIM = HERE / "shim"
@@ -889,7 +892,7 @@ class Case:
         root = str(self.run.root)
         while True:
             r = subprocess.run(
-                ["/usr/sbin/lsof", "-a", "-d", "cwd"],
+                [LSOF, "-a", "-d", "cwd"],
                 capture_output=True,
                 text=True,
                 timeout=60,
