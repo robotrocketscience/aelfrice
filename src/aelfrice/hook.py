@@ -767,7 +767,7 @@ _SEEN_MANIFEST_RE: Final[re.Pattern[str]] = re.compile(
 """One `seen <id>` manifest line, as `_split_belief_lines` emits it.
 
 A `seen` entry points into the block it is in.
-`retrieval.seen_manifest_line`'s docstring states the contract: "the full
+`lock_manifest.seen_manifest_line`'s docstring states the contract: "the full
 text is already in this context window, above — so the entry points at it
 rather than telling the reader to go fetch it". The dropper matches these
 so a trim cannot leave the pointer without its referent; see
@@ -1589,7 +1589,7 @@ def enforce_block_ceiling(
 
     **A dropped element takes its `seen` pointer with it.** The dangling
     pointer above was not a locks-only accident; it is the class, and the
-    lock exemption fixed one instance of it. `retrieval.seen_manifest_line`
+    lock exemption fixed one instance of it. `lock_manifest.seen_manifest_line`
     means "the full text is already in this context window", so a `seen`
     line whose element this function just deleted is a false statement
     about the block it sits in — the model is told to look up text that is
@@ -5710,12 +5710,12 @@ def _split_belief_lines(
     """
     # Local import: keep the heavy retrieval module off hook.py's
     # module-load path (these formatters run only after a retrieve()).
+    from aelfrice.lock_manifest import seen_manifest_line  # noqa: PLC0415
     from aelfrice.retrieval import (  # noqa: PLC0415
         is_reference_lock,
         lock_manifest_line,
         order_for_injection,
         resolve_order_policy,
-        seen_manifest_line,
     )
     policy = order_policy if order_policy is not None else resolve_order_policy()
     # #1326: resolved here, next to the order policy, because both are

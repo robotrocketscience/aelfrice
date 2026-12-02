@@ -82,9 +82,9 @@ from aelfrice.stream_encoding import read_payload_text
 from aelfrice.models import LOCK_USER, Belief
 from aelfrice.query_understanding import transform_query
 from aelfrice.compression import compress_for_retrieval
+from aelfrice.lock_manifest import lock_topic as _lock_topic
 from aelfrice.retrieval import (
     filter_active_locks,
-    _lock_topic,
     is_reference_lock,
     resolve_use_type_aware_compression,
     retrieve,

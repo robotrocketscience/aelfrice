@@ -262,7 +262,7 @@ def test_constants_match_aelfrice() -> None:
 
 def test_gate_and_query_shapes_match_aelfrice() -> None:
     from aelfrice import hook
-    from aelfrice.retrieval import seen_manifest_line
+    from aelfrice.lock_manifest import seen_manifest_line
     for prompt, lab in (("ok", "trivial:short"), ("<system-reminder> hello there", "system-tag"),
                         ("keep going", "trivial:short"), ("please do that thing", None)):
         skip, reason = hook._should_skip_bm25(prompt)  # pyright: ignore[reportPrivateUsage]

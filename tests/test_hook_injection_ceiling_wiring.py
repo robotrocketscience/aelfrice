@@ -537,7 +537,7 @@ def test_ups_never_emits_a_seen_pointer_to_a_dropped_element(
 ) -> None:
     """A trim must not leave a manifest pointer without its referent.
 
-    `retrieval.seen_manifest_line`'s docstring is the contract: the entry
+    `lock_manifest.seen_manifest_line`'s docstring is the contract: the entry
     exists because "the full text is already in this context window,
     above". On a session's first prompt #1547's dedupe puts both halves in
     one envelope — the belief renders verbatim in `<core>` and as a `seen`
