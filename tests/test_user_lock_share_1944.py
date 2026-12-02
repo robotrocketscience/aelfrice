@@ -452,7 +452,7 @@ def test_a_user_lock_sharing_a_repo_id_is_not_capped_as_a_user_lock(
     stores: tuple[Path, Path],
 ) -> None:
     from aelfrice.hook import (
-        _user_scope_lock_ids,  # pyright: ignore[reportPrivateUsage]
+        _user_scope_ids_of,  # pyright: ignore[reportPrivateUsage]
     )
 
     repo, user = stores
@@ -462,9 +462,68 @@ def test_a_user_lock_sharing_a_repo_id_is_not_capped_as_a_user_lock(
                  _lock("u1", "Something else.", locked_at="2026-10-01T00:00:00+00:00")])
     s = MemoryStore(str(repo))
     try:
-        assert _user_scope_lock_ids(s) == frozenset({"u1"})
+        assert _user_scope_ids_of(ul.l0_lock_set(s)) == frozenset({"u1"})
     finally:
         s.close()
+
+
+def _user_store_gone_after(
+    monkeypatch: pytest.MonkeyPatch, name: str, missing: Path,
+) -> None:
+    """Point the user store at `missing` once `hook.<name>` has rendered.
+
+    Stands in for an unlock or a read error between the render and any
+    later read of the user store in the same fire (#1971 review).
+    """
+    from aelfrice import hook
+
+    original = getattr(hook, name)
+
+    def render_then_lose_the_store(*args: object, **kwargs: object) -> str:
+        out = original(*args, **kwargs)
+        monkeypatch.setenv("AELFRICE_USER_DB", str(missing))
+        return out
+
+    monkeypatch.setattr(hook, name, render_then_lose_the_store)
+
+
+@pytest.mark.timeout(120)
+def test_the_share_holds_when_the_user_store_changes_after_the_render(
+    stores: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The share counts the user locks the block rendered, not a later read."""
+    repo, user = stores
+    _seed(repo, _repo_beliefs())
+    _seed(user, _user_locks())
+    _user_store_gone_after(monkeypatch, "_format_hits", tmp_path / "gone.db")
+    # Turn two: no session-start block, so `_format_hits` renders the hits.
+    _prompt(tmp_path, "widget calibration step order")
+    monkeypatch.setenv("AELFRICE_USER_DB", str(user))
+    ul._CACHE.clear()  # pyright: ignore[reportPrivateUsage]
+    text = _prompt(tmp_path, "widget calibration step order")
+    assert len(_rendered(text, "p")) >= 5
+    assert len(_rendered(text, "u")) + _named(text) == N_USER
+
+
+@pytest.mark.timeout(120)
+def test_the_gate_skip_share_holds_when_the_user_store_changes_after_the_render(
+    stores: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo, user = stores
+    core: list[Belief] = []
+    for i in range(12):
+        b = _plain(f"c{i:02d}", f"core fact {i}: the build uses make and runs tests.")
+        b.alpha, b.beta = 9.0, 1.0
+        core.append(b)
+    _seed(repo, core)
+    _seed(user, _user_locks())
+    _user_store_gone_after(
+        monkeypatch, "_format_hits_with_session_start", tmp_path / "gone.db",
+    )
+    text = _prompt(tmp_path, "ok")
+    assert "<core>" in text
+    assert len(_rendered(text, "c")) >= 5
+    assert len(_rendered(text, "u")) + _named(text) == N_USER
 
 
 # --- retrieval ---------------------------------------------------------------

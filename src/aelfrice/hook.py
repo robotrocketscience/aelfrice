@@ -1376,28 +1376,18 @@ def _past_user_lock_share(
     return frozenset(past)
 
 
-def _user_scope_lock_ids(store: MemoryStore | None) -> frozenset[str]:
-    """Ids a block renders as user-scope locks, for the #1944 share.
+def _user_scope_ids_of(beliefs: Iterable[Belief]) -> frozenset[str]:
+    """Ids of the user-scope locks among `beliefs`, for the #1944 share.
 
-    The user store's locks less any that share an id with a repository
-    lock: the L0 merge renders the repository copy of those. A user lock
-    the merge drops as a near-duplicate has an id of its own that the
-    block never renders, so it costs nothing here. Fail-soft: an error
-    returns no ids, which leaves the room to bound user locks alone.
+    Taken from the beliefs a block renders, not from a second read of the
+    user store, so a lock unlocked or a store gone unreadable after the
+    render still counts against the share (#1971 review). The L0 merge
+    already dropped a user lock sharing an id with a repository lock, and
+    one it drops as a near-duplicate never renders, so neither is here.
     """
-    try:
-        from aelfrice.user_locks import read_user_locks  # noqa: PLC0415
+    from aelfrice.user_locks import is_user_scope_lock  # noqa: PLC0415
 
-        with _store_handle(store) as s:
-            if s is None:
-                return frozenset()
-            user_ids = {b.id for b in read_user_locks(s.db_path)}
-            if not user_ids:
-                return frozenset()
-            return frozenset(
-                user_ids - {b.id for b in s.list_locked_beliefs()})
-    except Exception:  # fail-soft: the payload bound still holds
-        return frozenset()
+    return frozenset(b.id for b in beliefs if is_user_scope_lock(b))
 
 
 def _splice_out(body: str, spans: list[tuple[int, int]]) -> str:
@@ -3581,15 +3571,20 @@ def user_prompt_submit(
         # inherits the rebuilder synthesis as a "pick up where you
         # left off" block prepended to the session-start sub-block.
         session_start_block = ""
+        # #1944: the user-scope locks the session-start block renders.
+        session_start_user_ids: frozenset[str] = frozenset()
         # #1681: read the user lock store once, here, so an unreadable one
         # is reported on this hook's stderr. Later reads in this fire hit
         # the per-process cache, so they neither reopen nor warn again.
         _prime_user_locks(serr)
         try:
             if first_prompt:
+                ss_user_ids: set[str] = set()
                 session_start_block = _retrieve_session_start_block(
                     serr, cwd=payload_cwd, store=ups_store,
+                    user_scope_ids=ss_user_ids,
                 )
+                session_start_user_ids = frozenset(ss_user_ids)
                 cadence_resume_block = _maybe_read_cadence_resume(serr)
                 if cadence_resume_block:
                     _block_step("P14")
@@ -4066,7 +4061,7 @@ def user_prompt_submit(
             try:
                 outcome = _write_memory_block(
                     body, stdout=sout, stderr=serr, room_chars=envelope_room,
-                    user_scope_ids=_user_scope_lock_ids(ups_store),
+                    user_scope_ids=_user_scope_ids_of(hits) | session_start_user_ids,
                 )
             finally:
                 _LOCK_RANK_CTX.reset(ctx_tok)
@@ -4411,7 +4406,10 @@ def user_prompt_submit(
                 try:
                     outcome = _write_memory_block(
                         body, stdout=sout, stderr=serr, room_chars=envelope_room,
-                        user_scope_ids=_user_scope_lock_ids(ups_store),
+                        user_scope_ids=(
+                            _user_scope_ids_of(gate_triggered)
+                            | session_start_user_ids
+                        ),
                     )
                 finally:
                     _LOCK_RANK_CTX.reset(ctx_tok)
@@ -6911,6 +6909,7 @@ def _retrieve_session_start_trusted_beliefs(
 
 def _build_session_start_subblock(
     store: "MemoryStore", *, cwd: Path | None = None,
+    user_scope_ids: set[str] | None = None,
 ) -> str:
     """Build the <session-start> sub-block for first-prompt enrichment.
 
@@ -6934,7 +6933,9 @@ def _build_session_start_subblock(
     Returns "" when all sections are empty (nothing to inject).
 
     `<locked>` carries the user-scope locks too (#1681), after the
-    repository's, in the order `user_locks.l0_lock_set` gives.
+    repository's, in the order `user_locks.l0_lock_set` gives. When
+    `user_scope_ids` is given, their ids are added to it, so the caller
+    charges the #1944 share for the locks this block renders.
     """
     from aelfrice.user_locks import l0_lock_set  # noqa: PLC0415
 
@@ -6952,6 +6953,8 @@ def _build_session_start_subblock(
         ]
     else:
         locked = list(all_locked)
+    if user_scope_ids is not None:
+        user_scope_ids.update(_user_scope_ids_of(locked))
     locked_ids: set[str] = {b.id for b in all_locked}
     core_candidates = _select_core_candidates(store, locked_ids)
 
@@ -7135,6 +7138,7 @@ def _retrieve_session_start_block(
     *,
     cwd: Path | None = None,
     store: MemoryStore | None = None,
+    user_scope_ids: set[str] | None = None,
 ) -> str:
     """Build the session-start sub-block.
 
@@ -7146,15 +7150,20 @@ def _retrieve_session_start_block(
     process cwd. Tests pass tmp_path to suppress that section; the
     hook caller passes the UserPromptSubmit payload's cwd field.
 
+    `user_scope_ids`, when given, is filled as `_build_session_start_subblock`
+    fills it.
+
     Returns "" on any error so the caller can treat it as a no-op. Fail-soft.
     """
     serr = stderr if stderr is not None else sys.stderr
     try:
         if store is not None:
-            return _build_session_start_subblock(store, cwd=cwd)
+            return _build_session_start_subblock(
+                store, cwd=cwd, user_scope_ids=user_scope_ids)
         owned = _open_store()
         try:
-            return _build_session_start_subblock(owned, cwd=cwd)
+            return _build_session_start_subblock(
+                owned, cwd=cwd, user_scope_ids=user_scope_ids)
         finally:
             owned.close()
     except Exception as exc:
