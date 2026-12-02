@@ -1077,6 +1077,17 @@ def _stop_payload_assistant_text(payload: dict[str, object]) -> str | None:
 
 
 def _handle_stop(payload: dict[str, object]) -> None:
+    # #1634: a headless session's reply is not recorded, and its transcript
+    # is not read for one. The flush below still runs: it folds turns other
+    # sessions already logged.
+    if not _skip_headless(payload, at_stop=True):
+        _append_stop_reply(payload)
+    # #1011: fold accumulated turns into beliefs without waiting for a
+    # compaction. Fail-soft: a flush error must never break turn logging.
+    _maybe_stop_flush(transcripts_dir())
+
+
+def _append_stop_reply(payload: dict[str, object]) -> None:
     # Ordered adapter (#1051): the payload field wins when present,
     # then the host transcript. Exactly one assistant row is written
     # either way, so a payload field plus a readable rollout cannot
@@ -1096,20 +1107,14 @@ def _handle_stop(payload: dict[str, object]) -> None:
         text = ""
     session_id = payload.get("session_id")
     sid = session_id if isinstance(session_id, str) else None
-    # #1634: a headless session's reply is not recorded either. The flush
-    # below still runs: it folds turns other sessions already logged.
-    if not _skip_headless(payload, at_stop=True):
-        # #1954: in a live probe the host sent each turn's Stop the same
-        # `prompt_id` as its UserPromptSubmit (7 of 7), so the answer's line
-        # carries its prompt's id.
-        line = _build_turn_line(
-            role="assistant", text=text, session_id=sid, ctx=_turn_context(),
-            prompt_id=payload_prompt_id(payload),
-        )
-        _append_turn(line)
-    # #1011: fold accumulated turns into beliefs without waiting for a
-    # compaction. Fail-soft — a flush error must never break turn logging.
-    _maybe_stop_flush(transcripts_dir())
+    # #1954: in a live probe the host sent each turn's Stop the same
+    # `prompt_id` as its UserPromptSubmit (7 of 7), so the answer's line
+    # carries its prompt's id.
+    line = _build_turn_line(
+        role="assistant", text=text, session_id=sid, ctx=_turn_context(),
+        prompt_id=payload_prompt_id(payload),
+    )
+    _append_turn(line)
 
 
 def _handle_pre_compact(payload: dict[str, object]) -> None:
