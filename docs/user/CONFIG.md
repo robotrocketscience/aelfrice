@@ -311,7 +311,7 @@ temporal_spine_budget = 32
 write_temporal_spine = true
 
 # #1634. Default `false`: a headless host session (entrypoint sdk-cli,
-# sdk-ts, or sdk-py, or a `codex exec` run) is not captured, because its
+# sdk-ts, or sdk-py, or a `codex exec` turn) is not captured, because its
 # prompt is scripted rather than typed by a user. Set to true if you drive
 # aelfrice through the host's SDK on purpose. AELFRICE_CAPTURE_PRINT_MODE
 # env var overrides.
@@ -961,8 +961,8 @@ Interactive entrypoints, such as `cli`, `claude-vscode`, `remote`, and
   record whose `entrypoint` is headless, and counts it as a skipped line.
   A log from a host that writes no `entrypoint` is ingested as before.
 - The transcript logger records neither the prompt nor the reply when the
-  hook's `CLAUDE_CODE_ENTRYPOINT` is headless, or when a Codex session was
-  started with `codex exec`. The logger does not use
+  hook's `CLAUDE_CODE_ENTRYPOINT` is headless, or when `codex exec` started
+  the Codex turn. The logger does not use
   `CLAUDE_CODE_SESSION_ATTENDED`, because the host also sets it to `0` for
   background, daemon, and teammate sessions.
 
@@ -978,18 +978,26 @@ matches what you want.
 
 Codex runs hooks with the environment it was started in, so a `codex exec`
 run started from an interactive Claude Code session carries that session's
-`cli` label. The Codex hook payload doesn't say how the session started.
-For a Codex payload, the transcript logger reads the first line of the
-session's rollout file, at the payload's `transcript_path`, and skips the
-run when that `session_meta` record's `source` is `exec`. Interactive Codex
-sessions, which write `cli` or `vscode` there, are captured as before.
+`cli` label. If you start Codex, or any other host, from a script or a
+manager session, set `CLAUDE_CODE_ENTRYPOINT=sdk-cli` in the environment
+you start it with. This works on a host that passes its environment to its
+hooks, as Codex does.
 
-A run with no rollout file, such as `codex exec --ephemeral`, or on a host
-that gives hooks no headless signal, is recognized only by the entrypoint.
-If you start such runs from a script or a manager session, set
-`CLAUDE_CODE_ENTRYPOINT=sdk-cli` in the environment you start them with.
-This works on a host that passes its environment to its hooks, as Codex
-does.
+Without that label, the transcript logger reads the Codex session's rollout
+file, at the payload's `transcript_path`, when a prompt arrives. Codex
+0.173.0 and later record how each turn started: the turn's `task_started`
+record carries a `turn_trigger`, which is `exec` for a turn that `codex
+exec` or `codex exec resume` submits and `user` for one you type. The logger
+skips the prompt when its own turn says `exec`, and skips the reply only
+when it skipped that turn's prompt. Because the turn decides, resuming an
+exec session in the terminal is captured as before. The logger reads only
+an absolute path to a regular file whose first line names the hook's
+session, and only the last 1 MiB of it.
+
+The logger captures the turn when it finds no such record: on Codex before
+0.173.0, for a run with no rollout file, such as `codex exec --ephemeral`,
+and if Codex has not yet written the turn's start when the prompt arrives.
+The entrypoint label covers those cases.
 
 This covers those two capture paths only. The memory-mirror hook doesn't
 check the entrypoint, and the commit-ingest git hook stores nothing.
