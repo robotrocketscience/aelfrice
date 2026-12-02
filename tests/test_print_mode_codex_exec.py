@@ -241,6 +241,15 @@ def test_a_turn_start_without_a_newline_is_not_read(tmp_path: Path) -> None:
     assert _turn(tmp_path, rollout) == _BOTH
 
 
+@pytest.mark.timeout(30)
+def test_only_a_turn_start_event_counts(tmp_path: Path) -> None:
+    other = json.dumps({"type": "event_msg", "payload": {
+        "type": "turn_aborted", "turn_id": _T1,
+        "turn_attribution": {"turn_id": _T1, "turn_trigger": "exec"}}})
+    rollout = _write(tmp_path, [_header(), _turn_start(_T1, "user"), other])
+    assert _turn(tmp_path, rollout) == _BOTH
+
+
 # --- Stop follows its prompt and reads no rollout --------------------------
 
 @pytest.mark.timeout(30)
@@ -262,6 +271,15 @@ def test_a_reply_is_skipped_when_its_prompt_was(tmp_path: Path) -> None:
     rollout.unlink()
     _stop(tmp_path, rollout)
     assert _roles(tmp_path) == []
+
+
+@pytest.mark.timeout(30)
+def test_a_mark_that_cannot_be_written_keeps_the_whole_turn(tmp_path: Path) -> None:
+    """Skipping the prompt without a mark would log a reply with no prompt."""
+    transcripts = tmp_path / "transcripts"
+    transcripts.mkdir()
+    (transcripts / transcript_logger.CODEX_EXEC_MARKER_DIRNAME).write_text("x")
+    assert _turn(tmp_path, _rollout(tmp_path, [(_T1, "exec")])) == _BOTH
 
 
 @pytest.mark.timeout(30)
