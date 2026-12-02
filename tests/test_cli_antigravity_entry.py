@@ -125,3 +125,9 @@ def test_doctor_calls_only_aelfrice_skills_stale(home: Path) -> None:
     assert "stale skill aelf-lock" in text
     assert "stale skill aelf-search" not in text
     assert "skill aelf-search: not written by aelfrice" in text
+
+
+def test_setup_says_when_it_raises_a_short_timeout(home: Path) -> None:
+    code, text = _aelf(home, "setup", "--host", "antigravity", "--timeout", "7")
+    assert code == 0, text
+    assert "raised to 15 s" in text

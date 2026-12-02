@@ -6340,6 +6340,7 @@ def _cmd_setup_antigravity(
     )
     from aelfrice.host_antigravity import (
         AGY_UNSUPPORTED,
+        DEFAULT_ROLE_TIMEOUT_S,
         agy_hooks_path,
         install_agy_hooks,
         install_agy_skills,
@@ -6358,6 +6359,8 @@ def _cmd_setup_antigravity(
     }
     if getattr(args, "timeout", None) is not None:
         timeouts = dict.fromkeys(timeouts, cast(int, args.timeout))
+        if cast(int, args.timeout) < DEFAULT_ROLE_TIMEOUT_S:
+            print(f"  note: an event's timeout is raised to {DEFAULT_ROLE_TIMEOUT_S} s at least", file=out)  # type: ignore[arg-type]
     skip = frozenset(
         role for flag, role in _AGY_FLAG_TO_ROLE.items()
         if not getattr(args, flag, True)
