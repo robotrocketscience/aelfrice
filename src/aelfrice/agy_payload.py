@@ -37,11 +37,10 @@ ROLE_TRANSCRIPT: Final[str] = "transcript_ingest"
 ROLE_STOP: Final[str] = "stop"
 ROLE_SEARCH_BASH: Final[str] = "search_tool_bash"
 ROLE_PRE_ISSUE: Final[str] = "pre_issue_guard"
-ROLE_AGENT_CONTEXT: Final[str] = "agent_context"
 ROLE_COMMIT: Final[str] = "commit_ingest"
 ALL_ROLES: Final[frozenset[str]] = frozenset({
     ROLE_SESSION_START, ROLE_USER_PROMPT, ROLE_TRANSCRIPT, ROLE_STOP,
-    ROLE_SEARCH_BASH, ROLE_PRE_ISSUE, ROLE_AGENT_CONTEXT, ROLE_COMMIT,
+    ROLE_SEARCH_BASH, ROLE_PRE_ISSUE, ROLE_COMMIT,
 })
 
 SKIP_FLAG: Final[str] = "--skip"
@@ -62,23 +61,15 @@ def parse_skip(argv: list[str]) -> frozenset[str]:
 
 
 SHELL_TOOL: Final[str] = "run_command"
-SUBAGENT_TOOL: Final[str] = "invoke_subagent"
 
-# agy tool name -> the Claude Code name the hooks match on.
+# agy tool name -> the Claude Code name the hooks match on. `invoke_subagent`
+# isn't mapped: an agy PreToolUse rewrite returns `"decision": "allow"`,
+# which approves the call without the user's permission rules, and the
+# payload can't tell auto mode or a nested call apart (#2081). The Claude
+# agent-context hook stays off under agy until agy offers both.
 TOOL_ALIASES: Final[dict[str, str]] = {
     SHELL_TOOL: "Bash",
-    SUBAGENT_TOOL: "Agent",
 }
-
-# `invoke_subagent` arguments, from the Antigravity hooks reference
-# (https://antigravity.google/docs/hooks, Supported tools): `Subagents`, a
-# list of specs with `Prompt`, `Role`, `TypeName` and optional `Workspace`.
-# agy 1.5.7 was never observed calling it (surface doc). `overwrite` is a
-# shallow top-level merge, so a rewrite replaces the whole `Subagents` list.
-SUBAGENTS_ARG: Final[str] = "Subagents"
-SUBAGENT_PROMPT_KEY: Final[str] = "Prompt"
-# Specs past this index are passed through unchanged.
-MAX_SUBAGENT_SPECS: Final[int] = 16
 
 # Reads of agy-owned files are capped so a huge transcript or tool output
 # cannot stall a hook past its timeout.
@@ -205,33 +196,6 @@ def _claude_tool_input(name: str, args: Mapping[str, object]) -> dict[str, objec
         command = args.get("CommandLine")
         return {"command": command} if isinstance(command, str) else None
     return None
-
-
-def subagent_specs(args: Mapping[str, object]) -> list[object]:
-    """The `invoke_subagent` spec list, or [] when it is missing."""
-    specs = args.get(SUBAGENTS_ARG)
-    return cast(list[object], specs) if isinstance(specs, list) else []
-
-
-def to_claude_agent(payload: Mapping[str, object], spec: object) -> dict[str, object] | None:
-    """A Claude PreToolUse `Agent` payload for one subagent spec, or None."""
-    if not isinstance(spec, dict):
-        return None
-    spec_d = cast(dict[str, object], spec)
-    prompt = spec_d.get(SUBAGENT_PROMPT_KEY)
-    if not isinstance(prompt, str):
-        return None
-    tool_input: dict[str, object] = {"prompt": prompt}
-    role = spec_d.get("Role")
-    if isinstance(role, str):
-        tool_input["description"] = role
-    kind = spec_d.get("TypeName")
-    if isinstance(kind, str):
-        tool_input["subagent_type"] = kind
-    out = _base(payload, EVENT_PRE_TOOL)
-    out["tool_name"] = TOOL_ALIASES[SUBAGENT_TOOL]
-    out["tool_input"] = tool_input
-    return out
 
 
 def to_claude_tool(
@@ -367,24 +331,6 @@ def hook_output_context(text: str) -> str:
     return stripped
 
 
-def hook_output_updated_input(text: str) -> dict[str, object] | None:
-    """`hookSpecificOutput.updatedInput` from a Claude hook's stdout, or None."""
-    stripped = text.strip()
-    if not stripped.startswith("{"):
-        return None
-    try:
-        obj = json.loads(stripped)
-    except json.JSONDecodeError:
-        return None
-    if not isinstance(obj, dict):
-        return None
-    specific = cast(dict[str, object], obj).get("hookSpecificOutput")
-    if not isinstance(specific, dict):
-        return None
-    updated = cast(dict[str, object], specific).get("updatedInput")
-    return cast(dict[str, object], updated) if isinstance(updated, dict) else None
-
-
 def inject_output(texts: list[str]) -> dict[str, object] | None:
     """agy `injectSteps` output carrying each non-empty text, or None.
 
@@ -398,18 +344,16 @@ def inject_output(texts: list[str]) -> dict[str, object] | None:
     return {"injectSteps": steps} if steps else None
 
 
-def pre_tool_output(
-    *, deny_reason: str | None = None, overwrite: dict[str, object] | None = None,
-) -> dict[str, object] | None:
+def pre_tool_output(*, deny_reason: str | None = None) -> dict[str, object] | None:
     """agy PreToolUse output, or None to print nothing.
 
-    Printing nothing allows the tool. `{}` (and any object without a valid
-    `decision`) denies it, so a pass never prints an object.
+    Printing nothing leaves the tool to agy's own permission rules. `{}`
+    (and any object without a valid `decision`) denies it, so a pass
+    never prints an object, and `"allow"` would approve the tool on the
+    user's behalf, so the hook never prints that either.
     """
     if deny_reason is not None:
         return {"decision": "deny", "reason": deny_reason}
-    if overwrite:
-        return {"decision": "allow", "overwrite": overwrite}
     return None
 
 

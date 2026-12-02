@@ -28,8 +28,10 @@ def _load(path: Path) -> dict[str, object]:
 def test_table_covers_the_five_events_with_one_command(hook_cmd: str) -> None:
     table = ha.desired_agy_hooks(hook_cmd)
     assert list(table) == ["SessionStart", "PreInvocation", "PreToolUse", "PostToolUse", "Stop"]
-    assert table["PreToolUse"] == [{"matcher": "run_command|invoke_subagent", "hooks": [
-        {"type": "command", "command": hook_cmd, "timeout": 45}]}]
+    assert table["PreToolUse"] == [{"matcher": "run_command", "hooks": [
+        {"type": "command", "command": hook_cmd, "timeout": 30}]}]
+    # A subagent rewrite would have to auto-approve the call (#2081).
+    assert "invoke_subagent" not in json.dumps(table)
     assert table["PostToolUse"] == [{"matcher": "run_command", "hooks": [
         {"type": "command", "command": hook_cmd, "timeout": 15}]}]
     assert table["SessionStart"] == [{"type": "command", "command": hook_cmd, "timeout": 15}]
@@ -48,14 +50,14 @@ def test_timeouts_sum_the_roles_an_event_runs(hook_cmd: str) -> None:
 
 def test_skip_passes_roles_and_drops_empty_events(hook_cmd: str) -> None:
     table = ha.desired_agy_hooks(hook_cmd, skip=frozenset({
-        "commit_ingest", "agent_context", "session_start",
+        "commit_ingest", "session_start",
     }))
     assert "PostToolUse" not in table
     assert "SessionStart" not in table
     group = json.loads(json.dumps(table["PreToolUse"]))[0]
     assert group["matcher"] == "run_command"
     assert group["hooks"][0]["command"] == (
-        f"{hook_cmd} --skip agent_context,commit_ingest,session_start"
+        f"{hook_cmd} --skip commit_ingest,session_start"
     )
 
 

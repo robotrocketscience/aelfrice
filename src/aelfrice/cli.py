@@ -6315,7 +6315,6 @@ _AGY_FLAG_TO_ROLE: Final[dict[str, str]] = {
     "stop_hook": "stop",
     "search_tool_bash": "search_tool_bash",
     "pre_issue_guard": "pre_issue_guard",
-    "agent_context": "agent_context",
 }
 
 

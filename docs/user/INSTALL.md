@@ -138,7 +138,7 @@ aelf unsetup --host antigravity   # remove the hook entry and the skills
 
 Start a new agy conversation after setup; `/hooks` in agy lists what loaded.
 
-Setup writes one key, `aelfrice`, into agy's global `hooks.json` and leaves every other key alone. Each event runs `aelf-agy-hook`, which turns agy's payload into the one the Claude Code hooks read, runs them, and turns their output back into agy's format. Run setup from the `uv tool` install of `aelf` so the hook command resolves to `~/.local/bin`. Setup reads `--command`, `--timeout`, and the opt-outs for the hooks agy can run: `--no-transcript-ingest`, `--no-commit-ingest`, `--no-session-start`, `--no-stop-hook`, `--no-search-tool-bash`, `--no-pre-issue-guard`, and `--no-agent-context`. Unsetup reads only `--host`. Any other option exits 2 and changes nothing, as on the Codex host (#1429). The slash commands become skills under `~/.gemini/config/skills/aelf-*/` and run as `/aelf-search`, `/aelf-lock`, and so on.
+Setup writes one key, `aelfrice`, into agy's global `hooks.json` and leaves every other key alone. Each event runs `aelf-agy-hook`, which turns agy's payload into the one the Claude Code hooks read, runs them, and turns their output back into agy's format. Run setup from the `uv tool` install of `aelf` so the hook command resolves to `~/.local/bin`. Setup reads `--command`, `--timeout`, and the opt-outs for the hooks agy can run: `--no-transcript-ingest`, `--no-commit-ingest`, `--no-session-start`, `--no-stop-hook`, `--no-search-tool-bash`, and `--no-pre-issue-guard`. Unsetup reads only `--host`. Any other option exits 2 and changes nothing, as on the Codex host (#1429). The slash commands become skills under `~/.gemini/config/skills/aelf-*/` and run as `/aelf-search`, `/aelf-lock`, and so on.
 
 agy has different hook events from Claude Code, recorded in [the Antigravity hook surface notes](../design/antigravity_hook_surface.md):
 
@@ -147,7 +147,6 @@ agy has different hook events from Claude Code, recorded in [the Antigravity hoo
 | Retrieval and the user half of the transcript | `PreInvocation`, first model call of a turn | `UserPromptSubmit` |
 | Session baseline | `SessionStart`, or the first `PreInvocation` of a conversation that never had one | `SessionStart` |
 | Pre-issue guard, Bash search | `PreToolUse` on `run_command` | `PreToolUse` on `Bash` |
-| Subagent context, each prompt in `Subagents` | `PreToolUse` on `invoke_subagent` | `PreToolUse` on `Agent` |
 | Commit ingest | `PostToolUse` on `run_command` | `PostToolUse` on `Bash` |
 | Assistant half of the transcript, stop hook | `Stop` | `Stop` |
 
@@ -155,6 +154,7 @@ Differences from Claude Code:
 
 - Search results reach the model one step late. Nothing a tool hook prints reaches the agy model, so the context from a shell search waits for the next model call, which comes after the tool runs and before the model reads its output.
 - `agy -c` fires no `SessionStart`. A resumed conversation that got the baseline when it started doesn't get it again: agy keeps injected system messages in the conversation history ([Antigravity hooks reference](https://antigravity.google/docs/hooks), PreInvocation). A conversation with no baseline on record, such as one started before setup, gets it at its first model call.
+- Subagents get no aelfrice context on agy. To change an `invoke_subagent` prompt, an agy `PreToolUse` hook must answer `"decision": "allow"`, which approves the call without your permission rules, and agy's payload doesn't say whether the session is in auto mode or whether a subagent made the call, the two cases where the Claude Code hook stays out (#1949). The hook stays off on agy until agy offers both (#2081). Subagents that `run_workflow` starts pass through no tool hook at all.
 - Not installed on agy: transcript rotation and the post-compaction rebuild (agy has no compaction event), the statusline notifier, and the claude-memory mirror and its audit command.
 
 All hosts read and write the same belief store for a repository.

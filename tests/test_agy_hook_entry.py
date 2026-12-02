@@ -91,39 +91,25 @@ def _aelf(env: dict[str, str], cwd: Path, *args: str) -> str:
     return done.stdout.decode("utf-8", "replace")
 
 
-def test_subagent_prompts_in_the_documented_shape_are_rewritten(
+def test_a_subagent_call_prints_nothing_so_agy_permission_rules_decide(
     env: dict[str, str], tmp_path: Path,
 ) -> None:
-    """`invoke_subagent` args are `Subagents`, a list of specs with `Prompt`.
+    """An `invoke_subagent` PreToolUse prints nothing, even with a lock to inject.
 
-    `overwrite` is a shallow top-level merge, so the hook returns the whole
-    `Subagents` list with each prompt rewritten and the other fields kept.
+    An agy rewrite must answer `"decision": "allow"`, which approves the
+    call past the user's permission rules (#2081), so the hook leaves the
+    call alone and agy's own rules decide.
     """
     proj = tmp_path / "proj"
     _aelf(env, proj, "lock", "the deploy target for zebrafish service is port 7311")
-    specs = [
-        {"Prompt": "find the zebrafish deploy port", "Role": "r1", "TypeName": "general"},
-        {"Prompt": "check the zebrafish service deploy target", "Role": "r2",
-         "TypeName": "general", "Workspace": str(proj)},
-    ]
+    specs = [{"Prompt": "find the zebrafish deploy port", "Role": "r1", "TypeName": "general"}]
     payload = {
         "hookEventName": "PreToolUse", "conversationId": "conv-sub", "cwd": str(proj),
         "lastUserInput": "x", "stepIdx": 2,
         "toolCall": {"id": "t2", "name": "invoke_subagent", "args": {"Subagents": specs}},
     }
     done = _fire(env, proj, json.dumps(payload).encode("utf-8"))
-    out = json.loads(done.stdout)
-    assert out["decision"] == "allow"
-    assert list(out["overwrite"]) == ["Subagents"]
-    new_specs = out["overwrite"]["Subagents"]
-    assert len(new_specs) == 2
-    for old, new in zip(specs, new_specs, strict=True):
-        assert {k: v for k, v in new.items() if k != "Prompt"} == {
-            k: v for k, v in old.items() if k != "Prompt"
-        }
-        assert new["Prompt"] != old["Prompt"]
-        assert new["Prompt"].endswith(old["Prompt"])
-        assert "7311" in new["Prompt"]
+    assert done.stdout == b""
 
 
 def test_baseline_goes_only_to_a_conversation_without_one(

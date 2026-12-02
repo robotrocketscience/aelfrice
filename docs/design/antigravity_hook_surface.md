@@ -115,7 +115,7 @@ Every row runs through one command, `aelf-agy-hook`, which dispatches on
 | search-tool hook on Bash (`PreToolUse`) | `PreToolUse` on `run_command`, injected at the next `PreInvocation` | queued per conversation in `~/.aelfrice/antigravity/pending/` |
 | commit ingest (`PostToolUse` on `Bash`) | `PostToolUse`, matcher `run_command` | output read from `steps/<stepIdx>/output.txt` |
 | pre-issue guard (`PreToolUse` on `Bash`) | `PreToolUse`, matcher `run_command` | prints `{"decision":"deny","reason":...}` on a block and nothing on a pass |
-| agent context (`PreToolUse` on `Agent`) | `PreToolUse`, matcher `invoke_subagent` | rewrites each `Prompt` in `args.Subagents` and returns the whole list through `overwrite`, a shallow top-level merge. Argument shape from the Antigravity hooks reference (Supported tools); not observed on 1.5.7 |
+| agent context (`PreToolUse` on `Agent`) | none | not installed. An agy `PreToolUse` rewrite (`overwrite`) must come with `"decision": "allow"`, which approves the call without the user's permission rules, and the payload doesn't say whether the session is in auto mode or a subagent made the call, the two cases the Claude Code hook skips. It stays off until agy offers a rewrite that keeps the permission check and both signals (#2081) |
 | `PreCompact`, `PostCompact`, statusline, claude-memory mirror | none | listed by `aelf doctor --host antigravity` |
 
 ## Checked against 1.5.21
@@ -132,7 +132,8 @@ the hooks guide bundled with agy 1.5.21, the `agy changelog` entries for
   `Prompt`, `Role`, `TypeName` and an optional `Workspace` (web
   reference). The bundled guide adds that a rewritten tool call's result
   starts with a notice naming the keys a hook changed, so the model sees
-  that `Subagents` was rewritten.
+  that `Subagents` was rewritten. aelfrice doesn't rewrite it (see the
+  agent context row).
 - `run_command` gained optional `IsDaemon`, `BypassSandbox` and
   `NotificationTimeoutSeconds` arguments. The hook reads only
   `CommandLine` and `Cwd`. Neither reference lists `Cwd`; without it the
@@ -140,8 +141,7 @@ the hooks guide bundled with agy 1.5.21, the `agy changelog` entries for
 - New in 1.5.21: `PostToolUse` may return `overwriteResult` to replace a
   tool's result. aelfrice doesn't use it.
 - New in 1.5.9: a `run_workflow` tool that runs subagents from a Python
-  script. Those subagents don't pass through `invoke_subagent`, so they
-  get no aelfrice context.
+  script. Those subagents pass through no tool hook.
 - The bundled guide says `continuationActive` is true after a `Stop`
   hook kept the turn going. 1.5.7 reported false; the `executionNum`
   guard holds either way.

@@ -148,13 +148,13 @@ def test_pre_issue_block_denies_with_reason(calls: Calls, tmp_path: Path) -> Non
     assert "search" not in [c[0] for c in calls]
 
 
-def test_subagent_prompt_is_rewritten_through_overwrite(calls: Calls, tmp_path: Path) -> None:
+def test_a_subagent_call_runs_no_hook_and_prints_nothing(calls: Calls, tmp_path: Path) -> None:
+    """No prompt rewrite: on agy it would need `"decision": "allow"` (#2081)."""
     specs = [{"Prompt": "find", "Role": "R"}, 7]
     call = {"id": "c2", "name": "invoke_subagent", "args": {"Subagents": specs}}
     out, _ = _run(_base("PreToolUse", tmp_path, toolCall=call))
-    assert json.loads(out) == {"decision": "allow", "overwrite": {
-        "Subagents": [{"Prompt": "BLOCK\n\nfind", "Role": "R"}, 7]}}
-    assert calls[0][1]["tool_name"] == "Agent"
+    assert out == ""
+    assert calls == []
 
 
 def test_subagent_without_a_spec_list_passes_silently(calls: Calls, tmp_path: Path) -> None:

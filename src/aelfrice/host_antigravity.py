@@ -60,9 +60,7 @@ EVENT_ROLES: Final[dict[str, tuple[str, ...]]] = {
         roles.ROLE_SESSION_START, roles.ROLE_TRANSCRIPT,
         roles.ROLE_USER_PROMPT, roles.ROLE_SEARCH_BASH,
     ),
-    EVENT_PRE_TOOL: (
-        roles.ROLE_PRE_ISSUE, roles.ROLE_SEARCH_BASH, roles.ROLE_AGENT_CONTEXT,
-    ),
+    EVENT_PRE_TOOL: (roles.ROLE_PRE_ISSUE, roles.ROLE_SEARCH_BASH),
     EVENT_POST_TOOL: (roles.ROLE_COMMIT,),
     EVENT_STOP: (roles.ROLE_TRANSCRIPT, roles.ROLE_STOP),
 }
@@ -84,6 +82,11 @@ AGY_UNSUPPORTED: Final[dict[str, str]] = {
     "PreToolUse context at tool time":
         "nothing a tool hook prints reaches the model; search context waits "
         "for the next model call",
+    "agent-context (invoke_subagent, run_workflow)":
+        "an agy PreToolUse rewrite must answer \"allow\", which approves the "
+        "subagent call without the user's permission rules, and the payload "
+        "can't tell auto mode or a nested call apart; run_workflow subagents "
+        "pass through no tool hook",
     "SessionStart on resume":
         "agy -c fires no SessionStart; a conversation keeps the baseline it "
         "got at start, and one with none on record gets it at its first "
@@ -139,8 +142,6 @@ def _pre_tool_matcher(active: tuple[str, ...]) -> str:
     tools: list[str] = []
     if roles.ROLE_PRE_ISSUE in active or roles.ROLE_SEARCH_BASH in active:
         tools.append("run_command")
-    if roles.ROLE_AGENT_CONTEXT in active:
-        tools.append("invoke_subagent")
     return "|".join(tools)
 
 

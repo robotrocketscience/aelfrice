@@ -13,8 +13,7 @@ SessionStart        session_start (baseline); marks the conversation
 PreInvocation, 0    session_start if the conversation has no baseline marker,
                     transcript_ingest (user half), user_prompt_submit
 PreInvocation, >0   search_tool_bash: injects context queued by PreToolUse
-PreToolUse          pre_issue_guard and search_tool_bash on ``run_command``,
-                    agent_context on ``invoke_subagent``
+PreToolUse          pre_issue_guard and search_tool_bash on ``run_command``
 PostToolUse         commit_ingest on ``run_command``
 Stop                transcript_ingest (assistant half), stop
 ==================  ==========================================================
@@ -42,7 +41,6 @@ from typing import IO, Final, cast
 from aelfrice import agy_payload as ap
 from aelfrice import agy_state
 from aelfrice.agy_payload import (
-    ROLE_AGENT_CONTEXT,
     ROLE_COMMIT,
     ROLE_PRE_ISSUE,
     ROLE_SEARCH_BASH,
@@ -145,40 +143,11 @@ def _pre_issue_reason(claude: dict[str, object], stderr: IO[str]) -> str | None:
     return reason or _PRE_ISSUE_DEFAULT_REASON
 
 
-def _agent_prompt(claude: dict[str, object], stderr: IO[str]) -> str | None:
-    """The agent-context hook's rewritten prompt, or None when unchanged."""
-    from aelfrice.hook_agent_context import main as agent_main  # noqa: PLC0415
-
-    updated = ap.hook_output_updated_input(_call(agent_main, claude, stderr))
-    tool_input = cast(dict[str, object], claude["tool_input"])
-    new_prompt = updated.get("prompt") if updated is not None else None
-    if not isinstance(new_prompt, str) or new_prompt == tool_input.get("prompt"):
-        return None
-    return new_prompt
-
-
-def on_subagents(
-    payload: Mapping[str, object], args: Mapping[str, object], stderr: IO[str],
-) -> dict[str, object] | None:
-    """Rewrite each spec's `Prompt`; `overwrite` replaces the whole list."""
-    specs = ap.subagent_specs(args)
-    out: list[object] = list(specs)
-    changed = False
-    for i, spec in enumerate(specs[: ap.MAX_SUBAGENT_SPECS]):
-        claude = ap.to_claude_agent(payload, spec)
-        new_prompt = None if claude is None else _agent_prompt(claude, stderr)
-        if new_prompt is not None:
-            out[i] = {**cast(dict[str, object], spec), ap.SUBAGENT_PROMPT_KEY: new_prompt}
-            changed = True
-    return ap.pre_tool_output(overwrite={ap.SUBAGENTS_ARG: out}) if changed else None
-
-
 def on_pre_tool(
     payload: Mapping[str, object], skip: frozenset[str], stderr: IO[str],
 ) -> dict[str, object] | None:
-    call = ap.tool_call(payload)
-    if call is not None and call[0] == ap.SUBAGENT_TOOL:
-        return None if ROLE_AGENT_CONTEXT in skip else on_subagents(payload, call[1], stderr)
+    # Only `run_command` maps to a Claude tool; any other tool, such as
+    # `invoke_subagent`, passes with nothing printed (see TOOL_ALIASES).
     claude = ap.to_claude_tool(payload)
     if claude is None:
         return None

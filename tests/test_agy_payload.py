@@ -85,19 +85,9 @@ def test_post_tool_carries_output_and_error_flag() -> None:
     assert bad["tool_response"] == {"stdout": "", "isError": True}
 
 
-def test_subagent_spec_maps_to_agent_prompt() -> None:
-    spec = {"Prompt": "find needle", "Role": "Researcher", "TypeName": "research"}
-    args = {"Subagents": [spec, "not a spec"]}
-    assert ap.subagent_specs(args) == [spec, "not a spec"]
-    assert ap.subagent_specs({"Prompt": "find needle"}) == []
-    assert ap.to_claude_agent(_p("PreToolUse"), "not a spec") is None
-    out = ap.to_claude_agent(_p("PreToolUse"), spec)
-    assert out is not None
-    assert out["tool_name"] == "Agent"
-    assert out["tool_input"] == {
-        "prompt": "find needle", "description": "Researcher", "subagent_type": "research",
-    }
-
+def test_a_subagent_call_maps_to_no_claude_tool() -> None:
+    call = {"id": "c", "name": "invoke_subagent", "args": {"Subagents": [{"Prompt": "p"}]}}
+    assert ap.to_claude_tool({"hookEventName": "PreToolUse", "toolCall": call}) is None
 
 def test_unmapped_tool_is_none() -> None:
     call = {"id": "c3", "name": "read_file", "args": {"Path": "/x"}}
@@ -160,11 +150,7 @@ def test_inject_output_uses_nested_system_message() -> None:
 def test_pre_tool_pass_prints_nothing_and_deny_names_the_reason() -> None:
     # `{}` denies the tool on agy, so a pass must be None (print nothing).
     assert ap.pre_tool_output() is None
-    assert ap.pre_tool_output(overwrite={}) is None
     assert ap.pre_tool_output(deny_reason="dup") == {"decision": "deny", "reason": "dup"}
-    assert ap.pre_tool_output(overwrite={"Prompt": "p"}) == {
-        "decision": "allow", "overwrite": {"Prompt": "p"},
-    }
 
 
 def test_stop_continues_only_on_the_first_stop_of_a_turn() -> None:
