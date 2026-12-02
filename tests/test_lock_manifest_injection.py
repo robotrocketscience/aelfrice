@@ -21,9 +21,9 @@ from aelfrice.models import (
     LOCK_USER,
     Belief,
 )
+from aelfrice.lock_manifest import lock_topic as _lock_topic
 from aelfrice.retrieval import (
     _belief_tokens,
-    _lock_topic,
     is_reference_lock,
     lock_injection_tokens,
     lock_manifest_line,

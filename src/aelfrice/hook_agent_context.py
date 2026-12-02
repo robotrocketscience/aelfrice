@@ -244,7 +244,7 @@ def _do_inject(
         # Same filters as the UserPromptSubmit lane applies: the
         # worker inherits the parent session's project-context scoping
         # (#858) and session scope-outs (#856). Intra-package private
-        # reuse, same precedent as hook_search_tool -> retrieval._lock_topic.
+        # reuse, same precedent as hook_search_tool -> lock_manifest.lock_topic.
         from aelfrice.hook import (  # noqa: PLC0415
             _filter_by_project_context,
             _filter_session_exclusions,

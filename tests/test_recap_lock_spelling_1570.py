@@ -79,7 +79,7 @@ from aelfrice.models import (
     Belief,
 )
 from aelfrice.rebuild_log import load_rebuilder_config
-from aelfrice.retrieval import _lock_topic
+from aelfrice.lock_manifest import lock_topic as _lock_topic
 from aelfrice.store import MemoryStore
 
 _CEILING_ENV = "AELFRICE_HOOK_BLOCK_CEILING"

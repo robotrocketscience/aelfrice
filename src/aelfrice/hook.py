@@ -34,6 +34,7 @@ import time
 import tomllib
 import traceback
 from contextlib import contextmanager
+from contextvars import Token
 from dataclasses import dataclass
 from enum import Enum
 from datetime import datetime, timezone
@@ -605,7 +606,7 @@ _SEEN_MANIFEST_RE: Final[re.Pattern[str]] = re.compile(
 """One `seen <id>` manifest line, as `_split_belief_lines` emits it.
 
 A `seen` entry points into the block it is in.
-`retrieval.seen_manifest_line`'s docstring states the contract: "the full
+`lock_manifest.seen_manifest_line`'s docstring states the contract: "the full
 text is already in this context window, above — so the entry points at it
 rather than telling the reader to go fetch it". The dropper matches these
 so a trim cannot leave the pointer without its referent; see
@@ -1076,8 +1077,13 @@ def _choose_locks_for_room(
     wrapper: int, frame: int, room_chars: int, *,
     frame_before_line: int | None = None,
     manifest_ids: frozenset[str] = frozenset(), manifest_wrapper: int = 0,
+    past_share: frozenset[str] = frozenset(),
 ) -> tuple[str, ...]:
     """The locks the payload room cannot hold, in render order (#1639).
+
+    `past_share` are user locks past their share of the room (#1944).
+    They are always cut here, and never taken back: `_write_memory_block`
+    takes one back only into room the block leaves empty.
 
     `frame` is what the block costs with every droppable element shed and
     no lock rendered: what stays whatever is cut. `frame_before_line` is
@@ -1107,7 +1113,7 @@ def _choose_locks_for_room(
             for bid, spans in groups.items()}
     total = (frame + sum(cost.values()) + (wrapper if recap_ids else 0)
              + (manifest_wrapper if manifest_ids else 0))
-    if total <= room_chars:
+    if not past_share and total <= room_chars:
         return ()
 
     def wrappers_due(bid: str, kept_ids: Iterable[str]) -> int:
@@ -1126,6 +1132,9 @@ def _choose_locks_for_room(
         kept_so_far: list[str] = []
         cut: list[str] = []
         for bid in groups:
+            if bid in past_share:
+                cut.append(bid)
+                continue
             extra = wrappers_due(bid, kept_so_far)
             if used + cost[bid] + extra <= room_chars:
                 used += cost[bid] + extra
@@ -1147,6 +1156,8 @@ def _choose_locks_for_room(
     while changed and cut:
         changed = False
         for bid in list(cut):
+            if bid in past_share:
+                continue
             extra = wrappers_due(bid, (b for b in groups if b not in cut))
             rest = [b for b in cut if b != bid]
             # With nothing left to name there is no line, and the block
@@ -1156,6 +1167,45 @@ def _choose_locks_for_room(
             if kept + cost[bid] + extra + line <= room_chars:
                 cut, kept, changed = rest, kept + cost[bid] + extra, True
     return tuple(cut)
+
+
+def _past_user_lock_share(
+    groups: dict[str, list[tuple[int, int]]],
+    user_scope_ids: frozenset[str],
+    room: int,
+) -> frozenset[str]:
+    """The user locks in `groups` past their share of `room` (#1944).
+
+    Each lock costs its renders, as in `_choose_locks_for_room`; the share
+    is `user_locks.resolve_user_lock_share()` of `room`, first fit in
+    render order (`user_locks.fit_user_lock_share`).
+    """
+    users = [(bid, sum(hi - lo for lo, hi in spans))
+             for bid, spans in groups.items() if bid in user_scope_ids]
+    if not users:
+        return frozenset()
+    from aelfrice.user_locks import (  # noqa: PLC0415
+        fit_user_lock_share,
+        resolve_user_lock_share,
+    )
+
+    _kept, past = fit_user_lock_share(
+        users, int(room * resolve_user_lock_share()))
+    return frozenset(past)
+
+
+def _user_scope_ids_of(beliefs: Iterable[Belief]) -> frozenset[str]:
+    """Ids of the user-scope locks among `beliefs`, for the #1944 share.
+
+    Taken from the beliefs a block renders, not from a second read of the
+    user store, so a lock unlocked or a store gone unreadable after the
+    render still counts against the share (#1971 review). The L0 merge
+    already dropped a user lock sharing an id with a repository lock, and
+    one it drops as a near-duplicate never renders, so neither is here.
+    """
+    from aelfrice.user_locks import is_user_scope_lock  # noqa: PLC0415
+
+    return frozenset(b.id for b in beliefs if is_user_scope_lock(b))
 
 
 def _splice_out(body: str, spans: list[tuple[int, int]]) -> str:
@@ -1357,7 +1407,7 @@ def enforce_block_ceiling(
 
     **A dropped element takes its `seen` pointer with it.** The dangling
     pointer above was not a locks-only accident; it is the class, and the
-    lock exemption fixed one instance of it. `retrieval.seen_manifest_line`
+    lock exemption fixed one instance of it. `lock_manifest.seen_manifest_line`
     means "the full text is already in this context window", so a `seen`
     line whose element this function just deleted is a false statement
     about the block it sits in — the model is told to look up text that is
@@ -1516,6 +1566,7 @@ def enforce_block_ceiling(
 def _write_memory_block(
     body: str, *, stdout: IO[str], stderr: IO[str],
     room_chars: int = HOOK_PAYLOAD_CHAR_LIMIT,
+    user_scope_ids: frozenset[str] = frozenset(),
 ) -> BlockCeilingOutcome:
     """Trim `body` to the ceiling, note what happened, and write it.
 
@@ -1538,6 +1589,14 @@ def _write_memory_block(
     the ceiling, it becomes the limit and user locks may be cut, and
     named; see `_choose_locks_for_room`. The figures in this docstring
     measure the ceiling alone, with the payload bound lifted.
+
+    `user_scope_ids` are the ids the block renders as user-scope locks
+    (#1944). Together they may claim `user_locks.resolve_user_lock_share()`
+    of the room, first fit in render order. A user lock past the share is
+    cut first and taken back only into room the block leaves empty, never
+    by shedding a hit or a frame piece, so it can't push out a repository
+    lock or a retrieval hit. One it can't show is named in the last line
+    like any other cut lock.
 
     Routing the write itself through the trim is what keeps a
     fourth emit site from being added unbounded;
@@ -1615,8 +1674,10 @@ def _write_memory_block(
     limit = resolve_block_ceiling(stderr=stderr)
     # #1639: the envelope gets the room the fire's other blocks leave under
     # `HOOK_PAYLOAD_CHAR_LIMIT`. `AELFRICE_HOOK_BLOCK_CEILING=0` turns off
-    # this ceiling and the envelope's share of the payload bound; an
-    # operator who sets it accepts the host's truncation.
+    # this ceiling and the envelope's share of the payload bound, and with
+    # them the #1944 user-lock share in the block; an operator who sets it
+    # accepts the host's truncation. `scripts/measure_block_ceiling.py`
+    # sets it to measure the untrimmed block.
     if limit <= 0:
         outcome = enforce_block_ceiling(body, limit)
     else:
@@ -1647,10 +1708,12 @@ def _write_memory_block(
             _without_empty_recap(
                 _splice_out(body, spans_of(list(groups))), body), 1,
         ).body, 0)[0]) if groups else ""
+        past_share = _past_user_lock_share(groups, user_scope_ids, room)
         cut = _choose_locks_for_room(
             groups, recap_ids, wrapper, len(frame_body), room,
             frame_before_line=len(frame_body.rstrip("\n")),
             manifest_ids=manifest_ids, manifest_wrapper=manifest_wrapper,
+            past_share=past_share,
         )
         # The choice rests on a model of the block's size. Measure what it
         # renders instead of trusting it: while the block is over the room,
@@ -1681,11 +1744,11 @@ def _write_memory_block(
         # and changes the block, another that would grow it as much or more
         # -- its cost less what its leaving the line saves -- and bring
         # back the same wrappers fails too, and is not rendered.
-        def wrappers_of(bid: str) -> tuple[bool, bool]:
-            return bid in recap_ids, bid in manifest_ids
+        def wrappers_of(bid: str) -> tuple[bool, bool, bool]:
+            return bid in recap_ids, bid in manifest_ids, bid in past_share
 
         sheddable = _freeable_chars(step.body)
-        failed: dict[tuple[bool, bool], int] = {}
+        failed: dict[tuple[bool, bool, bool], int] = {}
         for bid in list(cut_list):
             cost = sum(hi - lo for lo, hi in groups[bid])
             rest = [b for b in cut_list if b != bid]
@@ -1702,7 +1765,13 @@ def _write_memory_block(
             if growth > room - len(trimmed) + sheddable:
                 continue
             t_text, t_step, t_shed = attempt(rest)
-            if len(t_text) <= room:
+            fits = len(t_text) <= room
+            # #1944: a user lock past its share may not shed a hit or a
+            # frame piece to fit, only take room the block leaves empty.
+            if fits and key[2]:
+                fits = (set(t_step.dropped_ids) <= set(step.dropped_ids)
+                        and t_shed <= frame_shed)
+            if fits:
                 cut_list, trimmed, step, frame_shed = rest, t_text, t_step, t_shed
                 sheddable = _freeable_chars(step.body)
                 failed.clear()
@@ -1726,7 +1795,8 @@ def _write_memory_block(
     if outcome.omitted_lock_ids:
         stderr.write(
             f"aelfrice hook: {len(outcome.omitted_lock_ids)} user lock(s) "
-            "did not fit the hook's output limit and were not shown; the "
+            "did not fit the hook's output limit or the user-lock share and "
+            "were not shown; the "
             "block's last line lists them and points to `aelf locked`\n"
         )
     if outcome.dropped_ids:
@@ -3135,6 +3205,8 @@ def user_prompt_submit(
     # (open failure or in-memory DB) lets every helper fall back to its
     # legacy self-open path, preserving per-helper fail-softness.
     ups_store: MemoryStore | None = None
+    # #1944: the user-lock share this fire pinned, released in `finally`.
+    share_token: Token[Any] | None = None
     try:
         # TTL-gated background update check, completely detached, never
         # blocks the hook. Statusline reads the cache it writes.
@@ -3289,6 +3361,18 @@ def user_prompt_submit(
                 payload_cwd = Path(cwd_field)
         except Exception:
             payload_cwd = None
+        # #1944: the user-lock share is project config, so it resolves from
+        # the payload's cwd, once, with this hook's stderr, for the retrieval
+        # charge and the envelope's cut. Resolved on first read, so a fire
+        # with no user lock reads no configuration.
+        try:
+            from aelfrice.user_locks import (  # noqa: PLC0415
+                pin_user_lock_share,
+            )
+
+            share_token = pin_user_lock_share(payload_cwd, serr)
+        except Exception:  # fail-soft: an unpinned read uses the default chain
+            share_token = None
         # #1630: the store resolves from the PROCESS cwd, not `payload_cwd`,
         # and so do the executor, the outcome row and the session-state
         # files above. The host runs this hook in the session's current
@@ -3314,15 +3398,20 @@ def user_prompt_submit(
         # inherits the rebuilder synthesis as a "pick up where you
         # left off" block prepended to the session-start sub-block.
         session_start_block = ""
+        # #1944: the user-scope locks the session-start block renders.
+        session_start_user_ids: frozenset[str] = frozenset()
         # #1681: read the user lock store once, here, so an unreadable one
         # is reported on this hook's stderr. Later reads in this fire hit
         # the per-process cache, so they neither reopen nor warn again.
         _prime_user_locks(serr)
         try:
             if first_prompt:
+                ss_user_ids: set[str] = set()
                 session_start_block = _retrieve_session_start_block(
                     serr, cwd=payload_cwd, store=ups_store,
+                    user_scope_ids=ss_user_ids,
                 )
+                session_start_user_ids = frozenset(ss_user_ids)
                 cadence_resume_block = _maybe_read_cadence_resume(serr)
                 if cadence_resume_block:
                     if session_start_block:
@@ -3751,6 +3840,7 @@ def user_prompt_submit(
             # this branch cannot drift away from its two siblings.
             outcome = _write_memory_block(
                 body, stdout=sout, stderr=serr, room_chars=envelope_room,
+                user_scope_ids=_user_scope_ids_of(hits) | session_start_user_ids,
             )
             # Load-bearing, and the only consumer is `rendered_block=`
             # below: without it the audit row stores the PRE-trim block
@@ -4059,6 +4149,7 @@ def user_prompt_submit(
                 # test_gate_skip_audit_row_records_the_block_it_emitted
                 body = _write_memory_block(
                     body, stdout=sout, stderr=serr, room_chars=envelope_room,
+                    user_scope_ids=session_start_user_ids,
                 ).body
             else:
                 body = ""
@@ -4172,6 +4263,12 @@ def user_prompt_submit(
                 ups_store.close()
             except Exception:
                 pass
+        if share_token is not None:
+            from aelfrice.user_locks import (  # noqa: PLC0415
+                unpin_user_lock_share,
+            )
+
+            unpin_user_lock_share(share_token)
     return 0
 
 
@@ -5291,12 +5388,12 @@ def _split_belief_lines(
     """
     # Local import: keep the heavy retrieval module off hook.py's
     # module-load path (these formatters run only after a retrieve()).
+    from aelfrice.lock_manifest import seen_manifest_line  # noqa: PLC0415
     from aelfrice.retrieval import (  # noqa: PLC0415
         is_reference_lock,
         lock_manifest_line,
         order_for_injection,
         resolve_order_policy,
-        seen_manifest_line,
     )
     policy = order_policy if order_policy is not None else resolve_order_policy()
     # #1326: resolved here, next to the order policy, because both are
@@ -6379,6 +6476,7 @@ def _pack_core_candidates(
 
 def _build_session_start_subblock(
     store: "MemoryStore", *, cwd: Path | None = None,
+    user_scope_ids: set[str] | None = None,
 ) -> str:
     """Build the <session-start> sub-block for first-prompt enrichment.
 
@@ -6402,11 +6500,15 @@ def _build_session_start_subblock(
     Returns "" when all sections are empty (nothing to inject).
 
     `<locked>` carries the user-scope locks too (#1681), after the
-    repository's, in the order `user_locks.l0_lock_set` gives.
+    repository's, in the order `user_locks.l0_lock_set` gives. When
+    `user_scope_ids` is given, their ids are added to it, so the caller
+    charges the #1944 share for the locks this block renders.
     """
     from aelfrice.user_locks import l0_lock_set  # noqa: PLC0415
 
     locked = l0_lock_set(store)
+    if user_scope_ids is not None:
+        user_scope_ids.update(_user_scope_ids_of(locked))
     locked_ids: set[str] = {b.id for b in locked}
 
     core_candidates: list[Belief] = []
@@ -6626,6 +6728,7 @@ def _retrieve_session_start_block(
     *,
     cwd: Path | None = None,
     store: MemoryStore | None = None,
+    user_scope_ids: set[str] | None = None,
 ) -> str:
     """Build the session-start sub-block.
 
@@ -6637,15 +6740,20 @@ def _retrieve_session_start_block(
     process cwd. Tests pass tmp_path to suppress that section; the
     hook caller passes the UserPromptSubmit payload's cwd field.
 
+    `user_scope_ids`, when given, is filled as `_build_session_start_subblock`
+    fills it.
+
     Returns "" on any error so the caller can treat it as a no-op. Fail-soft.
     """
     serr = stderr if stderr is not None else sys.stderr
     try:
         if store is not None:
-            return _build_session_start_subblock(store, cwd=cwd)
+            return _build_session_start_subblock(
+                store, cwd=cwd, user_scope_ids=user_scope_ids)
         owned = _open_store()
         try:
-            return _build_session_start_subblock(owned, cwd=cwd)
+            return _build_session_start_subblock(
+                owned, cwd=cwd, user_scope_ids=user_scope_ids)
         finally:
             owned.close()
     except Exception as exc:

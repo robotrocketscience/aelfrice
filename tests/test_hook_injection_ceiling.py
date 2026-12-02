@@ -400,7 +400,7 @@ def test_manifest_lines_alone_can_leave_the_body_over_the_ceiling() -> None:
 def test_a_dropped_element_takes_its_seen_pointer_with_it() -> None:
     """The pointer and the text it points at are dropped as a pair.
 
-    `retrieval.seen_manifest_line` means "the full text is already in this
+    `lock_manifest.seen_manifest_line` means "the full text is already in this
     context window", so a pointer left behind by a trim is false about the
     block it sits in. The surviving element keeps its pointer, which is
     the half that makes this distinguishing: deleting every `seen` line
