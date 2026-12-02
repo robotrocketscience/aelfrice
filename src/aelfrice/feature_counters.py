@@ -822,8 +822,11 @@ def _reset_lock_budget() -> None:
 
 
 def _append(path: str, data: bytes) -> None:
-    """Append `data` with one `write` on an `O_APPEND` descriptor."""
-    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+    """Append `data` with one `write` on an `O_APPEND` descriptor.
+
+    The log is created owner-only, like the lock beside it.
+    """
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
     try:
         os.write(fd, data)
     finally:
@@ -834,7 +837,8 @@ def _write_atomic(path: str, data: bytes) -> None:
     """Write `data` to a temp file beside `path`, then rename it over."""
     tmp = f"{path}.tmp.{os.getpid()}"
     try:
-        with open(tmp, "wb") as fh:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "wb") as fh:
             fh.write(data)
         os.replace(tmp, path)
     except OSError:
