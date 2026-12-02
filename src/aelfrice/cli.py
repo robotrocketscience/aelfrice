@@ -6433,6 +6433,8 @@ def _cmd_unsetup_antigravity(
     path = hooks_path if hooks_path is not None else agy_hooks_path()
     with settings_transaction(path):
         result = uninstall_agy_hooks(path)
+    # The transaction's sibling lock file is setup's, not the user's.
+    path.with_name(path.name + ".lock").unlink(missing_ok=True)
     if result.changed:
         print(f"removed the aelfrice entry from {result.path}", file=out)  # type: ignore[arg-type]
     else:

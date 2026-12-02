@@ -51,6 +51,15 @@ def _config(home: Path) -> Path:
     return home / ".gemini" / "config"
 
 
+def test_unsetup_leaves_no_lock_file(home: Path) -> None:
+    code, text = _aelf(home, "setup", "--host", "antigravity")
+    assert code == 0, text
+    code, text = _aelf(home, "unsetup", "--host", "antigravity")
+    assert code == 0, text
+    assert "removed the aelfrice entry" in text
+    assert sorted(p.name for p in _config(home).iterdir() if p.name != "skills") == ["hooks.json"]
+
+
 def test_unsetup_keeps_a_non_object_aelfrice_value(home: Path) -> None:
     """Setup always writes an object; any other value is the user's."""
     _config(home).mkdir(parents=True)
