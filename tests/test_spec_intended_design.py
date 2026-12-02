@@ -777,7 +777,6 @@ def test_every_public_claim_links_to_a_test_that_passes(tmp_path: Path) -> None:
 
 
 @spec("IB-15")
-@unmet(issue=2034, reason="aelf status shows no feature states or fire counts")
 @pytest.mark.timeout(120)
 def test_status_shows_each_feature_state_and_its_fires_over_seven_days(
     tmp_path: Path,

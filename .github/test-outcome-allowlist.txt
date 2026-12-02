@@ -63,8 +63,6 @@ tests.test_spec_intended_design::test_a_backfill_relabels_a_random_batch_and_nev
 tests.test_spec_intended_design::test_a_store_upgrade_works_on_a_copy_and_swaps_only_after_confirmation
 # #2033: known failure, IB-14
 tests.test_spec_intended_design::test_every_public_claim_links_to_a_test_that_passes
-# #2034: known failure, IB-15
-tests.test_spec_intended_design::test_status_shows_each_feature_state_and_its_fires_over_seven_days
 # #2035: known failure, IB-16
 tests.test_spec_intended_design::test_pr_bodies_and_changelog_entries_state_the_fixed_lines
 # #2037: known failure, IB-22
