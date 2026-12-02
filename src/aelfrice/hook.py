@@ -7806,17 +7806,6 @@ unclaimed, and the next Stop or the `aelf doctor` drain batches it."""
 
 _STOP_HOOK_ACTIVE_KEY: Final[str] = "stop_hook_active"
 
-_CODEX_TURN_ID_KEY: Final[str] = "turn_id"
-"""A Stop input field that only the Codex host sends.
-
-Codex documents `turn_id` on Stop as "Codex-specific extension. Active
-Codex turn id" (https://learn.chatgpt.com/docs/hooks). The other host's
-Stop input has no such field (https://code.claude.com/docs/en/hooks.md
-lists `turn_id` only for MessageDisplay). Codex documents `decision` and
-the common output fields for Stop, but not
-`hookSpecificOutput.additionalContext`, so the session-end batch is not
-emitted there: an unsupported field could fail the hook run, and the
-batch row would be written for a prompt no model sees."""
 
 
 def _core_gate_session_end_env(env: dict[str, str] | None) -> bool | None:
@@ -8070,7 +8059,12 @@ def _maybe_core_gate_session_end(
        twice in a row.
     2. A headless host entrypoint (#1634, `print_mode.is_headless_hook_env`):
        return. Nobody is there to see the turn it would add.
-    3. The Codex host (`_CODEX_TURN_ID_KEY` in the payload): return.
+    3. The Codex host (`print_mode.CODEX_TURN_ID_KEY` in the payload):
+       return. Codex documents `decision` and the common output fields for
+       Stop, but not `hookSpecificOutput.additionalContext`, so the
+       session-end batch is not emitted there: an unsupported field could
+       fail the hook run, and the batch row would be written for a prompt
+       no model sees.
     4. Collect candidates with one indexed query on this session's rows.
        None: return. This is the non-firing path every Stop takes once a
        flush's candidates are batched, so the config reads below stay
@@ -8112,11 +8106,14 @@ def _maybe_core_gate_session_end(
     """
     if payload.get(_STOP_HOOK_ACTIVE_KEY):
         return False
-    from aelfrice.print_mode import is_headless_hook_env  # noqa: PLC0415
+    from aelfrice.print_mode import (  # noqa: PLC0415
+        CODEX_TURN_ID_KEY,
+        is_headless_hook_env,
+    )
 
     if is_headless_hook_env(env):
         return False
-    if _CODEX_TURN_ID_KEY in payload:
+    if CODEX_TURN_ID_KEY in payload:
         return False
     if not _collect_core_gate_session_candidates(store, session_id):
         return False
