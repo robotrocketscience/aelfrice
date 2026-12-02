@@ -297,7 +297,7 @@ def is_codex_exec_turn(
             head = f.readline(CODEX_HEADER_MAX_BYTES)
             start = max(len(head), size - CODEX_TAIL_MAX_BYTES)
             f.seek(start)
-            tail = f.read(size - start)
+            tail = f.read(max(0, size - start))  # line 1 can outgrow `size`
     except OSError:
         return False
     header = _json_object(head) if head.endswith(b"\n") else None
