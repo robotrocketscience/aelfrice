@@ -1674,8 +1674,10 @@ def _write_memory_block(
     limit = resolve_block_ceiling(stderr=stderr)
     # #1639: the envelope gets the room the fire's other blocks leave under
     # `HOOK_PAYLOAD_CHAR_LIMIT`. `AELFRICE_HOOK_BLOCK_CEILING=0` turns off
-    # this ceiling and the envelope's share of the payload bound; an
-    # operator who sets it accepts the host's truncation.
+    # this ceiling and the envelope's share of the payload bound, and with
+    # them the #1944 user-lock share in the block; an operator who sets it
+    # accepts the host's truncation. `scripts/measure_block_ceiling.py`
+    # sets it to measure the untrimmed block.
     if limit <= 0:
         outcome = enforce_block_ceiling(body, limit)
     else:
