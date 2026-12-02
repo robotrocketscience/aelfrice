@@ -53,9 +53,15 @@ TOOL_ALIASES: Final[dict[str, str]] = {
     SUBAGENT_TOOL: "Agent",
 }
 
-# The agy argument that carries the subagent prompt; the agent-context hook
-# rewrites it through PreToolUse `overwrite`.
-SUBAGENT_PROMPT_ARG: Final[str] = "Prompt"
+# `invoke_subagent` arguments, from the Antigravity hooks reference
+# (https://antigravity.google/docs/hooks, Supported tools): `Subagents`, a
+# list of specs with `Prompt`, `Role`, `TypeName` and optional `Workspace`.
+# agy 1.5.7 was never observed calling it (surface doc). `overwrite` is a
+# shallow top-level merge, so a rewrite replaces the whole `Subagents` list.
+SUBAGENTS_ARG: Final[str] = "Subagents"
+SUBAGENT_PROMPT_KEY: Final[str] = "Prompt"
+# Specs past this index are passed through unchanged.
+MAX_SUBAGENT_SPECS: Final[int] = 16
 
 # Reads of agy-owned files are capped so a huge transcript or tool output
 # cannot stall a hook past its timeout.
@@ -181,19 +187,34 @@ def _claude_tool_input(name: str, args: Mapping[str, object]) -> dict[str, objec
     if name == SHELL_TOOL:
         command = args.get("CommandLine")
         return {"command": command} if isinstance(command, str) else None
-    if name == SUBAGENT_TOOL:
-        prompt = args.get(SUBAGENT_PROMPT_ARG)
-        if not isinstance(prompt, str):
-            return None
-        out: dict[str, object] = {"prompt": prompt}
-        role = args.get("Role")
-        if isinstance(role, str):
-            out["description"] = role
-        kind = args.get("TypeName")
-        if isinstance(kind, str):
-            out["subagent_type"] = kind
-        return out
     return None
+
+
+def subagent_specs(args: Mapping[str, object]) -> list[object]:
+    """The `invoke_subagent` spec list, or [] when it is missing."""
+    specs = args.get(SUBAGENTS_ARG)
+    return cast(list[object], specs) if isinstance(specs, list) else []
+
+
+def to_claude_agent(payload: Mapping[str, object], spec: object) -> dict[str, object] | None:
+    """A Claude PreToolUse `Agent` payload for one subagent spec, or None."""
+    if not isinstance(spec, dict):
+        return None
+    spec_d = cast(dict[str, object], spec)
+    prompt = spec_d.get(SUBAGENT_PROMPT_KEY)
+    if not isinstance(prompt, str):
+        return None
+    tool_input: dict[str, object] = {"prompt": prompt}
+    role = spec_d.get("Role")
+    if isinstance(role, str):
+        tool_input["description"] = role
+    kind = spec_d.get("TypeName")
+    if isinstance(kind, str):
+        tool_input["subagent_type"] = kind
+    out = _base(payload, EVENT_PRE_TOOL)
+    out["tool_name"] = TOOL_ALIASES[SUBAGENT_TOOL]
+    out["tool_input"] = tool_input
+    return out
 
 
 def to_claude_tool(

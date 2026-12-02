@@ -149,10 +149,19 @@ def test_pre_issue_block_denies_with_reason(calls: Calls, tmp_path: Path) -> Non
 
 
 def test_subagent_prompt_is_rewritten_through_overwrite(calls: Calls, tmp_path: Path) -> None:
-    call = {"id": "c2", "name": "invoke_subagent", "args": {"Prompt": "find", "Role": "R"}}
+    specs = [{"Prompt": "find", "Role": "R"}, 7]
+    call = {"id": "c2", "name": "invoke_subagent", "args": {"Subagents": specs}}
     out, _ = _run(_base("PreToolUse", tmp_path, toolCall=call))
-    assert json.loads(out) == {"decision": "allow", "overwrite": {"Prompt": "BLOCK\n\nfind"}}
+    assert json.loads(out) == {"decision": "allow", "overwrite": {
+        "Subagents": [{"Prompt": "BLOCK\n\nfind", "Role": "R"}, 7]}}
     assert calls[0][1]["tool_name"] == "Agent"
+
+
+def test_subagent_without_a_spec_list_passes_silently(calls: Calls, tmp_path: Path) -> None:
+    call = {"id": "c2", "name": "invoke_subagent", "args": {"Prompt": "find"}}
+    out, _ = _run(_base("PreToolUse", tmp_path, toolCall=call))
+    assert out == ""
+    assert calls == []
 
 
 def test_unmapped_tool_passes_silently(calls: Calls, tmp_path: Path) -> None:

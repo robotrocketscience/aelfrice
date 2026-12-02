@@ -79,3 +79,47 @@ def test_unparseable_payload_prints_nothing(env: dict[str, str], tmp_path: Path)
     done = _fire(env, proj, data[: len(data) // 2])
     assert done.stdout == b""
 
+
+def _aelf(env: dict[str, str], cwd: Path, *args: str) -> str:
+    """Run the installed `aelf` console script; return its stdout."""
+    done = subprocess.run(
+        [str(Path(sys.executable).parent / "aelf"), *args],
+        capture_output=True, env=env, cwd=str(cwd), timeout=_TIMEOUT_S, check=False,
+    )
+    assert done.returncode == 0, done.stderr.decode("utf-8", "replace")
+    return done.stdout.decode("utf-8", "replace")
+
+
+def test_subagent_prompts_in_the_documented_shape_are_rewritten(
+    env: dict[str, str], tmp_path: Path,
+) -> None:
+    """`invoke_subagent` args are `Subagents`, a list of specs with `Prompt`.
+
+    `overwrite` is a shallow top-level merge, so the hook returns the whole
+    `Subagents` list with each prompt rewritten and the other fields kept.
+    """
+    proj = tmp_path / "proj"
+    _aelf(env, proj, "lock", "the deploy target for zebrafish service is port 7311")
+    specs = [
+        {"Prompt": "find the zebrafish deploy port", "Role": "r1", "TypeName": "general"},
+        {"Prompt": "check the zebrafish service deploy target", "Role": "r2",
+         "TypeName": "general", "Workspace": str(proj)},
+    ]
+    payload = {
+        "hookEventName": "PreToolUse", "conversationId": "conv-sub", "cwd": str(proj),
+        "lastUserInput": "x", "stepIdx": 2,
+        "toolCall": {"id": "t2", "name": "invoke_subagent", "args": {"Subagents": specs}},
+    }
+    done = _fire(env, proj, json.dumps(payload).encode("utf-8"))
+    out = json.loads(done.stdout)
+    assert out["decision"] == "allow"
+    assert list(out["overwrite"]) == ["Subagents"]
+    new_specs = out["overwrite"]["Subagents"]
+    assert len(new_specs) == 2
+    for old, new in zip(specs, new_specs, strict=True):
+        assert {k: v for k, v in new.items() if k != "Prompt"} == {
+            k: v for k, v in old.items() if k != "Prompt"
+        }
+        assert new["Prompt"] != old["Prompt"]
+        assert new["Prompt"].endswith(old["Prompt"])
+        assert "7311" in new["Prompt"]

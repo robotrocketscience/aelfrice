@@ -115,7 +115,7 @@ Every row runs through one command, `aelf-agy-hook`, which dispatches on
 | search-tool hook on Bash (`PreToolUse`) | `PreToolUse` on `run_command`, injected at the next `PreInvocation` | queued per conversation in `~/.aelfrice/antigravity/pending/` |
 | commit ingest (`PostToolUse` on `Bash`) | `PostToolUse`, matcher `run_command` | output read from `steps/<stepIdx>/output.txt` |
 | pre-issue guard (`PreToolUse` on `Bash`) | `PreToolUse`, matcher `run_command` | prints `{"decision":"deny","reason":...}` on a block and nothing on a pass |
-| agent context (`PreToolUse` on `Agent`) | `PreToolUse`, matcher `invoke_subagent` | rewrites `args.Prompt` through `overwrite` |
+| agent context (`PreToolUse` on `Agent`) | `PreToolUse`, matcher `invoke_subagent` | rewrites each `Prompt` in `args.Subagents` and returns the whole list through `overwrite`, a shallow top-level merge. Argument shape from the Antigravity hooks reference (Supported tools); not observed on 1.5.7 |
 | `PreCompact`, `PostCompact`, statusline, claude-memory mirror | none | listed by `aelf doctor --host antigravity` |
 
 ## Reproducing

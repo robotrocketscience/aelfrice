@@ -85,10 +85,13 @@ def test_post_tool_carries_output_and_error_flag() -> None:
     assert bad["tool_response"] == {"stdout": "", "isError": True}
 
 
-def test_subagent_maps_to_agent_prompt() -> None:
-    call = {"id": "c2", "name": "invoke_subagent",
-            "args": {"Prompt": "find needle", "Role": "Researcher", "TypeName": "research"}}
-    out = ap.to_claude_tool(_p("PreToolUse", toolCall=call))
+def test_subagent_spec_maps_to_agent_prompt() -> None:
+    spec = {"Prompt": "find needle", "Role": "Researcher", "TypeName": "research"}
+    args = {"Subagents": [spec, "not a spec"]}
+    assert ap.subagent_specs(args) == [spec, "not a spec"]
+    assert ap.subagent_specs({"Prompt": "find needle"}) == []
+    assert ap.to_claude_agent(_p("PreToolUse"), "not a spec") is None
+    out = ap.to_claude_agent(_p("PreToolUse"), spec)
     assert out is not None
     assert out["tool_name"] == "Agent"
     assert out["tool_input"] == {
