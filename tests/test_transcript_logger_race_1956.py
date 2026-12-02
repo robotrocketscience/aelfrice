@@ -266,3 +266,41 @@ def test_compaction_marker_between_copies_keeps_one_user_row(tdir: Path) -> None
     path = tdir / tl.TURNS_FILENAME
     assert '"compaction_complete"' in path.read_text(encoding="utf-8")
     assert len(_user_rows(path)) == 1
+
+
+@pytest.mark.timeout(60)
+def test_pre_compact_rotation_waits_for_the_turn_lock(
+    tdir: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PreCompact must not rename turns.jsonl while a turn append holds the lock.
+
+    Otherwise two copies of one turn can land on either side of the
+    rotation, where neither guard sees the other (#1967 review).
+    """
+    if not file_lock.HAVE_ADVISORY_LOCKS:
+        pytest.skip("no advisory lock backend on this host")
+    monkeypatch.setattr(tl, "_spawn_background_ingest", lambda _path: None)
+    assert _run_main() == 0
+    live = tdir / tl.TURNS_FILENAME
+    monkeypatch.setattr(tl, "_TURN_LOCK_TIMEOUT_SECONDS", 30.0)
+    fd = os.open(
+        str(tdir / (tl.TURNS_FILENAME + ".lock")), os.O_CREAT | os.O_RDWR, 0o600,
+    )
+    file_lock.lock_exclusive(fd)
+    pre = {"hook_event_name": "PreCompact", "session_id": _PAYLOAD["session_id"]}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        try:
+            future = pool.submit(
+                tl.main,
+                stdin=io.StringIO(json.dumps(pre)),
+                stderr=io.StringIO(),
+            )
+            with pytest.raises(concurrent.futures.TimeoutError):
+                future.result(timeout=1.0)
+            assert live.exists(), "rotation ran while the turn lock was held"
+        finally:
+            file_lock.unlock(fd)
+            os.close(fd)
+        assert future.result(timeout=30) == 0
+    assert not live.exists()
+    assert list((tdir / tl.ARCHIVE_DIRNAME).glob("turns-*.jsonl"))

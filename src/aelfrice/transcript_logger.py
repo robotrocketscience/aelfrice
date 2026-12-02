@@ -1002,14 +1002,20 @@ def _handle_pre_compact(payload: dict[str, object]) -> None:
     """Rotate turns.jsonl into archive/, spawn ingest detached.
 
     Sub-50ms budget: the rename is O(1); the ingest runs as a
-    detached subprocess that does not block this hook's return.
+    detached subprocess that does not block this hook's return. A turn
+    lock held elsewhere adds at most `_TURN_LOCK_TIMEOUT_SECONDS`.
     """
     _ = payload  # currently unused; reserved for compaction metadata
     tdir = transcripts_dir()
     src = tdir / TURNS_FILENAME
     archive_dir = tdir / ARCHIVE_DIRNAME
     archive_dir.mkdir(parents=True, exist_ok=True)
-    if src.exists():
+    # The turn lock keeps a turn append from landing between the guard's
+    # tail read and the rotation, where two copies of one turn would split
+    # across the archive and the new file (#1967 review).
+    with _turn_lock(src):
+        if not src.exists():
+            return
         # Append the marker BEFORE rotation so the archived file
         # carries it (the rebuilder needs the boundary inside the
         # rotated segment, not after).
@@ -1022,7 +1028,7 @@ def _handle_pre_compact(payload: dict[str, object]) -> None:
         # The Stop flush cursor needs no reset here: it names the file it
         # counted, and the next turns.jsonl is a different file (#1726).
         os.rename(src, archived)
-        _spawn_background_ingest(archived)
+    _spawn_background_ingest(archived)
 
 
 def _handle_post_compact(payload: dict[str, object]) -> None:
