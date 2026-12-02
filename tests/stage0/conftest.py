@@ -40,24 +40,38 @@ def pytest_configure(config: pytest.Config) -> None:
         "stage0_main: the test runs main a1087964a's binaries through "
         "AELF_S0_MAIN_BIN; it skips when that is unset",
     )
+    config.addinivalue_line(
+        "markers",
+        "stage0_harness(needs): the test needs a resource only the stage 0 "
+        "harness run gives; it skips when AELF_S0_MAIN_BIN is unset",
+    )
 
 
 def pytest_collection_modifyitems(
     config: pytest.Config, items: list[pytest.Item]
 ) -> None:
-    """Skip the `stage0_main` tests unless the harness set AELF_S0_MAIN_BIN.
+    """Without AELF_S0_MAIN_BIN, skip the tests only the stage 0 harness can run.
 
-    Every other test here runs only the build's own commands, so it runs
-    wherever pytest does, CI included.
+    `stage0_main` tests run main's binaries and `stage0_harness` tests need a
+    resource the harness run gives. Every other test here runs only the
+    build's own commands, so it runs wherever pytest does, CI included.
     """
     if os.environ.get("AELF_S0_MAIN_BIN"):
         return
     skip = pytest.mark.skip(reason=GATE_REASON)
     for item in items:
-        if HERE in item.path.resolve().parents and item.get_closest_marker(
-            "stage0_main"
-        ):
+        if HERE not in item.path.resolve().parents:
+            continue
+        if item.get_closest_marker("stage0_main"):
             item.add_marker(skip)
+        harness = item.get_closest_marker("stage0_harness")
+        if harness is not None:
+            item.add_marker(
+                pytest.mark.skip(
+                    reason=f"needs {harness.args[0]}, which only the stage 0 "
+                    "harness run (run_acceptance.sh) gives; it sets AELF_S0_MAIN_BIN"
+                )
+            )
 
 
 @pytest.fixture

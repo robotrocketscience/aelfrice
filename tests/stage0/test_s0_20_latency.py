@@ -358,6 +358,7 @@ REAL_COPY_PARTS = [
 ]
 
 
+@pytest.mark.stage0_harness("the real store copies")
 @pytest.mark.stage0_case("S0-20")
 @pytest.mark.parametrize("part", REAL_COPY_PARTS)
 def test_s0_20_real_store_copy_parts(part: str) -> None:

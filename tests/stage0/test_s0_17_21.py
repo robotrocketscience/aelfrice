@@ -184,6 +184,7 @@ def test_s0_21_k10_trims(run: s.RunFolder) -> None:
     assert _stamp(c) == s.utc_today()
 
 
+@pytest.mark.stage0_harness("two writer processes")
 @pytest.mark.stage0_case("S0-21")
 def test_s0_21_concurrent_part_reported_only(run: s.RunFolder) -> None:
     pytest.fail(
