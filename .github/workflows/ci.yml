@@ -243,6 +243,11 @@ jobs:
       # producer, and up to eight of them start at once. The test still runs
       # locally.
       # tests/test_ci_pytest_job_hygiene.py ties the deselect to that job.
+      # Stage 0 tests wait on lsof to see which processes hold a file or sit
+      # in a folder, and the ubuntu-24.04 image doesn't ship it.
+      - if: steps.filter.outputs.code == 'true' || github.event_name == 'workflow_dispatch'
+        name: Install lsof for the stage 0 tests
+        run: command -v lsof || { sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends lsof; }
       - if: steps.filter.outputs.code == 'true' || github.event_name == 'workflow_dispatch'
         run: uv run pytest tests/ --ignore=tests/e2e -q -rfEsxX --durations=25 --deselect tests/test_derived_figures_1469.py::test_the_repo_passes_the_producer_checks --junitxml=junit-${{ matrix.python-version }}.xml
       # A PR that matches `tree_reads` and no `code` path runs the modules
