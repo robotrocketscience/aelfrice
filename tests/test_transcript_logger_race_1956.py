@@ -239,7 +239,7 @@ def test_lock_descriptor_closes_when_the_lock_wait_fails(
     opened: list[int] = []
     real_open = os.open
 
-    def spy_open(path: str, flags: int, mode: int = 0o777) -> int:
+    def spy_open(path: str, flags: int, mode: int = 0o600) -> int:
         fd = real_open(path, flags, mode)
         if str(path).endswith(".lock"):
             opened.append(fd)
