@@ -320,6 +320,81 @@ def test_an_old_mark_is_swept_when_a_new_one_is_written(tmp_path: Path) -> None:
     assert fresh.exists()
 
 
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize("message", ["absent", "", "   \n"], ids=["absent", "empty", "whitespace"])
+@pytest.mark.parametrize("trigger", ["exec", "user"])
+def test_a_skipped_stop_does_not_read_the_rollout_for_its_text(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, message: str, trigger: str,
+) -> None:
+    """With no reply text on the payload, a logged Stop falls back on the
+    transcript; a skipped one must not open it. `user` is the control
+    that shows the spy sees the fallback."""
+    reads: list[object] = []
+
+    def _spy(path: object) -> None:
+        reads.append(path)
+
+    monkeypatch.setattr(transcript_logger, "_last_assistant_text", _spy)
+    rollout = _rollout(tmp_path, [(_T1, trigger)])
+    _prompt(tmp_path, rollout)
+    payload = _payload("Stop", rollout, tmp_path)
+    if message == "absent":
+        del payload["last_assistant_message"]
+    else:
+        payload["last_assistant_message"] = message
+    _run(payload)
+    if trigger == "exec":
+        assert reads == []
+        assert _roles(tmp_path) == []
+    else:
+        assert reads == [str(rollout)]
+        assert _roles(tmp_path) == _BOTH
+
+
+class _ScandirWithAVanishedEntry:
+    """`os.scandir` whose first entry is removed after it was listed, as
+    when another session's sweep or atomic rename gets there first."""
+
+    def __init__(self, path: str, gone: Path) -> None:
+        self._it = _REAL_SCANDIR(path)
+        entries = list(self._it)
+        entries.sort(key=lambda e: e.name != gone.name)
+        gone.unlink()
+        self._entries = iter(entries)
+
+    def __enter__(self) -> _ScandirWithAVanishedEntry:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self._it.close()
+
+    def __iter__(self) -> _ScandirWithAVanishedEntry:
+        return self
+
+    def __next__(self) -> os.DirEntry[str]:
+        return next(self._entries)
+
+
+_REAL_SCANDIR = os.scandir
+
+
+@pytest.mark.timeout(30)
+def test_a_mark_that_vanishes_mid_sweep_does_not_stop_the_sweep(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    marks = tmp_path / "transcripts" / transcript_logger.CODEX_EXEC_MARKER_DIRNAME
+    marks.mkdir(parents=True)
+    gone, old = marks / "gone", marks / "old"
+    for path in (gone, old):
+        path.write_text("t", encoding="utf-8")
+        os.utime(path, (1_000_000.0, 1_000_000.0))
+    monkeypatch.setattr(
+        transcript_logger.os, "scandir",
+        lambda path: _ScandirWithAVanishedEntry(str(path), gone))
+    _prompt(tmp_path, _rollout(tmp_path, [(_T1, "exec")]))
+    assert not old.exists()
+
+
 # --- the read is safe -------------------------------------------------------
 
 @pytest.mark.timeout(30)
@@ -511,3 +586,21 @@ def test_the_parser_reads_a_well_formed_exec_turn(tmp_path: Path) -> None:
     """The positive control for the parser tests above."""
     path = _rollout_line(tmp_path, _turn_start(_T1))
     assert print_mode.is_codex_exec_turn(path, _SID, _T1) is True
+
+
+@pytest.mark.timeout(30)
+def test_a_rollout_that_grew_after_its_size_was_read_is_read_only_that_far(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Codex can still be writing line 1 when the hook stats the file, so
+    the size can be smaller than the header read next. A negative count
+    would make `read` run to the end of the file, unbounded."""
+    path = _rollout_line(tmp_path, _turn_start(_T1))
+    real_open = print_mode._open_regular_file  # pyright: ignore[reportPrivateUsage]
+
+    def _stat_when_empty(p: str) -> tuple[object, int] | None:
+        opened = real_open(p)
+        return None if opened is None else (opened[0], 0)
+
+    monkeypatch.setattr(print_mode, "_open_regular_file", _stat_when_empty)
+    assert print_mode.is_codex_exec_turn(path, _SID, _T1) is False
