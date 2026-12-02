@@ -118,6 +118,34 @@ Every row runs through one command, `aelf-agy-hook`, which dispatches on
 | agent context (`PreToolUse` on `Agent`) | `PreToolUse`, matcher `invoke_subagent` | rewrites each `Prompt` in `args.Subagents` and returns the whole list through `overwrite`, a shallow top-level merge. Argument shape from the Antigravity hooks reference (Supported tools); not observed on 1.5.7 |
 | `PreCompact`, `PostCompact`, statusline, claude-memory mirror | none | listed by `aelf doctor --host antigravity` |
 
+## Checked against 1.5.21
+
+On 2026-12-02 the mapping above was compared, without running agy, with
+the hooks guide bundled with agy 1.5.21, the `agy changelog` entries for
+1.5.8 to 1.5.21, `agy --help`, and https://antigravity.google/docs/hooks.
+
+- Events and payload keys: unchanged. The guide lists the same six
+  events and the same base keys. The global file is still
+  `~/.gemini/config/hooks.json`, and hooks still run in the folder that
+  holds it, with `cwd` the agent's folder.
+- `invoke_subagent` arguments: still `Subagents`, a list of specs with
+  `Prompt`, `Role`, `TypeName` and an optional `Workspace` (web
+  reference). The bundled guide adds that a rewritten tool call's result
+  starts with a notice naming the keys a hook changed, so the model sees
+  that `Subagents` was rewritten.
+- `run_command` gained optional `IsDaemon`, `BypassSandbox` and
+  `NotificationTimeoutSeconds` arguments. The hook reads only
+  `CommandLine` and `Cwd`. Neither reference lists `Cwd`; without it the
+  hook uses the payload's `cwd`.
+- New in 1.5.21: `PostToolUse` may return `overwriteResult` to replace a
+  tool's result. aelfrice doesn't use it.
+- New in 1.5.9: a `run_workflow` tool that runs subagents from a Python
+  script. Those subagents don't pass through `invoke_subagent`, so they
+  get no aelfrice context.
+- The bundled guide says `continuationActive` is true after a `Stop`
+  hook kept the turn going. 1.5.7 reported false; the `executionNum`
+  guard holds either way.
+
 ## Reproducing
 
 ```bash
