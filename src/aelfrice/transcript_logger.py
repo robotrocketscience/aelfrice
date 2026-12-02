@@ -756,32 +756,36 @@ def _skip_headless(payload: dict[str, object]) -> bool:
 
     #1634: a headless session (`claude -p`, an Agent SDK app) is scripted,
     not a user's, so neither handler records it unless capture is
-    configured. The host's entrypoint is the signal; its SESSION_ATTENDED
-    flag is not, because background, daemon, and teammate sessions also set
-    it to 0. The override is read from the payload's `cwd`, the session's
-    project. A malformed or non-bool setting reads as the default, so the
-    turn is skipped; only an exception -- an import error, say -- records it,
-    so a broken install never costs the logger a turn.
+    configured. The host's entrypoint is the signal, and for Codex the
+    rollout header of a `codex exec` run (`print_mode.is_headless_hook`);
+    the SESSION_ATTENDED flag is not, because background, daemon, and
+    teammate sessions also set it to 0. The override is read from the
+    payload's `cwd`, the session's project. A malformed or non-bool setting
+    reads as the default, so the turn is skipped; only an exception -- an
+    import error, say -- records it, so a broken install never costs the
+    logger a turn.
     """
     global _headless_captured
     try:
         from aelfrice.print_mode import (  # noqa: PLC0415
-            is_headless_hook_env,
+            is_headless_hook,
             is_print_mode_capture_enabled,
         )
 
-        cwd = payload.get("cwd")
-        start = Path(cwd) if isinstance(cwd, str) and cwd else None
-        if not is_headless_hook_env():
+        if not is_headless_hook(payload):
             # Stage 0, W04 ran: every run that reaches this check counts
             # while the switch is on. An attended run reads the switch
             # only for the counter, quietly, so its stderr is unchanged.
+            cwd = payload.get("cwd")
+            start = Path(cwd) if isinstance(cwd, str) and cwd else None
             if feature_sites.record_check("W04"):
                 with feature_sites.counting():
                     capture = is_print_mode_capture_enabled(start=start, quiet=True)
                 if capture:
                     feature_sites.step_ran("W04")
             return False
+        cwd = payload.get("cwd")
+        start = Path(cwd) if isinstance(cwd, str) and cwd else None
         if not is_print_mode_capture_enabled(start=start):
             return True
         feature_sites.step_ran("W04")
