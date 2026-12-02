@@ -107,10 +107,11 @@ def test_first_invocation_runs_prompt_hooks_without_repeating_baseline(
     assert _injected(out) == ["<aelfrice-memory>M</aelfrice-memory>"]
 
 
-def test_resumed_conversation_gets_baseline_at_first_invocation(
+def test_a_conversation_with_no_baseline_gets_it_at_first_invocation(
     calls: Calls, tmp_path: Path,
 ) -> None:
-    # agy -c fires no SessionStart; the first PreInvocation supplies it once.
+    # agy -c fires no SessionStart. A conversation with no marker, such as one
+    # begun before setup, gets the baseline at its first PreInvocation, once.
     out, _ = _run(_base("PreInvocation", tmp_path, invocationNum=0))
     assert [c[0] for c in calls] == ["session_start", "logger", "ups"]
     assert _injected(out) == ["BASELINE", "<aelfrice-memory>M</aelfrice-memory>"]
