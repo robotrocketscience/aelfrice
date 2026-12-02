@@ -45,7 +45,7 @@ from collections.abc import Callable, Sequence
 from contextvars import ContextVar, Token
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import IO, TYPE_CHECKING, Final
+from typing import IO, TYPE_CHECKING, Final, cast
 
 from aelfrice.models import LOCK_USER, Belief
 
@@ -319,6 +319,9 @@ of 1.0 is the old behavior, with user locks bounded by the room alone.
 """
 
 ENV_USER_LOCK_SHARE: Final[str] = "AELFRICE_USER_LOCK_SHARE"
+# `retrieval.RETRIEVAL_SECTION`, spelled here so this module needn't import
+# `retrieval`, which imports it (#1971 review).
+_RETRIEVAL_SECTION: Final[str] = "retrieval"
 USER_LOCK_SHARE_FLAG: Final[str] = "user_lock_share"
 
 
@@ -390,11 +393,6 @@ def resolve_user_lock_share(
 
 
 def _resolve_share(*, start: Path | None, stderr: IO[str] | None) -> float:
-    from aelfrice.retrieval import (  # noqa: PLC0415
-        RETRIEVAL_SECTION,
-        _read_toml_float_for,  # pyright: ignore[reportPrivateUsage]
-    )
-
     serr = stderr if stderr is not None else sys.stderr
     raw = os.environ.get(ENV_USER_LOCK_SHARE)
     if raw is not None and raw.strip():
@@ -409,14 +407,55 @@ def _resolve_share(*, start: Path | None, stderr: IO[str] | None) -> float:
             env = None
         if env is not None:
             return env
-    toml_value = _read_toml_float_for(USER_LOCK_SHARE_FLAG, start)
+    toml_value = _read_toml_share(start, serr)
     if toml_value is not None:
         toml_share = _share_or_none(
-            toml_value, f"[{RETRIEVAL_SECTION}] {USER_LOCK_SHARE_FLAG}", serr,
+            toml_value, f"[{_RETRIEVAL_SECTION}] {USER_LOCK_SHARE_FLAG}", serr,
         )
         if toml_share is not None:
             return toml_share
     return DEFAULT_USER_LOCK_SHARE
+
+
+def _read_toml_share(start: Path | None, serr: IO[str]) -> float | None:
+    """`[retrieval] user_lock_share` from the nearest `.aelfrice.toml`, or None.
+
+    Read here rather than through `retrieval`, which imports this module
+    (#1971 review). An unreadable or malformed file, a value that isn't a
+    number, or an integer too large for a float prints one line to `serr`
+    and returns None, so the default wins.
+    """
+    import tomllib  # noqa: PLC0415
+
+    from aelfrice.config_discovery import discover_config  # noqa: PLC0415
+
+    candidate = discover_config(start)
+    if candidate is None:
+        return None
+    where = f"[{_RETRIEVAL_SECTION}] {USER_LOCK_SHARE_FLAG} in {candidate}"
+    try:
+        parsed = tomllib.loads(
+            candidate.read_bytes().decode("utf-8", errors="replace"),
+        )
+    except OSError as exc:
+        print(f"aelfrice: cannot read {candidate}: {exc}", file=serr)
+        return None
+    except tomllib.TOMLDecodeError as exc:
+        print(f"aelfrice: malformed TOML in {candidate}: {exc}", file=serr)
+        return None
+    section: object = parsed.get(_RETRIEVAL_SECTION)
+    if not isinstance(section, dict) or USER_LOCK_SHARE_FLAG not in section:
+        return None
+    value: object = cast(dict[str, object], section)[USER_LOCK_SHARE_FLAG]
+    # bool is an int subclass; `true` is not a share.
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        try:
+            return float(value)
+        except OverflowError:
+            print(f"aelfrice: ignoring {where} (too large)", file=serr)
+            return None
+    print(f"aelfrice: ignoring {where} (expected a number)", file=serr)
+    return None
 
 
 def fit_user_lock_share(

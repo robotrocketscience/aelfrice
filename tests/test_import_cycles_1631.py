@@ -83,6 +83,26 @@ def test_db_paths_is_in_no_import_cycle() -> None:
 
 @pytest.mark.source_scan
 @pytest.mark.timeout(60)
+def test_user_locks_is_in_no_import_cycle() -> None:
+    """#1971 review: `user_locks` imports nothing that imports it back.
+
+    Falsifiable by putting back `from aelfrice.retrieval import
+    is_reference_lock` inside `user_locks.user_lock_render_chars`.
+    """
+    graph = _graph()
+    assert "aelfrice.user_locks" in graph, (
+        "the scan did not see aelfrice.user_locks"
+    )
+    for component in _IC.cycles(graph):
+        assert "aelfrice.user_locks" not in component, (
+            "aelfrice.user_locks is in an import cycle with: "
+            f"{', '.join(component)}. "
+            "Re-derive with: uv run python scripts/import_cycles.py"
+        )
+
+
+@pytest.mark.source_scan
+@pytest.mark.timeout(60)
 def test_the_scan_sees_the_hook_edges_it_must_see() -> None:
     """Guard the guard: a scan that misses function-local edges proves nothing.
 
