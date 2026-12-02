@@ -6365,9 +6365,13 @@ def _cmd_setup_antigravity(
         role for flag, role in _AGY_FLAG_TO_ROLE.items()
         if not getattr(args, flag, True)
     )
-    with settings_transaction(path):
-        result = install_agy_hooks(path, command, timeouts_s=timeouts, skip=skip)
-    verb = "installed" if result.changed else "already current:"
+    try:
+        with settings_transaction(path):
+            result = install_agy_hooks(path, command, timeouts_s=timeouts, skip=skip)
+    except ValueError as exc:  # JSONDecodeError, or a top level that isn't an object
+        print(f"setup aborted: cannot read {path} as a JSON object ({exc}); nothing was changed", file=out)  # type: ignore[arg-type]
+        return 1
+    verb ="installed" if result.changed else "already current:"
     print(
         f"{verb} Antigravity hooks in {result.path} "
         f"(events: {', '.join(result.events)})",

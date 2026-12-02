@@ -138,3 +138,15 @@ def test_setup_names_search_web_as_unmapped(home: Path) -> None:
     assert code == 0, text
     notes = [line for line in text.splitlines() if "not on antigravity:" in line]
     assert any("search_web" in line for line in notes), notes
+
+
+def test_setup_on_an_unreadable_hooks_file_reports_without_a_traceback(home: Path) -> None:
+    _config(home).mkdir(parents=True)
+    hooks = _config(home) / "hooks.json"
+    original = '{\n  // my hook\n  "mine": {}\n}\n'
+    hooks.write_text(original)
+    code, text = _aelf(home, "setup", "--host", "antigravity")
+    assert code == 1
+    assert "Traceback" not in text
+    assert "cannot read" in text
+    assert hooks.read_text() == original
