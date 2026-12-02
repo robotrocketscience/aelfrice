@@ -1,0 +1,3 @@
+### Fixed
+
+- **The Bash search hook lifts a query from filter pipelines, `&&` and `;` chains, and `git grep` ([#1812](https://github.com/robotrocketscience/aelfrice/issues/1812)).** `grep -rl foo src/ | head -3`, `git diff x && grep -n foo f` and `git -C repo grep -e foo -- src` each skipped the search hook before, so a model that pipes its searches or joins commands got no injection on any host. A pipeline lifts from its first stage when every later stage is `head`, `tail`, `wc`, `sort`, `uniq` or `cut`; a chain lifts from its first command that parses as a search; `git grep` takes its `-e` value. The split runs outside quotes, and the hook still skips on `||`, a bare `&`, an open quote, an unquoted `(`, `)`, `<`, `>` or backtick, and an empty command inside a chain.
