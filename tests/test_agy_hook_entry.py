@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 from pathlib import Path
@@ -148,3 +149,53 @@ def test_stop_without_a_model_reply_writes_no_turn_row(env: dict[str, str], tmp_
     assert [(r.get("role"), r.get("text"), r.get("session_id")) for r in rows] == [
         ("assistant", "the port is 7311", "conv-stop"),
     ]
+
+
+def _session_end_batches(db: str, session: str) -> int:
+    conn = sqlite3.connect(db)
+    try:
+        row = conn.execute(
+            "SELECT count(*) FROM core_gate_batches WHERE origin = 'session_end' AND session_id = ?",
+            (session,),
+        ).fetchone()
+    finally:
+        conn.close()
+    return int(row[0])
+
+
+def test_agy_stop_never_starts_the_claude_labeler(env: dict[str, str], tmp_path: Path) -> None:
+    """Under agy, Stop doesn't batch candidates for a background `claude` run.
+
+    A fake `claude` is first on PATH and background labeling is on. The
+    same fire without agy's `ANTIGRAVITY_CONVERSATION_ID` does batch, which
+    shows the candidate and the fake CLI are in place.
+    """
+    from aelfrice.models import BELIEF_FACTUAL, LOCK_NONE, ORIGIN_USER_TRANSCRIPT, Belief
+    from aelfrice.store import MemoryStore
+
+    proj = tmp_path / "proj"
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    fake = bindir / "claude"
+    fake.write_text("#!/bin/sh\nexit 1\n")
+    fake.chmod(0o755)
+    env = {k: v for k, v in env.items() if k != "AELFRICE_CORE_GATE_BACKGROUND"}
+    env["PATH"] = f"{bindir}{os.pathsep}{env['PATH']}"
+    store = MemoryStore(env["AELFRICE_DB"])
+    try:
+        for sid in ("conv-agy", "conv-plain"):
+            store.insert_belief(Belief(
+                id=f"b-{sid}", content=f"The widget {sid} setting is stable.",
+                content_hash=f"hash-{sid}", alpha=3.0, beta=1.0, type=BELIEF_FACTUAL,
+                lock_level=LOCK_NONE, locked_at=None, created_at="2026-10-01T00:00:00Z",
+                last_retrieved_at=None, session_id=sid, origin=ORIGIN_USER_TRANSCRIPT,
+            ))
+    finally:
+        store.close()
+    for sid, agy in (("conv-agy", True), ("conv-plain", False)):
+        fire_env = {**env, "ANTIGRAVITY_CONVERSATION_ID": sid} if agy else env
+        payload = {"hookEventName": "Stop", "conversationId": sid, "cwd": str(proj),
+                   "executionNum": 0}
+        _fire(fire_env, proj, json.dumps(payload).encode())
+    assert _session_end_batches(env["AELFRICE_DB"], "conv-plain") == 1
+    assert _session_end_batches(env["AELFRICE_DB"], "conv-agy") == 0
