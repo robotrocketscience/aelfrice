@@ -182,28 +182,41 @@ def test_stop_after_a_canceled_turn_logs_no_earlier_reply(
     """A turn canceled before the model replied logs nothing at its Stop.
 
     The transcript holds a finished turn and then a new `USER_INPUT` with
-    no reply; the previous turn's reply must not be logged again.
+    no reply; the previous turn's reply must not be logged again. Each
+    turn's PreInvocation logs its user row first, as agy fires it, so a
+    repeated reply would not be a consecutive duplicate the logger drops.
     """
     proj = tmp_path / "proj"
     transcript = tmp_path / "t.jsonl"
+    cid = "conv-cancel"
 
     def step(kind: str, source: str, content: str) -> str:
         return json.dumps({"type": kind, "source": source, "content": content}) + "\n"
 
+    def prompt(text: str) -> None:
+        _fire(env, proj, json.dumps({
+            "hookEventName": "PreInvocation", "conversationId": cid, "cwd": str(proj),
+            "invocationNum": 0, "lastUserInput": text,
+        }).encode())
+
+    base = {"hookEventName": "Stop", "conversationId": cid, "cwd": str(proj),
+            "executionNum": 0, "transcriptPath": str(transcript)}
+    prompt("which port")
     transcript.write_text(
         step("USER_INPUT", "USER_EXPLICIT", "<USER_REQUEST>which port</USER_REQUEST>")
         + step("PLANNER_RESPONSE", "MODEL", "the port is 7311")
     )
-    base = {"hookEventName": "Stop", "conversationId": "conv-cancel", "cwd": str(proj),
-            "executionNum": 0, "transcriptPath": str(transcript)}
     _fire(env, proj, json.dumps({**base, "terminationReason": "NO_TOOL_CALL"}).encode())
+    prompt("and the host")
     with transcript.open("a", encoding="utf-8") as fh:
         fh.write(step("USER_INPUT", "USER_EXPLICIT", "<USER_REQUEST>and the host</USER_REQUEST>"))
         fh.write(step("PLANNER_RESPONSE", "MODEL", ""))
     _fire(env, proj, json.dumps({**base, "terminationReason": "USER_CANCELED"}).encode())
     rows = _turn_rows(env)
     assert [(r.get("role"), r.get("text")) for r in rows] == [
+        ("user", "which port"),
         ("assistant", "the port is 7311"),
+        ("user", "and the host"),
     ]
 
 
