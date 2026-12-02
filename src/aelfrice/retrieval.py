@@ -95,10 +95,19 @@ from aelfrice.config_discovery import (
 )
 from aelfrice.doc_linker import DocAnchor
 from aelfrice.entity_extractor import extract_entities
+# #1971 review: the reference-lock manifest helpers live in
+# `lock_manifest` so `user_locks` can use them without importing this
+# module. Re-exported here under the names they had before.
+from aelfrice.lock_manifest import (
+    LOCK_TOPIC_MAX,
+    is_reference_lock as is_reference_lock,
+    lock_manifest_line as lock_manifest_line,
+    lock_topic,
+    seen_manifest_line as seen_manifest_line,
+)
 from aelfrice.models import (
     EDGE_TEMPORAL_NEXT,
     LOCK_NONE,
-    LOCK_TIER_REFERENCE,
     LOCK_USER,
     ORIGIN_RETRIEVAL_PRIORITY,
     ORIGIN_RETRIEVAL_PRIORITY_DEFAULT,
@@ -208,6 +217,10 @@ DEFAULT_QUERY_ENTITY_CAP: Final[int] = 16
 # drift apart.
 CONFIG_FILENAME: Final[str] = _SHARED_CONFIG_FILENAME
 RETRIEVAL_SECTION: Final[str] = "retrieval"
+# The private names the manifest helpers had here before they moved to
+# `lock_manifest` (#1971 review), bound by assignment like CONFIG_FILENAME.
+_LOCK_TOPIC_MAX: Final[int] = LOCK_TOPIC_MAX
+_lock_topic = lock_topic
 ENTITY_INDEX_FLAG: Final[str] = "entity_index_enabled"
 # #1279 exploration slot — `[retrieval] exploration_*` TOML tier.
 EXPLORATION_FLAG: Final[str] = "exploration_enabled"
@@ -701,56 +714,6 @@ def _render_wrapper_tokens(b: Belief) -> int:
     return chars_to_tokens(
         belief_line_chars(0, speculative=(b.origin == ORIGIN_SPECULATIVE))
     )
-
-
-# --- #1016-B layered locks: reference-tier manifest -------------------
-
-# Cap on the manifest topic. A reference lock is surfaced as one line —
-# `ref <id>: "<topic>"` — so injection stays ~constant regardless of the
-# lock's full length; the agent reads full text on demand.
-_LOCK_TOPIC_MAX: Final[int] = 80
-
-
-def _lock_topic(content: str) -> str:
-    """Deterministic one-line topic for a reference lock's manifest entry.
-
-    Whitespace-collapsed; the first sentence if it ends within the cap,
-    else a hard char-cap with an ellipsis. No ML — a pure string
-    transform so the manifest is reproducible. Internal double-quotes are
-    flattened to single so the `"<topic>"` wrapper stays unambiguous.
-    """
-    collapsed = " ".join(content.split()).replace('"', "'")
-    if not collapsed:
-        return ""
-    for sep in (". ", "? ", "! "):
-        idx = collapsed.find(sep)
-        if 0 <= idx < _LOCK_TOPIC_MAX:
-            return collapsed[: idx + 1].strip()
-    if len(collapsed) <= _LOCK_TOPIC_MAX:
-        return collapsed
-    return collapsed[:_LOCK_TOPIC_MAX].rstrip() + "…"
-
-
-def lock_manifest_line(b: Belief) -> str:
-    """One-line manifest entry for a reference-tier lock (#1016-B)."""
-    return f'ref {b.id}: "{_lock_topic(b.content)}"'
-
-
-def seen_manifest_line(b: Belief) -> str:
-    """One-line reference to a belief already rendered verbatim this epoch.
-
-    #1382: the full text is already in this context window, above — so the
-    entry points at it rather than telling the reader to go fetch it, which is
-    what a `ref` entry means. Same escaping path and same topic extraction as
-    `lock_manifest_line`, so a differential entry cannot spoof the envelope
-    any more than a reference entry can.
-    """
-    return f'seen {b.id}: "{_lock_topic(b.content)}"'
-
-
-def is_reference_lock(b: Belief) -> bool:
-    """True iff `b` is a user lock demoted to the bounded reference tier."""
-    return b.lock_level == LOCK_USER and b.lock_tier == LOCK_TIER_REFERENCE
 
 
 def lock_injection_tokens(b: Belief, *, manifest_reference_locks: bool) -> int:

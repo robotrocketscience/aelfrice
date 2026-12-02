@@ -480,7 +480,7 @@ def user_lock_render_chars(b: Belief) -> int:
         MANIFEST_LINE_WRAPPER_CHARS,
         belief_line_chars,
     )
-    from aelfrice.retrieval import (  # noqa: PLC0415
+    from aelfrice.lock_manifest import (  # noqa: PLC0415
         is_reference_lock,
         lock_manifest_line,
     )
