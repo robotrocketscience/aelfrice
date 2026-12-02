@@ -1,0 +1,63 @@
+"""`aelf setup|unsetup|doctor --host antigravity` run as the installed CLI.
+
+Each test runs the `aelf` console script in a child process with HOME,
+the stores and the transcript dir pinned under the test's temp dir, so
+`~/.gemini/config` is the temp home's.
+"""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+pytestmark = pytest.mark.timeout(180)
+
+_TIMEOUT_S = 150
+
+
+@pytest.fixture
+def home(tmp_path: Path) -> Path:
+    out = tmp_path / "home"
+    (out / ".aelfrice").mkdir(parents=True)
+    return out
+
+
+def _env(home: Path) -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if not k.startswith("ANTIGRAVITY_")}
+    env.update(
+        HOME=str(home),
+        AELFRICE_DB=str(home / ".aelfrice" / "memory.db"),
+        AELFRICE_USER_DB=str(home / ".aelfrice" / "user.db"),
+        AELFRICE_TRANSCRIPTS_DIR=str(home / "transcripts"),
+        AELF_NO_UPDATE_CHECK="1",
+        AELFRICE_NO_AUTO_INSTALL="1",
+    )
+    return env
+
+
+def _aelf(home: Path, *args: str) -> tuple[int, str]:
+    done = subprocess.run(
+        [str(Path(sys.executable).parent / "aelf"), *args],
+        capture_output=True, env=_env(home), cwd=str(home), timeout=_TIMEOUT_S, check=False,
+    )
+    return done.returncode, (done.stdout + done.stderr).decode("utf-8", "replace")
+
+
+def _config(home: Path) -> Path:
+    return home / ".gemini" / "config"
+
+
+def test_unsetup_keeps_a_non_object_aelfrice_value(home: Path) -> None:
+    """Setup always writes an object; any other value is the user's."""
+    _config(home).mkdir(parents=True)
+    hooks = _config(home) / "hooks.json"
+    original = '{"aelfrice": 5, "mine": 1}\n'
+    hooks.write_text(original)
+    code, text = _aelf(home, "unsetup", "--host", "antigravity")
+    assert code == 0, text
+    assert "removed the aelfrice entry" not in text
+    assert hooks.read_text() == original

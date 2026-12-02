@@ -212,17 +212,18 @@ def install_agy_hooks(
 def uninstall_agy_hooks(path: Path) -> AgyHooksResult:
     """Remove the aelfrice entry from `path`; other keys stay.
 
-    A missing file or a file without the entry is a no-op. A file left
-    with no keys is written as ``{}`` rather than deleted, so a file the
-    user created stays where they put it.
+    A missing file, a file without the entry, or an entry that is not an
+    object (setup always writes one, so it is the user's) is a no-op. A
+    file left with no keys is written as ``{}`` rather than deleted, so a
+    file the user created stays where they put it.
     """
     if not path.exists():
         return AgyHooksResult(path=path, changed=False, events=())
     data = _read(path)
     entry = data.get(OWNED_HOOK_KEY)
-    if entry is None:
+    if not isinstance(entry, dict):
         return AgyHooksResult(path=path, changed=False, events=())
-    events = tuple(cast(dict[str, object], entry)) if isinstance(entry, dict) else ()
+    events = tuple(cast(dict[str, object], entry))
     write_settings(path, {k: v for k, v in data.items() if k != OWNED_HOOK_KEY})
     return AgyHooksResult(path=path, changed=True, events=events)
 
