@@ -1,6 +1,6 @@
 """Antigravity CLI (agy) hook payload and output translation.
 
-aelfrice's hooks are written against Claude Code's payload and output
+aelfrice's hooks are written against Claude's payload and output
 shapes. Under agy, one dispatcher (`aelfrice.agy_hook`) receives every
 event, builds Claude-shaped payloads with the functions here, runs the
 existing hooks on them, and turns their output back into what agy reads.
@@ -62,7 +62,7 @@ def parse_skip(argv: list[str]) -> frozenset[str]:
 
 SHELL_TOOL: Final[str] = "run_command"
 
-# agy tool name -> the Claude Code name the hooks match on. `invoke_subagent`
+# agy tool name -> the Claude name the hooks match on. `invoke_subagent`
 # isn't mapped: an agy PreToolUse rewrite returns `"decision": "allow"`,
 # which approves the call without the user's permission rules, and the
 # payload can't tell auto mode or a nested call apart, the two cases the
