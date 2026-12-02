@@ -569,6 +569,30 @@ def _hit_count(repo: Path, budget: int) -> int:
     return len([i for i in ids if i.startswith("p")])
 
 
+def _spy_user_charge(
+    monkeypatch: pytest.MonkeyPatch,
+) -> list[tuple[int, int, int]]:
+    """Record each `retrieval.l0_charge` call: (budget, user cost, user charge).
+
+    The user charge is what the call charged beyond the repository locks'
+    full cost (#1971 review).
+    """
+    from aelfrice import retrieval as rmod
+
+    calls: list[tuple[int, int, int]] = []
+    real = rmod.l0_charge
+
+    def spy(locked, cost, budget):  # type: ignore[no-untyped-def]
+        out = real(locked, cost, budget)
+        repo_cost = sum(cost(b) for b in locked if not ul.is_user_scope_lock(b))
+        user_cost = sum(cost(b) for b in locked if ul.is_user_scope_lock(b))
+        calls.append((budget, user_cost, out - repo_cost))
+        return out
+
+    monkeypatch.setattr(rmod, "l0_charge", spy)
+    return calls
+
+
 @pytest.mark.timeout(120)
 def test_retrieval_charges_user_locks_only_up_to_the_share(
     stores: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
@@ -576,16 +600,24 @@ def test_retrieval_charges_user_locks_only_up_to_the_share(
     repo, user = stores
     _seed(repo, _repo_beliefs())
     _seed(user, _user_locks())
+    calls = _spy_user_charge(monkeypatch)
     monkeypatch.setenv(ul.ENV_USER_LOCK_SHARE, "1")
     floor_only = _hit_count(repo, 1500)
+    # Share 1: the user locks cost more than the whole budget, which caps them.
+    assert calls == [(1500, calls[0][1], 1500)]
+    assert calls[0][1] > 1500
+    calls.clear()
     monkeypatch.setenv(ul.ENV_USER_LOCK_SHARE, "0.1")
     assert _hit_count(repo, 1500) > floor_only
+    # The call site charges the user locks exactly the share of its budget.
+    assert calls == [(1500, calls[0][1], 150)]
 
 
 @pytest.mark.timeout(120)
 def test_the_structural_lane_charges_user_locks_up_to_the_share(
     stores: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from aelfrice import retrieval as retrieval_mod
     from aelfrice.hrr_index import HRRStructIndexCache
     from aelfrice.models import EDGE_CONTRADICTS, Edge
     from aelfrice.retrieval import retrieve_v2
@@ -604,12 +636,15 @@ def test_the_structural_lane_charges_user_locks_up_to_the_share(
     for u in users:
         setattr(u, ul.USER_SCOPE_ATTR, ul.USER_SCOPE_VALUE)
 
-    def tail(share: str) -> int:
+    calls = _spy_user_charge(monkeypatch)
+    budget = 600
+
+    def tail(share: str) -> list[Belief]:
         monkeypatch.setenv(ul.ENV_USER_LOCK_SHARE, share)
         s = MemoryStore(str(repo))
         try:
             result = retrieve_v2(
-                s, "CONTRADICTS:hub", budget=600,
+                s, "CONTRADICTS:hub", budget=budget,
                 use_hrr_structural=True,
                 hrr_struct_index_cache=HRRStructIndexCache(store=s, dim=512, seed=42),
                 user_locks=users,
@@ -617,10 +652,19 @@ def test_the_structural_lane_charges_user_locks_up_to_the_share(
         finally:
             s.close()
         assert result.locked_ids == [u.id for u in users]
-        return len(result.beliefs) - len(users)
+        return result.beliefs[len(users):]
 
     floor_only = tail("1")
-    assert tail("0.1") > floor_only
+    calls.clear()
+    shared = tail("0.1")
+    assert len(shared) > len(floor_only)
+    # The lane charges the user locks exactly the share of its budget, and
+    # spends the rest on the tail: no other target fits beside it.
+    assert calls == [(budget, calls[0][1], 60)]
+    room = budget - 60
+    spent = sum(retrieval_mod._belief_tokens(b) for b in shared)  # pyright: ignore[reportPrivateUsage]
+    biggest = max(retrieval_mod._belief_tokens(t) for t in targets)  # pyright: ignore[reportPrivateUsage]
+    assert room - biggest < spent <= room
 
 
 def test_l0_charge_is_the_plain_sum_without_user_locks(
