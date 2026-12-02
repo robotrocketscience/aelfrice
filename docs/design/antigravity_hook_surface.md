@@ -23,7 +23,7 @@ The bundled guide is newer than the website (it documents `hookEventName`,
 
 | Event | Fired | Payload keys beyond the base set | Output that reaches the model | Consequence for aelfrice |
 |---|---|---|---|---|
-| `SessionStart` | once per new conversation, with the first prompt. Not on `agy -c` resume. | none | `injectSteps` `systemMessage` and `userMessage`: yes | Session-start baseline injection works. A resumed conversation gets no baseline. |
+| `SessionStart` | once per new conversation, with the first prompt. Not on `agy -c` resume. | none | `injectSteps` `systemMessage` and `userMessage`: yes | Session-start baseline injection works. A resumed conversation gets no SessionStart; aelfrice sends the baseline at its first `PreInvocation` only when the conversation has none on record (see Mapping). |
 | `PreInvocation` | before every model call. `invocationNum` restarts at 0 on each user turn, including after `-c` resume. | `invocationNum`, `initialNumSteps` | `injectSteps` `systemMessage` and `userMessage`: yes, and they persist for the rest of the turn. `ephemeralMessage`: seen only on the call it was injected for. | `invocationNum == 0` is the per-prompt point. Retrieval injection and user-turn capture go here, as `systemMessage`. |
 | `PostInvocation` | after every model call | same as `PreInvocation` | `systemMessage` injected after a tool call: yes, on the next call. After the final call: written to the transcript, never seen. | Unused by aelfrice. |
 | `PreToolUse` | before each tool call, matcher `*` | `toolCall` (`id`, `name`, `args`), `stepIdx` | `reason` on `allow`: no | No tool-time context. See Output channels. |
@@ -66,8 +66,12 @@ in `toolCall.args.CommandLine` (other args: `WaitMsBeforeAsync`,
 
 Consequences:
 
-- A `PreToolUse` hook that has nothing to say must print nothing or
-  `{"decision":"allow"}`. Printing `{}` denies the tool. The search-tool
+- A `PreToolUse` hook that has nothing to say must print nothing.
+  `{"decision":"allow"}` also runs the tool, but it approves the call
+  without the user's permission rules (the bundled hooks guide defines
+  `allow` as automatic approval; on 1.5.7 only `-p` mode was observed,
+  where both ran the tool), so aelfrice never prints it. Printing `{}`
+  denies the tool. The search-tool
   hook prints a Claude `hookSpecificOutput` object with no `decision` key,
   which agy would read as a deny (UNVERIFIED: only `{}` was tested), so it
   needs an adapter before it runs under agy.
