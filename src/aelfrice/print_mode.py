@@ -201,14 +201,14 @@ def _open_regular_file(path: str) -> tuple[BinaryIO, int] | None:
     """Open `path` for reading if it is a regular file; return it and its size.
 
     Refuses a relative path, a `..` component, a symlink, and anything
-    that is not a regular file (a FIFO, a directory, a device), all before
-    `open`, so no read can block. The file opened must be the one checked.
+    that is not a regular file (a FIFO, a directory, a device). The type is
+    checked before `open`, and `open` neither follows a symlink nor waits
+    on a FIFO swapped in after the check; the opened file is checked again.
     """
     if not os.path.isabs(path) or ".." in Path(path).parts:
         return None
     try:
-        before = os.lstat(path)
-        if not stat.S_ISREG(before.st_mode):
+        if not stat.S_ISREG(os.lstat(path).st_mode):
             return None
         fd = os.open(path, os.O_RDONLY | _O_NONBLOCK | _O_NOFOLLOW | _O_BINARY)
     except (OSError, ValueError):
@@ -219,8 +219,7 @@ def _open_regular_file(path: str) -> tuple[BinaryIO, int] | None:
     except OSError:
         f.close()
         return None
-    same = (after.st_dev, after.st_ino) == (before.st_dev, before.st_ino)
-    if not (stat.S_ISREG(after.st_mode) and same):
+    if not stat.S_ISREG(after.st_mode):
         f.close()
         return None
     return f, after.st_size
