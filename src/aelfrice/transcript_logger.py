@@ -789,8 +789,12 @@ def _mark_codex_exec_turn(payload: dict[str, object]) -> None:
     try:
         with os.scandir(path.parent) as entries:
             for entry in itertools.islice(entries, _CODEX_EXEC_MARKER_SWEEP_MAX):
-                if entry.is_file(follow_symlinks=False) and entry.stat().st_mtime < cutoff:
-                    os.unlink(entry.path)
+                try:
+                    if (entry.is_file(follow_symlinks=False)
+                            and entry.stat(follow_symlinks=False).st_mtime < cutoff):
+                        os.unlink(entry.path)
+                except OSError:
+                    continue  # gone or renamed under another session's sweep
     except OSError:
         pass  # the mark is written; a failed sweep must not undo the skip
 
