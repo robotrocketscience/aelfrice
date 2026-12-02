@@ -148,6 +148,37 @@ def _named(text: str) -> int:
     return int(m.group(1)) if m else 0
 
 
+def _named_ids(text: str) -> tuple[list[str], int]:
+    """The ids the cut-lock line lists, and its "and N more" count."""
+    m = re.search(r"are not shown in full here: (.*?)\. Run `aelf locked`", text)
+    if m is None:
+        return [], 0
+    listed = m.group(1)
+    more = 0
+    tail = re.search(r",? and (\d+) more$", listed)
+    if tail is not None:
+        more = int(tail.group(1))
+        listed = listed[:tail.start()]
+    return [i for i in listed.split(", ") if i], more
+
+
+def _assert_every_user_lock_shown_or_named(text: str, n_user: int) -> None:
+    """Each user lock is rendered or named in the last line, never both.
+
+    The line lists the ids of the locks the block cut, up to
+    `LOCK_POINTER_ID_CAP`, and counts the rest (#1971 review).
+    """
+    from aelfrice.hook_payload import LOCK_POINTER_ID_CAP
+
+    shown = set(_rendered(text, "u"))
+    cut = {f"u{i:02d}" for i in range(n_user)} - shown
+    ids, more = _named_ids(text)
+    assert _named(text) == len(cut)
+    assert len(ids) == len(set(ids)) == min(len(cut), LOCK_POINTER_ID_CAP)
+    assert set(ids) <= cut, sorted(set(ids) - cut)
+    assert len(ids) + more == len(cut)
+
+
 # --- the share -------------------------------------------------------------
 
 
@@ -227,7 +258,7 @@ def test_user_locks_past_the_share_leave_the_hits_their_room(
     assert 'id="r1"' in text
     assert 0 < len(shown) < N_USER
     # Every user lock is shown or named.
-    assert len(shown) + _named(text) == N_USER
+    _assert_every_user_lock_shown_or_named(text, N_USER)
 
 
 @pytest.mark.timeout(120)
@@ -304,7 +335,7 @@ def test_user_locks_that_fit_the_room_still_yield_to_hits_past_the_share(
     ul._CACHE.clear()  # pyright: ignore[reportPrivateUsage]
     text = _prompt(tmp_path, "widget calibration step order", session="s2")
     assert len(_rendered(text, "p")) > len(_rendered(old, "p"))
-    assert len(_rendered(text, "u")) + _named(text) == 12
+    _assert_every_user_lock_shown_or_named(text, 12)
 
 
 @pytest.mark.timeout(120)
@@ -327,7 +358,7 @@ def test_the_gate_skip_branch_keeps_the_core_lane_its_room(
     text = _prompt(tmp_path, "ok", session="s2")
     assert "<core>" in text
     assert len(_rendered(text, "c")) > len(old)
-    assert len(_rendered(text, "u")) + _named(text) == N_USER
+    _assert_every_user_lock_shown_or_named(text, N_USER)
 
 
 @pytest.mark.timeout(120)
@@ -354,7 +385,7 @@ def test_user_locks_past_the_share_never_shed_the_recent_work_lane(
     ul._CACHE.clear()  # pyright: ignore[reportPrivateUsage]
     text = _prompt(tmp_path, "ok", session="s2")
     assert "<recent-work>" in text
-    assert len(_rendered(text, "u")) + _named(text) == N_USER
+    _assert_every_user_lock_shown_or_named(text, N_USER)
 
 
 def _prompt_from(
@@ -502,7 +533,7 @@ def test_the_share_holds_when_the_user_store_changes_after_the_render(
     ul._CACHE.clear()  # pyright: ignore[reportPrivateUsage]
     text = _prompt(tmp_path, "widget calibration step order")
     assert len(_rendered(text, "p")) >= 5
-    assert len(_rendered(text, "u")) + _named(text) == N_USER
+    _assert_every_user_lock_shown_or_named(text, N_USER)
 
 
 @pytest.mark.timeout(120)
@@ -523,7 +554,7 @@ def test_the_gate_skip_share_holds_when_the_user_store_changes_after_the_render(
     text = _prompt(tmp_path, "ok")
     assert "<core>" in text
     assert len(_rendered(text, "c")) >= 5
-    assert len(_rendered(text, "u")) + _named(text) == N_USER
+    _assert_every_user_lock_shown_or_named(text, N_USER)
 
 
 # --- retrieval ---------------------------------------------------------------
