@@ -145,7 +145,7 @@ agy has different hook events from Claude Code, recorded in [the Antigravity hoo
 | aelfrice hook | agy event | Claude Code event |
 |---|---|---|
 | Retrieval and the user half of the transcript | `PreInvocation`, first model call of a turn | `UserPromptSubmit` |
-| Session baseline | `SessionStart`, or the first `PreInvocation` of a resumed conversation | `SessionStart` |
+| Session baseline | `SessionStart`, or the first `PreInvocation` of a conversation that never had one | `SessionStart` |
 | Pre-issue guard, Bash search | `PreToolUse` on `run_command` | `PreToolUse` on `Bash` |
 | Subagent context, each prompt in `Subagents` | `PreToolUse` on `invoke_subagent` | `PreToolUse` on `Agent` |
 | Commit ingest | `PostToolUse` on `run_command` | `PostToolUse` on `Bash` |
@@ -154,7 +154,7 @@ agy has different hook events from Claude Code, recorded in [the Antigravity hoo
 Differences from Claude Code:
 
 - Search results reach the model one step late. Nothing a tool hook prints reaches the agy model, so the context from a shell search waits for the next model call, which comes after the tool runs and before the model reads its output.
-- `agy -c` fires no `SessionStart`, so the first model call of a resumed conversation brings in the baseline once.
+- `agy -c` fires no `SessionStart`. A resumed conversation that got the baseline when it started doesn't get it again: agy keeps injected system messages in the conversation history ([Antigravity hooks reference](https://antigravity.google/docs/hooks), PreInvocation). A conversation with no baseline on record, such as one started before setup, gets it at its first model call.
 - Not installed on agy: transcript rotation and the post-compaction rebuild (agy has no compaction event), the statusline notifier, and the claude-memory mirror and its audit command.
 
 All hosts read and write the same belief store for a repository.

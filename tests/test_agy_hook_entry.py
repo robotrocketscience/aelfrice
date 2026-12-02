@@ -126,6 +126,26 @@ def test_subagent_prompts_in_the_documented_shape_are_rewritten(
         assert "7311" in new["Prompt"]
 
 
+def test_baseline_goes_only_to_a_conversation_without_one(
+    env: dict[str, str], tmp_path: Path,
+) -> None:
+    """What the docs say about `agy -c`: no second baseline for a conversation
+    that had one (agy keeps injected system messages in its history), and the
+    baseline for one with no marker, such as one begun before setup."""
+    proj = tmp_path / "proj"
+    _aelf(env, proj, "lock", "the deploy target for zebrafish service is port 7311")
+
+    def fire(event: str, cid: str, **extra: object) -> str:
+        payload = {"hookEventName": event, "conversationId": cid, "cwd": str(proj),
+                   "lastUserInput": "hello there", **extra}
+        return _fire(env, proj, json.dumps(payload).encode()).stdout.decode()
+
+    assert "aelfrice-baseline" in fire("SessionStart", "conv-a")
+    assert "aelfrice-baseline" not in fire("PreInvocation", "conv-a", invocationNum=0)
+    assert "aelfrice-baseline" in fire("PreInvocation", "conv-b", invocationNum=0)
+    assert "aelfrice-baseline" not in fire("PreInvocation", "conv-b", invocationNum=0)
+
+
 def _turn_rows(env: dict[str, str]) -> list[dict[str, object]]:
     path = Path(env["AELFRICE_TRANSCRIPTS_DIR"]) / "turns.jsonl"
     if not path.exists():

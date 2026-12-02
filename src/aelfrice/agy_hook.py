@@ -10,7 +10,7 @@ on them, and writes the output agy reads. Event mapping, from
 agy event           aelfrice roles
 ==================  ==========================================================
 SessionStart        session_start (baseline); marks the conversation
-PreInvocation, 0    session_start if the conversation has no baseline (resume),
+PreInvocation, 0    session_start if the conversation has no baseline marker,
                     transcript_ingest (user half), user_prompt_submit
 PreInvocation, >0   search_tool_bash: injects context queued by PreToolUse
 PreToolUse          pre_issue_guard and search_tool_bash on ``run_command``,

@@ -8,9 +8,10 @@ Two kinds of file, both keyed by agy `conversationId`, under
   and the next PreInvocation (``invocationNum > 0``, which fires after the
   tool and before the model reads its result) injects it.
 - ``baseline/<id>``: an empty marker meaning this conversation has had the
-  session-start baseline. agy fires no SessionStart on ``agy -c`` resume,
-  so the first PreInvocation of a turn injects the baseline when the
-  marker is missing.
+  session-start baseline. agy fires no SessionStart on ``agy -c`` resume
+  and keeps injected system messages in the history, so a marked
+  conversation needs no second baseline; the first PreInvocation of a
+  turn injects it only when the marker is missing.
 
 Every file is bounded, and files older than `STALE_AFTER_S` are removed by
 `sweep_stale`. Pending writes hold `session_ring.exclusive_file_lock`.

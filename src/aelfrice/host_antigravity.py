@@ -84,8 +84,9 @@ AGY_UNSUPPORTED: Final[dict[str, str]] = {
         "nothing a tool hook prints reaches the model; search context waits "
         "for the next model call",
     "SessionStart on resume":
-        "agy -c fires no SessionStart; the first PreInvocation of a resumed "
-        "conversation supplies the baseline",
+        "agy -c fires no SessionStart; a conversation keeps the baseline it "
+        "got at start, and one with none on record gets it at its first "
+        "model call",
 }
 
 # Slash commands with no agy counterpart.
