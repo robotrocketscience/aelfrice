@@ -79,7 +79,8 @@ AGY_UNSUPPORTED: Final[dict[str, str]] = {
     "statusline": "agy has no statusline command hook",
     "claude-memory-mirror": "agy keeps no per-project auto-memory directory",
     "search_tool (Grep|Glob|WebSearch|WebFetch)":
-        "agy 1.5.7 searches through run_command, which search_tool_bash covers",
+        "only run_command is mapped (search_tool_bash); agy's search_web and "
+        "file tools have no search-tool hook",
     "PreToolUse context at tool time":
         "nothing a tool hook prints reaches the model; search context waits "
         "for the next model call",

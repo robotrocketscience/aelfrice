@@ -131,3 +131,10 @@ def test_setup_says_when_it_raises_a_short_timeout(home: Path) -> None:
     code, text = _aelf(home, "setup", "--host", "antigravity", "--timeout", "7")
     assert code == 0, text
     assert "raised to 15 s" in text
+
+
+def test_setup_names_search_web_as_unmapped(home: Path) -> None:
+    code, text = _aelf(home, "setup", "--host", "antigravity")
+    assert code == 0, text
+    notes = [line for line in text.splitlines() if "not on antigravity:" in line]
+    assert any("search_web" in line for line in notes), notes
