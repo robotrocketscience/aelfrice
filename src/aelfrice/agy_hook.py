@@ -42,7 +42,6 @@ from typing import IO, Final, cast
 from aelfrice import agy_payload as ap
 from aelfrice import agy_state
 from aelfrice.agy_payload import (
-    ALL_ROLES,
     ROLE_AGENT_CONTEXT,
     ROLE_COMMIT,
     ROLE_PRE_ISSUE,
@@ -308,7 +307,7 @@ def main(
         # A stray print() in a wrapped hook must not corrupt the one JSON
         # object agy parses, so process stdout points at stderr meanwhile.
         with contextlib.redirect_stdout(serr):
-            event, output = dispatch(raw, skip, serr)
+            _, output = dispatch(raw, skip, serr)
     except Exception:  # never block agy: report and fall back to the pass output
         traceback.print_exc(file=serr)
         output = _fallback_output(_event_hint(raw))
