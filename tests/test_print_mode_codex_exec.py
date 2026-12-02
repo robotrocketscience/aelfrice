@@ -1,25 +1,37 @@
-"""A `codex exec` run is not logged as the user's words.
+"""A `codex exec` turn is not logged as the user's words.
 
 A manager session that starts `codex exec` from its shell passes its own
 environment on, including `CLAUDE_CODE_ENTRYPOINT=cli`, and Codex runs
 hooks with that environment. The worker's scripted prompt then reached the
-turn log as a user line. Codex puts nothing in the hook payload that marks
-`codex exec`; the first line of the rollout at `transcript_path` does: a
-`session_meta` record whose `payload.source` is `"exec"`.
+turn log as a user line.
 
-Every test drives the `aelf-transcript-logger` entry point with a Codex
-payload on stdin, under the label a manager session passes on.
+The primary signal is the dispatcher's label, `CLAUDE_CODE_ENTRYPOINT=sdk-cli`.
+Without it, the logger reads the Codex rollout at `transcript_path`: the
+start record of the current turn (`task_started`, keyed by the payload's
+`turn_id`) carries `turn_attribution.turn_trigger`, `exec` for a turn
+`codex exec` submits and `user` for one typed in the terminal. The prompt
+decides and marks the turn; its Stop reads only the mark.
+
+The behavior tests drive the `aelf-transcript-logger` entry point with
+Codex payloads, under the label a manager session passes on. The parser
+tests call `print_mode.is_codex_exec_turn` directly, so a guard that
+raises is seen, not swallowed by the logger's fail-open handler.
 """
 from __future__ import annotations
 
 import io
 import json
+import os
+import sys
 from pathlib import Path
 
 import pytest
 
-from aelfrice import transcript_logger
+from aelfrice import print_mode, transcript_logger
 
+_SID = "019d0000-0000-7000-8000-000000000001"
+_T1 = "019d0000-0000-7000-8000-0000000000a1"
+_T2 = "019d0000-0000-7000-8000-0000000000a2"
 _PROMPT = "Refactor the retry loop in the deploy client to cap backoff at 30 seconds."
 _REPLY = "The retry loop now caps backoff at thirty seconds."
 
@@ -39,45 +51,72 @@ def _pinned_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.chdir(work)
 
 
-def _rollout(tmp_path: Path, source: object, *, first_line: str | None = None) -> Path:
-    """A Codex rollout file: a session_meta header, then one user message."""
-    path = tmp_path / "rollout-2026-12-01T00-00-00-0000.jsonl"
-    header = first_line if first_line is not None else json.dumps({
+def _header(session_id: str = _SID, source: str = "exec") -> str:
+    return json.dumps({
         "timestamp": "2026-12-01T00:00:00.000Z",
         "type": "session_meta",
         "payload": {
-            "id": "019d0000-0000-7000-8000-000000000001",
-            "timestamp": "2026-12-01T00:00:00.000Z",
-            "cwd": str(tmp_path),
+            "session_id": session_id, "id": session_id,
+            "timestamp": "2026-12-01T00:00:00.000Z", "cwd": "/work",
             "originator": "codex_exec" if source == "exec" else "codex-tui",
-            "cli_version": "0.173.0",
-            "source": source,
-            "model_provider": "openai",
+            "cli_version": "0.173.0", "source": source,
             "base_instructions": {"text": "x" * 15_000},
         },
     })
-    body = json.dumps({
-        "timestamp": "2026-12-01T00:00:01.000Z",
-        "type": "response_item",
-        "payload": {"type": "message", "role": "user",
-                    "content": [{"type": "input_text", "text": _PROMPT}]},
+
+
+def _turn_start(turn_id: str, trigger: object = "exec", *, attribution: object = None) -> str:
+    """A turn-start record as Codex 0.173.0 writes it."""
+    attr = attribution if attribution is not None else {
+        "turn_id": turn_id, "turn_trigger": trigger,
+        "parent_turn_id": None, "initiating_agent_path": None,
+        "root_turn_id": turn_id,
+    }
+    payload: dict[str, object] = {"type": "task_started", "turn_id": turn_id}
+    if attr != "absent":
+        payload["turn_attribution"] = attr
+    return json.dumps({
+        "timestamp": "2026-12-01T00:00:01.000Z", "type": "event_msg",
+        "payload": payload,
     })
-    path.write_text(header + "\n" + body + "\n", encoding="utf-8")
+
+
+def _message(text: str = _PROMPT) -> str:
+    return json.dumps({
+        "timestamp": "2026-12-01T00:00:02.000Z", "type": "response_item",
+        "payload": {"type": "message", "role": "user",
+                    "content": [{"type": "input_text", "text": text}]},
+    })
+
+
+def _write(tmp_path: Path, lines: list[str], *, end: str = "\n") -> Path:
+    path = tmp_path / "rollout-2026-12-01T00-00-00-0000.jsonl"
+    path.write_bytes(("\n".join(lines) + end).encode("utf-8"))
     return path
 
 
+def _rollout(
+    tmp_path: Path, turns: list[tuple[str, object]], *, source: str = "exec",
+    session_id: str = _SID,
+) -> Path:
+    lines = [_header(session_id, source)]
+    for turn_id, trigger in turns:
+        lines += [_turn_start(turn_id, trigger), _message()]
+    return _write(tmp_path, lines)
+
+
 def _payload(
-    event: str, transcript: Path | str | None, cwd: Path,
+    event: str, transcript: Path | str | None, cwd: Path, turn_id: str = _T1,
 ) -> dict[str, object]:
-    """A Codex hook payload, keys as the Codex hook input schema names them."""
+    """A Codex hook payload: the common fields plus the event's own."""
     base: dict[str, object] = {
-        "session_id": "019d0000-0000-7000-8000-000000000001",
+        "session_id": _SID,
         "transcript_path": str(transcript) if transcript is not None else None,
         "cwd": str(cwd),
         "hook_event_name": event,
         "model": "gpt-5.5-codex",
         "permission_mode": "bypassPermissions",
-        "turn_id": "turn-1",
+        "turn_id": turn_id,
     }
     if event == "UserPromptSubmit":
         base["prompt"] = _PROMPT
@@ -87,166 +126,348 @@ def _payload(
     return base
 
 
-def _run(payload: dict[str, object]) -> str:
-    err = io.StringIO()
-    rc = transcript_logger.main(stdin=io.StringIO(json.dumps(payload)), stderr=err)
+def _run(payload: dict[str, object]) -> None:
+    rc = transcript_logger.main(
+        stdin=io.StringIO(json.dumps(payload)), stderr=io.StringIO())
     assert rc == 0
-    return err.getvalue()
 
 
-def _rows(tmp_path: Path) -> list[dict[str, object]]:
+def _roles(tmp_path: Path) -> list[str]:
     out = tmp_path / "transcripts" / transcript_logger.TURNS_FILENAME
     if not out.exists():
         return []
-    return [json.loads(x) for x in out.read_text(encoding="utf-8").splitlines()
-            if x.strip()]
+    return [str(json.loads(x).get("role"))
+            for x in out.read_text(encoding="utf-8").splitlines() if x.strip()]
 
 
-def _turn(tmp_path: Path, transcript: Path | str | None, cwd: Path | None = None) -> list[str]:
-    """Run one prompt and its Stop; return the roles of the rows written."""
-    where = cwd if cwd is not None else tmp_path
-    _run(_payload("UserPromptSubmit", transcript, where))
-    _run(_payload("Stop", transcript, where))
-    return [str(r.get("role")) for r in _rows(tmp_path)]
+def _prompt(tmp_path: Path, transcript: Path | str | None,
+            turn_id: str = _T1, cwd: Path | None = None) -> None:
+    _run(_payload("UserPromptSubmit", transcript, cwd or tmp_path, turn_id))
+
+
+def _stop(tmp_path: Path, transcript: Path | str | None,
+          turn_id: str = _T1, cwd: Path | None = None) -> None:
+    _run(_payload("Stop", transcript, cwd or tmp_path, turn_id))
+
+
+def _turn(tmp_path: Path, transcript: Path | str | None,
+          turn_id: str = _T1, cwd: Path | None = None) -> list[str]:
+    _prompt(tmp_path, transcript, turn_id, cwd)
+    _stop(tmp_path, transcript, turn_id, cwd)
+    return _roles(tmp_path)
+
+
+_BOTH = ["user", "assistant"]
 
 
 # --- the defect -------------------------------------------------------------
 
 @pytest.mark.timeout(30)
-def test_a_codex_exec_prompt_is_not_logged(tmp_path: Path) -> None:
-    _run(_payload("UserPromptSubmit", _rollout(tmp_path, "exec"), tmp_path))
-    assert _rows(tmp_path) == []
+def test_a_codex_exec_turn_is_not_logged(tmp_path: Path) -> None:
+    assert _turn(tmp_path, _rollout(tmp_path, [(_T1, "exec")])) == []
 
 
 @pytest.mark.timeout(30)
-def test_a_codex_exec_reply_is_not_logged(tmp_path: Path) -> None:
-    _run(_payload("Stop", _rollout(tmp_path, "exec"), tmp_path))
-    assert _rows(tmp_path) == []
+def test_an_interactive_codex_turn_is_logged(tmp_path: Path) -> None:
+    assert _turn(tmp_path, _rollout(tmp_path, [(_T1, "user")], source="vscode")) == _BOTH
 
 
-# --- what stays captured ----------------------------------------------------
-
-@pytest.mark.timeout(30)
-@pytest.mark.parametrize("source", ["cli", "vscode"])
-def test_an_interactive_codex_session_is_logged(tmp_path: Path, source: str) -> None:
-    """Codex 0.173.0's terminal UI writes `vscode`, not `cli`, so only
-    `exec` may count as headless."""
-    assert _turn(tmp_path, _rollout(tmp_path, source)) == ["user", "assistant"]
-
+# --- resume: the current turn decides, not the thread ----------------------
 
 @pytest.mark.timeout(30)
-@pytest.mark.parametrize("source", [
-    "mcp", "", "EXEC", ["exec"], {"subagent": "review"}, None, 7,
-], ids=["mcp", "empty", "upper", "list", "object", "null", "int"])
-def test_only_the_exec_source_is_headless(tmp_path: Path, source: object) -> None:
-    assert _turn(tmp_path, _rollout(tmp_path, source)) == ["user", "assistant"]
+def test_resuming_an_exec_thread_in_the_terminal_is_logged(tmp_path: Path) -> None:
+    """`codex resume --include-non-interactive` on an exec thread: the
+    header still says `exec`, the new turn says `user`."""
+    rollout = _rollout(tmp_path, [(_T1, "exec"), (_T2, "user")], source="exec")
+    assert _turn(tmp_path, rollout, _T2) == _BOTH
 
 
 @pytest.mark.timeout(30)
-@pytest.mark.parametrize("first_line", [
-    "",
-    "not json",
-    "[1, 2]",
-    json.dumps({"type": "response_item", "payload": {"source": "exec"}}),
-    json.dumps({"type": "session_meta", "payload": "exec"}),
-    json.dumps({"type": "session_meta"}),
-], ids=["empty", "not-json", "not-object", "not-session-meta",
-        "payload-not-object", "no-payload"])
-def test_a_header_that_says_nothing_keeps_the_turn(
-    tmp_path: Path, first_line: str,
-) -> None:
-    rollout = _rollout(tmp_path, "exec", first_line=first_line)
-    assert _turn(tmp_path, rollout) == ["user", "assistant"]
+def test_codex_exec_resume_of_an_interactive_thread_is_not_logged(tmp_path: Path) -> None:
+    rollout = _rollout(tmp_path, [(_T1, "user"), (_T2, "exec")], source="vscode")
+    assert _turn(tmp_path, rollout, _T2) == []
 
 
 @pytest.mark.timeout(30)
-@pytest.mark.parametrize("transcript", [
-    None, "", "missing.jsonl", "a\x00b",
-], ids=["null", "empty", "missing", "nul"])
-def test_no_readable_rollout_keeps_the_turn(
-    tmp_path: Path, transcript: str | None,
-) -> None:
-    """`codex exec --ephemeral` gives no rollout; nothing marks it, so it
-    is logged unless the dispatcher sets the entrypoint (below)."""
-    path = str(tmp_path / transcript) if transcript == "missing.jsonl" else transcript
-    assert _turn(tmp_path, path) == ["user", "assistant"]
-
-
-@pytest.mark.timeout(30)
-def test_a_directory_as_the_rollout_keeps_the_turn(tmp_path: Path) -> None:
-    folder = tmp_path / "rollout-dir"
-    folder.mkdir()
-    assert _turn(tmp_path, folder) == ["user", "assistant"]
-
-
-@pytest.mark.timeout(30)
-def test_a_header_past_the_read_bound_keeps_the_turn(tmp_path: Path) -> None:
-    """The header read is bounded; a longer first line is not parsed."""
-    from aelfrice import print_mode
-
-    pad = "x" * (print_mode.CODEX_HEADER_MAX_BYTES + 1)
-    header = json.dumps({"type": "session_meta",
-                         "payload": {"source": "exec", "pad": pad}})
-    assert _turn(tmp_path, _rollout(tmp_path, "exec", first_line=header)) == [
-        "user", "assistant"]
-
-
-@pytest.mark.timeout(30)
-def test_a_header_inside_the_read_bound_is_read(tmp_path: Path) -> None:
-    """The other side of the bound: a header that ends on its last byte."""
-    from aelfrice import print_mode
-
-    stub = json.dumps({"type": "session_meta",
-                       "payload": {"source": "exec", "pad": ""}})
-    # The header line is the JSON plus its newline.
-    pad = "x" * (print_mode.CODEX_HEADER_MAX_BYTES - len(stub) - 1)
-    header = json.dumps({"type": "session_meta",
-                         "payload": {"source": "exec", "pad": pad}})
-    assert len(header) + 1 == print_mode.CODEX_HEADER_MAX_BYTES
-    assert _turn(tmp_path, _rollout(tmp_path, "exec", first_line=header)) == []
-
-
-@pytest.mark.timeout(30)
-def test_a_payload_without_a_codex_turn_id_is_not_read_as_codex(
+def test_an_earlier_exec_turn_does_not_skip_a_later_interactive_one(
     tmp_path: Path,
 ) -> None:
-    """The header is Codex's; a Claude payload's transcript is not read."""
-    payload = _payload("UserPromptSubmit", _rollout(tmp_path, "exec"), tmp_path)
-    del payload["turn_id"]
-    _run(payload)
-    assert [r.get("role") for r in _rows(tmp_path)] == ["user"]
+    """The mark of the exec turn must not carry over to the next turn's Stop."""
+    rollout = _rollout(tmp_path, [(_T1, "exec")])
+    assert _turn(tmp_path, rollout, _T1) == []
+    rollout = _rollout(tmp_path, [(_T1, "exec"), (_T2, "user")])
+    assert _turn(tmp_path, rollout, _T2) == _BOTH
 
 
-# --- the override -----------------------------------------------------------
+# --- what the rollout must say ---------------------------------------------
 
 @pytest.mark.timeout(30)
-def test_the_env_override_logs_a_codex_exec_run(
+@pytest.mark.parametrize("trigger", [
+    "user", "memory_consolidation", "EXEC", "", None, ["exec"], {"t": "exec"}, 7,
+], ids=["user", "memory", "upper", "empty", "null", "list", "object", "int"])
+def test_only_the_exec_trigger_is_headless(tmp_path: Path, trigger: object) -> None:
+    assert _turn(tmp_path, _rollout(tmp_path, [(_T1, trigger)])) == _BOTH
+
+
+@pytest.mark.timeout(30)
+def test_a_turn_start_without_attribution_is_logged(tmp_path: Path) -> None:
+    """Codex before 0.173.0 writes no `turn_attribution`."""
+    rollout = _write(tmp_path, [_header(), _turn_start(_T1, attribution="absent"), _message()])
+    assert _turn(tmp_path, rollout) == _BOTH
+
+
+@pytest.mark.timeout(30)
+def test_a_turn_missing_from_the_rollout_is_logged(tmp_path: Path) -> None:
+    assert _turn(tmp_path, _rollout(tmp_path, [(_T2, "exec")]), _T1) == _BOTH
+
+
+@pytest.mark.timeout(30)
+def test_a_header_for_another_session_is_logged(tmp_path: Path) -> None:
+    rollout = _rollout(tmp_path, [(_T1, "exec")], session_id="other-session")
+    assert _turn(tmp_path, rollout) == _BOTH
+
+
+@pytest.mark.timeout(30)
+def test_a_header_with_only_an_id_is_matched_on_it(tmp_path: Path) -> None:
+    header = json.dumps({"type": "session_meta",
+                         "payload": {"id": _SID, "source": "exec"}})
+    rollout = _write(tmp_path, [header, _turn_start(_T1), _message()])
+    assert _turn(tmp_path, rollout) == []
+
+
+@pytest.mark.timeout(30)
+def test_a_turn_start_without_a_newline_is_not_read(tmp_path: Path) -> None:
+    rollout = _write(tmp_path, [_header(), _turn_start(_T1)], end="")
+    assert _turn(tmp_path, rollout) == _BOTH
+
+
+# --- Stop follows its prompt and reads no rollout --------------------------
+
+@pytest.mark.timeout(30)
+def test_a_reply_is_logged_when_its_prompt_was(tmp_path: Path) -> None:
+    """The turn start appears between the prompt and Stop: the prompt was
+    logged, so the reply is too."""
+    rollout = _rollout(tmp_path, [])
+    _prompt(tmp_path, rollout)
+    _rollout(tmp_path, [(_T1, "exec")])
+    _stop(tmp_path, rollout)
+    assert _roles(tmp_path) == _BOTH
+
+
+@pytest.mark.timeout(30)
+def test_a_reply_is_skipped_when_its_prompt_was(tmp_path: Path) -> None:
+    """The rollout is gone by Stop; the prompt's mark still decides."""
+    rollout = _rollout(tmp_path, [(_T1, "exec")])
+    _prompt(tmp_path, rollout)
+    rollout.unlink()
+    _stop(tmp_path, rollout)
+    assert _roles(tmp_path) == []
+
+
+@pytest.mark.timeout(30)
+def test_stop_alone_does_not_read_the_rollout(tmp_path: Path) -> None:
+    _stop(tmp_path, _rollout(tmp_path, [(_T1, "exec")]))
+    assert _roles(tmp_path) == ["assistant"]
+
+
+@pytest.mark.timeout(30)
+def test_an_old_mark_is_swept_when_a_new_one_is_written(tmp_path: Path) -> None:
+    marks = tmp_path / "transcripts" / transcript_logger.CODEX_EXEC_MARKER_DIRNAME
+    marks.mkdir(parents=True)
+    old, fresh = marks / "old", marks / "fresh"
+    old.write_text("t", encoding="utf-8")
+    fresh.write_text("t", encoding="utf-8")
+    past = 1_000_000.0
+    os.utime(old, (past, past))
+    _prompt(tmp_path, _rollout(tmp_path, [(_T1, "exec")]))
+    assert not old.exists()
+    assert fresh.exists()
+
+
+# --- the read is safe -------------------------------------------------------
+
+@pytest.mark.timeout(30)
+def test_a_relative_rollout_path_is_not_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rollout = _rollout(tmp_path, [(_T1, "exec")])
+    monkeypatch.chdir(tmp_path)
+    assert _turn(tmp_path, rollout.name) == _BOTH
+
+
+@pytest.mark.timeout(30)
+def test_a_dotdot_rollout_path_is_not_read(tmp_path: Path) -> None:
+    rollout = _rollout(tmp_path, [(_T1, "exec")])
+    (tmp_path / "sub").mkdir()
+    dotted = str(tmp_path / "sub" / ".." / rollout.name)
+    assert _turn(tmp_path, dotted) == _BOTH
+
+
+@pytest.mark.timeout(30)
+def test_a_symlinked_rollout_is_not_read(tmp_path: Path) -> None:
+    rollout = _rollout(tmp_path, [(_T1, "exec")])
+    link = tmp_path / "link.jsonl"
+    try:
+        link.symlink_to(rollout)
+    except (OSError, NotImplementedError):
+        pytest.skip("this platform cannot create a symlink here")
+    assert _turn(tmp_path, link) == _BOTH
+
+
+@pytest.mark.timeout(10)
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX FIFO")
+def test_a_fifo_is_not_opened(tmp_path: Path) -> None:
+    """A FIFO with no writer would block `open`; the hook must not."""
+    fifo = tmp_path / "rollout.fifo"
+    os.mkfifo(fifo)
+    assert _turn(tmp_path, fifo) == _BOTH
+
+
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize("transcript", [None, "", "missing", "dir", "nul"])
+def test_no_readable_rollout_keeps_the_turn(tmp_path: Path, transcript: str | None) -> None:
+    """`codex exec --ephemeral` gives no rollout: logged unless labeled."""
+    if transcript == "missing":
+        transcript = str(tmp_path / "missing.jsonl")
+    elif transcript == "dir":
+        (tmp_path / "d").mkdir()
+        transcript = str(tmp_path / "d")
+    elif transcript == "nul":
+        transcript = str(tmp_path / "a\x00b")
+    assert _turn(tmp_path, transcript) == _BOTH
+
+
+@pytest.mark.timeout(30)
+def test_a_header_line_past_the_bound_is_not_read(tmp_path: Path) -> None:
+    """Valid JSON, then whitespace past the bound: the line is incomplete
+    within the bound, so it is not parsed."""
+    header = _header() + " " * print_mode.CODEX_HEADER_MAX_BYTES
+    rollout = _write(tmp_path, [header, _turn_start(_T1), _message()])
+    assert _turn(tmp_path, rollout) == _BOTH
+
+
+@pytest.mark.timeout(30)
+def test_a_header_line_that_ends_on_the_bound_is_read(tmp_path: Path) -> None:
+    base = _header()
+    header = base + " " * (print_mode.CODEX_HEADER_MAX_BYTES - len(base) - 1)
+    assert len(header) + 1 == print_mode.CODEX_HEADER_MAX_BYTES
+    rollout = _write(tmp_path, [header, _turn_start(_T1), _message()])
+    assert _turn(tmp_path, rollout) == []
+
+
+@pytest.mark.timeout(30)
+def test_the_current_turn_is_found_past_a_long_history(tmp_path: Path) -> None:
+    """A resumed thread can be far longer than the window; the current
+    turn's start sits at its end."""
+    filler = [_message("y" * 1000) for _ in range(2 * print_mode.CODEX_TAIL_MAX_BYTES // 1000)]
+    rollout = _write(tmp_path, [_header(), *filler, _turn_start(_T1), _message()])
+    assert _turn(tmp_path, rollout) == []
+
+
+@pytest.mark.timeout(30)
+def test_a_turn_start_before_the_window_is_not_read(tmp_path: Path) -> None:
+    filler = [_message("y" * 1000) for _ in range(2 * print_mode.CODEX_TAIL_MAX_BYTES // 1000)]
+    rollout = _write(tmp_path, [_header(), _turn_start(_T1), *filler])
+    assert _turn(tmp_path, rollout) == _BOTH
+
+
+@pytest.mark.timeout(30)
+def test_a_line_cut_by_the_window_is_not_read(tmp_path: Path) -> None:
+    """The window opens exactly where a turn-start record begins inside a
+    longer line; that piece is the end of another line and must not count."""
+    record = _turn_start(_T1)
+    filler_len = print_mode.CODEX_TAIL_MAX_BYTES - len(record) - 1
+    lines = [_header(), "garbage" + record, "z" * (filler_len - 1)]
+    rollout = _write(tmp_path, lines)
+    size = rollout.stat().st_size
+    assert size - print_mode.CODEX_TAIL_MAX_BYTES == len(lines[0]) + 1 + len("garbage")
+    assert _turn(tmp_path, rollout) == _BOTH
+
+
+# --- the overrides and the dispatcher label --------------------------------
+
+@pytest.mark.timeout(30)
+def test_the_env_override_logs_a_codex_exec_turn(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("AELFRICE_CAPTURE_PRINT_MODE", "1")
-    assert _turn(tmp_path, _rollout(tmp_path, "exec")) == ["user", "assistant"]
+    assert _turn(tmp_path, _rollout(tmp_path, [(_T1, "exec")])) == _BOTH
 
 
 @pytest.mark.timeout(30)
-def test_the_toml_override_logs_a_codex_exec_run(tmp_path: Path) -> None:
+def test_the_toml_override_logs_a_codex_exec_turn(tmp_path: Path) -> None:
     """Read from the payload's `cwd`, the worker's project."""
     project = tmp_path / "project"
     project.mkdir()
     (project / ".aelfrice.toml").write_text("[ingest]\ncapture_print_mode = true\n")
-    rollout = _rollout(tmp_path, "exec")
-    assert _turn(tmp_path, rollout, cwd=project) == ["user", "assistant"]
+    rollout = _rollout(tmp_path, [(_T1, "exec")])
+    assert _turn(tmp_path, rollout, cwd=project) == _BOTH
 
-
-# --- the dispatcher contract ------------------------------------------------
 
 @pytest.mark.timeout(30)
-@pytest.mark.parametrize("transcript", ["none", "interactive"])
-def test_a_dispatcher_label_skips_a_run_with_no_exec_header(
+@pytest.mark.parametrize("transcript", ["none", "interactive-turn"])
+def test_the_dispatcher_label_skips_any_codex_turn(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, transcript: str,
 ) -> None:
-    """The contract for a host with no headless signal (agy, or
-    `codex exec --ephemeral`): the dispatcher sets
-    `CLAUDE_CODE_ENTRYPOINT=sdk-cli` in the worker's environment."""
+    """The primary signal, and the only one for `codex exec --ephemeral`
+    and for a host with no headless signal of its own."""
     monkeypatch.setenv("CLAUDE_CODE_ENTRYPOINT", "sdk-cli")
-    path = None if transcript == "none" else _rollout(tmp_path, "cli")
+    path = None if transcript == "none" else _rollout(tmp_path, [(_T1, "user")])
     assert _turn(tmp_path, path) == []
+
+
+@pytest.mark.timeout(30)
+def test_a_claude_payload_is_not_read_as_codex(tmp_path: Path) -> None:
+    payload = _payload("UserPromptSubmit", _rollout(tmp_path, [(_T1, "exec")]), tmp_path)
+    del payload["turn_id"]
+    _run(payload)
+    assert _roles(tmp_path) == ["user"]
+
+
+# --- the parser never raises (called directly, so nothing masks a raise) ----
+
+def _rollout_line(tmp_path: Path, line: str, header: str | None = None) -> str:
+    return str(_write(tmp_path, [header if header is not None else _header(), line]))
+
+
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize("line", [
+    json.dumps(["task_started", _T1]),
+    json.dumps({"type": "event_msg", "payload": ["task_started", _T1]}),
+    json.dumps({"type": "event_msg", "payload": {"type": "task_started",
+                "turn_id": _T1, "turn_attribution": ["exec"]}}),
+    json.dumps({"type": "response_item", "payload": {"type": "task_started",
+                "turn_id": _T1, "turn_attribution": {"turn_trigger": "exec"}}}),
+    "[" * 100_000 + "task_started",
+], ids=["record-list", "payload-list", "attribution-list", "not-event-msg", "deep"])
+def test_a_malformed_turn_record_is_not_exec(tmp_path: Path, line: str) -> None:
+    assert print_mode.is_codex_exec_turn(_rollout_line(tmp_path, line), _SID, _T1) is False
+
+
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize("header", [
+    json.dumps(["session_meta"]),
+    json.dumps({"type": "session_meta", "payload": [_SID]}),
+    json.dumps({"type": "event_msg", "payload": {"session_id": _SID}}),
+], ids=["header-list", "header-payload-list", "header-not-session-meta"])
+def test_a_malformed_header_is_not_exec(tmp_path: Path, header: str) -> None:
+    path = _rollout_line(tmp_path, _turn_start(_T1), header=header)
+    assert print_mode.is_codex_exec_turn(path, _SID, _T1) is False
+
+
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize("args", [
+    (7, _SID, _T1), ("PATH", 7, _T1), ("PATH", _SID, None), ("PATH", "", _T1),
+    ("PATH", _SID, ""),
+], ids=["path-int", "session-int", "turn-none", "session-empty", "turn-empty"])
+def test_non_string_arguments_are_not_exec(tmp_path: Path, args: tuple[object, ...]) -> None:
+    path = _rollout_line(tmp_path, _turn_start(_T1))
+    resolved = tuple(path if a == "PATH" else a for a in args)
+    assert print_mode.is_codex_exec_turn(*resolved) is False
+
+
+@pytest.mark.timeout(30)
+def test_the_parser_reads_a_well_formed_exec_turn(tmp_path: Path) -> None:
+    """The positive control for the parser tests above."""
+    path = _rollout_line(tmp_path, _turn_start(_T1))
+    assert print_mode.is_codex_exec_turn(path, _SID, _T1) is True
