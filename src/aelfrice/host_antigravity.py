@@ -433,6 +433,19 @@ def _check_handler(event: str, handler: object, lines: list[str]) -> bool:
     return False
 
 
+def _required_tools(event: str, handlers: list[object]) -> list[str]:
+    """Tools a tool-event group's matcher must name, given its `--skip` roles."""
+    if event == EVENT_POST_TOOL:
+        return ["run_command"]
+    skip: set[str] = set()
+    for handler in handlers:
+        command = cast(dict[str, object], handler).get("command") if isinstance(handler, dict) else None
+        if isinstance(command, str):
+            skip |= roles.parse_skip(command_tokens(command))
+    active = tuple(r for r in EVENT_ROLES[event] if r not in skip)
+    return [t for t in _pre_tool_matcher(active).split("|") if t]
+
+
 def _handlers_of(event: str, groups: object, lines: list[str]) -> tuple[list[object], bool]:
     if not isinstance(groups, list):
         lines.append(f"  BROKEN {event}: value is not a list")
@@ -450,10 +463,12 @@ def _handlers_of(event: str, groups: object, lines: list[str]) -> tuple[list[obj
             lines.append(f"  BROKEN {event}: group needs a matcher and a hooks list")
             broken = True
             continue
-        if "run_command" not in matcher.split("|") and event == EVENT_POST_TOOL:
-            lines.append(f"  BROKEN {event}: matcher {matcher!r} misses run_command")
-            broken = True
-        handlers.extend(cast(list[object], inner))
+        inner_handlers = cast(list[object], inner)
+        for tool in _required_tools(event, inner_handlers):
+            if tool not in matcher.split("|"):
+                lines.append(f"  BROKEN {event}: matcher {matcher!r} misses {tool}")
+                broken = True
+        handlers.extend(inner_handlers)
     return handlers, broken
 
 
@@ -461,7 +476,8 @@ def doctor_agy(path: Path | None = None, skills_dir: Path | None = None) -> AgyD
     """Check the aelfrice entry in agy's hooks.json and the skills.
 
     Broken: no entry, ``enabled: false``, an event name agy never fires,
-    a handler whose program is missing, or a timeout in milliseconds.
+    a tool matcher that misses a tool its roles need, a handler whose
+    program is missing, or a timeout in milliseconds.
     Every `AGY_UNSUPPORTED` row is listed without failing.
     """
     hooks_path = path if path is not None else agy_hooks_path()

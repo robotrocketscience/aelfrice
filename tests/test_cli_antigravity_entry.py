@@ -96,3 +96,17 @@ def test_setup_keeps_the_hooks_file_mode(home: Path) -> None:
     assert code == 0, text
     assert "aelfrice" in json.loads(hooks.read_text())
     assert hooks.stat().st_mode & 0o777 == 0o644
+
+
+def test_doctor_fails_a_pre_tool_matcher_without_run_command(home: Path) -> None:
+    code, text = _aelf(home, "setup", "--host", "antigravity")
+    assert code == 0, text
+    code, text = _aelf(home, "doctor", "--host", "antigravity")
+    assert code == 0, text
+    hooks = _config(home) / "hooks.json"
+    data = json.loads(hooks.read_text())
+    data["aelfrice"]["PreToolUse"][0]["matcher"] = "read_file|invoke_subagent"
+    hooks.write_text(json.dumps(data))
+    code, text = _aelf(home, "doctor", "--host", "antigravity")
+    assert code == 1, text
+    assert "BROKEN PreToolUse: matcher 'read_file|invoke_subagent' misses run_command" in text

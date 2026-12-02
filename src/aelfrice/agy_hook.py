@@ -51,11 +51,11 @@ from aelfrice.agy_payload import (
     ROLE_STOP,
     ROLE_TRANSCRIPT,
     ROLE_USER_PROMPT,
+    parse_skip,
 )
 from aelfrice.stream_encoding import read_payload_text
 
 
-SKIP_FLAG: Final[str] = "--skip"
 MAX_PAYLOAD_CHARS: Final[int] = 4 * 1024 * 1024
 STOP_ALLOW: Final[dict[str, object]] = {"decision": "stop"}
 EMPTY: Final[dict[str, object]] = {}
@@ -66,20 +66,6 @@ _PRE_ISSUE_DEFAULT_REASON: Final[str] = (
 
 # A hook entrypoint taking (stdin, stdout, stderr) keyword streams.
 _StreamHook = Callable[..., int]
-
-
-def parse_skip(argv: list[str]) -> frozenset[str]:
-    """Roles named by `--skip a,b` (repeatable); unknown names are ignored."""
-    skipped: set[str] = set()
-    for i, arg in enumerate(argv):
-        value: str | None = None
-        if arg == SKIP_FLAG and i + 1 < len(argv):
-            value = argv[i + 1]
-        elif arg.startswith(SKIP_FLAG + "="):
-            value = arg.split("=", 1)[1]
-        if value:
-            skipped.update(v.strip() for v in value.split(","))
-    return frozenset(skipped & ALL_ROLES)
 
 
 def _call(fn: _StreamHook, payload: Mapping[str, object], stderr: IO[str]) -> str:

@@ -44,6 +44,23 @@ ALL_ROLES: Final[frozenset[str]] = frozenset({
     ROLE_SEARCH_BASH, ROLE_PRE_ISSUE, ROLE_AGENT_CONTEXT, ROLE_COMMIT,
 })
 
+SKIP_FLAG: Final[str] = "--skip"
+
+
+def parse_skip(argv: list[str]) -> frozenset[str]:
+    """Roles named by `--skip a,b` (repeatable); unknown names are ignored."""
+    skipped: set[str] = set()
+    for i, arg in enumerate(argv):
+        value: str | None = None
+        if arg == SKIP_FLAG and i + 1 < len(argv):
+            value = argv[i + 1]
+        elif arg.startswith(SKIP_FLAG + "="):
+            value = arg.split("=", 1)[1]
+        if value:
+            skipped.update(v.strip() for v in value.split(","))
+    return frozenset(skipped & ALL_ROLES)
+
+
 SHELL_TOOL: Final[str] = "run_command"
 SUBAGENT_TOOL: Final[str] = "invoke_subagent"
 
