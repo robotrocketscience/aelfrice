@@ -758,7 +758,7 @@ def _mark_codex_exec_turn(payload: dict[str, object]) -> None:
     turn_id = payload.get("turn_id")
     if path is None or not isinstance(turn_id, str):
         return
-    from aelfrice.session_ring import _atomic_write  # noqa: PLC0415
+    from aelfrice.session_ring import _atomic_write  # noqa: PLC0415  # pyright: ignore[reportPrivateUsage]
 
     _atomic_write(path, turn_id)
     cutoff = datetime.now(timezone.utc).timestamp() - CODEX_EXEC_MARKER_MAX_AGE_S
