@@ -977,7 +977,7 @@ session's label and be captured. An interactive session started from an SDK proc
 matches what you want.
 
 Codex runs hooks with the environment it was started in, so a `codex exec`
-run started from an interactive Claude Code session carries that session's
+run started from an interactive Claude session carries that session's
 `cli` label. If you start Codex, or any other host, from a script or a
 manager session, set `CLAUDE_CODE_ENTRYPOINT=sdk-cli` in the environment
 you start it with. This works on a host that passes its environment to its

@@ -44,7 +44,7 @@ def _pinned_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     # No Stop-cadence ingest: the tests read the turn log, not a store.
     monkeypatch.setenv("AELFRICE_INGEST_STOP_FLUSH_TURNS", "0")
     monkeypatch.delenv("AELFRICE_CAPTURE_PRINT_MODE", raising=False)
-    # The label an interactive Claude Code session passes to its children.
+    # The label an interactive Claude session passes to its children.
     monkeypatch.setenv("CLAUDE_CODE_ENTRYPOINT", "cli")
     work = tmp_path / "proc-cwd"
     work.mkdir()
