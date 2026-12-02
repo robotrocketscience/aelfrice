@@ -463,10 +463,15 @@ taken from the first stage: `grep foo src/ | head -3` lifts `foo`
 -f`/`-F`/`--follow`/`--retry` isn't a filter, and the command with
 it doesn't parse. The command is split at `&&`, `;` and `|` outside
 quotes and backslash escapes; a command that still holds one of
-those inside quotes (`grep "x | head f"`) is skipped. `git grep -e
-foo` takes the `-e` value as the query. Tokens after `--` are paths,
-so `git grep foo -- -e bar` lifts `foo` and `git grep -- foo` skips.
-A pattern file (`-f`, `-fFILE`, `--file`) skips. `||`, `|&`, `&`,
+those inside quotes (`grep "x | head f"`) is skipped. `git grep`
+takes the value of its first pattern option as the query, in any of
+git's forms (`-e foo`, `-efoo`, `-ie foo`, `--regexp foo`,
+`--regexp=foo`), and otherwise its first positional; value-taking
+short options read their value attached or from the next token
+(`-A3`, `-iA 3`). Tokens after `--` are paths, so `git grep foo --
+-e bar` lifts `foo` and `git grep -- foo` skips. A pattern file
+(`-f FILE`, `-fFILE`, `--file`, `--file=FILE`) or an abbreviated
+`--regexp` or `--file` skips. `||`, `|&`, `&`,
 `;;`, an open quote, an unquoted `#` that starts a word (a comment,
 so `echo ready # ; grep foo f` skips), an unquoted `(`, `)`, `<`,
 `>` or backtick (spaced or not, so `(cd x && grep foo f)` and `grep

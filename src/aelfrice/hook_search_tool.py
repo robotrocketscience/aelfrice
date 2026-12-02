@@ -161,6 +161,14 @@ _RG_FLAGS_WITH_ARG: Final[frozenset[str]] = frozenset(_GREP_FLAGS_WITH_ARG | {
 _GIT_GREP_FLAGS_WITH_ARG: Final[frozenset[str]] = frozenset(_GREP_FLAGS_WITH_ARG | {
     "--max-depth", "--threads",
 })
+# `git grep` short options that take a value, attached (`-A3`) or as the
+# next token (`-A 3`), anywhere in a cluster (`-iA 3`). `-e` and `-f`
+# are handled on their own.
+_GIT_GREP_SHORT_WITH_ARG: Final[frozenset[str]] = frozenset("ABCm")
+# Git accepts any unambiguous prefix of a long option, so `--reg foo` is
+# `--regexp foo`; `_parse_git_grep` reads only the full names.
+_GIT_GREP_LONG_PATTERN: Final[str] = "regexp"
+_GIT_GREP_LONG_FILE: Final[str] = "file"
 # Git global options that sit between `git` and the subcommand and
 # take a separate value: `git -C repo grep foo`.
 _GIT_GLOBAL_FLAGS_WITH_ARG: Final[frozenset[str]] = frozenset({
@@ -420,37 +428,75 @@ def _parse_grep_like(tokens: list[str], flags_with_arg: frozenset[str]) -> str |
     return None
 
 
-def _parse_git_grep(tokens: list[str]) -> str | None:
-    """Walk `git grep` tokens; an `-e` value is the query.
+def _option_value(opts: list[str], i: int, attached: str) -> tuple[str, int] | None:
+    """(value, index of the next token) for an option at `opts[i]`.
 
-    The positionals after `-e PATTERN` are revisions or paths
-    (`git grep -e foo -- src`), so the first `-e` value wins over them.
-    Everything after `--` is a path, never an option or a pattern
-    (`git grep foo -- -e bar` searches for `foo`). A pattern file
-    anywhere before `--` (`-f FILE`, `-fFILE`, `f` in a short-option
-    cluster, `--file`) means the query isn't on the line: `None`.
+    `attached` is the value written into the option token itself
+    (`-efoo`, `--regexp=foo`); empty means it is the next token, which
+    must exist and not be an abort token.
+    """
+    if attached:
+        return attached, i + 1
+    if i + 1 >= len(opts) or opts[i + 1] in _BASH_ABORT_TOKENS:
+        return None
+    return opts[i + 1], i + 2
+
+
+def _parse_git_grep(tokens: list[str]) -> str | None:
+    """Walk `["git-grep", *args]`; a pattern option's value is the query.
+
+    Git's option forms are read in full: `-e PAT`, `-ePAT`, `-ie PAT`,
+    `--regexp PAT` and `--regexp=PAT` give the pattern, and the
+    positionals after one are revisions or paths, so the first pattern
+    option wins. With no pattern option the first positional is the
+    pattern. Everything after `--` is a path (`git grep foo -- -e bar`
+    searches for `foo`). A pattern file (`-f FILE`, `-fFILE`, `f` in a
+    short-option cluster, `--file`, `--file=FILE`) or an abbreviated
+    `--regexp`/`--file` means the query isn't readable here: `None`.
     """
     end = tokens.index("--") if "--" in tokens else len(tokens)
     opts = tokens[:end]
     query: str | None = None
-    i = 0
+    positional: str | None = None
+    i = 1  # opts[0] is the folded command name
     while i < len(opts):
         t = opts[i]
-        if t == "-e":
-            if query is None:
-                if i + 1 >= len(opts) or opts[i + 1] in _BASH_ABORT_TOKENS:
-                    return None
-                query = opts[i + 1]
-            i += 2
-            continue
-        if t.startswith("--file") or (
-            t.startswith("-") and not t.startswith("--") and "f" in t[1:]
-        ):
+        if t in _BASH_ABORT_TOKENS:
             return None
-        i += 2 if t in _GIT_GREP_FLAGS_WITH_ARG else 1
-    if query is not None:
-        return query
-    return _parse_grep_like(opts, _GIT_GREP_FLAGS_WITH_ARG)
+        if t.startswith("--"):
+            name, eq, attached = t[2:].partition("=")
+            if name == _GIT_GREP_LONG_PATTERN:
+                taken = _option_value(opts, i, attached if eq else "")
+                if taken is None or (eq and not attached):
+                    return None
+                query = query if query is not None else taken[0]
+                i = taken[1]
+                continue
+            if _GIT_GREP_LONG_PATTERN.startswith(name) or _GIT_GREP_LONG_FILE.startswith(name):
+                return None
+            i += 2 if (not eq and t in _GIT_GREP_FLAGS_WITH_ARG) else 1
+            continue
+        if t.startswith("-") and len(t) > 1:
+            nxt = i + 1
+            for j, c in enumerate(t[1:], start=1):
+                if c == "f":
+                    return None
+                if c == "O":  # optional value, only ever attached
+                    break
+                if c == "e" or c in _GIT_GREP_SHORT_WITH_ARG:
+                    taken = _option_value(opts, i, t[j + 1:])
+                    if taken is None:
+                        return None
+                    if c == "e" and query is None:
+                        query = taken[0]
+                    nxt = taken[1]
+                    break
+            i = nxt
+            continue
+        if positional is None:
+            positional = t
+        i += 1
+    return query if query is not None else positional
 
 
 def _parse_find(tokens: list[str]) -> str | None:
