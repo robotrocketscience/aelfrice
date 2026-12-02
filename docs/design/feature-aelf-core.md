@@ -76,7 +76,7 @@ Later changes to this definition:
   minimum Beta(3,1), i.e., two positive events and zero harmful, or any other
   multi-event majority-positive shape. This reasoning holds only from a
   Beta(1,1) start, which is why `MIN_FEEDBACK_EVENTS` exists.
-- **`MIN_FEEDBACK_EVENTS = 2`** — the same two events the mass threshold
+- **`MIN_FEEDBACK_EVENTS = 2`**: the same two events the mass threshold
   meant to require, counted directly, so a type prior can't stand in for
   them.
 
