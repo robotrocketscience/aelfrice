@@ -6370,6 +6370,14 @@ def _cmd_setup_antigravity(
     except ValueError as exc:  # JSONDecodeError, or a top level that isn't an object
         print(f"setup aborted: cannot read {path} as a JSON object ({exc}); nothing was changed", file=out)  # type: ignore[arg-type]
         return 1
+    if result.foreign:
+        print(
+            f"setup aborted: the \"aelfrice\" entry in {path} holds handlers "
+            "or keys setup doesn't write; nothing was changed. Rename or "
+            "remove that entry, then rerun setup.",
+            file=out,  # type: ignore[arg-type]
+        )
+        return 1
     verb ="installed" if result.changed else "already current:"
     print(
         f"{verb} Antigravity hooks in {result.path} "
@@ -6443,9 +6451,15 @@ def _cmd_unsetup_antigravity(
     except ValueError as exc:  # JSONDecodeError, or a top level that isn't an object
         print(f"unsetup aborted: cannot read {path} as a JSON object ({exc}); nothing was changed", file=out)  # type: ignore[arg-type]
         return 1
-    # The transaction's sibling lock file is setup's, not the user's.
-    path.with_name(path.name + ".lock").unlink(missing_ok=True)
-    if result.changed:
+    # The sibling hooks.json.lock stays: deleting it lets a writer still
+    # waiting on the old file and one locking a new file both proceed.
+    if result.foreign:
+        print(
+            f"unsetup left the \"aelfrice\" entry in {path}: it holds "
+            "handlers or keys setup doesn't write. Remove it by hand.",
+            file=out,  # type: ignore[arg-type]
+        )
+    elif result.changed:
         print(f"removed the aelfrice entry from {result.path}", file=out)  # type: ignore[arg-type]
     else:
         print(f"no aelfrice entry in {result.path}", file=out)  # type: ignore[arg-type]
@@ -6457,7 +6471,7 @@ def _cmd_unsetup_antigravity(
         )
     for msg in sk.failed:
         print(f"[warn] antigravity skill: {msg}", file=out)  # type: ignore[arg-type]
-    return 0
+    return 1 if result.foreign else 0
 
 
 def _cmd_doctor_antigravity(args: argparse.Namespace, out: object) -> int:

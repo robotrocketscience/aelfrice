@@ -51,24 +51,71 @@ def _config(home: Path) -> Path:
     return home / ".gemini" / "config"
 
 
-def test_unsetup_leaves_no_lock_file(home: Path) -> None:
+def test_unsetup_keeps_the_lock_file(home: Path) -> None:
+    """Deleting hooks.json.lock lets a writer waiting on the old file and
+    one locking a new file at the same path both go ahead."""
     code, text = _aelf(home, "setup", "--host", "antigravity")
     assert code == 0, text
     code, text = _aelf(home, "unsetup", "--host", "antigravity")
     assert code == 0, text
     assert "removed the aelfrice entry" in text
-    assert sorted(p.name for p in _config(home).iterdir() if p.name != "skills") == ["hooks.json"]
+    assert sorted(p.name for p in _config(home).iterdir() if p.name != "skills") == [
+        "hooks.json", "hooks.json.lock",
+    ]
+
+
+_FOREIGN_ENTRIES: list[object] = [
+    {"enabled": False},
+    {"Stop": [{"type": "command", "command": "/opt/mine/stop.sh", "timeout": 5}]},
+    {"PreToolUse": [{"matcher": "run_command", "hooks": [
+        {"type": "command", "command": "/opt/mine/guard.sh"}]}]},
+    [1, 2],
+]
+
+
+@pytest.mark.parametrize("entry", _FOREIGN_ENTRIES)
+def test_setup_and_unsetup_leave_an_aelfrice_entry_they_did_not_write(
+    home: Path, entry: object,
+) -> None:
+    """agy group names are the user's choice, so the name alone proves nothing."""
+    _config(home).mkdir(parents=True)
+    hooks = _config(home) / "hooks.json"
+    original = json.dumps({"aelfrice": entry, "mine": {}}, indent=2) + "\n"
+    hooks.write_text(original)
+    code, text = _aelf(home, "setup", "--host", "antigravity")
+    assert code == 1, text
+    assert "setup doesn't write" in text
+    assert hooks.read_text() == original
+    code, text = _aelf(home, "unsetup", "--host", "antigravity")
+    assert code == 1, text
+    assert "Remove it by hand" in text
+    assert hooks.read_text() == original
+
+
+def test_setup_replaces_its_own_entry_and_unsetup_removes_it(
+    home: Path,
+) -> None:
+    """The ownership check passes the entry an earlier setup wrote."""
+    code, text = _aelf(home, "setup", "--host", "antigravity", "--no-commit-ingest")
+    assert code == 0, text
+    code, text = _aelf(home, "setup", "--host", "antigravity")
+    assert code == 0, text
+    assert "installed Antigravity hooks" in text
+    code, text = _aelf(home, "unsetup", "--host", "antigravity")
+    assert code == 0, text
+    assert json.loads((_config(home) / "hooks.json").read_text()) == {}
 
 
 def test_unsetup_keeps_a_non_object_aelfrice_value(home: Path) -> None:
-    """Setup always writes an object; any other value is the user's."""
+    """Setup always writes an object; any other value is the user's, and
+    unsetup says it left it."""
     _config(home).mkdir(parents=True)
     hooks = _config(home) / "hooks.json"
     original = '{"aelfrice": 5, "mine": 1}\n'
     hooks.write_text(original)
     code, text = _aelf(home, "unsetup", "--host", "antigravity")
-    assert code == 0, text
-    assert "removed the aelfrice entry" not in text
+    assert code == 1, text
+    assert "Remove it by hand" in text
     assert hooks.read_text() == original
 
 

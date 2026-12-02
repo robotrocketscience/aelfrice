@@ -84,6 +84,35 @@ def test_uninstall_removes_only_the_owned_key(tmp_path: Path, hook_cmd: str) -> 
     assert not ha.uninstall_agy_hooks(tmp_path / "missing.json").changed
 
 
+def test_ownership_is_read_from_the_entry_shape(hook_cmd: str) -> None:
+    assert ha.is_owned_entry(ha.desired_agy_hooks(hook_cmd))
+    assert ha.is_owned_entry(ha.desired_agy_hooks(hook_cmd, skip=frozenset({"stop"})))
+    # An entry an earlier setup wrote, matching invoke_subagent, is still setup's.
+    older = json.loads(json.dumps(ha.desired_agy_hooks(hook_cmd)))
+    older["PreToolUse"][0]["matcher"] = "run_command|invoke_subagent"
+    assert ha.is_owned_entry(older)
+    disabled = {**ha.desired_agy_hooks(hook_cmd), "enabled": False}
+    assert not ha.is_owned_entry(disabled)
+    extra = json.loads(json.dumps(ha.desired_agy_hooks(hook_cmd)))
+    extra["Stop"].append({"type": "command", "command": "/opt/mine/stop.sh"})
+    assert not ha.is_owned_entry(extra)
+    renamed = json.loads(json.dumps(ha.desired_agy_hooks(hook_cmd)))
+    renamed["Stop"][0]["command"] = "/opt/mine/aelf-agy-hook-wrapper"
+    assert not ha.is_owned_entry(renamed)
+    assert not ha.is_owned_entry([])
+
+
+def test_install_and_uninstall_leave_a_foreign_entry(tmp_path: Path, hook_cmd: str) -> None:
+    path = tmp_path / "hooks.json"
+    original = {"aelfrice": {"Stop": [{"type": "command", "command": "/opt/mine/stop.sh"}]}}
+    path.write_text(json.dumps(original))
+    installed = ha.install_agy_hooks(path, hook_cmd)
+    assert installed.foreign and not installed.changed
+    removed = ha.uninstall_agy_hooks(path)
+    assert removed.foreign and not removed.changed
+    assert _load(path) == original
+
+
 def test_uninstall_leaves_an_empty_object(tmp_path: Path, hook_cmd: str) -> None:
     path = tmp_path / "hooks.json"
     ha.install_agy_hooks(path, hook_cmd)

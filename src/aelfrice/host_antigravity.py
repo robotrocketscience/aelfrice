@@ -11,7 +11,10 @@ Design constraints:
 
 - **One owned key.** agy merges every top-level key of hooks.json as a
   named hook, so setup replaces only ``"aelfrice"`` and keeps every other
-  key as is. Unsetup removes only that key.
+  key as is. Unsetup removes only that key. agy lets users name a group
+  anything, so the name alone doesn't prove setup wrote it: setup and
+  unsetup touch the key only when it holds exactly what setup writes
+  (`is_owned_entry`).
 - **Unknown event names are dropped silently by agy**, so `doctor` fails
   on any event under the aelfrice key that agy does not fire.
 - **Timeouts are seconds** (agy's unit), summed over the roles one event
@@ -182,14 +185,78 @@ def desired_agy_hooks(
 
 @dataclass(frozen=True)
 class AgyHooksResult:
-    """Outcome of `install_agy_hooks` / `uninstall_agy_hooks`."""
+    """Outcome of `install_agy_hooks` / `uninstall_agy_hooks`.
+
+    `foreign` is True when the ``"aelfrice"`` key holds something setup
+    didn't write; the file is then left as it was.
+    """
     path: Path
     changed: bool
     events: tuple[str, ...]
+    foreign: bool = False
 
 
 def _read(path: Path) -> dict[str, object]:
     return read_settings(path) if path.exists() else {}
+
+
+_HANDLER_KEYS: Final[frozenset[str]] = frozenset({"type", "command", "timeout"})
+_GROUP_KEYS: Final[frozenset[str]] = frozenset({"matcher", "hooks"})
+
+
+def _runs_agy_hook(command: str) -> bool:
+    """True when `command`'s program is `aelf-agy-hook` (`.exe` on Windows)."""
+    tokens = command_tokens(command)
+    if not tokens:
+        return False
+    name = Path(tokens[0]).name
+    if name.lower().endswith(".exe"):
+        name = name[:-4]
+    return name == AGY_HOOK_SCRIPT_NAME
+
+
+def _is_own_handler(handler: object) -> bool:
+    if not isinstance(handler, dict):
+        return False
+    h = cast(dict[str, object], handler)
+    command = h.get("command")
+    return (
+        set(h) <= _HANDLER_KEYS and h.get("type") == "command"
+        and isinstance(command, str) and _runs_agy_hook(command)
+    )
+
+
+def _is_own_group(event: str, group: object) -> bool:
+    if event not in TOOL_EVENTS:
+        return _is_own_handler(group)
+    if not isinstance(group, dict):
+        return False
+    g = cast(dict[str, object], group)
+    inner = g.get("hooks")
+    return (
+        set(g) == _GROUP_KEYS and isinstance(g.get("matcher"), str)
+        and isinstance(inner, list)
+        and all(_is_own_handler(h) for h in cast(list[object], inner))
+    )
+
+
+def is_owned_entry(entry: object) -> bool:
+    """True when `entry` has only what setup writes under ``"aelfrice"``.
+
+    That is: agy event names, each a list of handlers (in matcher groups
+    for tool events) with only `type: command`, `command` and `timeout`,
+    every command running `aelf-agy-hook`. A custom handler, any other
+    key such as ``"enabled": false``, or a value of another shape means
+    the user wrote or edited it.
+    """
+    if not isinstance(entry, dict):
+        return False
+    for event, groups in cast(dict[str, object], entry).items():
+        if event not in AGY_EVENTS or not isinstance(groups, list):
+            return False
+        if not all(_is_own_group(event, g) for g in cast(list[object], groups)):
+            return False
+    return True
 
 
 def install_agy_hooks(
@@ -202,10 +269,13 @@ def install_agy_hooks(
     """Write the aelfrice entry into `path`, keeping every other key.
 
     Joins an open `setup.settings_transaction` for the same path. Writes
-    nothing when the file already holds the same entry.
+    nothing when the file already holds the same entry, or when the
+    ``"aelfrice"`` key holds an entry setup didn't write (`foreign`).
     """
     data = _read(path)
     desired = desired_agy_hooks(command, timeouts_s=timeouts_s, skip=skip)
+    if OWNED_HOOK_KEY in data and not is_owned_entry(data[OWNED_HOOK_KEY]):
+        return AgyHooksResult(path=path, changed=False, events=(), foreign=True)
     changed = data.get(OWNED_HOOK_KEY) != desired
     if changed:
         write_settings(path, {**data, OWNED_HOOK_KEY: desired})
@@ -215,17 +285,19 @@ def install_agy_hooks(
 def uninstall_agy_hooks(path: Path) -> AgyHooksResult:
     """Remove the aelfrice entry from `path`; other keys stay.
 
-    A missing file, a file without the entry, or an entry that is not an
-    object (setup always writes one, so it is the user's) is a no-op. A
-    file left with no keys is written as ``{}`` rather than deleted, so a
-    file the user created stays where they put it.
+    A missing file or a file without the entry is a no-op. An entry setup
+    didn't write (`is_owned_entry`) is left in place and reported as
+    `foreign`. A file left with no keys is written as ``{}`` rather than
+    deleted, so a file the user created stays where they put it.
     """
     if not path.exists():
         return AgyHooksResult(path=path, changed=False, events=())
     data = _read(path)
-    entry = data.get(OWNED_HOOK_KEY)
-    if not isinstance(entry, dict):
+    if OWNED_HOOK_KEY not in data:
         return AgyHooksResult(path=path, changed=False, events=())
+    entry = data[OWNED_HOOK_KEY]
+    if not isinstance(entry, dict) or not is_owned_entry(entry):
+        return AgyHooksResult(path=path, changed=False, events=(), foreign=True)
     events = tuple(cast(dict[str, object], entry))
     write_settings(path, {k: v for k, v in data.items() if k != OWNED_HOOK_KEY})
     return AgyHooksResult(path=path, changed=True, events=events)
