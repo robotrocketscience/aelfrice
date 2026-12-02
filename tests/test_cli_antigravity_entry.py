@@ -70,3 +70,18 @@ def test_unsetup_keeps_a_non_object_aelfrice_value(home: Path) -> None:
     assert code == 0, text
     assert "removed the aelfrice entry" not in text
     assert hooks.read_text() == original
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX symlink")
+def test_setup_writes_through_a_symlinked_hooks_file(home: Path) -> None:
+    dotfile = home / "dotfiles" / "hooks.json"
+    dotfile.parent.mkdir()
+    dotfile.write_text('{"mine": {}}\n')
+    _config(home).mkdir(parents=True)
+    link = _config(home) / "hooks.json"
+    link.symlink_to(dotfile)
+    code, text = _aelf(home, "setup", "--host", "antigravity")
+    assert code == 0, text
+    assert link.is_symlink()
+    assert set(json.loads(dotfile.read_text())) == {"mine", "aelfrice"}
+

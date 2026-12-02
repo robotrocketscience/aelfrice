@@ -2378,6 +2378,10 @@ def _atomic_write(path: Path, data: dict[str, object]) -> None:
 
 
 def _write_settings_file(path: Path, data: dict[str, object]) -> None:
+    # A symlinked settings file (a dotfiles checkout) is written through:
+    # replacing the link would leave the real file without the change.
+    if path.is_symlink():
+        path = Path(os.path.realpath(path))
     path.parent.mkdir(parents=True, exist_ok=True)
     serialized = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
     fd, tmp_name = tempfile.mkstemp(
