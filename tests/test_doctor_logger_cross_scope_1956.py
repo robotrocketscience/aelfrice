@@ -70,6 +70,30 @@ def test_logger_in_both_settings_files_is_reported(tmp_path: Path) -> None:
     assert report.broken == []
 
 
+def test_logger_run_through_a_wrapper_is_reported(tmp_path: Path) -> None:
+    """A logger path passed to an interpreter is still a logger (#1967 review)."""
+    user_logger = _exec(tmp_path / "user-bin" / TRANSCRIPT_LOGGER_SCRIPT_NAME)
+    project_logger = _exec(
+        tmp_path / "proj-venv" / "bin" / TRANSCRIPT_LOGGER_SCRIPT_NAME
+    )
+    user_path = tmp_path / "home" / ".claude" / "settings.json"
+    project_root = tmp_path / "proj"
+    _write(
+        user_path,
+        _logger_settings(f"python3 {user_logger}", TRANSCRIPT_INGEST_EVENTS),
+    )
+    _write(
+        project_root / PROJECT_SETTINGS_RELPATH,
+        _logger_settings(f"bash {project_logger}", TRANSCRIPT_INGEST_EVENTS),
+    )
+
+    report = diagnose(user_settings=user_path, project_root=project_root)
+
+    assert sorted(e.event for e in report.cross_scope_logger_entries) == sorted(
+        TRANSCRIPT_INGEST_EVENTS
+    )
+
+
 def test_identical_logger_command_in_both_files_is_not_reported(
     tmp_path: Path,
 ) -> None:

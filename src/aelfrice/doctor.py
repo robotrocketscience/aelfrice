@@ -1633,9 +1633,24 @@ def _commands_by_event(settings_path: Path, basename: str) -> dict[str, set[str]
                     continue
                 if not isinstance(cmd, str) or not cmd.strip():
                     continue
-                if basename in launcher.command_program_keys(cmd.strip()):
+                if _command_runs(cmd.strip(), basename):
                     found.setdefault(event_name, set()).add(cmd)
     return found
+
+
+def _command_runs(command: str, basename: str) -> bool:
+    """True when `command` runs `basename`, directly or through a wrapper.
+
+    `command_program_keys` reads only the program, so it misses a logger
+    path passed to `python3` or `bash` (#1967 review); any token whose
+    basename matches counts too.
+    """
+    if basename in launcher.command_program_keys(command):
+        return True
+    return any(
+        launcher.launcher_key(tok) == basename
+        for tok in launcher.command_tokens(command)
+    )
 
 
 def find_cross_scope_logger_entries(
