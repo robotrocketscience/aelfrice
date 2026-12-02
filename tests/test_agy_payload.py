@@ -52,6 +52,8 @@ def test_prompt_payload_is_none_without_text() -> None:
 def test_project_dir_falls_back_to_first_workspace() -> None:
     payload = {"workspacePaths": ["", "/w/second"], "hookEventName": "Stop"}
     assert ap.project_dir(payload) == "/w/second"
+    payload["cwd"] = "/w/gone"
+    assert ap.project_dirs(payload) == ["/w/gone", "/w/second"]
 
 
 @pytest.mark.parametrize(

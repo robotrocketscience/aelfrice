@@ -119,6 +119,31 @@ def test_resumed_conversation_gets_baseline_at_first_invocation(
     assert "session_start" not in [c[0] for c in calls]
 
 
+def test_a_missing_cwd_falls_back_to_a_workspace_path(
+    calls: Calls, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`cwd` gone: the hook enters the workspace path, and the hooks get it as `cwd`."""
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    payload = _base("PreInvocation", tmp_path / "gone", invocationNum=0,
+                    workspacePaths=[str(workspace)])
+    _run(payload)
+    assert Path.cwd() == workspace.resolve()
+    assert [c[1].get("cwd") for c in calls if c[0] == "ups"] == [str(workspace)]
+
+
+def test_no_existing_project_folder_runs_no_hook(calls: Calls, tmp_path: Path) -> None:
+    """Neither `cwd` nor a workspace path exists: no store-backed work at all."""
+    out, err = _run(_base("PreInvocation", tmp_path / "gone", invocationNum=0,
+                          workspacePaths=[str(tmp_path / "also-gone")]))
+    assert calls == []
+    assert json.loads(out) == {}
+    assert "no project folder" in err
+    out, _ = _run(_base("PreToolUse", tmp_path / "gone", toolCall=_shell("grep needle .")))
+    assert out == ""
+    assert calls == []
+
+
 def test_a_skipped_baseline_writes_no_marker(calls: Calls, tmp_path: Path) -> None:
     """The marker means a baseline went out; with the role skipped none did."""
     _run(_base("PreInvocation", tmp_path, invocationNum=0), argv=["--skip", "session_start"])

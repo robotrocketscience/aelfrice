@@ -130,22 +130,28 @@ def execution_num(payload: Mapping[str, object]) -> int:
     return _int(payload, "executionNum")
 
 
-def project_dir(payload: Mapping[str, object]) -> str | None:
-    """The session's project directory.
+def project_dirs(payload: Mapping[str, object]) -> list[str]:
+    """Candidate project directories, best first: `cwd`, then each workspace path.
 
     The hook process runs in the folder that holds hooks.json, never the
-    project, so the payload's `cwd` (then the first workspace path) is the
-    only source.
+    project, so the payload is the only source.
     """
+    out: list[str] = []
     cwd = _str(payload, "cwd")
     if cwd is not None:
-        return cwd
+        out.append(cwd)
     paths = payload.get("workspacePaths")
     if isinstance(paths, list):
-        for item in cast(list[object], paths):
-            if isinstance(item, str) and item:
-                return item
-    return None
+        out.extend(
+            item for item in cast(list[object], paths) if isinstance(item, str) and item
+        )
+    return out
+
+
+def project_dir(payload: Mapping[str, object]) -> str | None:
+    """The session's project directory: the first of `project_dirs`, or None."""
+    dirs = project_dirs(payload)
+    return dirs[0] if dirs else None
 
 
 def _base(payload: Mapping[str, object], claude_event: str) -> dict[str, object]:

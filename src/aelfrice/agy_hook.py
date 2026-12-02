@@ -211,11 +211,18 @@ HANDLERS: Final[dict[str, _Handler]] = {
 }
 
 
-def _enter_project(payload: Mapping[str, object]) -> None:
-    """chdir to the session's project; the hook starts in agy's config dir."""
-    cwd = ap.project_dir(payload)
-    if cwd is not None and os.path.isdir(cwd):
-        os.chdir(cwd)
+def _enter_project(payload: Mapping[str, object]) -> dict[str, object] | None:
+    """chdir to the session's project; the hook starts in agy's config dir.
+
+    Tries `cwd`, then each workspace path, and returns the payload with
+    `cwd` set to the folder it entered. None when no candidate is a
+    folder: the store found from agy's config dir would be the wrong one.
+    """
+    for candidate in ap.project_dirs(payload):
+        if os.path.isdir(candidate):
+            os.chdir(candidate)
+            return {**payload, "cwd": candidate}
+    return None
 
 
 def parse_payload(raw: str) -> dict[str, object]:
@@ -233,10 +240,12 @@ def dispatch(
 ) -> dict[str, object] | None:
     """The output object, or None, for one parsed hook fire. May raise."""
     handler = HANDLERS.get(event) if event is not None else None
-    if handler is None:
+    entered = _enter_project(payload) if handler is not None else None
+    if handler is None or entered is None:
+        if handler is not None:
+            stderr.write("aelf-agy-hook: no project folder in the payload exists; skipped\n")
         return _fallback_output(event)
-    _enter_project(payload)
-    return handler(payload, skip, stderr)
+    return handler(entered, skip, stderr)
 
 
 def _fallback_output(event: str | None) -> dict[str, object] | None:
