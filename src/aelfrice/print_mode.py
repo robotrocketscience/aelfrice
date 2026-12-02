@@ -33,7 +33,7 @@ cases -- a harness running `claude -p`, an SDK app -- and a user whose
 setup differs sets the override.
 
 Codex runs hooks with its own environment, so a `codex exec` started from
-an interactive Claude Code session carries that session's `cli` label.
+an interactive Claude session carries that session's `cli` label.
 Its hook payload has no field that marks `codex exec`. The primary signal
 for a dispatched worker on any host is the label: whoever starts it sets
 `CLAUDE_CODE_ENTRYPOINT=sdk-cli` in its environment. Without the label,
