@@ -45,6 +45,11 @@ def pytest_configure(config: pytest.Config) -> None:
         "stage0_harness(needs): the test needs a resource only the stage 0 "
         "harness run gives; it skips when AELF_S0_MAIN_BIN is unset",
     )
+    config.addinivalue_line(
+        "markers",
+        "stage0_setup_stop(row): the test is a setup STAGE_REPORT.md lists as "
+        "failing by design; without AELF_S0_MAIN_BIN it is a strict xfail",
+    )
 
 
 def pytest_collection_modifyitems(
@@ -53,8 +58,11 @@ def pytest_collection_modifyitems(
     """Without AELF_S0_MAIN_BIN, skip the tests only the stage 0 harness can run.
 
     `stage0_main` tests run main's binaries and `stage0_harness` tests need a
-    resource the harness run gives. Every other test here runs only the
-    build's own commands, so it runs wherever pytest does, CI included.
+    resource the harness run gives. `stage0_setup_stop` tests become strict
+    xfails, so CI stays green on them and a fix shows as an XPASS failure;
+    the harness, which sets the variable, still prints their FAIL lines.
+    Every other test here runs only the build's own commands, so it runs
+    wherever pytest does, CI included.
     """
     if os.environ.get("AELF_S0_MAIN_BIN"):
         return
@@ -70,6 +78,15 @@ def pytest_collection_modifyitems(
                 pytest.mark.skip(
                     reason=f"needs {harness.args[0]}, which only the stage 0 "
                     "harness run (run_acceptance.sh) gives; it sets AELF_S0_MAIN_BIN"
+                )
+            )
+        stop = item.get_closest_marker("stage0_setup_stop")
+        if stop is not None:
+            item.add_marker(
+                pytest.mark.xfail(
+                    reason=f"#2034: STAGE_REPORT.md row {stop.args[0]}: a setup "
+                    "that can't run, failing by design",
+                    strict=True,
                 )
             )
 
