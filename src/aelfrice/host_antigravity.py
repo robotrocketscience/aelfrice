@@ -234,7 +234,7 @@ def _is_own_group(event: str, group: object) -> bool:
     g = cast(dict[str, object], group)
     inner = g.get("hooks")
     return (
-        set(g) == _GROUP_KEYS and isinstance(g.get("matcher"), str)
+        frozenset(g) == _GROUP_KEYS and isinstance(g.get("matcher"), str)
         and isinstance(inner, list)
         and all(_is_own_handler(h) for h in cast(list[object], inner))
     )
@@ -296,7 +296,7 @@ def uninstall_agy_hooks(path: Path) -> AgyHooksResult:
     if OWNED_HOOK_KEY not in data:
         return AgyHooksResult(path=path, changed=False, events=())
     entry = data[OWNED_HOOK_KEY]
-    if not isinstance(entry, dict) or not is_owned_entry(entry):
+    if not is_owned_entry(entry):
         return AgyHooksResult(path=path, changed=False, events=(), foreign=True)
     events = tuple(cast(dict[str, object], entry))
     write_settings(path, {k: v for k, v in data.items() if k != OWNED_HOOK_KEY})
