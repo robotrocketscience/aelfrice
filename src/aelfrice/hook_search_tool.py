@@ -212,6 +212,11 @@ _BASH_ALLOWLIST: Final[dict[str, frozenset[str]]] = {
 # backgrounds a job, and neither is a plain sequence.
 _BASH_CHAIN_SEPARATORS: Final[frozenset[str]] = frozenset({"&&", ";"})
 
+# Characters that abort the whole command when `_split_chain` meets one
+# outside quotes, spaced or not: a subshell or group (`(cd x && grep
+# foo f)`), a redirection (`2>/dev/null`), or a backtick substitution.
+_BASH_UNQUOTED_ABORT_CHARS: Final[frozenset[str]] = frozenset("()<>`")
+
 # Commands that may follow a search in a pipeline. Each one only trims,
 # counts, or orders the search's output, so the query still sits in the
 # first stage and lifting it from there cannot pick a wrong query.
@@ -301,15 +306,19 @@ def _git_grep_suffix(tokens: list[str]) -> list[str]:
     return []
 
 
-def _split_chain(command: str) -> list[str] | None:
-    """Split `command` into its commands at `&&` and `;` outside quotes.
+def _split_chain(command: str) -> list[list[str]] | None:
+    """Split `command` into commands at `&&` and `;`, and each command
+    into its pipeline stages at `|`, all outside quotes.
 
     Single quotes, double quotes and backslash escapes are honoured, so
-    `python3 -c 'a; grep x'` stays one command and is never lifted.
-    Returns `None` when a quote is left open: the parser cannot tell
-    where the command ends, so it silent-skips.
+    `python3 -c 'a; grep x'` stays one command and `grep "x | head"`
+    one stage. Returns `None`, so the caller silent-skips, when a quote
+    is left open, on `||` or a bare `&` (which also covers `|&`), on any
+    character in `_BASH_UNQUOTED_ABORT_CHARS`, and on an empty command
+    before the last one (`a; ; grep`, and so `a;; grep`).
     """
-    segments: list[str] = []
+    commands: list[list[str]] = []
+    stages: list[str] = []
     current: list[str] = []
     quote = ""
     escaped = False
@@ -330,20 +339,29 @@ def _split_chain(command: str) -> list[str] | None:
         elif ch in ("'", '"'):
             current.append(ch)
             quote = ch
-        elif ch == ";":
-            segments.append("".join(current))
+        elif ch == ";" or command.startswith("&&", i):
+            if ch == "&":
+                i += 1
+            stages.append("".join(current))
+            if not "".join(stages).strip():
+                return None
+            commands.append(stages)
+            stages, current = [], []
+        elif ch in _BASH_UNQUOTED_ABORT_CHARS or ch == "&":
+            return None
+        elif ch == "|":
+            if command.startswith("|", i + 1):
+                return None
+            stages.append("".join(current))
             current = []
-        elif command.startswith("&&", i):
-            segments.append("".join(current))
-            current = []
-            i += 1
         else:
             current.append(ch)
         i += 1
     if quote:
         return None
-    segments.append("".join(current))
-    return segments
+    stages.append("".join(current))
+    commands.append(stages)
+    return commands
 
 
 def _parse_grep_like(tokens: list[str], flags_with_arg: frozenset[str]) -> str | None:
@@ -381,6 +399,23 @@ def _parse_grep_like(tokens: list[str], flags_with_arg: frozenset[str]) -> str |
     return None
 
 
+def _parse_git_grep(tokens: list[str]) -> str | None:
+    """Walk `git grep` tokens; an `-e` value is the query.
+
+    The positionals after `-e PATTERN` are revisions or paths
+    (`git grep -e foo -- src`), so the first `-e` value wins over them.
+    `-f FILE` reads the patterns from a file and returns `None`.
+    """
+    for i, t in enumerate(tokens):
+        if t == "-f":
+            return None
+        if t == "-e":
+            if i + 1 >= len(tokens) or tokens[i + 1] in _BASH_ABORT_TOKENS:
+                return None
+            return tokens[i + 1]
+    return _parse_grep_like(tokens, _GIT_GREP_FLAGS_WITH_ARG)
+
+
 def _parse_find(tokens: list[str]) -> str | None:
     """Walk `find` tokens; return the `-name` / `-iname` value.
 
@@ -413,21 +448,14 @@ def _parse_fd(tokens: list[str]) -> str | None:
     return _parse_grep_like(tokens, _FD_FLAGS_WITH_ARG)
 
 
-def _first_stage_of_filter_pipeline(tokens: list[str]) -> list[str] | None:
+def _first_stage_of_filter_pipeline(stages: list[list[str]]) -> list[str] | None:
     """Return the tokens of a command's first pipeline stage, or `None`.
 
-    A command with no `|` token is its own first stage. A pipeline is
+    A command with one stage is its own first stage. A pipeline is
     accepted only when every later stage is non-empty and starts with a
     command in `_BASH_PIPE_FILTERS`; anything else returns `None`, so
-    `grep foo src/ | xargs rm` still silent-skips. The caller has already
-    rejected every other abort token, in all stages.
+    `grep foo src/ | xargs rm` still silent-skips.
     """
-    stages: list[list[str]] = [[]]
-    for t in tokens:
-        if t == "|":
-            stages.append([])
-        else:
-            stages[-1].append(t)
     for stage in stages[1:]:
         if not stage or stage[0].rsplit("/", 1)[-1] not in _BASH_PIPE_FILTERS:
             return None
@@ -464,29 +492,31 @@ def _parse_bash_command(command: str) -> tuple[str, str] | None:
         for t in command.split()
     ):
         return None
-    segments = _split_chain(command)
-    if segments is None:
+    commands = _split_chain(command)
+    if commands is None:
         return None
-    for segment in segments:
-        parsed = _parse_single_command(segment)
+    for stages in commands:
+        parsed = _parse_single_command(stages)
         if parsed is not None:
             return parsed
     return None
 
 
-def _parse_single_command(command: str) -> tuple[str, str] | None:
+def _parse_single_command(stages: list[str]) -> tuple[str, str] | None:
     """Lift `(query, command_name)` from one command of a chain.
 
-    Same contract as `_parse_bash_command` for a command with no `&&`
-    or `;`. Any abort token, including a chain separator left inside
-    quotes by a naive split, returns `None`.
+    `stages` are the command's pipeline stages from `_split_chain`. Any
+    abort token in any stage returns `None`: the real separators are
+    already cut, so a `|`, `&&` or `;` token left here sat inside quotes
+    (`grep "x | head f"`), where the whitespace split cannot tell the
+    pattern from the arguments.
     """
-    tokens = command.split()
-    if not tokens:
+    staged = [stage.split() for stage in stages]
+    if not staged[0]:
         return None
-    if any(t != "|" and _is_abort_token(t) for t in tokens):
+    if any(_is_abort_token(t) for tokens in staged for t in tokens):
         return None
-    first_stage = _first_stage_of_filter_pipeline(tokens)
+    first_stage = _first_stage_of_filter_pipeline(staged)
     if first_stage is None:
         return None
     suffix = _strip_command_prefix(first_stage)
@@ -500,6 +530,8 @@ def _parse_single_command(command: str) -> tuple[str, str] | None:
         query = _parse_find(suffix)
     elif cmd in ("fd", "fdfind"):
         query = _parse_fd(suffix)
+    elif cmd == "git-grep":
+        query = _parse_git_grep(suffix)
     else:
         query = _parse_grep_like(suffix, flags_table)
     if query is None:
