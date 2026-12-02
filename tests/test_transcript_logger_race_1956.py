@@ -223,3 +223,31 @@ def test_locked_append_does_not_import_the_store_resolver(tmp_path: Path) -> Non
     assert proc.returncode == 0, proc.stderr.decode("utf-8", "replace")
     assert _user_rows(tmp_path / "transcripts" / tl.TURNS_FILENAME)
     assert proc.stdout.decode().strip().splitlines()[-1] == "False"
+
+
+def test_lock_descriptor_closes_when_the_lock_wait_fails(
+    tdir: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An unexpected error inside the lock wait must not leak the descriptor.
+
+    Code scanning flagged the lock file as possibly never closed (#1967).
+    """
+    opened: list[int] = []
+    real_open = os.open
+
+    def spy_open(path: str, flags: int, mode: int = 0o777) -> int:
+        fd = real_open(path, flags, mode)
+        if str(path).endswith(".lock"):
+            opened.append(fd)
+        return fd
+
+    def failing_lock(fd: int) -> None:
+        raise RuntimeError("synthetic failure inside the lock wait")
+
+    monkeypatch.setattr(os, "open", spy_open)
+    monkeypatch.setattr(file_lock, "try_lock_exclusive", failing_lock)
+    assert _run_main() == 0
+    monkeypatch.undo()
+    assert len(opened) == 1
+    with pytest.raises(OSError):
+        os.fstat(opened[0])

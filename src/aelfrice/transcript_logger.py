@@ -34,6 +34,7 @@ never cross the git boundary.
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -43,6 +44,7 @@ import subprocess  # noqa: F401 — used by _spawn_background_ingest
 import sys
 import time
 import traceback
+from collections.abc import Generator
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import IO, Callable, Final, cast
@@ -405,64 +407,59 @@ def _append_turn(line: dict[str, object]) -> None:
     lock runs it unlocked too, so the hook never blocks or drops a turn.
     """
     path = turns_path()
-    lock_fd = _acquire_turn_lock(path)
-    try:
+    with _turn_lock(path):
         _append_unless_duplicate(path, line)
-    finally:
-        if lock_fd is not None:
-            _release_turn_lock(lock_fd)
 
 
-def _acquire_turn_lock(path: Path) -> int | None:
-    """Lock `<path>.lock` within `_TURN_LOCK_TIMEOUT_SECONDS`, or return None.
+@contextlib.contextmanager
+def _turn_lock(path: Path) -> Generator[None, None, None]:
+    """Hold `<path>.lock` for the block, or run it unlocked.
 
-    #1956. Uses `file_lock` directly rather than `session_ring`, whose
+    #1956. Waits up to `_TURN_LOCK_TIMEOUT_SECONDS`; when the lock is held
+    elsewhere past that, or can't be taken here, the block runs unlocked.
+    Uses `file_lock` directly rather than `session_ring`, whose
     module-level `db_paths` import added about 9 ms to a run with
-    `$AELFRICE_TRANSCRIPTS_DIR` set. None means "run the guard unlocked":
-    the lock is held elsewhere past the timeout, or it can't be taken here.
+    `$AELFRICE_TRANSCRIPTS_DIR` set. One `finally` closes the descriptor
+    whatever the wait or the block raises (#1967).
     """
-    from aelfrice.file_lock import try_lock_exclusive  # noqa: PLC0415
+    from aelfrice.file_lock import try_lock_exclusive, unlock  # noqa: PLC0415
 
     lock_path = path.with_name(path.name + ".lock")
     try:
         lock_path.parent.mkdir(parents=True, exist_ok=True)
         fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
     except OSError:
-        return None
-    deadline = time.monotonic() + _TURN_LOCK_TIMEOUT_SECONDS
-    while True:
-        try:
-            try_lock_exclusive(fd)
-            return fd
-        except BlockingIOError:
-            # Contention, normalised to BlockingIOError on every backend.
-            if time.monotonic() >= deadline:
+        yield
+        return
+    locked = False
+    try:
+        deadline = time.monotonic() + _TURN_LOCK_TIMEOUT_SECONDS
+        while True:
+            try:
+                try_lock_exclusive(fd)
+                locked = True
                 break
-            time.sleep(_TURN_LOCK_POLL_SECONDS)
+            except BlockingIOError:
+                # Contention, normalised to BlockingIOError on every backend.
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(_TURN_LOCK_POLL_SECONDS)
+            except OSError:
+                # The file system can't lock: nothing to wait for.
+                break
+        yield
+    finally:
+        if locked:
+            try:
+                unlock(fd)
+            except OSError:
+                # Closing the descriptor below releases the lock anyway.
+                pass
+        try:
+            os.close(fd)
         except OSError:
-            # The file system can't lock: nothing to wait for.
-            break
-    _close_quietly(fd)
-    return None
-
-
-def _release_turn_lock(fd: int) -> None:
-    from aelfrice.file_lock import unlock  # noqa: PLC0415
-
-    try:
-        unlock(fd)
-    except OSError:
-        # Closing the descriptor below releases the lock anyway.
-        pass
-    _close_quietly(fd)
-
-
-def _close_quietly(fd: int) -> None:
-    try:
-        os.close(fd)
-    except OSError:
-        # Best-effort: the descriptor is unusable either way.
-        pass
+            # Best-effort: the descriptor is unusable either way.
+            pass
 
 
 def _append_unless_duplicate(path: Path, line: dict[str, object]) -> None:
