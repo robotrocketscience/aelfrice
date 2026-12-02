@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import itertools
 import json
 import os
 import re
@@ -773,27 +774,25 @@ def _mark_codex_exec_turn(payload: dict[str, object]) -> None:
 
     One small file per session holds the turn id, replaced atomically on
     each marked prompt, so the Stop for the same turn reads the prompt's
-    decision instead of the rollout. Markers older than
-    `CODEX_EXEC_MARKER_MAX_AGE_S` are swept here.
+    decision instead of the rollout. A failed write raises, and the caller
+    then captures the prompt; a failed sweep of markers older than
+    `CODEX_EXEC_MARKER_MAX_AGE_S` does not.
     """
     path = _codex_exec_marker(payload.get("session_id"))
     turn_id = payload.get("turn_id")
     if path is None or not isinstance(turn_id, str):
         return
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{secrets.token_hex(4)}.tmp")
-    tmp.write_text(turn_id, encoding="utf-8")
-    os.replace(tmp, path)
+    from aelfrice.session_ring import _atomic_write  # noqa: PLC0415
+
+    _atomic_write(path, turn_id)
     cutoff = datetime.now(timezone.utc).timestamp() - CODEX_EXEC_MARKER_MAX_AGE_S
-    with os.scandir(path.parent) as entries:
-        for i, entry in enumerate(entries):
-            if i >= _CODEX_EXEC_MARKER_SWEEP_MAX:
-                break
-            try:
+    try:
+        with os.scandir(path.parent) as entries:
+            for entry in itertools.islice(entries, _CODEX_EXEC_MARKER_SWEEP_MAX):
                 if entry.is_file(follow_symlinks=False) and entry.stat().st_mtime < cutoff:
                     os.unlink(entry.path)
-            except OSError:
-                continue
+    except OSError:
+        pass  # the mark is written; a failed sweep must not undo the skip
 
 
 def _codex_exec_turn_marked(payload: dict[str, object]) -> bool:
