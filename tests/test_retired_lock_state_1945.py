@@ -219,6 +219,28 @@ def test_retire_with_feedback_clears_lock_for_every_automatic_pass(
     assert _raw_lock_fields(isolated_db, bid) == (LOCK_NONE, None, None)
 
 
+def test_retire_user_force_clears_the_user_store_lock(
+    isolated_db: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`retire --user` (#1946) ends a user-store lock as the repository
+    form does, and leaves the repository store alone."""
+    user_db = tmp_path / "user.db"
+    monkeypatch.setenv("AELFRICE_USER_DB", str(user_db))
+    bid = _seed_locked(user_db)
+    code, out = _run("retire", "--force", "--user", bid)
+    assert code == 0, out
+    assert _raw_lock_fields(user_db, bid) == (LOCK_NONE, None, None)
+    assert _sources(user_db, bid) == [
+        ("user_retired_force", -1.0),
+        (FEEDBACK_SOURCE_LOCK_RETIRE, 0.0),
+    ]
+    s = MemoryStore(str(isolated_db))
+    try:
+        assert s.get_belief(bid, include_retired=True) is None
+    finally:
+        s.close()
+
+
 def test_status_after_retire_force_reports_zero_locks(isolated_db: Path) -> None:
     bid = _seed_locked(isolated_db)
     _run("retire", "--force", bid)
