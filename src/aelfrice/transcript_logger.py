@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import itertools
 import json
 import os
 import re
@@ -727,25 +728,105 @@ def _assistant_text_codex(obj: dict[str, object]) -> str | None:
     return None
 
 
-def _skip_headless(payload: dict[str, object]) -> bool:
+CODEX_EXEC_MARKER_DIRNAME: Final[str] = "codex_exec_turns"
+"""Per-session markers of a Codex turn `codex exec` started, beside the log."""
+
+CODEX_EXEC_MARKER_MAX_AGE_S: Final[int] = 7 * 24 * 3600
+"""A marker older than this is swept when another one is written."""
+
+_CODEX_EXEC_MARKER_SWEEP_MAX: Final[int] = 1024
+"""Most directory entries one sweep looks at."""
+
+
+def _codex_exec_marker(session_id: object) -> Path | None:
+    if not isinstance(session_id, str) or not session_id:
+        return None
+    name = hashlib.sha256(session_id.encode("utf-8")).hexdigest()[:32]
+    return transcripts_dir() / CODEX_EXEC_MARKER_DIRNAME / name
+
+
+def _mark_codex_exec_turn(payload: dict[str, object]) -> None:
+    """Record that this session's current turn was started by `codex exec`.
+
+    One small file per session holds the turn id, replaced atomically on
+    each marked prompt, so the Stop for the same turn reads the prompt's
+    decision instead of the rollout. A failed write raises, and the caller
+    then captures the prompt; a failed sweep of markers older than
+    `CODEX_EXEC_MARKER_MAX_AGE_S` does not.
+    """
+    path = _codex_exec_marker(payload.get("session_id"))
+    turn_id = payload.get("turn_id")
+    if path is None or not isinstance(turn_id, str):
+        return
+    from aelfrice.session_ring import _atomic_write  # noqa: PLC0415  # pyright: ignore[reportPrivateUsage]
+
+    _atomic_write(path, turn_id)
+    cutoff = datetime.now(timezone.utc).timestamp() - CODEX_EXEC_MARKER_MAX_AGE_S
+    try:
+        with os.scandir(path.parent) as entries:
+            for entry in itertools.islice(entries, _CODEX_EXEC_MARKER_SWEEP_MAX):
+                try:
+                    if (entry.is_file(follow_symlinks=False)
+                            and entry.stat(follow_symlinks=False).st_mtime < cutoff):
+                        os.unlink(entry.path)
+                except OSError:
+                    continue  # gone or renamed under another session's sweep
+    except OSError:
+        pass  # the mark is written; a failed sweep must not undo the skip
+
+
+def _codex_exec_turn_marked(payload: dict[str, object]) -> bool:
+    """True when the prompt of this Codex turn was marked as `codex exec`."""
+    path = _codex_exec_marker(payload.get("session_id"))
+    turn_id = payload.get("turn_id")
+    if path is None or not isinstance(turn_id, str):
+        return False
+    try:
+        with path.open("rb") as f:
+            marked = f.read(256)
+    except OSError:
+        return False
+    return marked == turn_id.encode("utf-8")
+
+
+def _skip_headless(payload: dict[str, object], *, at_stop: bool = False) -> bool:
     """True when this hook runs in a headless host session that is not captured.
 
     #1634: a headless session (`claude -p`, an Agent SDK app) is scripted,
     not a user's, so neither handler records it unless capture is
-    configured. The host's entrypoint is the signal; its SESSION_ATTENDED
-    flag is not, because background, daemon, and teammate sessions also set
-    it to 0. The override is read from the payload's `cwd`, the session's
-    project. A malformed or non-bool setting reads as the default, so the
-    turn is skipped; only an exception -- an import error, say -- records it,
-    so a broken install never costs the logger a turn.
+    configured. The host's entrypoint is the primary signal, for every
+    host; the SESSION_ATTENDED flag is not, because background, daemon,
+    and teammate sessions also set it to 0. Without a headless entrypoint,
+    a Codex prompt is headless when the rollout says `codex exec` started
+    its turn (`print_mode.is_codex_exec_turn`); the prompt marks the turn,
+    and its Stop (`at_stop`) reads the mark and never the rollout, so a
+    reply is skipped only when its prompt was. The override is read from
+    the payload's `cwd`, the session's project. A malformed or non-bool
+    setting reads as the default, so the turn is skipped; only an
+    exception -- an import error, say -- records it, so a broken install
+    never costs the logger a turn.
     """
     try:
         from aelfrice.print_mode import (  # noqa: PLC0415
+            CODEX_TURN_ID_KEY,
+            is_codex_exec_turn,
             is_headless_hook_env,
             is_print_mode_capture_enabled,
         )
 
-        if not is_headless_hook_env():
+        headless = is_headless_hook_env()
+        if not headless and CODEX_TURN_ID_KEY in payload:
+            if at_stop:
+                headless = _codex_exec_turn_marked(payload)
+            else:
+                headless = is_codex_exec_turn(
+                    payload.get("transcript_path"),
+                    payload.get("session_id"),
+                    payload.get(CODEX_TURN_ID_KEY),
+                )
+                if headless:
+                    _mark_codex_exec_turn(payload)
+        if not headless:
             return False
         cwd = payload.get("cwd")
         start = Path(cwd) if isinstance(cwd, str) and cwd else None
@@ -963,6 +1044,17 @@ def _stop_payload_assistant_text(payload: dict[str, object]) -> str | None:
 
 
 def _handle_stop(payload: dict[str, object]) -> None:
+    # #1634: a headless session's reply is not recorded, and its transcript
+    # is not read for one. The flush below still runs: it folds turns other
+    # sessions already logged.
+    if not _skip_headless(payload, at_stop=True):
+        _append_stop_reply(payload)
+    # #1011: fold accumulated turns into beliefs without waiting for a
+    # compaction. Fail-soft: a flush error must never break turn logging.
+    _maybe_stop_flush(transcripts_dir())
+
+
+def _append_stop_reply(payload: dict[str, object]) -> None:
     # Ordered adapter (#1051): the payload field wins when present,
     # then the host transcript. Exactly one assistant row is written
     # either way, so a payload field plus a readable rollout cannot
@@ -982,20 +1074,14 @@ def _handle_stop(payload: dict[str, object]) -> None:
         text = ""
     session_id = payload.get("session_id")
     sid = session_id if isinstance(session_id, str) else None
-    # #1634: a headless session's reply is not recorded either. The flush
-    # below still runs: it folds turns other sessions already logged.
-    if not _skip_headless(payload):
-        # #1954: in a live probe the host sent each turn's Stop the same
-        # `prompt_id` as its UserPromptSubmit (7 of 7), so the answer's line
-        # carries its prompt's id.
-        line = _build_turn_line(
-            role="assistant", text=text, session_id=sid, ctx=_turn_context(),
-            prompt_id=payload_prompt_id(payload),
-        )
-        _append_turn(line)
-    # #1011: fold accumulated turns into beliefs without waiting for a
-    # compaction. Fail-soft — a flush error must never break turn logging.
-    _maybe_stop_flush(transcripts_dir())
+    # #1954: in a live probe the host sent each turn's Stop the same
+    # `prompt_id` as its UserPromptSubmit (7 of 7), so the answer's line
+    # carries its prompt's id.
+    line = _build_turn_line(
+        role="assistant", text=text, session_id=sid, ctx=_turn_context(),
+        prompt_id=payload_prompt_id(payload),
+    )
+    _append_turn(line)
 
 
 def _handle_pre_compact(payload: dict[str, object]) -> None:

@@ -311,9 +311,10 @@ temporal_spine_budget = 32
 write_temporal_spine = true
 
 # #1634. Default `false`: a headless host session (entrypoint sdk-cli,
-# sdk-ts, or sdk-py) is not captured, because its prompt is scripted rather
-# than typed by a user. Set to true if you drive aelfrice through the
-# host's SDK on purpose. AELFRICE_CAPTURE_PRINT_MODE env var overrides.
+# sdk-ts, or sdk-py, or a `codex exec` turn) is not captured, because its
+# prompt is scripted rather than typed by a user. Set to true if you drive
+# aelfrice through the host's SDK on purpose. AELFRICE_CAPTURE_PRINT_MODE
+# env var overrides.
 capture_print_mode = false
 
 # #1650. Default `false`. When true, transcript ingest logs each sentence
@@ -947,7 +948,8 @@ Interactive entrypoints, such as `cli`, `claude-vscode`, `remote`, and
   record whose `entrypoint` is headless, and counts it as a skipped line.
   A log from a host that writes no `entrypoint` is ingested as before.
 - The transcript logger records neither the prompt nor the reply when the
-  hook's `CLAUDE_CODE_ENTRYPOINT` is headless. The logger does not use
+  hook's `CLAUDE_CODE_ENTRYPOINT` is headless, or when `codex exec` started
+  the Codex turn. The logger does not use
   `CLAUDE_CODE_SESSION_ATTENDED`, because the host also sets it to `0` for
   background, daemon, and teammate sessions.
 
@@ -960,6 +962,29 @@ but `claude -p` run inside an IDE or desktop session can keep that
 session's label and be captured. An interactive session started from an SDK process can keep
 `sdk-*` and be skipped. If your setup does either, set the override that
 matches what you want.
+
+Codex runs hooks with the environment it was started in, so a `codex exec`
+run started from an interactive Claude session carries that session's
+`cli` label. If you start Codex, or any other host, from a script or a
+manager session, set `CLAUDE_CODE_ENTRYPOINT=sdk-cli` in the environment
+you start it with. This works on a host that passes its environment to its
+hooks, as Codex does.
+
+Without that label, the transcript logger reads the Codex session's rollout
+file, at the payload's `transcript_path`, when a prompt arrives. Codex
+0.173.0 and later record how each turn started: the turn's `task_started`
+record carries a `turn_trigger`, which is `exec` for a turn that `codex
+exec` or `codex exec resume` submits and `user` for one you type. The logger
+skips the prompt when its own turn says `exec`, and skips the reply only
+when it skipped that turn's prompt. Because the turn decides, resuming an
+exec session in the terminal is captured as before. The logger reads only
+an absolute path to a regular file whose first line names the hook's
+session, and only the last 1 MiB of it.
+
+The logger captures the turn when it finds no such record: on Codex before
+0.173.0, for a run with no rollout file, such as `codex exec --ephemeral`,
+and if Codex has not yet written the turn's start when the prompt arrives.
+The entrypoint label covers those cases.
 
 This covers those two capture paths only. The memory-mirror hook doesn't
 check the entrypoint, and the commit-ingest git hook stores nothing.
