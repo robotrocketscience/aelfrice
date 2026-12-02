@@ -6438,8 +6438,12 @@ def _cmd_unsetup_antigravity(
     )
 
     path = hooks_path if hooks_path is not None else agy_hooks_path()
-    with settings_transaction(path):
-        result = uninstall_agy_hooks(path)
+    try:
+        with settings_transaction(path):
+            result = uninstall_agy_hooks(path)
+    except ValueError as exc:  # JSONDecodeError, or a top level that isn't an object
+        print(f"unsetup aborted: cannot read {path} as a JSON object ({exc}); nothing was changed", file=out)  # type: ignore[arg-type]
+        return 1
     # The transaction's sibling lock file is setup's, not the user's.
     path.with_name(path.name + ".lock").unlink(missing_ok=True)
     if result.changed:

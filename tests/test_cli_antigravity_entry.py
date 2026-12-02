@@ -181,3 +181,17 @@ def test_options_the_antigravity_path_reads_are_accepted(home: Path) -> None:
     assert code == 0, text
     entry = json.dumps(json.loads((_config(home) / "hooks.json").read_text())["aelfrice"])
     assert "--skip agent_context,commit_ingest" in entry
+
+
+@pytest.mark.parametrize("original", ["[1, 2]\n", '{\n  // my hook\n  "mine": {}\n}\n'])
+def test_unsetup_on_an_unreadable_hooks_file_reports_without_a_traceback(
+    home: Path, original: str
+) -> None:
+    _config(home).mkdir(parents=True)
+    hooks = _config(home) / "hooks.json"
+    hooks.write_text(original)
+    code, text = _aelf(home, "unsetup", "--host", "antigravity")
+    assert code == 1
+    assert "Traceback" not in text
+    assert "cannot read" in text
+    assert hooks.read_text() == original
