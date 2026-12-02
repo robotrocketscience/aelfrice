@@ -65,6 +65,25 @@ def test_oversized_pre_tool_payload_prints_nothing(env: dict[str, str], tmp_path
     assert done.stdout == b""
 
 
+@pytest.mark.parametrize("event", ["PreToolUse", "Stop"])
+def test_deeply_nested_payload_exits_zero_and_prints_nothing(
+    env: dict[str, str], tmp_path: Path, event: str,
+) -> None:
+    """The parse raises RecursionError; the error path must not parse again.
+
+    A nonzero PreToolUse exit blocks the tool on agy, and with the event
+    unknown the hook prints nothing.
+    """
+    proj = tmp_path / "proj"
+    depth = 200_000
+    data = (
+        '{"hookEventName": "' + event + '", "toolCall": {"name": "run_command", "args": '
+        + "[" * depth + "]" * depth + "}}"
+    ).encode("utf-8")
+    done = _fire(env, proj, data)
+    assert done.stdout == b""
+
+
 def test_undecodable_pre_tool_payload_prints_nothing(env: dict[str, str], tmp_path: Path) -> None:
     """One invalid UTF-8 byte inside the command; `{}` would deny the tool."""
     proj = tmp_path / "proj"

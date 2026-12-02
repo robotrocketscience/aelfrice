@@ -24,8 +24,8 @@ Contract: always exit 0. agy blocks the tool when a PreToolUse hook exits
 non-zero, so any failure is caught, reported on stderr, and turned into
 the pass output. A PreToolUse pass prints nothing (``{}`` would deny the
 tool); every other event prints a JSON object. Input the hook can't read
-(not UTF-8, past `MAX_PAYLOAD_CHARS`, or JSON that doesn't parse) may be a
-PreToolUse, so it prints nothing.
+(past `MAX_PAYLOAD_BYTES`, not UTF-8, or JSON that doesn't parse, nesting
+too deep included) may be a PreToolUse, so it prints nothing.
 """
 from __future__ import annotations
 
@@ -50,10 +50,8 @@ from aelfrice.agy_payload import (
     ROLE_USER_PROMPT,
     parse_skip,
 )
-from aelfrice.stream_encoding import read_payload_text
-
-
-MAX_PAYLOAD_CHARS: Final[int] = 4 * 1024 * 1024
+MAX_PAYLOAD_BYTES: Final[int] = 4 * 1024 * 1024
+_DRAIN_CHUNK_BYTES: Final[int] = 64 * 1024
 STOP_ALLOW: Final[dict[str, object]] = {"decision": "stop"}
 EMPTY: Final[dict[str, object]] = {}
 PRE_ISSUE_BLOCK_CODE: Final[int] = 2
@@ -219,27 +217,25 @@ def _enter_project(payload: Mapping[str, object]) -> None:
         os.chdir(cwd)
 
 
-def dispatch(
-    raw: str, skip: frozenset[str], stderr: IO[str],
-) -> tuple[str | None, dict[str, object] | None]:
-    """(event, output object or None) for one hook fire. May raise."""
+def parse_payload(raw: str) -> dict[str, object]:
+    """The payload object; {} for empty input or a JSON value of another type.
+
+    Raises on JSON that doesn't parse, `RecursionError` for nesting too
+    deep included.
+    """
     obj: object = json.loads(raw) if raw.strip() else {}
-    payload = cast(dict[str, object], obj) if isinstance(obj, dict) else {}
-    event = ap.event_name(payload)
+    return cast(dict[str, object], obj) if isinstance(obj, dict) else {}
+
+
+def dispatch(
+    event: str | None, payload: Mapping[str, object], skip: frozenset[str], stderr: IO[str],
+) -> dict[str, object] | None:
+    """The output object, or None, for one parsed hook fire. May raise."""
     handler = HANDLERS.get(event) if event is not None else None
     if handler is None:
-        return event, _fallback_output(event)
+        return _fallback_output(event)
     _enter_project(payload)
-    return event, handler(payload, skip, stderr)
-
-
-def _event_hint(raw: str) -> str | None:
-    """The event name when the payload parses; used only on the error path."""
-    try:
-        obj: object = json.loads(raw)
-    except (json.JSONDecodeError, ValueError):
-        return None
-    return ap.event_name(cast(dict[str, object], obj)) if isinstance(obj, dict) else None
+    return handler(payload, skip, stderr)
 
 
 def _fallback_output(event: str | None) -> dict[str, object] | None:
@@ -250,6 +246,31 @@ def _fallback_output(event: str | None) -> dict[str, object] | None:
     if event is None or event == ap.EVENT_PRE_TOOL:
         return None
     return STOP_ALLOW if event == ap.EVENT_STOP else EMPTY
+
+
+def read_payload(stdin: IO[str], stderr: IO[str]) -> str | None:
+    """The payload as text, or None when it is past the cap or not UTF-8.
+
+    Reads at most `MAX_PAYLOAD_BYTES` + 1 before decoding anything. Past
+    the cap, the rest is read in chunks and dropped, so the writer isn't
+    left with a broken pipe. A stream without `.buffer` (`io.StringIO` in
+    tests) is read the same way in characters.
+    """
+    buffer: object = getattr(stdin, "buffer", None)
+    source = cast(IO[bytes], buffer) if buffer is not None else stdin
+    head = source.read(MAX_PAYLOAD_BYTES + 1)
+    if len(head) > MAX_PAYLOAD_BYTES:
+        while source.read(_DRAIN_CHUNK_BYTES):
+            pass
+        stderr.write(f"aelf-agy-hook: payload over {MAX_PAYLOAD_BYTES} bytes; skipped\n")
+        return None
+    if isinstance(head, str):
+        return head
+    try:
+        return head.decode("utf-8")
+    except UnicodeDecodeError:
+        stderr.write("aelf-agy-hook: payload is not UTF-8; skipped\n")
+        return None
 
 
 def main(
@@ -264,22 +285,22 @@ def main(
     sout = stdout if stdout is not None else sys.stdout
     serr = stderr if stderr is not None else sys.stderr
     skip = parse_skip(sys.argv[1:] if argv is None else argv)
-    raw = ""
+    # Set once the payload parses; the error path reads it and never
+    # parses again, since the parse may be what raised.
+    event: str | None = None
+    output: dict[str, object] | None = None
     try:
-        text = read_payload_text(sin, serr)
-        if text is None or len(text) > MAX_PAYLOAD_CHARS:
-            if text is not None:
-                serr.write(f"aelf-agy-hook: payload over {MAX_PAYLOAD_CHARS} chars; skipped\n")
-            sout.flush()
-            return 0
-        raw = text
-        # A stray print() in a wrapped hook must not corrupt the one JSON
-        # object agy parses, so process stdout points at stderr meanwhile.
-        with contextlib.redirect_stdout(serr):
-            _, output = dispatch(raw, skip, serr)
+        text = read_payload(sin, serr)
+        if text is not None:
+            payload = parse_payload(text)
+            event = ap.event_name(payload)
+            # A stray print() in a wrapped hook must not corrupt the one JSON
+            # object agy parses, so process stdout points at stderr meanwhile.
+            with contextlib.redirect_stdout(serr):
+                output = dispatch(event, payload, skip, serr)
     except Exception:  # never block agy: report and fall back to the pass output
         traceback.print_exc(file=serr)
-        output = _fallback_output(_event_hint(raw))
+        output = _fallback_output(event)
     if output is not None:
         sout.write(json.dumps(output))
     sout.flush()

@@ -164,6 +164,45 @@ def test_subagent_without_a_spec_list_passes_silently(calls: Calls, tmp_path: Pa
     assert calls == []
 
 
+class _Buffer:
+    """A stdin byte buffer that records the size of every read."""
+
+    def __init__(self, data: bytes) -> None:
+        self.data = data
+        self.pos = 0
+        self.sizes: list[int] = []
+
+    def read(self, n: int = -1) -> bytes:
+        self.sizes.append(n)
+        end = len(self.data) if n < 0 else self.pos + n
+        chunk = self.data[self.pos:end]
+        self.pos += len(chunk)
+        return chunk
+
+
+class _ByteStdin:
+    def __init__(self, data: bytes) -> None:
+        self.buffer = _Buffer(data)
+
+
+def test_payload_read_stops_at_the_cap_before_decoding(calls: Calls) -> None:
+    """No read asks for more than the cap plus one byte, so a huge payload
+    is never held whole or decoded; the rest is drained, and nothing runs."""
+    cap = agy_hook.MAX_PAYLOAD_BYTES
+    big = _ByteStdin(b"[" + b" " * cap + b"]\xff")
+    out, err = io.StringIO(), io.StringIO()
+    assert agy_hook.main(stdin=big, stdout=out, stderr=err, argv=[]) == 0  # type: ignore[arg-type]
+    assert out.getvalue() == ""
+    assert big.buffer.sizes and all(0 < n <= cap + 1 for n in big.buffer.sizes), big.buffer.sizes[:3]
+    assert big.buffer.pos == len(big.buffer.data)
+    assert "over" in err.getvalue()
+    assert calls == []
+    small = _ByteStdin(json.dumps({"hookEventName": "Stop", "executionNum": 0}).encode())
+    out = io.StringIO()
+    agy_hook.main(stdin=small, stdout=out, stderr=io.StringIO(), argv=["--skip", "stop"])  # type: ignore[arg-type]
+    assert json.loads(out.getvalue()) == {"decision": "stop"}
+
+
 def test_unmapped_tool_passes_silently(calls: Calls, tmp_path: Path) -> None:
     call = {"id": "c3", "name": "read_file", "args": {"Path": "/x"}}
     out, _ = _run(_base("PreToolUse", tmp_path, toolCall=call))
