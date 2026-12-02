@@ -110,7 +110,7 @@ Every row runs through one command, `aelf-agy-hook`, which dispatches on
 |---|---|---|
 | retrieval injection (`UserPromptSubmit`) | `PreInvocation`, only when `invocationNum == 0` | output as `injectSteps` `systemMessage` |
 | transcript logger, user half (`UserPromptSubmit`) | `PreInvocation`, `invocationNum == 0` | prompt from `lastUserInput` |
-| transcript logger, assistant half and stop hook (`Stop`) | `Stop` | assistant text from the last `PLANNER_RESPONSE` in `transcriptPath`; a continuation only when `executionNum == 0` |
+| transcript logger, assistant half and stop hook (`Stop`) | `Stop` | assistant text from the last `PLANNER_RESPONSE` after the turn's `USER_INPUT` in `transcriptPath`, so a canceled turn logs no earlier reply; a continuation only when `executionNum == 0` |
 | session-start baseline (`SessionStart`) | `SessionStart`; on resume, the first `PreInvocation` of a conversation with no baseline marker | markers in `~/.aelfrice/antigravity/baseline/` |
 | search-tool hook on Bash (`PreToolUse`) | `PreToolUse` on `run_command`, injected at the next `PreInvocation` | queued per conversation in `~/.aelfrice/antigravity/pending/` |
 | commit ingest (`PostToolUse` on `Bash`) | `PostToolUse`, matcher `run_command` | output read from `steps/<stepIdx>/output.txt` |

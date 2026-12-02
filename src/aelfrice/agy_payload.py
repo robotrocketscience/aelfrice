@@ -79,6 +79,7 @@ MAX_TRANSCRIPT_LINES: Final[int] = 20_000
 
 _MODEL_STEP_TYPE: Final[str] = "PLANNER_RESPONSE"
 _MODEL_SOURCE: Final[str] = "MODEL"
+_USER_STEP_TYPE: Final[str] = "USER_INPUT"
 
 
 def is_antigravity_env(environ: Mapping[str, str] | None = None) -> bool:
@@ -258,11 +259,13 @@ def _read_tail(path: Path, limit: int) -> str:
 
 
 def last_assistant_text(transcript_path: str | None) -> str | None:
-    """The last model reply in an agy transcript, or None.
+    """The last model reply of the current turn in an agy transcript, or None.
 
     Reads at most the file's last `MAX_TRANSCRIPT_TAIL_BYTES`. A model
     step is `type == "PLANNER_RESPONSE"` with `source == "MODEL"`; its
-    reply is `content` (steps that only call tools have none).
+    reply is `content` (steps that only call tools have none). The search
+    stops at the turn's `USER_INPUT` step, so a turn canceled before the
+    model replied returns None rather than the previous turn's reply.
     """
     if not transcript_path:
         return None
@@ -280,6 +283,8 @@ def last_assistant_text(transcript_path: str | None) -> str | None:
         if not isinstance(row, dict):
             continue
         row_d = cast(dict[str, object], row)
+        if row_d.get("type") == _USER_STEP_TYPE:
+            return None
         if row_d.get("type") != _MODEL_STEP_TYPE or row_d.get("source") != _MODEL_SOURCE:
             continue
         content = row_d.get("content")

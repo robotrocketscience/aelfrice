@@ -157,6 +157,37 @@ def test_stop_without_a_model_reply_writes_no_turn_row(env: dict[str, str], tmp_
     ]
 
 
+def test_stop_after_a_canceled_turn_logs_no_earlier_reply(
+    env: dict[str, str], tmp_path: Path,
+) -> None:
+    """A turn canceled before the model replied logs nothing at its Stop.
+
+    The transcript holds a finished turn and then a new `USER_INPUT` with
+    no reply; the previous turn's reply must not be logged again.
+    """
+    proj = tmp_path / "proj"
+    transcript = tmp_path / "t.jsonl"
+
+    def step(kind: str, source: str, content: str) -> str:
+        return json.dumps({"type": kind, "source": source, "content": content}) + "\n"
+
+    transcript.write_text(
+        step("USER_INPUT", "USER_EXPLICIT", "<USER_REQUEST>which port</USER_REQUEST>")
+        + step("PLANNER_RESPONSE", "MODEL", "the port is 7311")
+    )
+    base = {"hookEventName": "Stop", "conversationId": "conv-cancel", "cwd": str(proj),
+            "executionNum": 0, "transcriptPath": str(transcript)}
+    _fire(env, proj, json.dumps({**base, "terminationReason": "NO_TOOL_CALL"}).encode())
+    with transcript.open("a", encoding="utf-8") as fh:
+        fh.write(step("USER_INPUT", "USER_EXPLICIT", "<USER_REQUEST>and the host</USER_REQUEST>"))
+        fh.write(step("PLANNER_RESPONSE", "MODEL", ""))
+    _fire(env, proj, json.dumps({**base, "terminationReason": "USER_CANCELED"}).encode())
+    rows = _turn_rows(env)
+    assert [(r.get("role"), r.get("text")) for r in rows] == [
+        ("assistant", "the port is 7311"),
+    ]
+
+
 def _session_end_batches(db: str, session: str) -> int:
     conn = sqlite3.connect(db)
     try:
