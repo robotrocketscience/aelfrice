@@ -77,6 +77,7 @@ def test_s0_10_rotation_from_is_oldest_kept_row(run: s.RunFolder) -> None:
     )
 
 
+@pytest.mark.stage0_harness("up to 1,400 hook fires in one test")
 @pytest.mark.stage0_case("S0-10")
 def test_s0_10_ring_drops_the_shifted_records(run: s.RunFolder) -> None:
     c = run.case("s0_10ring").seeded(lock=False)
