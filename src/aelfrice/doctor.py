@@ -371,6 +371,8 @@ def diagnose_user_lock_share(
             if os.path.samefile(user_path, store_path):
                 return UserLockShareReport(known=True, user_store=user_path)
         except OSError:
+            # The paths can't be compared, so read the user store as a
+            # separate store; the open below reports it if it's unreadable.
             pass
     ts = now if now is not None else datetime.now(timezone.utc).isoformat()
     try:
@@ -399,6 +401,7 @@ def diagnose_user_lock_share(
         repo_present = (store_path is not None and store_path != ":memory:"
                         and store_file_present(store_path))
     except OSError:
+        # An unreadable repository store leaves every user lock counted.
         pass
     if repo_present and locks and store_path is not None:
         try:
