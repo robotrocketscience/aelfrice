@@ -92,6 +92,25 @@ def test_setup_and_unsetup_leave_an_aelfrice_entry_they_did_not_write(
     assert hooks.read_text() == original
 
 
+@pytest.mark.parametrize("original", [
+    '{\n  // my hook\n  "mine": {}\n}\n',
+    json.dumps({"aelfrice": {"enabled": False}}) + "\n",
+])
+def test_uninstall_fails_when_the_hook_teardown_fails(home: Path, original: str) -> None:
+    """A hooks file unsetup can't read, or an entry it leaves, means hooks may
+    still run, so uninstall must not report success."""
+    _config(home).mkdir(parents=True)
+    hooks = _config(home) / "hooks.json"
+    hooks.write_text(original)
+    code, text = _aelf(home, "uninstall", "--host", "antigravity", "--keep-db")
+    assert code == 1, text
+    assert "teardown did not finish" in text
+    assert hooks.read_text() == original
+    hooks.write_text("{}\n")
+    code, text = _aelf(home, "uninstall", "--host", "antigravity", "--keep-db")
+    assert code == 0, text
+
+
 def test_setup_replaces_its_own_entry_and_unsetup_removes_it(
     home: Path,
 ) -> None:

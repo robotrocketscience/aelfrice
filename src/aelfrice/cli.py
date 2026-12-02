@@ -7365,6 +7365,7 @@ def _cmd_uninstall(args: argparse.Namespace, out: object) -> int:
     # --- Hook + statusline removal (default on, --keep-hook opts out)-
     cleaned: list[Path] = []
     host = host_of(args)
+    host_unsetup_rc = 0
     if not args.keep_hook:
         if host != CLAUDE_HOST:
             # The sibling branch sweeps *Claude* settings files.
@@ -7375,7 +7376,9 @@ def _cmd_uninstall(args: argparse.Namespace, out: object) -> int:
             # Claude scope repeats an identical teardown and then names
             # Claude files that were never opened. One call, and
             # `cleaned` stays empty because no settings.json was touched.
-            _cmd_unsetup(
+            # Its exit code is uninstall's: a hooks file it couldn't read,
+            # or an entry it left, means hooks may still be installed.
+            host_unsetup_rc = _cmd_unsetup(
                 argparse.Namespace(
                     scope=None,
                     project_root=None,
@@ -7451,6 +7454,13 @@ def _cmd_uninstall(args: argparse.Namespace, out: object) -> int:
     _print_uninstall_remaining(
         cleaned, keep_hook=bool(args.keep_hook), host=host, out=out,
     )
+    if host_unsetup_rc:
+        print(
+            f"uninstall: the {host} hook teardown did not finish (see above); "
+            "its hooks may still be installed",
+            file=out,  # type: ignore[arg-type]
+        )
+        return 1
     return 0
 
 
