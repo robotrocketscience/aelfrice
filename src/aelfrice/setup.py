@@ -48,11 +48,12 @@ import importlib.resources
 import json
 import os
 import shutil
+import stat
 import sys
 import tempfile
 import threading
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Final, Literal, cast, overload
@@ -2393,6 +2394,9 @@ def _write_settings_file(path: Path, data: dict[str, object]) -> None:
             f.write(serialized)
             f.flush()
             os.fsync(f.fileno())
+        # mkstemp makes the file 0600; keep the mode the user's file had.
+        with suppress(FileNotFoundError):
+            os.chmod(tmp_path, stat.S_IMODE(path.stat().st_mode))
         os.replace(tmp_path, path)
     except Exception:
         if tmp_path.exists():

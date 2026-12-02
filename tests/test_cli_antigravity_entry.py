@@ -85,3 +85,14 @@ def test_setup_writes_through_a_symlinked_hooks_file(home: Path) -> None:
     assert link.is_symlink()
     assert set(json.loads(dotfile.read_text())) == {"mine", "aelfrice"}
 
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX file mode")
+def test_setup_keeps_the_hooks_file_mode(home: Path) -> None:
+    _config(home).mkdir(parents=True)
+    hooks = _config(home) / "hooks.json"
+    hooks.write_text('{"mine": {}}\n')
+    hooks.chmod(0o644)
+    code, text = _aelf(home, "setup", "--host", "antigravity")
+    assert code == 0, text
+    assert "aelfrice" in json.loads(hooks.read_text())
+    assert hooks.stat().st_mode & 0o777 == 0o644
