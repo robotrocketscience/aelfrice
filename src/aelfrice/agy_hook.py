@@ -233,7 +233,9 @@ def on_stop(
     transcript = payload.get("transcriptPath")
     text = ap.last_assistant_text(transcript if isinstance(transcript, str) else None)
     claude = ap.to_claude_stop(payload, text)
-    if ROLE_TRANSCRIPT not in skip:
+    # No reply in reach (a tool-only step, a missing transcript): an empty
+    # assistant row would carry nothing for the turn log.
+    if ROLE_TRANSCRIPT not in skip and text:
         _transcript_hook(claude, stderr)
     if ROLE_STOP in skip:
         return STOP_ALLOW

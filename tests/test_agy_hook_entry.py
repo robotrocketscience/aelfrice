@@ -123,3 +123,28 @@ def test_subagent_prompts_in_the_documented_shape_are_rewritten(
         assert new["Prompt"] != old["Prompt"]
         assert new["Prompt"].endswith(old["Prompt"])
         assert "7311" in new["Prompt"]
+
+
+def _turn_rows(env: dict[str, str]) -> list[dict[str, object]]:
+    path = Path(env["AELFRICE_TRANSCRIPTS_DIR"]) / "turns.jsonl"
+    if not path.exists():
+        return []
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line]
+
+
+def test_stop_without_a_model_reply_writes_no_turn_row(env: dict[str, str], tmp_path: Path) -> None:
+    """No `PLANNER_RESPONSE` text in reach means no assistant row, not an empty one."""
+    proj = tmp_path / "proj"
+    base = {"hookEventName": "Stop", "conversationId": "conv-stop", "cwd": str(proj),
+            "executionNum": 0, "terminationReason": "NO_TOOL_CALL"}
+    _fire(env, proj, json.dumps({**base, "transcriptPath": str(tmp_path / "missing.jsonl")}).encode())
+    _fire(env, proj, json.dumps({"hookEventName": "Stop", "executionNum": 0}).encode())
+    assert _turn_rows(env) == []
+    transcript = tmp_path / "t.jsonl"
+    transcript.write_text(json.dumps(
+        {"type": "PLANNER_RESPONSE", "source": "MODEL", "content": "the port is 7311"}) + "\n")
+    _fire(env, proj, json.dumps({**base, "transcriptPath": str(transcript)}).encode())
+    rows = _turn_rows(env)
+    assert [(r.get("role"), r.get("text"), r.get("session_id")) for r in rows] == [
+        ("assistant", "the port is 7311", "conv-stop"),
+    ]
