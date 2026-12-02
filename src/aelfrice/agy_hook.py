@@ -117,9 +117,10 @@ def on_pre_invocation(
         # Context queued in a turn that ended before its next model call
         # (a cancel) belongs to that turn, not this one.
         agy_state.take_pending(cid)
+        # The marker records a baseline sent, so a skipped role writes none.
         if ROLE_SESSION_START not in skip and not agy_state.has_baseline(cid):
             texts.append(_session_start_hook(payload, stderr))
-        agy_state.mark_baseline(cid)
+            agy_state.mark_baseline(cid)
     claude = ap.to_claude_prompt(payload)
     if claude is not None:
         if ROLE_TRANSCRIPT not in skip:

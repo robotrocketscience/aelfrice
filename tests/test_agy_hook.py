@@ -119,6 +119,13 @@ def test_resumed_conversation_gets_baseline_at_first_invocation(
     assert "session_start" not in [c[0] for c in calls]
 
 
+def test_a_skipped_baseline_writes_no_marker(calls: Calls, tmp_path: Path) -> None:
+    """The marker means a baseline went out; with the role skipped none did."""
+    _run(_base("PreInvocation", tmp_path, invocationNum=0), argv=["--skip", "session_start"])
+    assert "session_start" not in [c[0] for c in calls]
+    assert not agy_state.has_baseline("conv-1")
+
+
 def test_later_invocations_only_drain_pending(calls: Calls, tmp_path: Path) -> None:
     out, _ = _run(_base("PreToolUse", tmp_path, toolCall=_shell("grep -rn cache src")))
     assert out == ""  # a pass prints nothing; `{}` would deny the tool
