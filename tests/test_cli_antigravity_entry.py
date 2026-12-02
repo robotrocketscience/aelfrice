@@ -110,3 +110,18 @@ def test_doctor_fails_a_pre_tool_matcher_without_run_command(home: Path) -> None
     code, text = _aelf(home, "doctor", "--host", "antigravity")
     assert code == 1, text
     assert "BROKEN PreToolUse: matcher 'read_file|invoke_subagent' misses run_command" in text
+
+
+def test_doctor_calls_only_aelfrice_skills_stale(home: Path) -> None:
+    """Setup leaves a user's own `aelf-search` alone, so rerunning it fixes nothing."""
+    skills = _config(home) / "skills"
+    (skills / "aelf-search").mkdir(parents=True)
+    (skills / "aelf-search" / "SKILL.md").write_text("my own search skill\n")
+    code, text = _aelf(home, "setup", "--host", "antigravity")
+    assert code == 0, text
+    with (skills / "aelf-lock" / "SKILL.md").open("a", encoding="utf-8") as fh:
+        fh.write("edited\n")
+    code, text = _aelf(home, "doctor", "--host", "antigravity")
+    assert "stale skill aelf-lock" in text
+    assert "stale skill aelf-search" not in text
+    assert "skill aelf-search: not written by aelfrice" in text

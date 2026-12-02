@@ -519,7 +519,11 @@ def doctor_agy(path: Path | None = None, skills_dir: Path | None = None) -> AgyD
     for name, text in sorted(bundle.items()):
         f = target / name / _SKILL_FILENAME
         try:
-            if f.is_file() and f.read_text(encoding="utf-8") != text:
+            if not f.is_file() or f.read_text(encoding="utf-8") == text:
+                continue
+            if not _is_owned_skill_dir(target / name):
+                lines.append(f"  note skill {name}: not written by aelfrice; setup leaves it")
+            else:
                 lines.append(f"  stale skill {name}: rerun `aelf setup --host antigravity`")
         except OSError:
             continue
