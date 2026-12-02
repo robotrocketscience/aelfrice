@@ -243,8 +243,9 @@ def test_a_turn_start_without_a_newline_is_not_read(tmp_path: Path) -> None:
 
 @pytest.mark.timeout(30)
 def test_only_a_turn_start_event_counts(tmp_path: Path) -> None:
+    """A later event of another `*_started` type does not decide the turn."""
     other = json.dumps({"type": "event_msg", "payload": {
-        "type": "turn_aborted", "turn_id": _T1,
+        "type": "item_started", "turn_id": _T1,
         "turn_attribution": {"turn_id": _T1, "turn_trigger": "exec"}}})
     rollout = _write(tmp_path, [_header(), _turn_start(_T1, "user"), other])
     assert _turn(tmp_path, rollout) == _BOTH
@@ -280,6 +281,23 @@ def test_a_mark_that_cannot_be_written_keeps_the_whole_turn(tmp_path: Path) -> N
     transcripts.mkdir()
     (transcripts / transcript_logger.CODEX_EXEC_MARKER_DIRNAME).write_text("x")
     assert _turn(tmp_path, _rollout(tmp_path, [(_T1, "exec")])) == _BOTH
+
+
+@pytest.mark.timeout(30)
+def test_a_failed_sweep_still_skips_the_whole_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The mark is written before the sweep; a sweep error must not then
+    log the prompt while Stop skips the reply."""
+    def _refuse(_path: object) -> None:
+        raise PermissionError("sweep refused")
+
+    rollout = _rollout(tmp_path, [(_T1, "exec")])
+    with monkeypatch.context() as patched:
+        patched.setattr(transcript_logger.os, "scandir", _refuse)
+        _prompt(tmp_path, rollout)
+    _stop(tmp_path, rollout)
+    assert _roles(tmp_path) == []
 
 
 @pytest.mark.timeout(30)
