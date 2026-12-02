@@ -134,8 +134,10 @@ BASH_CMD_ATTR_CHAR_CAP: Final[int] = 80
 
 # Longest Bash command the parser reads; a longer one silent-skips
 # before the first split, so the character-by-character chain lexer
-# never walks it. A search a model sends is a short line.
-BASH_COMMAND_CHAR_CAP: Final[int] = 4096
+# never walks it. A search a model sends is a short line. Not named
+# `..._CHAR_CAP`: tests/test_render_cost_1526.py reads that name shape
+# as a cap on a belief's text, and this bounds a command.
+BASH_COMMAND_LENGTH_CAP: Final[int] = 4096
 
 # Per-command flag table. Each entry maps a flag to whether the flag
 # consumes the next token as its value. The parser walks token-by-
@@ -512,7 +514,7 @@ def _parse_bash_command(command: str) -> tuple[str, str] | None:
     """Lift `(query, command_name)` from a raw Bash `tool_input.command`.
 
     Returns `None` when the command is longer than
-    `BASH_COMMAND_CHAR_CAP`, no command in the chain is an allowlisted
+    `BASH_COMMAND_LENGTH_CAP`, no command in the chain is an allowlisted
     search, the parser cannot find a query, or the command contains
     command-substitution / shell-control / redirection tokens anywhere.
     A chain joined by `&&` or `;` yields the query of its first command
@@ -526,7 +528,7 @@ def _parse_bash_command(command: str) -> tuple[str, str] | None:
     whitespace will tokenise incorrectly here; the parser's
     failure mode is to return `None` rather than guess.
     """
-    if len(command) > BASH_COMMAND_CHAR_CAP:
+    if len(command) > BASH_COMMAND_LENGTH_CAP:
         return None
     if not command or not command.strip():
         return None

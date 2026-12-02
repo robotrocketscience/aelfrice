@@ -86,11 +86,11 @@ def test_command_is_skipped(root: Path, command: str) -> None:
 
 @pytest.mark.timeout(120)
 def test_a_command_over_the_length_cap_is_skipped(root: Path) -> None:
-    from aelfrice.hook_search_tool import BASH_COMMAND_CHAR_CAP
+    from aelfrice.hook_search_tool import BASH_COMMAND_LENGTH_CAP
 
     head = "grep searchterm "
-    fits = head + "w" * (BASH_COMMAND_CHAR_CAP - len(head))
-    assert len(fits) == BASH_COMMAND_CHAR_CAP
+    fits = head + "w" * (BASH_COMMAND_LENGTH_CAP - len(head))
+    assert len(fits) == BASH_COMMAND_LENGTH_CAP
     assert _run(root, fits, "lexer-cap-fits")
     assert _run(root, fits + "w", "lexer-cap-over") == ""
 

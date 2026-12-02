@@ -451,7 +451,7 @@ matches. Per-subcommand rules:
   path segment. Bare `git show <rev>` or `git show <rev> <path>`
   silent-skips — too ambiguous for a deterministic parser.
 
-A command longer than `BASH_COMMAND_CHAR_CAP` (4,096 characters)
+A command longer than `BASH_COMMAND_LENGTH_CAP` (4,096 characters)
 skips before any split. A chain joined by `&&` or `;` yields the
 query of its first command that parses: `git diff x && grep -n foo f`
 lifts `foo`, and so does `echo ready | cat; grep foo f`, because the
