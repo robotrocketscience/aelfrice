@@ -317,10 +317,14 @@ def test_a_symlinked_rollout_is_not_read(tmp_path: Path) -> None:
 @pytest.mark.timeout(10)
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX FIFO")
 def test_a_fifo_is_not_opened(tmp_path: Path) -> None:
-    """A FIFO with no writer would block `open`; the hook must not."""
+    """A FIFO with no writer would block `open`; this reader must not.
+
+    Called directly: the logger's older scheduled-prompt scan (#1780) opens
+    `transcript_path` on its own and is outside this check.
+    """
     fifo = tmp_path / "rollout.fifo"
     os.mkfifo(fifo)
-    assert _turn(tmp_path, fifo) == _BOTH
+    assert print_mode.is_codex_exec_turn(str(fifo), _SID, _T1) is False
 
 
 @pytest.mark.timeout(30)
