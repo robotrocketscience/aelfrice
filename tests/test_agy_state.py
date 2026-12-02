@@ -73,3 +73,30 @@ def test_sweep_removes_only_stale_files() -> None:
     assert agy_state.has_baseline("new")
     assert not agy_state.has_baseline("old")
     assert agy_state.take_pending("old") == ""
+
+
+def test_concurrent_appends_keep_both_contexts(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A second PreToolUse fire landing inside the first's read-modify-write.
+
+    The first append's write is held until a second append has had half a
+    second to run. Unlocked, the second writes first and the first then
+    overwrites it with a copy read before it, so "B" is lost.
+    """
+    import threading
+
+    real_write = agy_state._atomic_write  # pyright: ignore[reportPrivateUsage]
+    second = threading.Thread(target=agy_state.append_pending, args=("c1", "B"))
+    started: list[bool] = []
+
+    def write_after_second_tries(path: Path, text: str) -> None:
+        if not started:
+            started.append(True)
+            second.start()
+            second.join(timeout=0.5)
+        real_write(path, text)
+
+    monkeypatch.setattr(agy_state, "_atomic_write", write_after_second_tries)
+    agy_state.append_pending("c1", "A")
+    second.join(timeout=10)
+    assert not second.is_alive()
+    assert sorted(agy_state.take_pending("c1").split(agy_state.PENDING_SEPARATOR)) == ["A", "B"]

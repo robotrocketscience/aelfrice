@@ -13,7 +13,7 @@ Two kinds of file, both keyed by agy `conversationId`, under
   marker is missing.
 
 Every file is bounded, and files older than `STALE_AFTER_S` are removed by
-`sweep_stale`. Stdlib only.
+`sweep_stale`. Pending writes hold `session_ring.exclusive_file_lock`.
 """
 from __future__ import annotations
 
@@ -33,6 +33,9 @@ BASELINE_DIRNAME: Final[str] = "baseline"
 MAX_PENDING_CHARS: Final[int] = 32_000
 PENDING_SEPARATOR: Final[str] = "\n\n"
 STALE_AFTER_S: Final[int] = 14 * 24 * 3600
+# Longest wait for another hook's pending-file write; past it the context
+# is dropped rather than stall the tool call.
+PENDING_LOCK_TIMEOUT_S: Final[float] = 5.0
 MAX_SWEEP_FILES: Final[int] = 10_000
 
 _SAFE_ID_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
@@ -78,14 +81,23 @@ def append_pending(conversation_id: str, context: str) -> bool:
     path = _pending_path(conversation_id)
     if path is None or not context.strip():
         return False
+    from aelfrice.session_ring import FileLockTimeout, exclusive_file_lock  # noqa: PLC0415
+
+    path.parent.mkdir(parents=True, exist_ok=True)
     try:
-        prior = path.read_text(encoding="utf-8") if path.exists() else ""
-    except OSError:
-        prior = ""
-    combined = f"{prior}{PENDING_SEPARATOR}{context}" if prior else context
-    if len(combined) > MAX_PENDING_CHARS:
-        combined = combined[-MAX_PENDING_CHARS:]
-    _atomic_write(path, combined)
+        # Two tool hooks in one conversation must not both read the old
+        # file and each write it back without the other's context.
+        with exclusive_file_lock(path, timeout=PENDING_LOCK_TIMEOUT_S):
+            try:
+                prior = path.read_text(encoding="utf-8") if path.exists() else ""
+            except OSError:
+                prior = ""
+            combined = f"{prior}{PENDING_SEPARATOR}{context}" if prior else context
+            if len(combined) > MAX_PENDING_CHARS:
+                combined = combined[-MAX_PENDING_CHARS:]
+            _atomic_write(path, combined)
+    except FileLockTimeout:
+        return False
     return True
 
 
@@ -94,10 +106,15 @@ def take_pending(conversation_id: str) -> str:
     path = _pending_path(conversation_id)
     if path is None:
         return ""
+    from aelfrice.session_ring import FileLockTimeout, exclusive_file_lock  # noqa: PLC0415
+
     claimed = path.with_name(f".{path.name}.{os.getpid()}.taking")
     try:
-        os.replace(path, claimed)
-    except OSError:
+        # Under the append lock, so an append can't write back a copy it
+        # read before this claim.
+        with exclusive_file_lock(path, timeout=PENDING_LOCK_TIMEOUT_S):
+            os.replace(path, claimed)
+    except (OSError, FileLockTimeout):
         return ""
     try:
         return claimed.read_text(encoding="utf-8")[:MAX_PENDING_CHARS]
