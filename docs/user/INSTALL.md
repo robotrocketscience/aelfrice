@@ -147,7 +147,7 @@ agy has different hook events from Claude Code, recorded in [the Antigravity hoo
 | Retrieval and the user half of the transcript | `PreInvocation`, first model call of a turn | `UserPromptSubmit` |
 | Session baseline | `SessionStart`, or the first `PreInvocation` of a conversation that never had one | `SessionStart` |
 | Pre-issue guard, Bash search | `PreToolUse` on `run_command` | `PreToolUse` on `Bash` |
-| Commit ingest | `PostToolUse` on `run_command` | `PostToolUse` on `Bash` |
+| Commit ingest, which runs and stores nothing (#2010) | `PostToolUse` on `run_command` | `PostToolUse` on `Bash` |
 | Assistant half of the transcript, stop hook | `Stop` | `Stop` |
 
 Differences from Claude Code:
