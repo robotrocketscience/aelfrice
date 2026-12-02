@@ -732,20 +732,22 @@ def _skip_headless(payload: dict[str, object]) -> bool:
 
     #1634: a headless session (`claude -p`, an Agent SDK app) is scripted,
     not a user's, so neither handler records it unless capture is
-    configured. The host's entrypoint is the signal; its SESSION_ATTENDED
-    flag is not, because background, daemon, and teammate sessions also set
-    it to 0. The override is read from the payload's `cwd`, the session's
-    project. A malformed or non-bool setting reads as the default, so the
-    turn is skipped; only an exception -- an import error, say -- records it,
-    so a broken install never costs the logger a turn.
+    configured. The host's entrypoint is the signal, and for Codex the
+    rollout header of a `codex exec` run (`print_mode.is_headless_hook`);
+    the SESSION_ATTENDED flag is not, because background, daemon, and
+    teammate sessions also set it to 0. The override is read from the
+    payload's `cwd`, the session's project. A malformed or non-bool setting
+    reads as the default, so the turn is skipped; only an exception -- an
+    import error, say -- records it, so a broken install never costs the
+    logger a turn.
     """
     try:
         from aelfrice.print_mode import (  # noqa: PLC0415
-            is_headless_hook_env,
+            is_headless_hook,
             is_print_mode_capture_enabled,
         )
 
-        if not is_headless_hook_env():
+        if not is_headless_hook(payload):
             return False
         cwd = payload.get("cwd")
         start = Path(cwd) if isinstance(cwd, str) and cwd else None

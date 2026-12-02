@@ -32,6 +32,16 @@ process can keep `sdk-*` and be skipped. The skip is right for the common
 cases -- a harness running `claude -p`, an SDK app -- and a user whose
 setup differs sets the override.
 
+Codex runs hooks with its own environment, so a `codex exec` started from
+an interactive Claude Code session carries that session's `cli` label.
+Its hook payload has no field that marks `codex exec`. Its rollout, at
+the payload's `transcript_path`, does: the first line is a `session_meta`
+record whose `payload.source` is `exec`. The transcript logger reads that
+header for a Codex payload. A run with no rollout (`codex exec
+--ephemeral`), and a host with no headless signal of its own, is
+recognized only when whoever starts it sets `CLAUDE_CODE_ENTRYPOINT=sdk-cli`
+in its environment.
+
 Both capture paths skip a headless session by default: `ingest_jsonl`
 drops a session-log record with a headless entrypoint, and the transcript
 logger records neither the prompt nor the reply when its hook runs under
@@ -44,6 +54,7 @@ for anyone who drives aelfrice through the SDK on purpose:
 """
 from __future__ import annotations
 
+import json
 import os
 import sys
 import tomllib
@@ -64,6 +75,21 @@ HEADLESS_ENTRYPOINTS: Final[frozenset[str]] = frozenset(
 
 ENV_HOST_ENTRYPOINT: Final[str] = "CLAUDE_CODE_ENTRYPOINT"
 """The entrypoint, as the host sets it in a hook's environment."""
+
+CODEX_TURN_ID_KEY: Final[str] = "turn_id"
+"""A hook input field that only the Codex host sends.
+
+Codex documents `turn_id` on UserPromptSubmit and Stop as "Codex-specific
+extension. Active Codex turn id" (https://learn.chatgpt.com/docs/hooks).
+The other host's Stop input has no such field
+(https://code.claude.com/docs/en/hooks.md lists `turn_id` only for
+MessageDisplay)."""
+
+CODEX_EXEC_SOURCE: Final[str] = "exec"
+"""Rollout `session_meta.payload.source` of a `codex exec` start."""
+
+CODEX_HEADER_MAX_BYTES: Final[int] = 1 << 20
+"""Most bytes read for a rollout's first line. Observed: 13 to 29 KB."""
 
 _ENV_TRUTHY: Final[frozenset[str]] = frozenset({"1", "true", "yes", "on"})
 _ENV_FALSY: Final[frozenset[str]] = frozenset({"0", "false", "no", "off"})
@@ -153,3 +179,45 @@ def is_headless_hook_env(env: Mapping[str, str] | None = None) -> bool:
     """True when the current hook runs in a headless host session."""
     env_map = env if env is not None else os.environ
     return env_map.get(ENV_HOST_ENTRYPOINT) in HEADLESS_ENTRYPOINTS
+
+
+def is_codex_exec_transcript(transcript_path: object) -> bool:
+    """True when a Codex rollout's header says `codex exec` started it.
+
+    The first line of a Codex rollout is a `session_meta` record whose
+    `payload.source` names how the session started. Only `exec` counts:
+    Codex 0.173.0's terminal UI writes `vscode`, so "not `cli`" would
+    skip interactive sessions. At most `CODEX_HEADER_MAX_BYTES` are read;
+    a longer first line does not parse. False on a missing, unreadable,
+    or malformed file, and never raises: the transcript logger calls this
+    on every Codex prompt and reply.
+    """
+    if not isinstance(transcript_path, str):
+        return False
+    try:
+        with open(transcript_path, "rb") as f:
+            record: Any = json.loads(f.readline(CODEX_HEADER_MAX_BYTES))
+    except (OSError, ValueError, RecursionError):
+        return False
+    if not isinstance(record, dict):
+        return False
+    rec = cast("dict[str, Any]", record)
+    meta: Any = rec.get("payload") if rec.get("type") == "session_meta" else None
+    if not isinstance(meta, dict):
+        return False
+    return cast("dict[str, Any]", meta).get("source") == CODEX_EXEC_SOURCE
+
+
+def is_headless_hook(
+    payload: Mapping[str, object], env: Mapping[str, str] | None = None,
+) -> bool:
+    """True when a hook runs in a headless session, on either host.
+
+    The entrypoint label decides first. A Codex payload (one with
+    `turn_id`) is then headless when its rollout header says `codex exec`.
+    """
+    if is_headless_hook_env(env):
+        return True
+    if CODEX_TURN_ID_KEY not in payload:
+        return False
+    return is_codex_exec_transcript(payload.get("transcript_path"))
