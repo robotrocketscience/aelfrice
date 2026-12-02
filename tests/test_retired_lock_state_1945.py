@@ -26,6 +26,7 @@ from aelfrice.cli import main
 from aelfrice.models import (
     BELIEF_FACTUAL,
     FEEDBACK_SOURCE_LOCK_RETIRE,
+    FEEDBACK_SOURCE_WONDER_GC_RETIRE,
     LOCK_NONE,
     LOCK_USER,
     ORIGIN_USER_STATED,
@@ -186,6 +187,32 @@ def test_soft_delete_clears_lock_for_every_caller(isolated_db: Path) -> None:
         events = s.list_feedback_events(belief_id=bid)
         assert [(e.source, e.created_at) for e in events] == [
             (FEEDBACK_SOURCE_LOCK_RETIRE, _RETIRED_AT)
+        ]
+    finally:
+        s.close()
+    assert _raw_lock_fields(isolated_db, bid) == (LOCK_NONE, None, None)
+
+
+def test_retire_with_feedback_clears_lock_for_every_automatic_pass(
+    isolated_db: Path,
+) -> None:
+    """The #2019 retire primitive the automatic passes share clears the
+    lock too. Wonder GC, prune-noise and the scheduled-prompt pass each
+    skip locked rows, but the first two pick their rows before the retire
+    transaction starts, so a lock taken in between would otherwise
+    survive on a retired row that the one-time open migration never
+    revisits."""
+    bid = _seed_locked(isolated_db)
+    s = MemoryStore(str(isolated_db))
+    try:
+        assert s.retire_belief_with_feedback(
+            bid, FEEDBACK_SOURCE_WONDER_GC_RETIRE, ts=_RETIRED_AT,
+        )
+        assert s.count_locked() == 0
+        events = s.list_feedback_events(belief_id=bid)
+        assert sorted((e.source, e.valence, e.created_at) for e in events) == [
+            (FEEDBACK_SOURCE_LOCK_RETIRE, 0.0, _RETIRED_AT),
+            (FEEDBACK_SOURCE_WONDER_GC_RETIRE, 0.0, _RETIRED_AT),
         ]
     finally:
         s.close()

@@ -3997,6 +3997,11 @@ class MemoryStore:
         Returns True when the belief moved from active to retired. On a
         belief that is already retired or unknown, it writes nothing and
         returns False.
+
+        A locked belief also loses its lock, with one ``lock:retire`` row,
+        as in :meth:`soft_delete_belief` (#1945). The automatic passes skip
+        locked rows, but wonder GC and prune-noise choose their rows before
+        this transaction starts, so a lock taken in between reaches here.
         """
         now = ts if ts is not None else datetime.now(timezone.utc).isoformat()
         with self.transaction():
@@ -4014,6 +4019,16 @@ class MemoryStore:
                 "(belief_id, valence, source, created_at) VALUES (?, 0.0, ?, ?)",
                 (belief_id, source, now),
             )
+            unlocked = self._conn.execute(
+                _CLEAR_LOCK_SQL, (LOCK_NONE, belief_id, LOCK_NONE)
+            )
+            if unlocked.rowcount > 0:
+                self._conn.execute(
+                    "INSERT INTO feedback_history "
+                    "(belief_id, valence, source, created_at) "
+                    "VALUES (?, 0.0, ?, ?)",
+                    (belief_id, FEEDBACK_SOURCE_LOCK_RETIRE, now),
+                )
             self._bump_belief_version(belief_id)
             self._commit_mutation()
         return True

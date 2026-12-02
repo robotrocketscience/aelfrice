@@ -590,6 +590,7 @@ _FEEDBACK_WRITERS: dict[tuple[str, str], tuple[str, ...]] = {
     ("store.py", "MemoryStore.retire_belief_with_feedback"): (
         "audit: wonder_gc, prune_noise, scheduled_prompt or claude_memory"
         ":retire, 0",
+        "audit: lock:retire, 0",
     ),
     ("store.py", "MemoryStore.soft_delete_belief"): ("audit: lock:retire, 0",),
     ("store.py", "MemoryStore.sweep_expired_locks"): ("audit: lock:expire, 0",),
