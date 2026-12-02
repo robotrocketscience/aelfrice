@@ -240,7 +240,7 @@ def test_stray_print_does_not_reach_agy(
 def test_bad_json_and_unknown_events(calls: Calls) -> None:
     out, err = io.StringIO(), io.StringIO()
     assert agy_hook.main(stdin=io.StringIO("{not json"), stdout=out, stderr=err, argv=[]) == 0
-    assert json.loads(out.getvalue()) == {}
+    assert out.getvalue() == ""  # it may be a PreToolUse, where `{}` denies
     out2, _ = _run({"hookEventName": "PostInvocation", "conversationId": "c"})
     assert json.loads(out2) == {}
     assert calls == []

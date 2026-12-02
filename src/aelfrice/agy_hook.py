@@ -24,7 +24,9 @@ Stop                transcript_ingest (assistant half), stop
 Contract: always exit 0. agy blocks the tool when a PreToolUse hook exits
 non-zero, so any failure is caught, reported on stderr, and turned into
 the pass output. A PreToolUse pass prints nothing (``{}`` would deny the
-tool); every other event prints a JSON object.
+tool); every other event prints a JSON object. Input the hook can't read
+(not UTF-8, past `MAX_PAYLOAD_CHARS`, or JSON that doesn't parse) may be a
+PreToolUse, so it prints nothing.
 """
 from __future__ import annotations
 
@@ -50,6 +52,7 @@ from aelfrice.agy_payload import (
     ROLE_TRANSCRIPT,
     ROLE_USER_PROMPT,
 )
+from aelfrice.stream_encoding import read_payload_text
 
 
 SKIP_FLAG: Final[str] = "--skip"
@@ -249,7 +252,7 @@ def dispatch(
     event = ap.event_name(payload)
     handler = HANDLERS.get(event) if event is not None else None
     if handler is None:
-        return event, (None if event == ap.EVENT_PRE_TOOL else EMPTY)
+        return event, _fallback_output(event)
     _enter_project(payload)
     return event, handler(payload, skip, stderr)
 
@@ -261,6 +264,16 @@ def _event_hint(raw: str) -> str | None:
     except (json.JSONDecodeError, ValueError):
         return None
     return ap.event_name(cast(dict[str, object], obj)) if isinstance(obj, dict) else None
+
+
+def _fallback_output(event: str | None) -> dict[str, object] | None:
+    """The pass output for `event`; nothing when it is PreToolUse or unknown.
+
+    An unknown event may be a PreToolUse, where ``{}`` denies the tool.
+    """
+    if event is None or event == ap.EVENT_PRE_TOOL:
+        return None
+    return STOP_ALLOW if event == ap.EVENT_STOP else EMPTY
 
 
 def main(
@@ -277,17 +290,20 @@ def main(
     skip = parse_skip(sys.argv[1:] if argv is None else argv)
     raw = ""
     try:
-        raw = sin.read(MAX_PAYLOAD_CHARS)
+        text = read_payload_text(sin, serr)
+        if text is None or len(text) > MAX_PAYLOAD_CHARS:
+            if text is not None:
+                serr.write(f"aelf-agy-hook: payload over {MAX_PAYLOAD_CHARS} chars; skipped\n")
+            sout.flush()
+            return 0
+        raw = text
         # A stray print() in a wrapped hook must not corrupt the one JSON
         # object agy parses, so process stdout points at stderr meanwhile.
         with contextlib.redirect_stdout(serr):
             event, output = dispatch(raw, skip, serr)
     except Exception:  # never block agy: report and fall back to the pass output
         traceback.print_exc(file=serr)
-        event = _event_hint(raw)
-        output = None if event == ap.EVENT_PRE_TOOL else (
-            STOP_ALLOW if event == ap.EVENT_STOP else EMPTY
-        )
+        output = _fallback_output(_event_hint(raw))
     if output is not None:
         sout.write(json.dumps(output))
     sout.flush()
