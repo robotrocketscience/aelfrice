@@ -285,7 +285,7 @@ def _child_has(path: Path) -> bool:
     earlier call can have it open too; neither one's parent is this test.
     """
     r = subprocess.run(
-        ["/usr/sbin/lsof", "-F", "pR", str(path)],
+        [s.LSOF, "-F", "pR", str(path)],
         capture_output=True,
         text=True,
         timeout=30,

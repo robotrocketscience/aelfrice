@@ -176,7 +176,7 @@ def test_s0_20_store_list_lock_hold_is_bounded(run: s.RunFolder, stage: str) -> 
 
 def _other_pid_has(path: Path) -> bool:
     r = subprocess.run(
-        ["/usr/sbin/lsof", "-t", str(path)],
+        [s.LSOF, "-t", str(path)],
         capture_output=True,
         text=True,
         timeout=30,
