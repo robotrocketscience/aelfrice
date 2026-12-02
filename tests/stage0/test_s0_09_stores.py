@@ -239,14 +239,17 @@ def test_s0_09_store_missing(run: s.RunFolder, folder_exists: bool) -> None:
         "store",
         "store rule",
     ], lines[:4]
-    assert lines[3:] == ["store missing"], lines
+    rule = lines[2].split(":", 1)[1].strip()
+    # #2025's line for a store that isn't there.
+    no_store = f"no store exists at {path} (store rule: {rule})"
+    assert lines[3:] == [no_store], lines
     assert not path.exists()
     if not folder_exists:
         assert not path.parent.exists()
     r = a.aelf("status", "--all-stores", over={"AELFRICE_DB": str(path)})
     lines = r.stdout.rstrip("\n").split("\n")
     assert (
-        lines[3] == "store missing"
+        lines[3] == no_store
         and lines[4] == ""
         and lines[5].startswith("features: last 7 days to ")
     ), lines[:7]

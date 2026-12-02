@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import argparse
 import io
-from pathlib import Path
 
 import pytest
 
@@ -61,20 +60,6 @@ def store() -> MemoryStore:
     s.insert_belief(_constituent("a"))
     s.insert_belief(_constituent("b"))
     return s
-
-
-def _store_file_at_status_path(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    """Put a store file where `aelf status` looks before it opens one.
-
-    Status prints `store missing` and stops when no file exists at the
-    store path, so the phantom line needs a file there; the open itself
-    stays patched.
-    """
-    path = tmp_path / "memory.db"
-    MemoryStore(str(path)).close()
-    monkeypatch.setenv("AELFRICE_DB", str(path))
 
 
 def _speculative_ids(store: MemoryStore) -> list[str]:
@@ -172,9 +157,8 @@ def test_retired_phantom_does_not_count_as_latest(store: MemoryStore) -> None:
 
 
 def test_cli_status_prints_phantom_line(
-    monkeypatch: pytest.MonkeyPatch, store: MemoryStore, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, store: MemoryStore
 ) -> None:
-    _store_file_at_status_path(monkeypatch, tmp_path)
     wonder_ingest(store, [_phantom("p1"), _phantom("p2")])
     promote(store, _speculative_ids(store)[0])
 
@@ -200,9 +184,8 @@ def test_cli_status_prints_phantom_line(
 
 
 def test_cli_status_phantom_line_empty_store(
-    monkeypatch: pytest.MonkeyPatch, store: MemoryStore, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, store: MemoryStore
 ) -> None:
-    _store_file_at_status_path(monkeypatch, tmp_path)
     # #1416: `aelf status` is observational and opens through
     # `open_store_for_read`. Both names are patched, so a future
     # re-route cannot silently point this test at the live store —
