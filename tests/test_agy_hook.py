@@ -181,7 +181,7 @@ def test_pre_issue_block_denies_with_reason(calls: Calls, tmp_path: Path) -> Non
 
 
 def test_a_subagent_call_runs_no_hook_and_prints_nothing(calls: Calls, tmp_path: Path) -> None:
-    """No prompt rewrite: on agy it would need `"decision": "allow"` (#2081)."""
+    """No prompt rewrite: on agy it would need `"decision": "allow"`."""
     specs = [{"Prompt": "find", "Role": "R"}, 7]
     call = {"id": "c2", "name": "invoke_subagent", "args": {"Subagents": specs}}
     out, _ = _run(_base("PreToolUse", tmp_path, toolCall=call))

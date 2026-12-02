@@ -65,8 +65,9 @@ SHELL_TOOL: Final[str] = "run_command"
 # agy tool name -> the Claude Code name the hooks match on. `invoke_subagent`
 # isn't mapped: an agy PreToolUse rewrite returns `"decision": "allow"`,
 # which approves the call without the user's permission rules, and the
-# payload can't tell auto mode or a nested call apart (#2081). The Claude
-# agent-context hook stays off under agy until agy offers both.
+# payload can't tell auto mode or a nested call apart, the two cases the
+# Claude hook skips (#1949, #2081). The agent-context hook stays off under
+# agy until agy offers both.
 TOOL_ALIASES: Final[dict[str, str]] = {
     SHELL_TOOL: "Bash",
 }

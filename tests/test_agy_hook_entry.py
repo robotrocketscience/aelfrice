@@ -116,7 +116,7 @@ def test_a_subagent_call_prints_nothing_so_agy_permission_rules_decide(
     """An `invoke_subagent` PreToolUse prints nothing, even with a lock to inject.
 
     An agy rewrite must answer `"decision": "allow"`, which approves the
-    call past the user's permission rules (#2081), so the hook leaves the
+    call past the user's permission rules, so the hook leaves the
     call alone and agy's own rules decide.
     """
     proj = tmp_path / "proj"

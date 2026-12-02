@@ -115,7 +115,7 @@ Every row runs through one command, `aelf-agy-hook`, which dispatches on
 | search-tool hook on Bash (`PreToolUse`) | `PreToolUse` on `run_command`, injected at the next `PreInvocation` | queued per conversation in `~/.aelfrice/antigravity/pending/` |
 | commit ingest (`PostToolUse` on `Bash`) | `PostToolUse`, matcher `run_command` | output read from `steps/<stepIdx>/output.txt` |
 | pre-issue guard (`PreToolUse` on `Bash`) | `PreToolUse`, matcher `run_command` | prints `{"decision":"deny","reason":...}` on a block and nothing on a pass |
-| agent context (`PreToolUse` on `Agent`) | none | not installed. An agy `PreToolUse` rewrite (`overwrite`) must come with `"decision": "allow"`, which approves the call without the user's permission rules, and the payload doesn't say whether the session is in auto mode or a subagent made the call, the two cases the Claude Code hook skips. It stays off until agy offers a rewrite that keeps the permission check and both signals (#2081) |
+| agent context (`PreToolUse` on `Agent`) | none | not installed. An agy `PreToolUse` rewrite (`overwrite`) must come with `"decision": "allow"`, which approves the call without the user's permission rules, and the payload doesn't say whether the session is in auto mode or a subagent made the call, the two cases the Claude Code hook skips (#1949, #2081). It stays off until agy offers a rewrite that keeps the permission check and both signals |
 | `PreCompact`, `PostCompact`, statusline, claude-memory mirror | none | listed by `aelf doctor --host antigravity` |
 
 ## Checked against 1.5.21

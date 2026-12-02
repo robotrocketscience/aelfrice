@@ -30,7 +30,7 @@ def test_table_covers_the_five_events_with_one_command(hook_cmd: str) -> None:
     assert list(table) == ["SessionStart", "PreInvocation", "PreToolUse", "PostToolUse", "Stop"]
     assert table["PreToolUse"] == [{"matcher": "run_command", "hooks": [
         {"type": "command", "command": hook_cmd, "timeout": 30}]}]
-    # A subagent rewrite would have to auto-approve the call (#2081).
+    # A subagent rewrite would have to auto-approve the call.
     assert "invoke_subagent" not in json.dumps(table)
     assert table["PostToolUse"] == [{"matcher": "run_command", "hooks": [
         {"type": "command", "command": hook_cmd, "timeout": 15}]}]
@@ -135,7 +135,7 @@ def test_doctor_flags_a_second_group_running_the_hook(tmp_path: Path, hook_cmd: 
 
 
 def test_doctor_calls_an_invoke_subagent_matcher_stale(tmp_path: Path, hook_cmd: str) -> None:
-    """An entry from before subagent rewriting was turned off (#2081)."""
+    """An entry from before subagent rewriting was turned off."""
     path = tmp_path / "hooks.json"
     skills = tmp_path / "skills"
     ha.install_agy_skills(skills)
