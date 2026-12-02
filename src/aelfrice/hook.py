@@ -8070,7 +8070,9 @@ def _maybe_core_gate_session_end(
        twice in a row.
     2. A headless host entrypoint (#1634, `print_mode.is_headless_hook_env`):
        return. Nobody is there to see the turn it would add.
-    3. The Codex host (`_CODEX_TURN_ID_KEY` in the payload): return.
+    3. The Codex host (`_CODEX_TURN_ID_KEY` in the payload) or the
+       Antigravity host (`agy_payload.is_antigravity_env`): return. Neither
+       is the host whose `claude` CLI step 5 would run.
     4. Collect candidates with one indexed query on this session's rows.
        None: return. This is the non-firing path every Stop takes once a
        flush's candidates are batched, so the config reads below stay
@@ -8117,6 +8119,10 @@ def _maybe_core_gate_session_end(
     if is_headless_hook_env(env):
         return False
     if _CODEX_TURN_ID_KEY in payload:
+        return False
+    from aelfrice.agy_payload import is_antigravity_env  # noqa: PLC0415
+
+    if is_antigravity_env(env):
         return False
     if not _collect_core_gate_session_candidates(store, session_id):
         return False

@@ -47,6 +47,7 @@ from aelfrice.health import (
     regime_description,
 )
 from aelfrice.hosts import (
+    ANTIGRAVITY_HOST,
     CLAUDE_HOST,
     CODEX_HOST,
     DEFAULT_HOST,
@@ -6306,6 +6307,184 @@ def _cmd_setup_codex(
     return 0
 
 
+# argparse dest of each `--no-X` setup flag -> `aelfrice.agy_hook` role.
+_AGY_FLAG_TO_ROLE: Final[dict[str, str]] = {
+    "transcript_ingest": "transcript_ingest",
+    "commit_ingest": "commit_ingest",
+    "session_start": "session_start",
+    "stop_hook": "stop",
+    "search_tool_bash": "search_tool_bash",
+    "pre_issue_guard": "pre_issue_guard",
+}
+
+
+def _cmd_setup_antigravity(
+    args: argparse.Namespace,
+    out: object,
+    *,
+    hooks_path: Path | None = None,
+    skills_dest: Path | None = None,
+) -> int:
+    """`aelf setup --host antigravity`: agy hooks.json entry plus /aelf-* skills.
+
+    Writes the `host_antigravity` table into `~/.gemini/config/hooks.json`
+    and lists the hooks agy cannot run. `--no-X` flags become `--skip`
+    roles on the hook command. Like the Codex host (#1053), an
+    Antigravity-only user gets the Claude auto-install opt-out.
+    """
+    from aelfrice.auto_install import (
+        add_host_opt_out,
+        manifest_timeouts_by_installer,
+        read_host_opt_outs,
+    )
+    from aelfrice.host_antigravity import (
+        AGY_UNSUPPORTED,
+        DEFAULT_ROLE_TIMEOUT_S,
+        agy_hooks_path,
+        install_agy_hooks,
+        install_agy_skills,
+        resolve_agy_hook_command,
+    )
+    from aelfrice.host_codex import claude_host_has_aelfrice_hooks
+    from aelfrice.setup import USER_SETTINGS_PATH
+
+    path = hooks_path if hooks_path is not None else agy_hooks_path()
+    command = (
+        str(args.command) if getattr(args, "command", None)
+        else resolve_agy_hook_command("user")
+    )
+    timeouts = {
+        k: v for k, v in manifest_timeouts_by_installer().items() if v is not None
+    }
+    if getattr(args, "timeout", None) is not None:
+        timeouts = dict.fromkeys(timeouts, cast(int, args.timeout))
+        if cast(int, args.timeout) < DEFAULT_ROLE_TIMEOUT_S:
+            print(f"  note: an event's timeout is raised to {DEFAULT_ROLE_TIMEOUT_S} s at least", file=out)  # type: ignore[arg-type]
+    skip = frozenset(
+        role for flag, role in _AGY_FLAG_TO_ROLE.items()
+        if not getattr(args, flag, True)
+    )
+    try:
+        with settings_transaction(path):
+            result = install_agy_hooks(path, command, timeouts_s=timeouts, skip=skip)
+    except ValueError as exc:  # JSONDecodeError, or a top level that isn't an object
+        print(f"setup aborted: cannot read {path} as a JSON object ({exc}); nothing was changed", file=out)  # type: ignore[arg-type]
+        return 1
+    if result.foreign:
+        print(
+            f"setup aborted: the \"aelfrice\" entry in {path} holds handlers "
+            "or keys setup doesn't write; nothing was changed. Rename or "
+            "remove that entry, then rerun setup.",
+            file=out,  # type: ignore[arg-type]
+        )
+        return 1
+    verb ="installed" if result.changed else "already current:"
+    print(
+        f"{verb} Antigravity hooks in {result.path} "
+        f"(events: {', '.join(result.events)})",
+        file=out,  # type: ignore[arg-type]
+    )
+    for hook, reason in AGY_UNSUPPORTED.items():
+        print(f"  not on antigravity: {hook} - {reason}", file=out)  # type: ignore[arg-type]
+    sk = install_agy_skills(skills_dest)
+    if sk.written:
+        print(
+            f"installed {len(sk.written)} skill(s) in {sk.dest_dir}",
+            file=out,  # type: ignore[arg-type]
+        )
+    if sk.pruned:
+        print(
+            f"removed {len(sk.pruned)} stale skill(s) from {sk.dest_dir}: "
+            f"{', '.join(sk.pruned)}",
+            file=out,  # type: ignore[arg-type]
+        )
+    if sk.skipped:
+        print(
+            f"skipped {len(sk.skipped)} skill name(s) taken by non-aelfrice "
+            f"skills in {sk.dest_dir}: {', '.join(sk.skipped)}",
+            file=out,  # type: ignore[arg-type]
+        )
+    for msg in sk.failed:
+        print(f"[warn] antigravity skill: {msg}", file=out)  # type: ignore[arg-type]
+    if not (sk.written or sk.pruned or sk.skipped or sk.failed):
+        print(f"skills already up to date in {sk.dest_dir}", file=out)  # type: ignore[arg-type]
+    if claude_host_has_aelfrice_hooks(USER_SETTINGS_PATH):
+        print(
+            "  note: Claude-host aelfrice hooks detected; leaving Claude "
+            "auto-install enabled (dual-host).",
+            file=out,  # type: ignore[arg-type]
+        )
+    elif "claude" not in read_host_opt_outs():
+        add_host_opt_out("claude")
+        print(
+            "  note: opted the claude host out of auto-install (#1053); undo "
+            "with `aelf setup --host claude`.",
+            file=out,  # type: ignore[arg-type]
+        )
+    print(
+        "Start a new agy conversation to load the hooks; `/hooks` in agy "
+        "lists them.",
+        file=out,  # type: ignore[arg-type]
+    )
+    return 0
+
+
+def _cmd_unsetup_antigravity(
+    args: argparse.Namespace,
+    out: object,
+    *,
+    hooks_path: Path | None = None,
+    skills_dest: Path | None = None,
+) -> int:
+    """`aelf unsetup --host antigravity`: remove the aelfrice entry and skills."""
+    _ = args
+    from aelfrice.host_antigravity import (
+        agy_hooks_path,
+        remove_agy_skills,
+        uninstall_agy_hooks,
+    )
+
+    path = hooks_path if hooks_path is not None else agy_hooks_path()
+    try:
+        with settings_transaction(path):
+            result = uninstall_agy_hooks(path)
+    except ValueError as exc:  # JSONDecodeError, or a top level that isn't an object
+        print(f"unsetup aborted: cannot read {path} as a JSON object ({exc}); nothing was changed", file=out)  # type: ignore[arg-type]
+        return 1
+    # The sibling hooks.json.lock stays: deleting it lets a writer still
+    # waiting on the old file and one locking a new file both proceed.
+    if result.foreign:
+        print(
+            f"unsetup left the \"aelfrice\" entry in {path}: it holds "
+            "handlers or keys setup doesn't write. Remove it by hand.",
+            file=out,  # type: ignore[arg-type]
+        )
+    elif result.changed:
+        print(f"removed the aelfrice entry from {result.path}", file=out)  # type: ignore[arg-type]
+    else:
+        print(f"no aelfrice entry in {result.path}", file=out)  # type: ignore[arg-type]
+    sk = remove_agy_skills(skills_dest)
+    if sk.pruned:
+        print(
+            f"removed {len(sk.pruned)} skill(s) from {sk.dest_dir}",
+            file=out,  # type: ignore[arg-type]
+        )
+    for msg in sk.failed:
+        print(f"[warn] antigravity skill: {msg}", file=out)  # type: ignore[arg-type]
+    return 1 if result.foreign else 0
+
+
+def _cmd_doctor_antigravity(args: argparse.Namespace, out: object) -> int:
+    """`aelf doctor --host antigravity`: 1 when the hook entry is broken."""
+    _ = args
+    from aelfrice.host_antigravity import doctor_agy
+
+    result = doctor_agy()
+    for line in result.lines:
+        print(line, file=out)  # type: ignore[arg-type]
+    return 1 if result.broken else 0
+
+
 def _cmd_unsetup_codex(
     args: argparse.Namespace,
     out: object,
@@ -6755,16 +6934,19 @@ _HostCommand = Callable[[argparse.Namespace, object], int]
 _SETUP_BY_HOST: Final[Mapping[str, _HostCommand]] = {
     CLAUDE_HOST: _cmd_setup_claude,
     CODEX_HOST: _cmd_setup_codex,
+    ANTIGRAVITY_HOST: _cmd_setup_antigravity,
 }
 _UNSETUP_BY_HOST: Final[Mapping[str, _HostCommand]] = {
     CLAUDE_HOST: _cmd_unsetup_claude,
     CODEX_HOST: _cmd_unsetup_codex,
+    ANTIGRAVITY_HOST: _cmd_unsetup_antigravity,
 }
 # Doctor differs: the claude host runs the full `_cmd_doctor`, whose
 # brain-graph checks are host-independent. A host listed here replaces
 # that run with a scan of its own wiring.
 _DOCTOR_BY_HOST: Final[Mapping[str, _HostCommand]] = {
     CODEX_HOST: _cmd_doctor_codex,
+    ANTIGRAVITY_HOST: _cmd_doctor_antigravity,
 }
 
 
@@ -7183,6 +7365,7 @@ def _cmd_uninstall(args: argparse.Namespace, out: object) -> int:
     # --- Hook + statusline removal (default on, --keep-hook opts out)-
     cleaned: list[Path] = []
     host = host_of(args)
+    host_unsetup_rc = 0
     if not args.keep_hook:
         if host != CLAUDE_HOST:
             # The sibling branch sweeps *Claude* settings files.
@@ -7193,7 +7376,9 @@ def _cmd_uninstall(args: argparse.Namespace, out: object) -> int:
             # Claude scope repeats an identical teardown and then names
             # Claude files that were never opened. One call, and
             # `cleaned` stays empty because no settings.json was touched.
-            _cmd_unsetup(
+            # Its exit code is uninstall's: a hooks file it couldn't read,
+            # or an entry it left, means hooks may still be installed.
+            host_unsetup_rc = _cmd_unsetup(
                 argparse.Namespace(
                     scope=None,
                     project_root=None,
@@ -7269,6 +7454,13 @@ def _cmd_uninstall(args: argparse.Namespace, out: object) -> int:
     _print_uninstall_remaining(
         cleaned, keep_hook=bool(args.keep_hook), host=host, out=out,
     )
+    if host_unsetup_rc:
+        print(
+            f"uninstall: the {host} hook teardown did not finish (see above); "
+            "its hooks may still be installed",
+            file=out,  # type: ignore[arg-type]
+        )
+        return 1
     return 0
 
 
@@ -12995,6 +13187,19 @@ _CODEX_APPLICABLE_DESTS: Final[dict[str, frozenset[str]]] = {
     "unsetup": frozenset({"host"}),
 }
 
+# The same rule for `--host antigravity`: `_cmd_setup_antigravity` reads
+# `--command`, `--timeout` and the `--no-X` role flags in
+# `_AGY_FLAG_TO_ROLE`; `_cmd_unsetup_antigravity` reads only `--host`.
+_AGY_APPLICABLE_DESTS: Final[dict[str, frozenset[str]]] = {
+    "setup": frozenset({"host", "command", "timeout", *_AGY_FLAG_TO_ROLE}),
+    "unsetup": frozenset({"host"}),
+}
+
+_HOST_APPLICABLE_DESTS: Final[dict[str, dict[str, frozenset[str]]]] = {
+    CODEX_HOST: _CODEX_APPLICABLE_DESTS,
+    ANTIGRAVITY_HOST: _AGY_APPLICABLE_DESTS,
+}
+
 
 def _subparser_map(
     action: argparse.Action,
@@ -13074,12 +13279,20 @@ def codex_inapplicable_options(
     discards a read set, so returning the whole option list for, say,
     `doctor` would be a claim this function cannot make.
     """
-    if cmd not in _CODEX_APPLICABLE_DESTS:
+    return _host_inapplicable_options(parser, cmd, CODEX_HOST)
+
+
+def _host_inapplicable_options(
+    parser: argparse.ArgumentParser, cmd: str, host: str
+) -> dict[str, str]:
+    """`codex_inapplicable_options` for any host in `_HOST_APPLICABLE_DESTS`."""
+    table = _HOST_APPLICABLE_DESTS.get(host, {})
+    if cmd not in table:
         return {}
     sub = _subcommand_parser(parser, cmd)
     if sub is None:
         return {}
-    applicable = _CODEX_APPLICABLE_DESTS[cmd]
+    applicable = table[cmd]
     return {
         dest: opt
         for dest, opt in _option_dests(sub).items()
@@ -13148,11 +13361,26 @@ def _codex_option_rejection(
     """The #1429 refusal text for `argv`, or None if there is nothing to
     refuse. Pure: it reads the parser and the argv, and changes no state.
     """
-    if cmd not in _CODEX_APPLICABLE_DESTS:
-        return None
     if host_of(args) != CODEX_HOST:
         return None
-    inapplicable = codex_inapplicable_options(parser, cmd)
+    return _host_option_rejection(parser, cmd, args, argv)
+
+
+def _host_option_rejection(
+    parser: argparse.ArgumentParser,
+    cmd: str | None,
+    args: argparse.Namespace,
+    argv: Sequence[str],
+) -> str | None:
+    """`_codex_option_rejection` for whichever host `args` names.
+
+    Covers every host in `_HOST_APPLICABLE_DESTS`; the claude host has no
+    entry and is never refused.
+    """
+    host = host_of(args)
+    if cmd is None or cmd not in _HOST_APPLICABLE_DESTS.get(host, {}):
+        return None
+    inapplicable = _host_inapplicable_options(parser, cmd, host)
     supplied = _explicitly_supplied_dests(argv)
     sub = _subcommand_parser(parser, cmd)
     actions = (
@@ -13171,10 +13399,10 @@ def _codex_option_rejection(
     refused = set(inapplicable.values())
     accepted = sorted(opt for opt in every if opt not in refused)
     return (
-        f"{cmd} --host codex: refusing {', '.join(offenders)} — the codex "
+        f"{cmd} --host {host}: refusing {', '.join(offenders)}; the {host} "
         f"host path never reads these options, so accepting them would "
         f"discard them silently (#1429). Nothing was changed. "
-        f"`aelf {cmd} --host codex` accepts only {', '.join(accepted)}; "
+        f"`aelf {cmd} --host {host}` accepts only {', '.join(accepted)}; "
         f"re-run without the rest."
     )
 
@@ -13258,10 +13486,11 @@ def main(argv: Sequence[str] | None = None, out: object = None) -> int:
     cmd = getattr(args, "cmd", None)
     # #1429: an option the codex host path never reads must fail here —
     # ahead of the auto-installer, the update check, and every executor —
-    # so the refusal is provably before any filesystem mutation.
-    codex_rejection = _codex_option_rejection(parser, cmd, args, effective_argv)
-    if codex_rejection is not None:
-        print(codex_rejection, file=sys.stderr)
+    # so the refusal is provably before any filesystem mutation. The
+    # antigravity host follows the same rule.
+    host_rejection = _host_option_rejection(parser, cmd, args, effective_argv)
+    if host_rejection is not None:
+        print(host_rejection, file=sys.stderr)
         return 2
     if cmd not in _AUTO_INSTALL_SKIP_CMDS:
         # Idempotent post-upgrade hook installer (#623). Gated on a
