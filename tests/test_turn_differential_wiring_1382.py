@@ -34,7 +34,7 @@ from aelfrice import injection_ledger as ledger_mod
 from aelfrice.models import BELIEF_FACTUAL, LOCK_NONE, LOCK_USER, Belief
 from aelfrice.store import MemoryStore
 
-# MUST exceed retrieval._LOCK_TOPIC_MAX (80). Below the cap,
+# MUST exceed lock_manifest.LOCK_TOPIC_MAX (80). Below the cap,
 # `seen_manifest_line` embeds the WHOLE content, so `assert _CONTENT in out`
 # is satisfied by the reference line and every verbatim-vs-reference assertion
 # built on it is vacuous. Three tests in this file were vacuous for exactly
@@ -44,7 +44,7 @@ _CONTENT = (
     "aisle inventory is recounted every quarter by the night warden"
 )
 
-# `retrieval._LOCK_TOPIC_MAX` (80) plus the `seen <id>: ""` wrapper and the
+# `lock_manifest.LOCK_TOPIC_MAX` (80) plus the `seen <id>: ""` wrapper and the
 # two-space manifest indent. Stated as a bound, not the exact width, so the
 # test pins "bounded" rather than a formatting detail.
 _MANIFEST_LINE_CAP = 120

@@ -99,11 +99,8 @@ from aelfrice.entity_extractor import extract_entities
 # `lock_manifest` so `user_locks` can use them without importing this
 # module. Re-exported here under the names they had before.
 from aelfrice.lock_manifest import (
-    LOCK_TOPIC_MAX,
     is_reference_lock as is_reference_lock,
     lock_manifest_line as lock_manifest_line,
-    lock_topic,
-    seen_manifest_line as seen_manifest_line,
 )
 from aelfrice.models import (
     EDGE_TEMPORAL_NEXT,
@@ -217,10 +214,6 @@ DEFAULT_QUERY_ENTITY_CAP: Final[int] = 16
 # drift apart.
 CONFIG_FILENAME: Final[str] = _SHARED_CONFIG_FILENAME
 RETRIEVAL_SECTION: Final[str] = "retrieval"
-# The private names the manifest helpers had here before they moved to
-# `lock_manifest` (#1971 review), bound by assignment like CONFIG_FILENAME.
-_LOCK_TOPIC_MAX: Final[int] = LOCK_TOPIC_MAX
-_lock_topic = lock_topic
 ENTITY_INDEX_FLAG: Final[str] = "entity_index_enabled"
 # #1279 exploration slot — `[retrieval] exploration_*` TOML tier.
 EXPLORATION_FLAG: Final[str] = "exploration_enabled"

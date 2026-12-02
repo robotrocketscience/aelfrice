@@ -970,7 +970,7 @@ def _belief_line(b: object, locked_ids: "set[str] | frozenset[str]") -> str | No
         LOCK_TIER_REFERENCE,
         LOCK_USER,
     )
-    from aelfrice.retrieval import _lock_topic  # noqa: PLC0415
+    from aelfrice.lock_manifest import lock_topic as _lock_topic  # noqa: PLC0415
 
     bid = getattr(b, "id", "") or ""
     content = getattr(b, "content", "") or ""
