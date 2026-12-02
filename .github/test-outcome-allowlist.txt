@@ -106,3 +106,12 @@ tests.stage0.test_s0_20b_lock_bound::test_s0_20_store_list_lock_hold_is_bounded[
 
 # Stage 0 (#2034): compares the logger's stderr with main a1087964a's, through AELF_S0_MAIN_BIN, which only the stage 0 harness sets.
 tests.stage0.test_s0_20b_lock_bound::test_s0_20_malformed_toml_leaves_logger_stderr_empty
+
+# Stage 0 (#2034): needs two writer processes, which only the stage 0 harness run gives (stage0_harness, skipped without AELF_S0_MAIN_BIN).
+tests.stage0.test_s0_17_21::test_s0_21_concurrent_part_reported_only
+
+# Stage 0 (#2034): needs the real store copies, which only the stage 0 harness run gives (stage0_harness, skipped without AELF_S0_MAIN_BIN).
+tests.stage0.test_s0_20_latency::test_s0_20_real_store_copy_parts[*]
+
+# Stage 0 (#2034): up to 1,400 hook fires in one test, left to the stage 0 harness run (stage0_harness, skipped without AELF_S0_MAIN_BIN).
+tests.stage0.test_s0_10_12_dates::test_s0_10_ring_drops_the_shifted_records
