@@ -117,6 +117,8 @@ def _run_child(
 
 @pytest.mark.timeout(120)
 def test_two_concurrent_loggers_write_one_user_row(tmp_path: Path) -> None:
+    if not file_lock.HAVE_ADVISORY_LOCKS:
+        pytest.skip("no advisory lock backend on this host")
     (tmp_path / "home").mkdir()
     reads_dir = tmp_path / "reads"
     reads_dir.mkdir()
@@ -183,6 +185,8 @@ def test_lock_timeout_fallback_keeps_the_sequential_guard(
 
 def test_lock_is_released_after_the_append(tdir: Path) -> None:
     """A second process must be able to take the lock once a turn lands."""
+    if not file_lock.HAVE_ADVISORY_LOCKS:
+        pytest.skip("no advisory lock backend on this host")
     assert _run_main() == 0
     fd = os.open(str(tdir / (tl.TURNS_FILENAME + ".lock")), os.O_RDWR)
     try:
