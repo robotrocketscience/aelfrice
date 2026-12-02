@@ -138,7 +138,7 @@ aelf unsetup --host antigravity   # remove the hook entry and the skills
 
 Start a new agy conversation after setup; `/hooks` in agy lists what loaded.
 
-Setup writes one key, `aelfrice`, into agy's global `hooks.json` and leaves every other key alone. Each event runs `aelf-agy-hook`, which turns agy's payload into the one the Claude Code hooks read, runs them, and turns their output back into agy's format. Run setup from the `uv tool` install of `aelf` so the hook command resolves to `~/.local/bin`. The `--no-X` opt-outs work as on Claude Code. The slash commands become skills under `~/.gemini/config/skills/aelf-*/` and run as `/aelf-search`, `/aelf-lock`, and so on.
+Setup writes one key, `aelfrice`, into agy's global `hooks.json` and leaves every other key alone. Each event runs `aelf-agy-hook`, which turns agy's payload into the one the Claude Code hooks read, runs them, and turns their output back into agy's format. Run setup from the `uv tool` install of `aelf` so the hook command resolves to `~/.local/bin`. Setup reads `--command`, `--timeout`, and the opt-outs for the hooks agy can run: `--no-transcript-ingest`, `--no-commit-ingest`, `--no-session-start`, `--no-stop-hook`, `--no-search-tool-bash`, `--no-pre-issue-guard`, and `--no-agent-context`. Unsetup reads only `--host`. Any other option exits 2 and changes nothing, as on the Codex host (#1429). The slash commands become skills under `~/.gemini/config/skills/aelf-*/` and run as `/aelf-search`, `/aelf-lock`, and so on.
 
 agy has different hook events from Claude Code, recorded in [the Antigravity hook surface notes](../design/antigravity_hook_surface.md):
 

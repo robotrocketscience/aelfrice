@@ -150,3 +150,34 @@ def test_setup_on_an_unreadable_hooks_file_reports_without_a_traceback(home: Pat
     assert "Traceback" not in text
     assert "cannot read" in text
     assert hooks.read_text() == original
+
+
+@pytest.mark.parametrize(
+    ("cmd", "extra"),
+    [
+        ("setup", ["--scope", "project"]),
+        ("setup", ["--settings-path", "elsewhere.json"]),
+        ("setup", ["--project-root", "."]),
+        ("setup", ["--no-search-tool"]),
+        ("setup", ["--no-sessionstart-recap"]),
+        ("unsetup", ["--scope", "user"]),
+    ],
+)
+def test_options_the_antigravity_path_never_reads_are_refused(
+    home: Path, cmd: str, extra: list[str]
+) -> None:
+    code, text = _aelf(home, cmd, "--host", "antigravity", *extra)
+    assert code == 2, text
+    assert f"refusing {extra[0]}" in text
+    assert "Traceback" not in text
+    assert not (home / ".gemini").exists()
+
+
+def test_options_the_antigravity_path_reads_are_accepted(home: Path) -> None:
+    code, text = _aelf(
+        home, "setup", "--host", "antigravity",
+        "--timeout", "20", "--no-agent-context", "--no-commit-ingest",
+    )
+    assert code == 0, text
+    entry = json.dumps(json.loads((_config(home) / "hooks.json").read_text())["aelfrice"])
+    assert "--skip agent_context,commit_ingest" in entry

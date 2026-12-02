@@ -13160,6 +13160,19 @@ _CODEX_APPLICABLE_DESTS: Final[dict[str, frozenset[str]]] = {
     "unsetup": frozenset({"host"}),
 }
 
+# The same rule for `--host antigravity`: `_cmd_setup_antigravity` reads
+# `--command`, `--timeout` and the `--no-X` role flags in
+# `_AGY_FLAG_TO_ROLE`; `_cmd_unsetup_antigravity` reads only `--host`.
+_AGY_APPLICABLE_DESTS: Final[dict[str, frozenset[str]]] = {
+    "setup": frozenset({"host", "command", "timeout", *_AGY_FLAG_TO_ROLE}),
+    "unsetup": frozenset({"host"}),
+}
+
+_HOST_APPLICABLE_DESTS: Final[dict[str, dict[str, frozenset[str]]]] = {
+    CODEX_HOST: _CODEX_APPLICABLE_DESTS,
+    ANTIGRAVITY_HOST: _AGY_APPLICABLE_DESTS,
+}
+
 
 def _subparser_map(
     action: argparse.Action,
@@ -13239,12 +13252,20 @@ def codex_inapplicable_options(
     discards a read set, so returning the whole option list for, say,
     `doctor` would be a claim this function cannot make.
     """
-    if cmd not in _CODEX_APPLICABLE_DESTS:
+    return _host_inapplicable_options(parser, cmd, CODEX_HOST)
+
+
+def _host_inapplicable_options(
+    parser: argparse.ArgumentParser, cmd: str, host: str
+) -> dict[str, str]:
+    """`codex_inapplicable_options` for any host in `_HOST_APPLICABLE_DESTS`."""
+    table = _HOST_APPLICABLE_DESTS.get(host, {})
+    if cmd not in table:
         return {}
     sub = _subcommand_parser(parser, cmd)
     if sub is None:
         return {}
-    applicable = _CODEX_APPLICABLE_DESTS[cmd]
+    applicable = table[cmd]
     return {
         dest: opt
         for dest, opt in _option_dests(sub).items()
@@ -13313,11 +13334,26 @@ def _codex_option_rejection(
     """The #1429 refusal text for `argv`, or None if there is nothing to
     refuse. Pure: it reads the parser and the argv, and changes no state.
     """
-    if cmd not in _CODEX_APPLICABLE_DESTS:
-        return None
     if host_of(args) != CODEX_HOST:
         return None
-    inapplicable = codex_inapplicable_options(parser, cmd)
+    return _host_option_rejection(parser, cmd, args, argv)
+
+
+def _host_option_rejection(
+    parser: argparse.ArgumentParser,
+    cmd: str | None,
+    args: argparse.Namespace,
+    argv: Sequence[str],
+) -> str | None:
+    """`_codex_option_rejection` for whichever host `args` names.
+
+    Covers every host in `_HOST_APPLICABLE_DESTS`; the claude host has no
+    entry and is never refused.
+    """
+    host = host_of(args)
+    if cmd is None or cmd not in _HOST_APPLICABLE_DESTS.get(host, {}):
+        return None
+    inapplicable = _host_inapplicable_options(parser, cmd, host)
     supplied = _explicitly_supplied_dests(argv)
     sub = _subcommand_parser(parser, cmd)
     actions = (
@@ -13336,10 +13372,10 @@ def _codex_option_rejection(
     refused = set(inapplicable.values())
     accepted = sorted(opt for opt in every if opt not in refused)
     return (
-        f"{cmd} --host codex: refusing {', '.join(offenders)} — the codex "
+        f"{cmd} --host {host}: refusing {', '.join(offenders)}; the {host} "
         f"host path never reads these options, so accepting them would "
         f"discard them silently (#1429). Nothing was changed. "
-        f"`aelf {cmd} --host codex` accepts only {', '.join(accepted)}; "
+        f"`aelf {cmd} --host {host}` accepts only {', '.join(accepted)}; "
         f"re-run without the rest."
     )
 
@@ -13423,10 +13459,11 @@ def main(argv: Sequence[str] | None = None, out: object = None) -> int:
     cmd = getattr(args, "cmd", None)
     # #1429: an option the codex host path never reads must fail here —
     # ahead of the auto-installer, the update check, and every executor —
-    # so the refusal is provably before any filesystem mutation.
-    codex_rejection = _codex_option_rejection(parser, cmd, args, effective_argv)
-    if codex_rejection is not None:
-        print(codex_rejection, file=sys.stderr)
+    # so the refusal is provably before any filesystem mutation. The
+    # antigravity host follows the same rule.
+    host_rejection = _host_option_rejection(parser, cmd, args, effective_argv)
+    if host_rejection is not None:
+        print(host_rejection, file=sys.stderr)
         return 2
     if cmd not in _AUTO_INSTALL_SKIP_CMDS:
         # Idempotent post-upgrade hook installer (#623). Gated on a
