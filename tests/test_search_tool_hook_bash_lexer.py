@@ -69,10 +69,30 @@ def root(tmp_path: Path) -> Path:
         "grep searchterm f |& head",
         "grep searchterm widget&",
         "git grep -f widget searchterm",
+        "echo ready # ; grep searchterm file",
+        "grep searchterm file # a note",
+        "git grep -e searchterm -f patterns",
+        "git grep -e searchterm --file=patterns",
+        "git grep -- searchterm",
+        "grep searchterm f | sort -o out",
+        "grep searchterm f | sort --output=out",
+        "grep searchterm f | tail -f",
+        "grep searchterm f | tail --follow",
     ],
 )
 def test_command_is_skipped(root: Path, command: str) -> None:
     assert _run(root, command, "lexer-skip") == ""
+
+
+@pytest.mark.timeout(120)
+def test_a_command_over_the_length_cap_is_skipped(root: Path) -> None:
+    from aelfrice.hook_search_tool import BASH_COMMAND_CHAR_CAP
+
+    head = "grep searchterm "
+    fits = head + "w" * (BASH_COMMAND_CHAR_CAP - len(head))
+    assert len(fits) == BASH_COMMAND_CHAR_CAP
+    assert _run(root, fits, "lexer-cap-fits")
+    assert _run(root, fits + "w", "lexer-cap-over") == ""
 
 
 @pytest.mark.timeout(120)
@@ -82,6 +102,10 @@ def test_command_is_skipped(root: Path, command: str) -> None:
         ("git grep -e searchterm -- widget", "bash:git-grep"),
         ("git grep -n -e searchterm HEAD", "bash:git-grep"),
         ("echo 'a\\' ; grep searchterm f", "bash:grep"),
+        ("git grep searchterm -- -e widget", "bash:git-grep"),
+        ("grep searchterm f#x", "bash:grep"),
+        ("grep searchterm '#' f", "bash:grep"),
+        ("grep searchterm f | sort -n | tail -3", "bash:grep"),
     ],
 )
 def test_command_lifts_searchterm(root: Path, command: str, source: str) -> None:

@@ -132,6 +132,11 @@ BASH_FIRE_CAP_PER_TURN: Final[int] = 3
 # additionalContext payload bounded.
 BASH_CMD_ATTR_CHAR_CAP: Final[int] = 80
 
+# Longest Bash command the parser reads; a longer one silent-skips
+# before the first split, so the character-by-character chain lexer
+# never walks it. A search a model sends is a short line.
+BASH_COMMAND_CHAR_CAP: Final[int] = 4096
+
 # Per-command flag table. Each entry maps a flag to whether the flag
 # consumes the next token as its value. The parser walks token-by-
 # token and skips both the flag and (if applicable) its value.
@@ -226,6 +231,15 @@ _BASH_PIPE_FILTERS: Final[frozenset[str]] = frozenset({
     "head", "tail", "wc", "sort", "uniq", "cut",
 })
 
+# Filter options that do more than trim, count or order: `sort -o FILE`
+# writes a file and `tail -f` never ends. A stage carrying one is not a
+# filter: a short option anywhere in a cluster (`-no`, `-ofile`) or a
+# long option by prefix (`--output=file`).
+_BASH_PIPE_FILTER_REFUSED_OPTIONS: Final[dict[str, tuple[str, tuple[str, ...]]]] = {
+    "sort": ("o", ("--output",)),
+    "tail": ("fF", ("--follow", "--retry")),
+}
+
 
 def _is_abort_token(token: str) -> bool:
     """Return True if `token` matches an abort-list entry exactly OR
@@ -315,7 +329,8 @@ def _split_chain(command: str) -> list[list[str]] | None:
     one stage. Returns `None`, so the caller silent-skips, when a quote
     is left open, on `||` or a bare `&` (which also covers `|&`), on any
     character in `_BASH_UNQUOTED_ABORT_CHARS`, and on an empty command
-    before the last one (`a; ; grep`, and so `a;; grep`).
+    before the last one (`a; ; grep`, and so `a;; grep`), and on an
+    unquoted `#` that starts a word, a comment.
     """
     commands: list[list[str]] = []
     stages: list[str] = []
@@ -348,6 +363,10 @@ def _split_chain(command: str) -> list[list[str]] | None:
             commands.append(stages)
             stages, current = [], []
         elif ch in _BASH_UNQUOTED_ABORT_CHARS or ch == "&":
+            return None
+        elif ch == "#" and (not current or current[-1].isspace()):
+            # A comment: Bash ignores the rest of the line, so a search
+            # after it (`echo ready # ; grep foo f`) never runs.
             return None
         elif ch == "|":
             if command.startswith("|", i + 1):
@@ -404,16 +423,32 @@ def _parse_git_grep(tokens: list[str]) -> str | None:
 
     The positionals after `-e PATTERN` are revisions or paths
     (`git grep -e foo -- src`), so the first `-e` value wins over them.
-    `-f FILE` reads the patterns from a file and returns `None`.
+    Everything after `--` is a path, never an option or a pattern
+    (`git grep foo -- -e bar` searches for `foo`). A pattern file
+    anywhere before `--` (`-f FILE`, `-fFILE`, `f` in a short-option
+    cluster, `--file`) means the query isn't on the line: `None`.
     """
-    for i, t in enumerate(tokens):
-        if t == "-f":
-            return None
+    end = tokens.index("--") if "--" in tokens else len(tokens)
+    opts = tokens[:end]
+    query: str | None = None
+    i = 0
+    while i < len(opts):
+        t = opts[i]
         if t == "-e":
-            if i + 1 >= len(tokens) or tokens[i + 1] in _BASH_ABORT_TOKENS:
-                return None
-            return tokens[i + 1]
-    return _parse_grep_like(tokens, _GIT_GREP_FLAGS_WITH_ARG)
+            if query is None:
+                if i + 1 >= len(opts) or opts[i + 1] in _BASH_ABORT_TOKENS:
+                    return None
+                query = opts[i + 1]
+            i += 2
+            continue
+        if t.startswith("--file") or (
+            t.startswith("-") and not t.startswith("--") and "f" in t[1:]
+        ):
+            return None
+        i += 2 if t in _GIT_GREP_FLAGS_WITH_ARG else 1
+    if query is not None:
+        return query
+    return _parse_grep_like(opts, _GIT_GREP_FLAGS_WITH_ARG)
 
 
 def _parse_find(tokens: list[str]) -> str | None:
@@ -454,18 +489,30 @@ def _first_stage_of_filter_pipeline(stages: list[list[str]]) -> list[str] | None
     A command with one stage is its own first stage. A pipeline is
     accepted only when every later stage is non-empty and starts with a
     command in `_BASH_PIPE_FILTERS`; anything else returns `None`, so
-    `grep foo src/ | xargs rm` still silent-skips.
+    `grep foo src/ | xargs rm` still silent-skips, and so does a filter
+    stage holding an option in `_BASH_PIPE_FILTER_REFUSED_OPTIONS`.
     """
     for stage in stages[1:]:
-        if not stage or stage[0].rsplit("/", 1)[-1] not in _BASH_PIPE_FILTERS:
+        if not stage:
             return None
+        name = stage[0].rsplit("/", 1)[-1]
+        if name not in _BASH_PIPE_FILTERS:
+            return None
+        short, long_prefixes = _BASH_PIPE_FILTER_REFUSED_OPTIONS.get(name, ("", ()))
+        for t in stage[1:]:
+            if t.startswith("--"):
+                if t.startswith(long_prefixes):
+                    return None
+            elif t.startswith("-") and any(c in short for c in t[1:]):
+                return None
     return stages[0]
 
 
 def _parse_bash_command(command: str) -> tuple[str, str] | None:
     """Lift `(query, command_name)` from a raw Bash `tool_input.command`.
 
-    Returns `None` when no command in the chain is an allowlisted
+    Returns `None` when the command is longer than
+    `BASH_COMMAND_CHAR_CAP`, no command in the chain is an allowlisted
     search, the parser cannot find a query, or the command contains
     command-substitution / shell-control / redirection tokens anywhere.
     A chain joined by `&&` or `;` yields the query of its first command
@@ -479,6 +526,8 @@ def _parse_bash_command(command: str) -> tuple[str, str] | None:
     whitespace will tokenise incorrectly here; the parser's
     failure mode is to return `None` rather than guess.
     """
+    if len(command) > BASH_COMMAND_CHAR_CAP:
+        return None
     if not command or not command.strip():
         return None
     # Reject the entire command if any abort token (shell control,
