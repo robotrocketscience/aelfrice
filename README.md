@@ -7,7 +7,7 @@
 [![License](https://img.shields.io/pypi/l/aelfrice.svg)](LICENSE)
 [![CI](https://github.com/robotrocketscience/aelfrice/actions/workflows/ci.yml/badge.svg)](https://github.com/robotrocketscience/aelfrice/actions/workflows/ci.yml)
 <!-- bench-canonical-badge:start -->
-reproducibility: ⚠️ 6/11 ok · last run 2026-11-30
+reproducibility: ⚠️ 6/11 ok · last run 2026-12-02
 <!-- bench-canonical-badge:end -->
 
 **aelfrice gives an AI coding agent a local memory: before the model reads each prompt, a hook adds your locked beliefs and the best-ranked matches to it.** An agent forgets your corrections between sessions, so you repeat them. A belief is one statement that aelfrice has stored.
@@ -160,8 +160,8 @@ Every belief has one type. A rule-based classifier types transcript text; `/aelf
 | Type | Holds | Assigned when |
 |---|---|---|
 | `factual` | A statement about the project or world. | No other rule matches. |
-| `requirement` | A rule that has to hold. | Contains "must", "required", or similar. |
-| `correction` | A fix to something said earlier. | The correction detector matches it. |
+| `correction` | A fix to something said earlier. | The correction detector matches it. A sentence that also states a rule is a correction only when it announces one, with a word such as "actually" or "instead", a reference such as "we agreed", or a leading "No,". |
+| `requirement` | A rule that has to hold. | Contains "must", "required", or similar, and the correction rule above doesn't apply. |
 | `preference` | How you like things done. | Contains "I prefer", "always use", or similar. |
 | `speculative` | A phantom: a guess that isn't trusted yet. | `/aelf:wonder` writes it. |
 
