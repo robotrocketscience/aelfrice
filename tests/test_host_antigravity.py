@@ -113,6 +113,42 @@ def test_install_and_uninstall_leave_a_foreign_entry(tmp_path: Path, hook_cmd: s
     assert _load(path) == original
 
 
+def test_doctor_flags_a_second_group_running_the_hook(tmp_path: Path, hook_cmd: str) -> None:
+    """agy merges every group, global and workspace, so a copy fires the hook twice."""
+    path = tmp_path / "hooks.json"
+    skills = tmp_path / "skills"
+    ha.install_agy_skills(skills)
+    ha.install_agy_hooks(path, hook_cmd)
+    workspace = tmp_path / "ws" / ".agents" / "hooks.json"
+    workspace.parent.mkdir(parents=True)
+    workspace.write_text(json.dumps({"lint": {"Stop": [{"type": "command", "command": "./x.sh"}]}}))
+    clean = ha.doctor_agy(path, skills, workspace)
+    assert not clean.broken, clean.lines
+    data = _load(path)
+    data["old-aelfrice"] = data[ha.OWNED_HOOK_KEY]
+    path.write_text(json.dumps(data))
+    workspace.write_text(json.dumps({"mine": data[ha.OWNED_HOOK_KEY]}))
+    dup = ha.doctor_agy(path, skills, workspace)
+    assert dup.broken
+    assert any("'old-aelfrice' also runs aelf-agy-hook" in line for line in dup.lines), dup.lines
+    assert any("group 'mine' also runs aelf-agy-hook" in line for line in dup.lines), dup.lines
+
+
+def test_doctor_calls_an_invoke_subagent_matcher_stale(tmp_path: Path, hook_cmd: str) -> None:
+    """An entry from before subagent rewriting was turned off (#2081)."""
+    path = tmp_path / "hooks.json"
+    skills = tmp_path / "skills"
+    ha.install_agy_skills(skills)
+    ha.install_agy_hooks(path, hook_cmd)
+    data = _load(path)
+    data[ha.OWNED_HOOK_KEY]["PreToolUse"][0]["matcher"] = "run_command|invoke_subagent"  # type: ignore[index]
+    path.write_text(json.dumps(data))
+    result = ha.doctor_agy(path, skills, tmp_path / "none.json")
+    assert not result.broken, result.lines
+    assert any(line.startswith("  stale PreToolUse: matcher names invoke_subagent")
+               for line in result.lines), result.lines
+
+
 def test_uninstall_leaves_an_empty_object(tmp_path: Path, hook_cmd: str) -> None:
     path = tmp_path / "hooks.json"
     ha.install_agy_hooks(path, hook_cmd)

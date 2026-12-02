@@ -539,21 +539,89 @@ def _handlers_of(event: str, groups: object, lines: list[str]) -> tuple[list[obj
             broken = True
             continue
         inner_handlers = cast(list[object], inner)
-        for tool in _required_tools(event, inner_handlers):
+        required = _required_tools(event, inner_handlers)
+        for tool in required:
             if tool not in matcher.split("|"):
                 lines.append(f"  BROKEN {event}: matcher {matcher!r} misses {tool}")
                 broken = True
+        for tool in matcher.split("|"):
+            if tool and tool not in required:
+                lines.append(
+                    f"  stale {event}: matcher names {tool}, which aelfrice no "
+                    "longer hooks; rerun `aelf setup --host antigravity`"
+                )
         handlers.extend(inner_handlers)
     return handlers, broken
 
 
-def doctor_agy(path: Path | None = None, skills_dir: Path | None = None) -> AgyDoctorResult:
+def _commands_in(entry: object) -> list[str]:
+    """Every handler command in one hooks.json group entry, any shape."""
+    out: list[str] = []
+    if not isinstance(entry, dict):
+        return out
+    for groups in cast(dict[str, object], entry).values():
+        if not isinstance(groups, list):
+            continue
+        for item in cast(list[object], groups):
+            if not isinstance(item, dict):
+                continue
+            d = cast(dict[str, object], item)
+            inner = d.get("hooks")
+            handlers = cast(list[object], inner) if isinstance(inner, list) else [d]
+            for h in handlers:
+                command = cast(dict[str, object], h).get("command") if isinstance(h, dict) else None
+                if isinstance(command, str):
+                    out.append(command)
+    return out
+
+
+def _other_agy_hook_groups(data: dict[str, object], skip_key: str | None) -> list[str]:
+    """Top-level keys of `data`, other than `skip_key`, with a handler running aelf-agy-hook."""
+    return [
+        key for key, entry in data.items()
+        if key != skip_key and any(_runs_agy_hook(c) for c in _commands_in(entry))
+    ]
+
+
+def _check_duplicates(
+    data: dict[str, object], workspace_hooks: Path | None, lines: list[str],
+) -> bool:
+    """Flag other groups that run aelf-agy-hook; agy merges and runs them all."""
+    broken = False
+    for key in _other_agy_hook_groups(data, OWNED_HOOK_KEY):
+        lines.append(
+            f"  BROKEN: hooks group {key!r} also runs {AGY_HOOK_SCRIPT_NAME}; agy "
+            "runs every group, so each event fires the hook twice"
+        )
+        broken = True
+    if workspace_hooks is not None and workspace_hooks.is_file():
+        try:
+            local = read_settings(workspace_hooks)
+        except (OSError, ValueError):
+            return broken
+        for key in _other_agy_hook_groups(local, None):
+            lines.append(
+                f"  BROKEN: {workspace_hooks} group {key!r} also runs "
+                f"{AGY_HOOK_SCRIPT_NAME}; agy merges it with the global file"
+            )
+            broken = True
+    return broken
+
+
+def doctor_agy(
+    path: Path | None = None,
+    skills_dir: Path | None = None,
+    workspace_hooks: Path | None = None,
+) -> AgyDoctorResult:
     """Check the aelfrice entry in agy's hooks.json and the skills.
 
     Broken: no entry, ``enabled: false``, an event name agy never fires,
     a tool matcher that misses a tool its roles need, a handler whose
-    program is missing, or a timeout in milliseconds.
-    Every `AGY_UNSUPPORTED` row is listed without failing.
+    program is missing, a timeout in milliseconds, or another group,
+    global or in `workspace_hooks` (default ``./.agents/hooks.json``),
+    that also runs `aelf-agy-hook`. A matcher naming a tool aelfrice no
+    longer hooks is listed as stale without failing, as is every
+    `AGY_UNSUPPORTED` row.
     """
     hooks_path = path if path is not None else agy_hooks_path()
     lines: list[str] = [f"antigravity hooks: {hooks_path}"]
@@ -587,6 +655,8 @@ def doctor_agy(path: Path | None = None, skills_dir: Path | None = None) -> AgyD
         for event in EVENT_ORDER:
             if event not in spec:
                 lines.append(f"  note {event}: not installed (skipped at setup)")
+    local = workspace_hooks if workspace_hooks is not None else Path.cwd() / ".agents" / HOOKS_FILENAME
+    broken = _check_duplicates(data, local, lines) or broken
     target = skills_dir if skills_dir is not None else agy_skills_dir()
     bundle = bundled_agy_skills()
     owned = [n for n in bundle if _is_owned_skill_dir(target / n)]
