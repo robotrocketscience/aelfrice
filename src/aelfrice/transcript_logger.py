@@ -261,7 +261,11 @@ def _parse_iso(value: object) -> datetime | None:
 
 
 def _read_last_turn_line(path: Path) -> dict[str, object] | None:
-    """Return the last non-empty JSONL record in `path`, or None.
+    """Return the last turn record in `path`, or None.
+
+    Records without a `role`, such as compaction markers, are skipped, so
+    a marker that lands between two copies of one turn doesn't hide the
+    first copy from the guard (#1967 review).
 
     Bounded tail read: only the final `_TAIL_READ_BYTES` are scanned, so
     the cost is O(1) in file size. A record whose serialized form is the
@@ -292,9 +296,12 @@ def _read_last_turn_line(path: Path) -> dict[str, object] | None:
             obj = json.loads(raw.decode("utf-8"))  # pyright: ignore[reportAny]
         except (json.JSONDecodeError, UnicodeDecodeError):
             return None
-        if isinstance(obj, dict):
-            return cast(dict[str, object], obj)
-        return None
+        if not isinstance(obj, dict):
+            return None
+        record = cast(dict[str, object], obj)
+        if "role" not in record:
+            continue
+        return record
     return None
 
 
@@ -335,8 +342,8 @@ def _is_consecutive_duplicate(
     key, because the burst that motivates this guard carries distinct
     minted turn_ids (#968). When both lines carry the host's prompt id and
     the ids differ, they are two prompts and never match (#1954).
-    Compaction markers (no role/text) and any record missing a parseable
-    `ts` compare unequal, so they never trigger a skip.
+    A record missing a parseable `ts` compares unequal, so it never
+    triggers a skip. `_read_last_turn_line` passes over compaction markers.
     """
     if last is None:
         return False

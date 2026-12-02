@@ -251,3 +251,18 @@ def test_lock_descriptor_closes_when_the_lock_wait_fails(
     assert len(opened) == 1
     with pytest.raises(OSError):
         os.fstat(opened[0])
+
+
+def test_compaction_marker_between_copies_keeps_one_user_row(tdir: Path) -> None:
+    """A marker landing between two copies of a turn must not hide the first.
+
+    The guard compares a turn with the last turn row, so it skips the
+    `compaction_complete` row that PostCompact appends (#1967 review).
+    """
+    assert _run_main() == 0
+    post = {"hook_event_name": "PostCompact", "session_id": _PAYLOAD["session_id"]}
+    assert tl.main(stdin=io.StringIO(json.dumps(post)), stderr=io.StringIO()) == 0
+    assert _run_main() == 0
+    path = tdir / tl.TURNS_FILENAME
+    assert '"compaction_complete"' in path.read_text(encoding="utf-8")
+    assert len(_user_rows(path)) == 1
