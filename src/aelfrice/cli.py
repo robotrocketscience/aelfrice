@@ -4615,9 +4615,15 @@ def _cmd_restore(args: argparse.Namespace, out: object) -> int:
         )
         print(f"restored: {args.belief_id}", file=out)  # type: ignore[arg-type]
         if was_locked:
+            # #1946: a user-store belief re-locks with `--user`; plain
+            # `aelf lock` would lock its text in the repository store.
+            lock_cmd = (
+                "aelf lock --user" if getattr(args, "user_scope", False)
+                else "aelf lock"
+            )
             print(
                 f"hint: {args.belief_id} was locked when it was retired and "
-                "is now unlocked; to lock it again, run `aelf lock` with its "
+                f"is now unlocked; to lock it again, run `{lock_cmd}` with its "
                 f"text (`aelf show {args.belief_id}` prints it)",
                 file=sys.stderr,
             )

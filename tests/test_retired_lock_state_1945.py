@@ -415,6 +415,26 @@ def test_restore_of_formerly_locked_belief_prints_relock_hint(
     lines = [line for line in err.splitlines() if "aelf lock" in line]
     assert len(lines) == 1
     assert bid in lines[0]
+    assert "aelf lock --user" not in lines[0]
+
+
+def test_restore_user_hint_names_lock_user(
+    isolated_db: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """After `restore --user`, the hint names `aelf lock --user`: plain
+    `aelf lock` would lock the text in the repository store instead."""
+    user_db = tmp_path / "user.db"
+    monkeypatch.setenv("AELFRICE_USER_DB", str(user_db))
+    bid = _seed_locked(user_db)
+    _run("retire", "--force", "--user", bid)
+    capsys.readouterr()
+    code, _ = _run("restore", "--user", bid)
+    err = capsys.readouterr().err
+    assert code == 0
+    lines = [line for line in err.splitlines() if "aelf lock" in line]
+    assert len(lines) == 1
+    assert "`aelf lock --user`" in lines[0]
 
 
 def test_restore_of_never_locked_belief_prints_no_hint(
