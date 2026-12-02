@@ -421,6 +421,33 @@ def test_a_bad_share_warns_once_per_prompt_on_the_hook_stderr(
 
 
 @pytest.mark.timeout(120)
+@pytest.mark.parametrize("value", ['"lots"', "1" + "0" * 400])
+def test_a_bad_toml_share_warns_on_the_hook_stderr_and_uses_the_default(
+    stores: tuple[Path, Path], tmp_path: Path,
+    capsys: pytest.CaptureFixture[str], value: str,
+) -> None:
+    """A wrong-typed or too-large TOML share falls back on the hook's stream.
+
+    #1971 review: the TOML warning went to `sys.stderr` rather than the
+    hook's stderr, and an integer too large for a float raised
+    OverflowError out of the resolver.
+    """
+    repo, user = stores
+    _seed(repo, _repo_beliefs())
+    _seed(user, _user_locks())
+    (tmp_path / ".aelfrice.toml").write_text(
+        f"[retrieval]\nuser_lock_share = {value}\n",
+    )
+    err = io.StringIO()
+    text = _prompt_from(tmp_path, "widget calibration step order", "tom1", err)
+    assert "Traceback" not in err.getvalue()
+    assert err.getvalue().count("user_lock_share") == 1, err.getvalue()
+    assert "user_lock_share" not in capsys.readouterr().err
+    # It fell back to the default share.
+    assert len(_rendered(text, "p")) >= 5
+
+
+@pytest.mark.timeout(120)
 def test_a_user_lock_sharing_a_repo_id_is_not_capped_as_a_user_lock(
     stores: tuple[Path, Path],
 ) -> None:
