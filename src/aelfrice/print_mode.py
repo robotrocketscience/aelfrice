@@ -34,13 +34,16 @@ setup differs sets the override.
 
 Codex runs hooks with its own environment, so a `codex exec` started from
 an interactive Claude Code session carries that session's `cli` label.
-Its hook payload has no field that marks `codex exec`. Its rollout, at
-the payload's `transcript_path`, does: the first line is a `session_meta`
-record whose `payload.source` is `exec`. The transcript logger reads that
-header for a Codex payload. A run with no rollout (`codex exec
---ephemeral`), and a host with no headless signal of its own, is
-recognized only when whoever starts it sets `CLAUDE_CODE_ENTRYPOINT=sdk-cli`
-in its environment.
+Its hook payload has no field that marks `codex exec`. The primary signal
+for a dispatched worker on any host is the label: whoever starts it sets
+`CLAUDE_CODE_ENTRYPOINT=sdk-cli` in its environment. Without the label,
+the transcript logger falls back on Codex's rollout, at the payload's
+`transcript_path`: the start record of the current turn says whether
+`codex exec` submitted it (`is_codex_exec_turn`). The fallback judges the
+turn, not the thread, so resuming an exec thread in the terminal is still
+captured. It finds nothing on Codex before 0.173.0, for a run with no
+rollout (`codex exec --ephemeral`), or before Codex has written the
+turn's start, and then the turn is captured.
 
 Both capture paths skip a headless session by default: `ingest_jsonl`
 drops a session-log record with a headless entrypoint, and the transcript
@@ -56,11 +59,12 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 import sys
 import tomllib
 from collections.abc import Mapping
 from pathlib import Path
-from typing import IO, Any, Final, cast
+from typing import IO, Any, BinaryIO, Final, cast
 
 from aelfrice.config_discovery import discover_config
 
@@ -85,11 +89,23 @@ The other host's Stop input has no such field
 (https://code.claude.com/docs/en/hooks.md lists `turn_id` only for
 MessageDisplay)."""
 
-CODEX_EXEC_SOURCE: Final[str] = "exec"
-"""Rollout `session_meta.payload.source` of a `codex exec` start."""
+CODEX_EXEC_TRIGGER: Final[str] = "exec"
+"""`turn_attribution.turn_trigger` of a turn `codex exec` submits."""
+
+CODEX_TURN_START_TYPES: Final[frozenset[str]] = frozenset(
+    {"task_started", "turn_started"}
+)
+"""Rollout event types of a turn start (Codex accepts both spellings)."""
 
 CODEX_HEADER_MAX_BYTES: Final[int] = 1 << 20
 """Most bytes read for a rollout's first line. Observed: 13 to 29 KB."""
+
+CODEX_TAIL_MAX_BYTES: Final[int] = 1 << 20
+"""Most bytes read from a rollout's end when looking for the current turn."""
+
+_O_NONBLOCK: Final[int] = getattr(os, "O_NONBLOCK", 0)
+_O_NOFOLLOW: Final[int] = getattr(os, "O_NOFOLLOW", 0)
+_O_BINARY: Final[int] = getattr(os, "O_BINARY", 0)
 
 _ENV_TRUTHY: Final[frozenset[str]] = frozenset({"1", "true", "yes", "on"})
 _ENV_FALSY: Final[frozenset[str]] = frozenset({"0", "false", "no", "off"})
@@ -181,43 +197,121 @@ def is_headless_hook_env(env: Mapping[str, str] | None = None) -> bool:
     return env_map.get(ENV_HOST_ENTRYPOINT) in HEADLESS_ENTRYPOINTS
 
 
-def is_codex_exec_transcript(transcript_path: object) -> bool:
-    """True when a Codex rollout's header says `codex exec` started it.
+def _open_regular_file(path: str) -> tuple[BinaryIO, int] | None:
+    """Open `path` for reading if it is a regular file; return it and its size.
 
-    The first line of a Codex rollout is a `session_meta` record whose
-    `payload.source` names how the session started. Only `exec` counts:
-    Codex 0.173.0's terminal UI writes `vscode`, so "not `cli`" would
-    skip interactive sessions. At most `CODEX_HEADER_MAX_BYTES` are read;
-    a longer first line does not parse. False on a missing, unreadable,
-    or malformed file, and never raises: the transcript logger calls this
-    on every Codex prompt and reply.
+    Refuses a relative path, a `..` component, a symlink, and anything
+    that is not a regular file (a FIFO, a directory, a device), all before
+    `open`, so no read can block. The file opened must be the one checked.
     """
-    if not isinstance(transcript_path, str):
-        return False
+    if not os.path.isabs(path) or ".." in Path(path).parts:
+        return None
     try:
-        with open(transcript_path, "rb") as f:
-            record: Any = json.loads(f.readline(CODEX_HEADER_MAX_BYTES))
-    except (OSError, ValueError, RecursionError):
-        return False
-    if not isinstance(record, dict):
-        return False
-    rec = cast("dict[str, Any]", record)
-    meta: Any = rec.get("payload") if rec.get("type") == "session_meta" else None
+        before = os.lstat(path)
+        if not stat.S_ISREG(before.st_mode):
+            return None
+        fd = os.open(path, os.O_RDONLY | _O_NONBLOCK | _O_NOFOLLOW | _O_BINARY)
+    except (OSError, ValueError):
+        return None
+    f = os.fdopen(fd, "rb")
+    try:
+        after = os.fstat(fd)
+    except OSError:
+        f.close()
+        return None
+    same = (after.st_dev, after.st_ino) == (before.st_dev, before.st_ino)
+    if not (stat.S_ISREG(after.st_mode) and same):
+        f.close()
+        return None
+    return f, after.st_size
+
+
+def _json_object(line: bytes) -> dict[str, Any] | None:
+    """`line` parsed as a JSON object, or None. Never raises."""
+    try:
+        value: Any = json.loads(line)
+    except (ValueError, RecursionError):
+        return None
+    return cast("dict[str, Any]", value) if isinstance(value, dict) else None
+
+
+def _header_session(header: dict[str, Any]) -> object:
+    """The root session id a rollout's `session_meta` header names."""
+    if header.get("type") != "session_meta":
+        return None
+    meta: Any = header.get("payload")
     if not isinstance(meta, dict):
+        return None
+    m = cast("dict[str, Any]", meta)
+    return m.get("session_id", m.get("id"))
+
+
+def _turn_start(record: dict[str, Any], turn_id: str) -> dict[str, Any] | None:
+    """The record's event when it is the start of turn `turn_id`, else None."""
+    if record.get("type") != "event_msg":
+        return None
+    event: Any = record.get("payload")
+    if not isinstance(event, dict):
+        return None
+    ev = cast("dict[str, Any]", event)
+    if ev.get("type") not in CODEX_TURN_START_TYPES or ev.get("turn_id") != turn_id:
+        return None
+    return ev
+
+
+def _is_exec_trigger(event: dict[str, Any]) -> bool:
+    attribution: Any = event.get("turn_attribution")
+    if not isinstance(attribution, dict):
         return False
-    return cast("dict[str, Any]", meta).get("source") == CODEX_EXEC_SOURCE
+    trigger: Any = cast("dict[str, Any]", attribution).get("turn_trigger")
+    return trigger == CODEX_EXEC_TRIGGER
 
 
-def is_headless_hook(
-    payload: Mapping[str, object], env: Mapping[str, str] | None = None,
+def is_codex_exec_turn(
+    transcript_path: object, session_id: object, turn_id: object,
 ) -> bool:
-    """True when a hook runs in a headless session, on either host.
+    """True when Codex's rollout says `codex exec` started this turn.
 
-    The entrypoint label decides first. A Codex payload (one with
-    `turn_id`) is then headless when its rollout header says `codex exec`.
+    Codex records each turn's start as an `event_msg` whose payload is a
+    `task_started` (or `turn_started`) event carrying the turn's id and,
+    since 0.173.0, `turn_attribution.turn_trigger`: `exec` for a turn
+    `codex exec` or `codex exec resume` submits, `user` for one typed in
+    the terminal UI. The trigger belongs to the turn, so a resumed thread
+    is judged by how this turn was started, not how the thread was.
+
+    The rollout must be an absolute path to a regular file (see
+    `_open_regular_file`) whose first line, complete within
+    `CODEX_HEADER_MAX_BYTES`, is a `session_meta` header naming
+    `session_id`. Only the last `CODEX_TAIL_MAX_BYTES` are searched for the
+    turn, and only complete lines count. Any other case, including a turn
+    not found, is False, so the turn is captured. Never raises.
     """
-    if is_headless_hook_env(env):
-        return True
-    if CODEX_TURN_ID_KEY not in payload:
+    if not (isinstance(transcript_path, str) and isinstance(session_id, str)
+            and isinstance(turn_id, str) and session_id and turn_id):
         return False
-    return is_codex_exec_transcript(payload.get("transcript_path"))
+    opened = _open_regular_file(transcript_path)
+    if opened is None:
+        return False
+    f, size = opened
+    try:
+        with f:
+            head = f.readline(CODEX_HEADER_MAX_BYTES)
+            start = max(len(head), size - CODEX_TAIL_MAX_BYTES)
+            f.seek(start)
+            tail = f.read(size - start)
+    except OSError:
+        return False
+    header = _json_object(head) if head.endswith(b"\n") else None
+    if header is None or _header_session(header) != session_id:
+        return False
+    lines = tail.split(b"\n")[:-1]  # the last piece has no newline
+    if start > len(head) and lines:
+        lines = lines[1:]  # the window may open mid-line
+    for line in reversed(lines):
+        if b"_started" not in line:
+            continue
+        record = _json_object(line)
+        event = _turn_start(record, turn_id) if record is not None else None
+        if event is not None:
+            return _is_exec_trigger(event)
+    return False
