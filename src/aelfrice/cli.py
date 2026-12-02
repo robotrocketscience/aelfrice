@@ -6371,7 +6371,7 @@ def _cmd_setup_antigravity(
         file=out,  # type: ignore[arg-type]
     )
     for hook, reason in AGY_UNSUPPORTED.items():
-        print(f"  not on antigravity: {hook} — {reason}", file=out)  # type: ignore[arg-type]
+        print(f"  not on antigravity: {hook} - {reason}", file=out)  # type: ignore[arg-type]
     sk = install_agy_skills(skills_dest)
     if sk.written:
         print(

@@ -507,5 +507,5 @@ def doctor_agy(path: Path | None = None, skills_dir: Path | None = None) -> AgyD
         except OSError:
             continue
     for hook, reason in AGY_UNSUPPORTED.items():
-        lines.append(f"unsupported on antigravity: {hook} — {reason}")
+        lines.append(f"unsupported on antigravity: {hook} - {reason}")
     return AgyDoctorResult(lines=tuple(lines), broken=broken)
