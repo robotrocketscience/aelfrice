@@ -412,6 +412,11 @@ for _rid in OFF_STEP_ROWS:
     SCENARIOS[f"on_{_rid.lower()}"] = (scen_step_on(_rid), 4)
 
 CASES = [(name, k0 + d) for name, (_, k0) in SCENARIOS.items() for d in (0, 2)]
+# Their switches have no documented name (_switches.UNNAMED).
+SEEDED_STOP_SCENARIOS = {"on_l16", "on_l17", "on_l18", "on_p03"}
+SEEDED_SETUP_STOP = pytest.mark.stage0_setup_stop(
+    "S0-04 seeded_counts for L16, L17, L18, P03 (k4, k6)"
+)
 
 
 @pytest.mark.stage0_case("S0-07")
@@ -427,7 +432,18 @@ def test_s0_07_fresh_store_every_cell_never_fired(run: s.RunFolder) -> None:
 
 @pytest.mark.stage0_case("S0-04")
 @pytest.mark.stage0_case("S0-07")
-@pytest.mark.parametrize(("scenario", "k"), CASES, ids=[f"{n}-k{k}" for n, k in CASES])
+@pytest.mark.parametrize(
+    ("scenario", "k"),
+    [
+        pytest.param(
+            n,
+            k,
+            id=f"{n}-k{k}",
+            marks=[SEEDED_SETUP_STOP] if n in SEEDED_STOP_SCENARIOS else [],
+        )
+        for n, k in CASES
+    ],
+)
 def test_s0_04_s0_07_seeded_counts(run: s.RunFolder, scenario: str, k: int) -> None:
     fn, _ = SCENARIOS[scenario]
     c = run.case(f"s0_07_{scenario}_{k}")
@@ -494,6 +510,7 @@ def test_s0_04_l01_delivered_from_switch_off_twin(run: s.RunFolder) -> None:
     s.assert_count(g.cell("L01", "delivered"), acted, "L01 delivered")
 
 
+@pytest.mark.stage0_setup_stop("S0-04 p01_delivered_from_switch_off_twin")
 @pytest.mark.stage0_case("S0-04")
 def test_s0_04_p01_delivered_from_switch_off_twin(run: s.RunFolder) -> None:
     """P01 delivered counts the prompts where compression changes the block."""

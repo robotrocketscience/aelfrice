@@ -200,6 +200,7 @@ def test_s0_03_p09_mode_l15_peers_and_w05_flush(run: s.RunFolder) -> None:
     assert g.cell("W05", "state") == "off"
 
 
+@pytest.mark.stage0_setup_stop("S0-03 rows_with_unnamed_switches")
 @pytest.mark.stage0_case("S0-03")
 def test_s0_03_rows_with_unnamed_switches(run: s.RunFolder) -> None:
     """Fails by design: these rows' switch names aren't given outside src/, and an untested row counts as failed."""

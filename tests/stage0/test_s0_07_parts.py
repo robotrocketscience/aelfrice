@@ -871,6 +871,7 @@ def test_s0_04_b07_recap_delivered_with_switch_on(run: s.RunFolder) -> None:
     s.assert_count(g.cell("B07", "delivered"), 1, "B07 delivered")
 
 
+@pytest.mark.stage0_setup_stop("S0-07 b04_auto_lock_corrections")
 @pytest.mark.stage0_case("S0-04")
 def test_s0_04_b04_auto_lock_corrections(run: s.RunFolder) -> None:
     c = run.case("s0_04b04").seeded()
@@ -931,6 +932,9 @@ def test_s0_04_f03_enqueue_counts_beliefs(run: s.RunFolder) -> None:
     )
 
 
+@pytest.mark.stage0_setup_stop(
+    "S0-07 p18_auto_promote_counts_promotions, p18_dropped_notice_still_counts"
+)
 @pytest.mark.stage0_case("S0-04")
 def test_s0_04_p18_auto_promote_counts_promotions(run: s.RunFolder) -> None:
     c = run.case("s0_04p18").seeded()
@@ -964,6 +968,9 @@ def test_s0_04_p18_auto_promote_counts_promotions(run: s.RunFolder) -> None:
     s.assert_count(g.cell("P18", "delivered"), int(promos), "P18 delivered: promotions")
 
 
+@pytest.mark.stage0_setup_stop(
+    "S0-07 p18_auto_promote_counts_promotions, p18_dropped_notice_still_counts"
+)
 @pytest.mark.stage0_case("S0-04")
 def test_s0_04_p18_dropped_notice_still_counts(run: s.RunFolder) -> None:
     pytest.fail(
