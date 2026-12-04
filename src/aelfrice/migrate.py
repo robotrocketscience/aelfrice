@@ -30,13 +30,19 @@ interactive selection. All v1.2.0+.
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import sqlite3
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Final
+from typing import Callable, Final
 
-from aelfrice.db_paths import repo_identity_from_db_path
+from aelfrice.db_paths import (
+    check_database_header,
+    repo_identity_from_db_path,
+    store_file_size,
+)
 from aelfrice.models import (
     BELIEF_SCOPE_PROJECT,
     CORROBORATION_SOURCE_CONSOLIDATION_MIGRATION,
@@ -53,7 +59,7 @@ from aelfrice.models import (
     Belief,
     Edge,
 )
-from aelfrice.store import MemoryStore
+from aelfrice.store import MemoryStore, read_only_uri
 
 LEGACY_DB_NAME: Final[str] = "memory.db"
 LEGACY_DB_DIR_RELATIVE_TO_HOME: Final[str] = ".aelfrice"
@@ -558,3 +564,285 @@ def migrate_in_place(
         counts=report.counts,
         duration_ms=duration_ms,
     )
+
+
+class ConcurrentStoreWriteError(RuntimeError):
+    """Raised when the target store changed while waiting for swap confirmation."""
+
+
+@dataclass(frozen=True)
+class StoreSnapshot:
+    """Read-only summary of a store's schema and row counts."""
+
+    beliefs: int
+    active_beliefs: int
+    retired_beliefs: int
+    locked_beliefs: int
+    edges: int
+    corroborations: int
+    tables: int
+    belief_columns: int
+    schema_markers: int
+    size_bytes: int
+
+
+@dataclass(frozen=True)
+class UpgradeReport:
+    """Result of an `aelf migrate --upgrade` run on a copy."""
+
+    store_path: Path
+    before: StoreSnapshot
+    after: StoreSnapshot
+    failed_migrations: dict[str, str]
+    swapped: bool
+
+
+def _snapshot_store(db_file: Path, *, size_bytes: int) -> StoreSnapshot:
+    """Read schema and row counts from `db_file` via a read-only connection."""
+    conn = sqlite3.connect(read_only_uri(str(db_file)), uri=True)
+    conn.row_factory = sqlite3.Row
+    try:
+        tables = int(
+            conn.execute(
+                "SELECT COUNT(*) FROM sqlite_master "
+                "WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
+            ).fetchone()[0]
+        )
+        belief_cols = conn.execute("PRAGMA table_info(beliefs)").fetchall()
+        belief_columns = len(belief_cols)
+        col_names = {str(r["name"]) for r in belief_cols}
+
+        if belief_columns > 0:
+            beliefs = int(
+                conn.execute("SELECT COUNT(*) FROM beliefs").fetchone()[0]
+            )
+            if "valid_to" in col_names:
+                active_beliefs = int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM beliefs WHERE valid_to IS NULL"
+                    ).fetchone()[0]
+                )
+                retired_beliefs = beliefs - active_beliefs
+            else:
+                active_beliefs = beliefs
+                retired_beliefs = 0
+            if "lock_level" in col_names:
+                locked_beliefs = int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM beliefs WHERE lock_level = 'user'"
+                    ).fetchone()[0]
+                )
+            else:
+                locked_beliefs = 0
+        else:
+            beliefs = active_beliefs = retired_beliefs = locked_beliefs = 0
+
+        has_edges = (
+            conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'edges'"
+            ).fetchone()
+            is not None
+        )
+        edges = (
+            int(conn.execute("SELECT COUNT(*) FROM edges").fetchone()[0])
+            if has_edges
+            else 0
+        )
+
+        has_corr = (
+            conn.execute(
+                "SELECT 1 FROM sqlite_master "
+                "WHERE type = 'table' AND name = 'belief_corroborations'"
+            ).fetchone()
+            is not None
+        )
+        corroborations = (
+            int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM belief_corroborations"
+                ).fetchone()[0]
+            )
+            if has_corr
+            else 0
+        )
+
+        has_meta = (
+            conn.execute(
+                "SELECT 1 FROM sqlite_master "
+                "WHERE type = 'table' AND name = 'schema_meta'"
+            ).fetchone()
+            is not None
+        )
+        schema_markers = (
+            int(conn.execute("SELECT COUNT(*) FROM schema_meta").fetchone()[0])
+            if has_meta
+            else 0
+        )
+    finally:
+        conn.close()
+
+    return StoreSnapshot(
+        beliefs=beliefs,
+        active_beliefs=active_beliefs,
+        retired_beliefs=retired_beliefs,
+        locked_beliefs=locked_beliefs,
+        edges=edges,
+        corroborations=corroborations,
+        tables=tables,
+        belief_columns=belief_columns,
+        schema_markers=schema_markers,
+        size_bytes=size_bytes,
+    )
+
+
+def _quote_ident(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
+
+
+def _store_fingerprint(conn: sqlite3.Connection) -> tuple[int, bytes]:
+    """Hash schema DDL and every table's rows inside `conn`'s active snapshot."""
+    schema_version = int(conn.execute("PRAGMA schema_version").fetchone()[0])
+    h = hashlib.blake2b(digest_size=32)
+    items = conn.execute(
+        "SELECT type, name, COALESCE(sql, '') "
+        "FROM sqlite_master "
+        "WHERE name NOT LIKE 'sqlite_%' "
+        "ORDER BY type, name"
+    ).fetchall()
+    tables: list[str] = []
+    for item_type, name, sql in items:
+        t = str(item_type)
+        n = str(name)
+        s = str(sql)
+        h.update(repr((t, n, s)).encode("utf-8"))
+        if t == "table" and not s.lstrip().upper().startswith(
+            "CREATE VIRTUAL TABLE"
+        ):
+            tables.append(n)
+    for tbl in tables:
+        q = _quote_ident(tbl)
+        cols = conn.execute(f"PRAGMA table_info({q})").fetchall()
+        if not cols:
+            continue
+        order_cols = ", ".join(str(i) for i in range(1, len(cols) + 1))
+        h.update(f"TABLE:{tbl}\0".encode("utf-8"))
+        for row in conn.execute(f"SELECT * FROM {q} ORDER BY {order_cols}"):
+            h.update(
+                repr(tuple((type(v).__name__, v) for v in row)).encode("utf-8")
+            )
+    return schema_version, h.digest()
+
+
+def upgrade_store(
+    store_path: Path,
+    *,
+    project_context_default: str = "",
+    confirm: Callable[[UpgradeReport], bool] | None = None,
+    yes: bool = False,
+) -> UpgradeReport:
+    """Upgrade `store_path` on a sibling copy and swap it in only if confirmed.
+
+    Uses SQLite's online backup API to snapshot `store_path` without touching
+    it, upgrades the copy in a sibling temporary directory, and acquires an
+    exclusive SQLite lock before swapping so concurrent writes during the
+    confirmation prompt are detected and preserved.
+    """
+    if str(store_path) == ":memory:":
+        raise ValueError("cannot upgrade an in-memory store")
+    size = store_file_size(store_path)
+    if not size:
+        raise FileNotFoundError(store_path)
+    check_database_header(store_path)
+
+    dest = store_path.resolve() if store_path.is_symlink() else store_path
+    with tempfile.TemporaryDirectory(
+        dir=dest.parent, prefix=".aelf-upgrade-"
+    ) as tmp_dir:
+        copy_path = Path(tmp_dir) / dest.name
+
+        src_conn = sqlite3.connect(
+            read_only_uri(str(dest)), uri=True, timeout=5.0
+        )
+        try:
+            src_conn.execute("BEGIN")
+            src_conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+            before_fp = _store_fingerprint(src_conn)
+            dst_conn = sqlite3.connect(str(copy_path))
+            try:
+                src_conn.backup(dst_conn)
+            finally:
+                dst_conn.close()
+            src_conn.execute("ROLLBACK")
+        finally:
+            src_conn.close()
+
+        before = _snapshot_store(copy_path, size_bytes=copy_path.stat().st_size)
+
+        upgraded = MemoryStore(
+            str(copy_path),
+            project_context_default=project_context_default,
+            create=False,
+        )
+        try:
+            failed = upgraded.failed_migrations()
+        finally:
+            upgraded.close()
+
+        flush_conn = sqlite3.connect(str(copy_path))
+        try:
+            flush_conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            flush_conn.execute("PRAGMA journal_mode=DELETE")
+        finally:
+            flush_conn.close()
+
+        after = _snapshot_store(copy_path, size_bytes=copy_path.stat().st_size)
+        report = UpgradeReport(
+            store_path=store_path,
+            before=before,
+            after=after,
+            failed_migrations=failed,
+            swapped=False,
+        )
+        if failed:
+            return report
+
+        approved = (
+            bool(confirm(report)) if confirm is not None else bool(yes)
+        )
+        if approved:
+            lock_conn = sqlite3.connect(str(dest), timeout=5.0)
+            try:
+                lock_conn.execute("PRAGMA locking_mode=EXCLUSIVE")
+                lock_conn.execute("BEGIN IMMEDIATE")
+                if _store_fingerprint(lock_conn) != before_fp:
+                    lock_conn.execute("ROLLBACK")
+                    raise ConcurrentStoreWriteError(
+                        f"store {store_path} changed during confirmation; "
+                        "aborting swap so concurrent writes are not lost"
+                    )
+                # Hold the EXCLUSIVE OS lock across COMMIT so no writer can
+                # interleave between WAL teardown and the page-level swap.
+                uv = int(lock_conn.execute("PRAGMA user_version").fetchone()[0])
+                lock_conn.execute(f"PRAGMA user_version = {uv}")
+                lock_conn.execute("COMMIT")
+                lock_conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                lock_conn.execute("PRAGMA journal_mode=DELETE")
+                copy_conn = sqlite3.connect(
+                    read_only_uri(str(copy_path)), uri=True
+                )
+                try:
+                    copy_conn.backup(lock_conn)
+                finally:
+                    copy_conn.close()
+            except sqlite3.OperationalError as exc:
+                msg = str(exc).lower()
+                if "locked" in msg or "busy" in msg:
+                    raise sqlite3.OperationalError(
+                        f"{exc}; another process has {store_path} open, "
+                        "close other sessions and rerun"
+                    ) from exc
+                raise
+            finally:
+                lock_conn.close()
+            report = dataclasses.replace(report, swapped=True)
+        return report
