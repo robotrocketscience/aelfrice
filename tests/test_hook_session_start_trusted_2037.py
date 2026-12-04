@@ -204,10 +204,10 @@ def test_session_start_budget_ceiling_and_audit_exclude_dropped_trusted(
     assert ledger["rendered"] == ["L1", *shown_trusted]
 
 
-def test_session_start_compact_keeps_baseline_locks_only(
+def test_session_start_compact_emits_locks_then_core_section(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Compaction (IB-25 / #2039) keeps the baseline L0-only until #2039 lands."""
+    """Compaction (IB-25 / #2039) emits locks first, then core beliefs inside <core>."""
     db = tmp_path / "memory.db"
     store = MemoryStore(str(db))
     try:
@@ -218,7 +218,8 @@ def test_session_start_compact_keeps_baseline_locks_only(
 
     out, _ = _fire(db, monkeypatch, source="compact")
     assert 'id="L1"' in out
-    assert 'id="T1"' not in out
+    assert 'id="T1"' in out
+    assert out.index('id="L1"') < out.index("<core>") < out.index('id="T1"')
 
 
 def test_session_start_marks_speculative_trusted_belief(

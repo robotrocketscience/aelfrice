@@ -878,7 +878,6 @@ def test_the_pack_keeps_decisions_whole_and_shrinks_looser_kinds(tmp_path: Path)
 
 
 @spec("IB-25")
-@unmet(issue=2039, reason="compaction doesn't restore the core beliefs after the locked rules")
 @pytest.mark.timeout(180)
 def test_every_compaction_restores_locked_rules_then_core_beliefs(tmp_path: Path) -> None:
     env = _store(tmp_path)
