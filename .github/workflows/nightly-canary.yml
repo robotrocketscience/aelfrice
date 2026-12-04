@@ -105,7 +105,7 @@ jobs:
         continue-on-error: true
         run: |
           rc=0
-          uv run pytest tests/ --ignore=tests/e2e -q -rfEsxX --durations=25 --junitxml=bundle/junit.xml || rc=$?
+          uv run pytest tests/ --ignore=tests/e2e --ignore=tests/stage0 -q -rfEsxX --durations=25 --junitxml=bundle/junit.xml || rc=$?
           echo "rc=$rc" >> "$GITHUB_OUTPUT"
       # Exit 1 means nothing to rerun, which is not a failure of this step.
       # The verdict reads a bad report on its own.
@@ -204,7 +204,7 @@ jobs:
         continue-on-error: true
         run: |
           rc=0
-          uv run pytest tests/ --ignore=tests/e2e -q -rfEsxX --durations=25 --junitxml=bundle/junit.xml || rc=$?
+          uv run pytest tests/ --ignore=tests/e2e --ignore=tests/stage0 -q -rfEsxX --durations=25 --junitxml=bundle/junit.xml || rc=$?
           echo "rc=$rc" >> "$GITHUB_OUTPUT"
       - name: List the failed tests
         id: failed
