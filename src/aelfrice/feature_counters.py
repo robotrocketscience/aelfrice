@@ -739,6 +739,7 @@ class CounterRun:
                         _trim(log, now)
                         _write_atomic(stamp, (today + "\n").encode("ascii"))
             except OSError:
+                # Fail-soft: skip daily trim when lock or filesystem fails.
                 pass
         self._trim_ms = box[0]
 
@@ -783,6 +784,7 @@ class CounterRun:
         try:
             _append(target, (json.dumps(line) + "\n").encode("utf-8"))
         except OSError:
+            # Fail-soft: timing log write errors never block hook exit.
             pass
 
 
@@ -845,6 +847,7 @@ def _write_atomic(path: str, data: bytes) -> None:
         try:
             os.unlink(tmp)
         except OSError:
+            # Best-effort cleanup of temp file before re-raising.
             pass
         raise
 
@@ -882,6 +885,7 @@ def _counters_lock(target: str, *, fast: bool) -> Generator[None]:
     try:
         fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
     except OSError:
+        # Fail-soft: fall through unlocked if the lock file cannot be opened.
         pass
     if fd is not None:
         try:
@@ -902,10 +906,12 @@ def _counters_lock(target: str, *, fast: bool) -> Generator[None]:
             try:
                 file_lock.unlock(fd)
             except OSError:
+                # Best-effort unlock; closing fd below releases the lock too.
                 pass
             try:
                 os.close(fd)
             except OSError:
+                # Best-effort descriptor close during cleanup.
                 pass
 
 

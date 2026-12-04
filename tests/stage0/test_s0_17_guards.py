@@ -313,7 +313,7 @@ def test_s0_17_peer_deps_fault_changes_no_peer_command_output(
         f"s0_g_peerdeps_{command.replace('-', '_')}",
         _peer_command(command),
         {"S0_RAISE": "aelfrice.store:MemoryStore.peer_deps"},
-        lambda calls: bool(calls),
+        bool,
     )
 
 

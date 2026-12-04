@@ -222,7 +222,14 @@ class AnyInt(int):
     def __lt__(self, other: object) -> bool:
         return True
 
-    __le__ = __gt__ = __ge__ = __lt__
+    def __le__(self, other: object) -> bool:
+        return True
+
+    def __gt__(self, other: object) -> bool:
+        return True
+
+    def __ge__(self, other: object) -> bool:
+        return True
 
 
 class AnyList(list[Any]):

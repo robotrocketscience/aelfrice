@@ -307,7 +307,7 @@ def test_s0_03_earlier_lines_c12_search_leaves_l15_never_fired(
     g = c.status(over=pe).group
     s.assert_count(g.cell("L15", "ran"), 1, "L15 ran with C12 on")
     c.write_toml("[feature_counters]\nl15 = false\n")
-    r = c.aelf("search", "migration check", over=pe)
+    c.aelf("search", "migration check", over=pe)
     g = c.status(over=pe).group
     _governed_never_fired(g, ["L15"], "C12 off")
 
