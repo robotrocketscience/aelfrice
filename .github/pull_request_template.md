@@ -12,6 +12,13 @@ v1.0 has shipped. Issues and PRs are open. Please align on approach via an issue
 <!-- If this PR has no associated issue, add the opt-out marker below to silence the CI advisory warning: -->
 <!-- <!-- no-issue --> -->
 
+## Fixed lines
+
+- On by default: <!-- yes / no -->
+- Reached from the hook path: <!-- yes (<hook name>) / no -->
+- Measured on: <!-- store, corpus, or fixture used, or "nothing measured" -->
+- Precision (for labeling features): <!-- precision figure or "not a labeling feature" -->
+
 ## Type of change
 
 - [ ] `feat:` — new feature

@@ -788,7 +788,6 @@ def test_status_shows_each_feature_state_and_its_fires_over_seven_days(
 
 
 @spec("IB-16")
-@unmet(issue=2035, reason="PR bodies and changelog entries don't state the fixed lines")
 @pytest.mark.timeout(60)
 def test_pr_bodies_and_changelog_entries_state_the_fixed_lines(tmp_path: Path) -> None:
     template = (_REPO / ".github" / "pull_request_template.md").read_text(
