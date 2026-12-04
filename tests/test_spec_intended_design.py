@@ -910,7 +910,6 @@ def test_every_compaction_restores_locked_rules_then_core_beliefs(tmp_path: Path
 
 
 @spec("IB-26")
-@unmet(issue=2040, reason="a memory that stops helping keeps its rank")
 @pytest.mark.timeout(240)
 def test_memories_that_stop_helping_fade_and_locked_rules_never_do(tmp_path: Path) -> None:
     env = _store(tmp_path)
