@@ -769,7 +769,7 @@ feature.
   | `eval-calibration.yml` | `calibration` |
   | `windows-smoke.yml` | `smoke` |
   | `zizmor.yml` | `zizmor` |
-  | `ci.yml` | `pytest (3.12)`, `pytest (3.13)`, `derived-figures (3.12)`, `derived-figures (3.13)`, `posterior-writers`, `test-outcomes` |
+  | `ci.yml` | `pytest (3.12)`, `pytest (3.13)`, `derived-figures (3.12)`, `derived-figures (3.13)`, `posterior-writers`, `claims-ledger`, `test-outcomes` |
   | `staging-gate.yml` | `secrets-scan`, `pattern-scan`, `history-scan`, `commit-msg-prefix`, `release-docs-check` |
   | `pr-metadata.yml` | `pr-title-prefix`, `pr-body-issue-link` |
   | `pr-size-soft-cap.yml` | `size-check` |

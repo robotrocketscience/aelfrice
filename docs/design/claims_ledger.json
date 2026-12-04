@@ -1,0 +1,661 @@
+{
+  "version": 1,
+  "sources": [
+    "README.md",
+    "docs/user/QUICKSTART.md"
+  ],
+  "claims": [
+    {
+      "id": "C01-prompt-hook-memory",
+      "source": "README.md",
+      "claim": "aelfrice gives an AI coding agent a local memory: before the model reads each prompt, a hook adds your locked beliefs and the best-ranked matches to it.",
+      "test": "tests/test_claims_ledger_2033.py::test_user_prompt_submit_injects_locks_and_ranked_match",
+      "mutant": {
+        "file": "src/aelfrice/hook.py",
+        "old": "    lines: list[str] = [OPEN_TAG, _framing_header_for(hits)]\n    if session_start_block:\n        lines.append(session_start_block)",
+        "new": "    return \"\""
+      }
+    },
+    {
+      "id": "C02-ingest-prompt-sentences",
+      "source": "README.md",
+      "claim": "aelfrice stores sentences from your prompts as beliefs.",
+      "test": "tests/test_spec_intended_design.py::test_transcript_ingest_links_user_turns_with_temporal_next",
+      "mutant": {
+        "file": "src/aelfrice/ingest.py",
+        "old": "    full_sentences, subfloor_between = partition_sentences(text, keep_spans=keep_spans)\n    if not full_sentences:\n        return TurnIngest(inserted=[], resolved=[])",
+        "new": "    return TurnIngest(inserted=[], resolved=[])"
+      }
+    },
+    {
+      "id": "C03-onboard-docs-code-commits",
+      "source": "README.md",
+      "claim": "/aelf:onboard adds your docs, docstrings, and recent commit subjects.",
+      "test": "tests/test_spec_intended_design.py::test_onboarding_reads_docs_and_code",
+      "mutant": {
+        "file": "src/aelfrice/scanner.py",
+        "old": "    candidates.extend(extract_filesystem(root, recency=recency))",
+        "new": "    pass"
+      }
+    },
+    {
+      "id": "C04-commit-hook-stores-nothing",
+      "source": "README.md",
+      "claim": "The git hook that aelf setup installs runs after each commit and stores nothing.",
+      "test": "tests/test_commit_hook_writes_nothing.py::test_the_installed_hook_writes_nothing_on_a_real_commit",
+      "mutant": {
+        "file": "src/aelfrice/hook_commit_ingest.py",
+        "old": "    if GIT_HOOK_FLAG in args:\n        return 0",
+        "new": "    if GIT_HOOK_FLAG in args:\n        return 1"
+      }
+    },
+    {
+      "id": "C05-onboard-host-classify",
+      "source": "README.md",
+      "claim": "By default, aelfrice checks PyPI for updates and runs your claude CLI in the background to label new core beliefs, and /aelf:onboard classifies with your agent's model.",
+      "test": "tests/test_spec_intended_design.py::test_onboarding_types_beliefs_through_the_host_handshake_without_an_api_key",
+      "mutant": {
+        "file": "src/aelfrice/classification.py",
+        "old": "    for c in classifications:\n        if c.belief_type not in BELIEF_TYPES:\n            raise ValueError(f\"unknown belief_type: {c.belief_type}\")",
+        "new": "    classifications = []"
+      }
+    },
+    {
+      "id": "C06-extract-strip-code-blocks",
+      "source": "README.md",
+      "claim": "Every 12 logged lines (about six prompts and replies), aelfrice stores each sentence of your prompts as a fact, correction, preference, or requirement, with code blocks removed.",
+      "test": "tests/test_extraction.py::test_strips_code_blocks",
+      "mutant": {
+        "file": "src/aelfrice/extraction.py",
+        "old": "    return [form.holed for form in sentence_forms(text)]",
+        "new": "    return [text]"
+      }
+    },
+    {
+      "id": "C07-inline-code-stripped-for-check",
+      "source": "README.md",
+      "claim": "A sentence keeps its inline code and URLs, so you can search for a command or a link, but they don't affect whether aelfrice stores the sentence or which type it gets.",
+      "test": "tests/test_extraction.py::test_strips_inline_code",
+      "mutant": {
+        "file": "src/aelfrice/extraction.py",
+        "old": "    cleaned = _CODE_SPAN_RE.sub(hold_code, cleaned)",
+        "new": "    cleaned = cleaned"
+      }
+    },
+    {
+      "id": "C08-setup-claude-hooks",
+      "source": "README.md",
+      "claim": "aelfrice supports the claude CLI fully.",
+      "test": "tests/test_cli_setup.py::test_setup_default_on_auto_capture_writes_all_hooks",
+      "mutant": {
+        "file": "src/aelfrice/setup.py",
+        "old": "    entries = _get_event_list(data, SESSION_START_EVENT_KEY, create=True)",
+        "new": "    return InstallResult(path=settings_path, installed=False, already_present=False)"
+      }
+    },
+    {
+      "id": "C09-setup-project-settings",
+      "source": "README.md",
+      "claim": "This adds the hooks and /aelf: commands for every project on the machine.",
+      "test": "tests/test_cli_setup.py::test_setup_default_command_writes_project_settings",
+      "mutant": {
+        "file": "src/aelfrice/cli.py",
+        "old": "        result = install_user_prompt_submit_hook(\n            path,\n            command=command,\n            timeout=_timeout_for(\"user_prompt_submit\"),\n            status_message=args.status_message,\n        )",
+        "new": "        from aelfrice.setup import InstallResult\n        result = InstallResult(path=path, installed=False, already_present=False)"
+      }
+    },
+    {
+      "id": "C10-setup-git-commit-hook",
+      "source": "README.md",
+      "claim": "On the claude CLI, aelf setup adds a git commit hook only to the repository you run it in.",
+      "test": "tests/test_commit_ingest_git_hook_1698.py::test_install_creates_an_executable_hook",
+      "mutant": {
+        "file": "src/aelfrice/setup.py",
+        "old": "        hooks.mkdir(parents=True, exist_ok=True)\n        _write_lf(path, \"#!/bin/sh\\n\" + _git_hook_block(command, created=True))\n        path.chmod(0o755)",
+        "new": "        return GitHookResult(path=path, status=\"skipped\")"
+      }
+    },
+    {
+      "id": "C11-lock-command",
+      "source": "README.md",
+      "claim": "/aelf:lock <text> Locks a belief as ground truth for every prompt.",
+      "test": "tests/test_cli.py::test_lock_inserts_locked_belief",
+      "mutant": {
+        "file": "src/aelfrice/cli.py",
+        "old": "        log_id = _record_lock_ingest(store, args.statement, sid, now)\n        run_worker(store)",
+        "new": "        return 0"
+      }
+    },
+    {
+      "id": "C12-search-command",
+      "source": "README.md",
+      "claim": "/aelf:search <query> Lists matches, locks first.",
+      "test": "tests/test_retrieval_l0_first.py::test_locked_beliefs_appear_before_any_unlocked_match",
+      "mutant": {
+        "file": "src/aelfrice/retrieval.py",
+        "old": "    locked: list[Belief] = merge_lock_sets(\n        store.list_locked_beliefs(), user_locks,\n    )",
+        "new": "    locked: list[Belief] = []"
+      }
+    },
+    {
+      "id": "C13-onboard-command",
+      "source": "README.md",
+      "claim": "/aelf:onboard <path> Scans a project and stores what it learns.",
+      "test": "tests/test_spec_intended_design.py::test_onboarding_reads_git_history",
+      "mutant": {
+        "file": "src/aelfrice/scanner.py",
+        "old": "    candidates.extend(extract_git_log(root))",
+        "new": "    pass"
+      }
+    },
+    {
+      "id": "C14-status-command",
+      "source": "README.md",
+      "claim": "/aelf:status Shows the store in use, the rule that chose it, and counts of beliefs, threads, locks, feedback, and phantoms.",
+      "test": "tests/test_cli.py::test_status_now_aliases_stats",
+      "mutant": {
+        "file": "src/aelfrice/cli.py",
+        "old": "    print(f\"beliefs:           {n_beliefs}\", file=out)  # type: ignore[arg-type]",
+        "new": "    return 0"
+      }
+    },
+    {
+      "id": "C15-doctor-command",
+      "source": "README.md",
+      "claim": "/aelf:doctor Checks hooks and store; exits nonzero on failure.",
+      "test": "tests/test_cli.py::test_doctor_graph_runs_audit",
+      "mutant": {
+        "file": "src/aelfrice/cli.py",
+        "old": "    if getattr(args, \"scope\", None) == \"core-gate\":\n        return _cmd_doctor_core_gate(args, out)",
+        "new": "    return 0"
+      }
+    },
+    {
+      "id": "C16-unlock-command",
+      "source": "README.md",
+      "claim": "/aelf:unlock <id> Removes a belief's lock.",
+      "test": "tests/test_lock_management.py::test_unlock_clears_lock_level",
+      "mutant": {
+        "file": "src/aelfrice/promotion.py",
+        "old": "    if belief.lock_level != LOCK_USER or not store.clear_lock(belief_id):",
+        "new": "    if True:"
+      }
+    },
+    {
+      "id": "C17-review-command",
+      "source": "README.md",
+      "claim": "/aelf:review Writes a keep, remove, or lock checklist, then applies your verdicts.",
+      "test": "tests/test_cli_review.py::test_review_apply_keep_updates_last_confirmed_at",
+      "mutant": {
+        "file": "src/aelfrice/cli.py",
+        "old": "            report = apply_decisions(store, decisions, now=now)",
+        "new": "            return 0"
+      }
+    },
+    {
+      "id": "C18-retire-command",
+      "source": "README.md",
+      "claim": "/aelf:retire <id> Hides a belief from retrieval until /aelf:restore.",
+      "test": "tests/test_cli_retire_restore.py::test_retire_drops_from_active_list",
+      "mutant": {
+        "file": "src/aelfrice/cli.py",
+        "old": "        store.soft_delete_belief(args.belief_id)",
+        "new": "        pass"
+      }
+    },
+    {
+      "id": "C19-wonder-command",
+      "source": "README.md",
+      "claim": "/aelf:wonder <topic> Stores research on a topic as speculative beliefs.",
+      "test": "tests/test_wonder_skill_integration_e2e.py::test_axes_to_persist_docs_end_to_end",
+      "mutant": {
+        "file": "src/aelfrice/cli.py",
+        "old": "    if persist_docs:\n        return _cmd_wonder_persist_docs(args, out)",
+        "new": "    if persist_docs:\n        return 0"
+      }
+    },
+    {
+      "id": "C20-reason-command",
+      "source": "README.md",
+      "claim": "/aelf:reason <query> Walks the graph and reports a verdict and suggested updates.",
+      "test": "tests/test_cli_reason_wonder.py::test_reason_json_payload_shape",
+      "mutant": {
+        "file": "src/aelfrice/cli.py",
+        "old": "                for row in update_rows\n            ],\n        }\n        print(json.dumps(payload, indent=2), file=out)  # type: ignore[arg-type]\n        return 0",
+        "new": "                for row in update_rows\n            ],\n        }\n        return 1"
+      }
+    },
+    {
+      "id": "C21-setup-command",
+      "source": "README.md",
+      "claim": "/aelf:setup Installs the hooks into your agent.",
+      "test": "tests/test_cli_setup.py::test_setup_idempotent_reports_already_present",
+      "mutant": {
+        "file": "src/aelfrice/setup.py",
+        "old": "    return _install_event_hook(\n        settings_path,\n        event_key=_EVENT_KEY,\n        command=command,\n        timeout=timeout,\n        status_message=status_message,\n    )",
+        "new": "    return InstallResult(path=settings_path, installed=False, already_present=False)"
+      }
+    },
+    {
+      "id": "C22-show-command",
+      "source": "README.md",
+      "claim": "/aelf:show <id> Prints one belief in full with its origin and confidence.",
+      "test": "tests/test_cli_show_1553.py::test_show_prints_every_field_the_issue_names",
+      "mutant": {
+        "file": "src/aelfrice/cli.py",
+        "old": "    belief_id: str = args.belief_id\n    store = _open_store_for_report(\"show\")",
+        "new": "    return 0"
+      }
+    },
+    {
+      "id": "C23-feed-command",
+      "source": "README.md",
+      "claim": "/aelf:feed Shows the belief-write log.",
+      "test": "tests/test_cli_feed.py::test_feed_renders_human_rows",
+      "mutant": {
+        "file": "src/aelfrice/cli.py",
+        "old": "    p = feed_log.feed_path()\n    rows = feed_log.read_rows(p)",
+        "new": "    rows = []"
+      }
+    },
+    {
+      "id": "C24-restore-command",
+      "source": "README.md",
+      "claim": "/aelf:restore <id> Brings back a retired belief.",
+      "test": "tests/test_cli_retire_restore.py::test_restore_returns_to_active_list",
+      "mutant": {
+        "file": "src/aelfrice/cli.py",
+        "old": "        restored = store.restore_belief(args.belief_id)",
+        "new": "        restored = False"
+      }
+    },
+    {
+      "id": "C25-delete-command",
+      "source": "README.md",
+      "claim": "/aelf:delete <id> Deletes a belief permanently.",
+      "test": "tests/test_cli_delete_command.py::test_delete_prompt_match_belief_gone",
+      "mutant": {
+        "file": "src/aelfrice/cli.py",
+        "old": "        source = \"user_deleted_force\" if args.force else \"user_deleted\"",
+        "new": "        return 0"
+      }
+    },
+    {
+      "id": "C26-scope-out-command",
+      "source": "README.md",
+      "claim": "/aelf:scope-out <text> Hides matching beliefs for this session.",
+      "test": "tests/test_mechanical_commands_1626.py::test_scope_out_attaches_to_the_session_that_typed_it",
+      "mutant": {
+        "file": "src/aelfrice/cli.py",
+        "old": "    updated = add_exclusion(path, sid, pattern)",
+        "new": "    updated = []"
+      }
+    },
+    {
+      "id": "C27-category-command",
+      "source": "README.md",
+      "claim": "/aelf:category Binds belief groups to trigger keywords; injection is off by default.",
+      "test": "tests/test_cli_category.py::test_category_add_and_show",
+      "mutant": {
+        "file": "src/aelfrice/cli.py",
+        "old": "            cat = store.upsert_category(\n                name=name,\n                always_on=bool(args.always_on),\n                trigger_json=trig.to_json(),\n                default_lock=lock,\n            )\n            print(f\"category: {cat.name}\", file=w)\n            return 0",
+        "new": "            print(f\"category: {name}\", file=w)\n            return 0"
+      }
+    },
+    {
+      "id": "C28-graph-command",
+      "source": "README.md",
+      "claim": "/aelf:graph <id> Emits the graph around a belief as DOT or JSON.",
+      "test": "tests/test_cli_graph.py::test_graph_json_format_emits_nodes_edges",
+      "mutant": {
+        "file": "src/aelfrice/cli.py",
+        "old": "    store = _open_store_for_report(\"graph\")",
+        "new": "    return 1"
+      }
+    },
+    {
+      "id": "C29-introspect-command",
+      "source": "README.md",
+      "claim": "/aelf:introspect Shows beliefs by session or project, with confidence and grounding.",
+      "test": "tests/test_introspect.py::test_grounding_durable",
+      "mutant": {
+        "file": "src/aelfrice/introspect.py",
+        "old": "    return (\n        GROUNDING_DURABLE\n        if score >= _GROUNDING_DURABLE_THRESHOLD\n        else GROUNDING_EPHEMERAL\n    )",
+        "new": "    return GROUNDING_NEUTRAL"
+      }
+    },
+    {
+      "id": "C30-rebuild-command",
+      "source": "README.md",
+      "claim": "/aelf:rebuild Prints the context block the rebuilder would restore.",
+      "test": "tests/test_spec_intended_design.py::test_the_rebuilder_runs_by_default_after_compaction_and_the_docs_say_so",
+      "mutant": {
+        "file": "src/aelfrice/context_rebuilder.py",
+        "old": "    if user_locks is None:\n        user_locks = read_user_locks(store.db_path)",
+        "new": "    return \"\""
+      }
+    },
+    {
+      "id": "C31-audit-claude-memory-command",
+      "source": "README.md",
+      "claim": "/aelf:audit-claude-memory Compares locked beliefs with your agent's MEMORY.md index.",
+      "test": "tests/test_cli_audit_claude_memory.py::test_audit_duplicate_bucket",
+      "mutant": {
+        "file": "src/aelfrice/cli.py",
+        "old": "    claude_rows = [\n        r for b in bullets\n        if (r := slot_row_from_bullet(b)) is not None\n    ]",
+        "new": "    claude_rows = []"
+      }
+    },
+    {
+      "id": "C32-eval-command",
+      "source": "README.md",
+      "claim": "/aelf:eval Runs the relevance-calibration harness on a --corpus.",
+      "test": "tests/test_cli_eval.py::test_eval_default_corpus_emits_text_block",
+      "mutant": {
+        "file": "src/aelfrice/cli.py",
+        "old": "    corpus_path: Path = args.eval_corpus or eval_harness.DEFAULT_CALIBRATION_CORPUS",
+        "new": "    return 1"
+      }
+    },
+    {
+      "id": "C33-upgrade-command",
+      "source": "README.md",
+      "claim": "/aelf:upgrade Upgrades to the latest release.",
+      "test": "tests/test_upgrade_ux.py::test_upgrade_cmd_check_emits_run_line_on_update_available",
+      "mutant": {
+        "file": "src/aelfrice/cli.py",
+        "old": "    if status.update_available:",
+        "new": "    if False:"
+      }
+    },
+    {
+      "id": "C34-uninstall-command",
+      "source": "README.md",
+      "claim": "/aelf:uninstall Removes the hooks and keeps, deletes, or archives the store. uv tool uninstall aelfrice removes the package.",
+      "test": "tests/test_cli_uninstall_gates.py::test_uninstall_removes_the_rebuilder_hook",
+      "mutant": {
+        "file": "src/aelfrice/cli.py",
+        "old": "    if not args.keep_hook:\n        if host != CLAUDE_HOST:",
+        "new": "    if False:\n        if host != CLAUDE_HOST:"
+      }
+    },
+    {
+      "id": "C35-deterministic-ingest-classifier",
+      "source": "README.md",
+      "claim": "A rule-based classifier types transcript text; /aelf:onboard uses your agent's model by default.",
+      "test": "tests/test_spec_intended_design.py::test_a_new_source_gets_a_deterministic_type_at_ingest_with_no_network",
+      "mutant": {
+        "file": "src/aelfrice/classification_core.py",
+        "old": "    text_lower = text.lower().strip()",
+        "new": "    text_lower = \"\""
+      }
+    },
+    {
+      "id": "C36-supersedes-resolve-edge",
+      "source": "README.md",
+      "claim": "SUPERSEDES Replaces the target. aelf resolve (keeps each contradicting pair's winner).",
+      "test": "tests/test_resolves_from_contradiction_1658.py::test_resolution_writes_supersedes_and_resolves_winner_to_loser",
+      "mutant": {
+        "file": "src/aelfrice/contradiction.py",
+        "old": "        supersedes_created = existing is None and store.insert_edge(Edge(\n            src=winner.id,\n            dst=loser.id,\n            type=EDGE_SUPERSEDES,\n            weight=SUPERSEDES_WEIGHT,\n        ))",
+        "new": "        supersedes_created = False"
+      }
+    },
+    {
+      "id": "C37-retrieval-local-no-network",
+      "source": "README.md",
+      "claim": "Retrieval uses an entity index and BM25 over local SQLite and needs no account, telemetry, embeddings, or LLM.",
+      "test": "tests/test_no_network_on_retrieval_path_1240.py::test_retrieve_makes_no_network_call",
+      "mutant": {
+        "file": "src/aelfrice/retrieval.py",
+        "old": "    if user_locks is None:\n        user_locks = read_user_locks(store.db_path)",
+        "new": "    return []"
+      }
+    },
+    {
+      "id": "C38-belief-records-type-and-confidence",
+      "source": "README.md",
+      "claim": "Each belief records its source, type, and Bayesian confidence score.",
+      "test": "tests/test_classification.py::test_non_user_source_deflates_alpha",
+      "mutant": {
+        "file": "src/aelfrice/classification_core.py",
+        "old": "    if source != USER_SOURCE:\n        alpha = max(_DEFLATED_ALPHA_FLOOR, alpha * _AGENT_INFERRED_DEFLATION)",
+        "new": "    pass"
+      }
+    },
+    {
+      "id": "C39-commit-hook-read-only-store",
+      "source": "README.md",
+      "claim": "The commit hook no longer stores anything, but a store from an earlier release keeps the beliefs and edges that hook wrote, and retrieval still reads them.",
+      "test": "tests/test_commit_hook_writes_nothing.py::test_the_installed_hook_writes_nothing_on_a_real_commit",
+      "mutant": {
+        "file": "src/aelfrice/hook_commit_ingest.py",
+        "old": "    if GIT_HOOK_FLAG in args:\n        return 0",
+        "new": "    if GIT_HOOK_FLAG in args:\n        return 1"
+      }
+    },
+    {
+      "id": "Q02-quickstart-locks-l0",
+      "source": "docs/user/QUICKSTART.md",
+      "claim": "Nothing weakens it over time — no belief's posterior ages — and aelfrice always returns a locked belief at L0.",
+      "test": "tests/test_cli.py::test_locked_lists_inserted_lock",
+      "mutant": {
+        "file": "src/aelfrice/cli.py",
+        "old": "        log_id = _record_lock_ingest(store, args.statement, sid, now)\n        run_worker(store)",
+        "new": "        return 0"
+      }
+    },
+    {
+      "id": "Q03-quickstart-setup-default-hooks",
+      "source": "docs/user/QUICKSTART.md",
+      "claim": "aelf setup with no options installs the full default hook set:",
+      "test": "tests/test_cli_setup.py::test_setup_default_on_auto_capture_writes_all_hooks",
+      "mutant": {
+        "file": "src/aelfrice/setup.py",
+        "old": "    entries = _get_event_list(data, SESSION_START_EVENT_KEY, create=True)",
+        "new": "    return InstallResult(path=settings_path, installed=False, already_present=False)"
+      }
+    },
+    {
+      "id": "L01-changelog-2033-checker",
+      "source": "CHANGELOG/unreleased/2033-claims-ledger.md",
+      "claim": "Aelfrice checks docs/design/claims_ledger.json via scripts/check_claims_ledger.py so every claim extracted from active documentation (README.md, docs/user/QUICKSTART.md, and post-ledger docs/ or CHANGELOG/unreleased/ files) links to an existing test and a wiring-removal mutant verified via --verify-mutants.",
+      "test": "tests/test_claims_ledger_2033.py::test_checker_verify_mutants_kills_and_catches_survivor",
+      "mutant": {
+        "file": "scripts/check_claims_ledger.py",
+        "old": "            if mut_res.returncode == 0:\n                errors.append(",
+        "new": "            if False:\n                errors.append("
+      }
+    },
+    {
+      "id": "C40-onboard-uses-agent-plan",
+      "source": "README.md",
+      "claim": "The scan uses your agent's existing plan and needs no API key.",
+      "test": "tests/test_cli_onboard_handshake.py::test_emit_candidates_returns_valid_json",
+      "mutant": {
+        "file": "src/aelfrice/cli.py",
+        "old": "    try:\n        result = start_onboard_session(store, repo_path, force=force)",
+        "new": "    try:\n        return 0"
+      }
+    },
+    {
+      "id": "C41-git-repo-store-isolation",
+      "source": "README.md",
+      "claim": "Each git repository keeps its own store, in its .git folder.",
+      "test": "tests/test_store_marker_1796.py::test_the_repository_root_without_a_marker_uses_the_git_store",
+      "mutant": {
+        "file": "src/aelfrice/db_paths.py",
+        "old": "    if git_dir is not None:\n        return StoreSelection(\n            git_dir / _REPO_STORE_PARENT_DIRNAME / DEFAULT_DB_FILENAME,\n            STORE_RULE_GIT,\n        )",
+        "new": "    if False:\n        pass"
+      }
+    },
+    {
+      "id": "C42-locked-command",
+      "source": "README.md",
+      "claim": "/aelf:locked Lists locked beliefs.",
+      "test": "tests/test_cli.py::test_locked_lists_inserted_lock",
+      "mutant": {
+        "file": "src/aelfrice/cli.py",
+        "old": "    store = _open_store_for_report(\"locked\")\n    try:\n        locked = store.list_locked_beliefs()",
+        "new": "    store = _open_store_for_report(\"locked\")\n    try:\n        locked = []"
+      }
+    },
+    {
+      "id": "C43-confirm-command",
+      "source": "README.md",
+      "claim": "/aelf:confirm <id> Raises a belief's confidence without locking it.",
+      "test": "tests/test_cli_confirm.py::test_confirm_shows_alpha_transition",
+      "mutant": {
+        "file": "src/aelfrice/cli.py",
+        "old": "        result = apply_feedback(\n            store=store,\n            belief_id=args.belief_id,\n            valence=1.0,\n            source=args.source,\n            respect_lock=False,\n        )",
+        "new": "        return 0"
+      }
+    },
+    {
+      "id": "C44-core-command",
+      "source": "README.md",
+      "claim": "/aelf:core Lists locked, recurring, and high-confidence beliefs.",
+      "test": "tests/test_cli_core.py::test_core_default_includes_posterior",
+      "mutant": {
+        "file": "src/aelfrice/cli.py",
+        "old": "    _emit_core(locked, candidates, args, out, episodes, gate_labels)\n    return 0",
+        "new": "    return 0"
+      }
+    },
+    {
+      "id": "C45-tail-command",
+      "source": "README.md",
+      "claim": "/aelf:tail Streams hook injections per prompt and session start.",
+      "test": "tests/test_hook_tail.py::test_tail_no_follow_dumps_current_records",
+      "mutant": {
+        "file": "src/aelfrice/hook_tail.py",
+        "old": "        _emit_records(records, flt, include_blob=include_blob, out=sink)",
+        "new": "        pass"
+      }
+    },
+    {
+      "id": "C46-stale-command",
+      "source": "README.md",
+      "claim": "/aelf:stale Lists old beliefs not retrieved recently.",
+      "test": "tests/test_cli_stale.py::test_default_thresholds_surface_old_and_cold",
+      "mutant": {
+        "file": "src/aelfrice/cli.py",
+        "old": "    store = _open_store_for_report(\"stale\")",
+        "new": "    return 0"
+      }
+    },
+    {
+      "id": "C47-promote-command",
+      "source": "README.md",
+      "claim": "/aelf:promote <id> Marks an agent-inferred belief as user-validated.",
+      "test": "tests/test_cli.py::test_validate_promotes_agent_inferred_to_user_validated",
+      "mutant": {
+        "file": "src/aelfrice/promotion.py",
+        "old": "    prior = belief.origin\n    belief.origin = ORIGIN_USER_VALIDATED\n    store.update_belief(belief)",
+        "new": "    prior = belief.origin"
+      }
+    },
+    {
+      "id": "C48-speculative-command",
+      "source": "README.md",
+      "claim": "/aelf:speculative Lists unlocked beliefs, most-supported first.",
+      "test": "tests/test_cli_speculative.py::test_speculative_includes_non_locked_rows",
+      "mutant": {
+        "file": "src/aelfrice/cli.py",
+        "old": "        beliefs = store.list_speculative_beliefs(\n            origin_filter=origin_filter,\n            limit=limit,\n        )",
+        "new": "        beliefs = []"
+      }
+    },
+    {
+      "id": "C49-resolves-edge",
+      "source": "README.md",
+      "claim": "RESOLVES A contradicting pair's winner resolves the loser. aelf resolve, beside each SUPERSEDES edge (issue #1658).",
+      "test": "tests/test_resolves_from_contradiction_1658.py::test_resolution_writes_supersedes_and_resolves_winner_to_loser",
+      "mutant": {
+        "file": "src/aelfrice/contradiction.py",
+        "old": "        resolves_created = store.get_edge(\n            winner.id, loser.id, EDGE_RESOLVES,\n        ) is None and store.insert_edge(Edge(\n            src=winner.id,\n            dst=loser.id,\n            type=EDGE_RESOLVES,\n            weight=RESOLVES_WEIGHT,\n        ))",
+        "new": "        resolves_created = False"
+      }
+    }
+  ],
+  "non_claims": [
+    {
+      "source": "README.md",
+      "text": "The command reference lists the terminal form of each command, such as aelf lock \"...\".",
+      "reason": "Documentation cross-reference note pointing to docs/user/COMMANDS.md."
+    },
+    {
+      "source": "README.md",
+      "text": "Codex shows no status line when aelfrice runs.",
+      "reason": "Host-platform limitation note (no status line rendered)."
+    },
+    {
+      "source": "README.md",
+      "text": "Codex uses $aelf-* in place of /aelf:.",
+      "reason": "Codex command syntax convention note."
+    },
+    {
+      "source": "README.md",
+      "text": "aelfrice then runs without further commands.",
+      "reason": "Quickstart workflow transition sentence."
+    },
+    {
+      "source": "README.md",
+      "text": "/aelf:wonder writes it.",
+      "reason": "Brief cross-reference inside the speculative row; behavior is covered by C19-wonder-command."
+    },
+    {
+      "source": "docs/user/QUICKSTART.md",
+      "text": "As of v3.0.1, aelfrice supports uv only (#730).",
+      "reason": "Historical packaging version note since v3.0.1."
+    }
+  ],
+  "pre_ledger_sources": [
+    {"source": "docs/user/COMMANDS.md", "reason": "Pre-ledger documentation retained until re-tested per ADR 0009."},
+    {"source": "docs/user/CONFIG.md", "reason": "Pre-ledger documentation retained until re-tested per ADR 0009."},
+    {"source": "docs/user/INSTALL.md", "reason": "Pre-ledger documentation retained until re-tested per ADR 0009."},
+    {"source": "docs/user/LIMITATIONS.md", "reason": "Pre-ledger documentation retained until re-tested per ADR 0009."},
+    {"source": "docs/user/PRIVACY.md", "reason": "Pre-ledger documentation retained until re-tested per ADR 0009."},
+    {"source": "docs/user/SLASH_COMMANDS.md", "reason": "Pre-ledger documentation retained until re-tested per ADR 0009."},
+    {"source": "docs/concepts/ARCHITECTURE.md", "reason": "Pre-ledger documentation retained until re-tested per ADR 0009."},
+    {"source": "docs/concepts/BENCHMARKS.md", "reason": "Pre-ledger documentation retained until re-tested per ADR 0009."},
+    {"source": "docs/concepts/COMPARISON.md", "reason": "Pre-ledger documentation retained until re-tested per ADR 0009."},
+    {"source": "docs/concepts/HARNESS_INTEGRATION.md", "reason": "Pre-ledger documentation retained until re-tested per ADR 0009."},
+    {"source": "docs/concepts/PHILOSOPHY.md", "reason": "Pre-ledger documentation retained until re-tested per ADR 0009."},
+    {"source": "docs/concepts/RELEASING.md", "reason": "Pre-ledger documentation retained until re-tested per ADR 0009."},
+    {"source": "docs/concepts/ROADMAP.md", "reason": "Pre-ledger documentation retained until re-tested per ADR 0009."},
+    {"source": "CHANGELOG/unreleased/1031-rebuilder-runs-by-default.md", "reason": "Pre-ledger unreleased changelog fragment retained until release collation per ADR 0009."},
+    {"source": "CHANGELOG/unreleased/1089-mirror-consent-needs-memory-dir.md", "reason": "Pre-ledger unreleased changelog fragment retained until release collation per ADR 0009."},
+    {"source": "CHANGELOG/unreleased/1369-citation-abstract.md", "reason": "Pre-ledger unreleased changelog fragment retained until release collation per ADR 0009."},
+    {"source": "CHANGELOG/unreleased/1422-mcp-leftovers.md", "reason": "Pre-ledger unreleased changelog fragment retained until release collation per ADR 0009."},
+    {"source": "CHANGELOG/unreleased/1592-posterior-writers-docs.md", "reason": "Pre-ledger unreleased changelog fragment retained until release collation per ADR 0009."},
+    {"source": "CHANGELOG/unreleased/1812-search-hook-chains.md", "reason": "Pre-ledger unreleased changelog fragment retained until release collation per ADR 0009."},
+    {"source": "CHANGELOG/unreleased/1921-install-doc-claims.md", "reason": "Pre-ledger unreleased changelog fragment retained until release collation per ADR 0009."},
+    {"source": "CHANGELOG/unreleased/1926-architecture-outbound-paths.md", "reason": "Pre-ledger unreleased changelog fragment retained until release collation per ADR 0009."},
+    {"source": "CHANGELOG/unreleased/1927-privacy-outbound-claims.md", "reason": "Pre-ledger unreleased changelog fragment retained until release collation per ADR 0009."},
+    {"source": "CHANGELOG/unreleased/1928-benchmarks-bfs-default.md", "reason": "Pre-ledger unreleased changelog fragment retained until release collation per ADR 0009."},
+    {"source": "CHANGELOG/unreleased/1938-mutation-run-pytest-nodeid.md", "reason": "Pre-ledger unreleased changelog fragment retained until release collation per ADR 0009."},
+    {"source": "CHANGELOG/unreleased/1939-release-docs-empty-section.md", "reason": "Pre-ledger unreleased changelog fragment retained until release collation per ADR 0009."},
+    {"source": "CHANGELOG/unreleased/1945-retired-lock-state.md", "reason": "Pre-ledger unreleased changelog fragment retained until release collation per ADR 0009."},
+    {"source": "CHANGELOG/unreleased/1946-delete-text-residue.md", "reason": "Pre-ledger unreleased changelog fragment retained until release collation per ADR 0009."},
+    {"source": "CHANGELOG/unreleased/1947-two-scope-lock-warning.md", "reason": "Pre-ledger unreleased changelog fragment retained until release collation per ADR 0009."},
+    {"source": "CHANGELOG/unreleased/1949-agent-context-locks-only.md", "reason": "Pre-ledger unreleased changelog fragment retained until release collation per ADR 0009."},
+    {"source": "CHANGELOG/unreleased/1954-shared-turn-key.md", "reason": "Pre-ledger unreleased changelog fragment retained until release collation per ADR 0009."},
+    {"source": "CHANGELOG/unreleased/1955-logger-paste-fields.md", "reason": "Pre-ledger unreleased changelog fragment retained until release collation per ADR 0009."},
+    {"source": "CHANGELOG/unreleased/1956-logger-duplicate-race.md", "reason": "Pre-ledger unreleased changelog fragment retained until release collation per ADR 0009."},
+    {"source": "CHANGELOG/unreleased/2010-commit-hook-writes-nothing.md", "reason": "Pre-ledger unreleased changelog fragment retained until release collation per ADR 0009."},
+    {"source": "CHANGELOG/unreleased/2011-precedence-reads-origin.md", "reason": "Pre-ledger unreleased changelog fragment retained until release collation per ADR 0009."},
+    {"source": "CHANGELOG/unreleased/2013-origin-not-from-type.md", "reason": "Pre-ledger unreleased changelog fragment retained until release collation per ADR 0009."},
+    {"source": "CHANGELOG/unreleased/2018-expansion-gate-frozen-names.md", "reason": "Pre-ledger unreleased changelog fragment retained until release collation per ADR 0009."},
+    {"source": "CHANGELOG/unreleased/2019-retire-records.md", "reason": "Pre-ledger unreleased changelog fragment retained until release collation per ADR 0009."},
+    {"source": "CHANGELOG/unreleased/2023-mirror-supersede.md", "reason": "Pre-ledger unreleased changelog fragment retained until release collation per ADR 0009."},
+    {"source": "CHANGELOG/unreleased/2025-read-no-create.md", "reason": "Pre-ledger unreleased changelog fragment retained until release collation per ADR 0009."},
+    {"source": "CHANGELOG/unreleased/2055-doctor-telemetry-beside-store.md", "reason": "Pre-ledger unreleased changelog fragment retained until release collation per ADR 0009."},
+    {"source": "CHANGELOG/unreleased/238-onboard-macro-f1-figure.md", "reason": "Pre-ledger unreleased changelog fragment retained until release collation per ADR 0009."},
+    {"source": "CHANGELOG/unreleased/389-wonder-no-topic-merges-nothing.md", "reason": "Pre-ledger unreleased changelog fragment retained until release collation per ADR 0009."},
+    {"source": "CHANGELOG/unreleased/389-wonder-related-beliefs-header.md", "reason": "Pre-ledger unreleased changelog fragment retained until release collation per ADR 0009."},
+    {"source": "CHANGELOG/unreleased/980-phantom-trigger-generates-nothing.md", "reason": "Pre-ledger unreleased changelog fragment retained until release collation per ADR 0009."},
+    {"source": "CHANGELOG/unreleased/onboard-typing.md", "reason": "Pre-ledger unreleased changelog fragment retained until release collation per ADR 0009."},
+    {"source": "CHANGELOG/unreleased/typing-correction-over-rule.md", "reason": "Pre-ledger unreleased changelog fragment retained until release collation per ADR 0009."}
+  ]
+}
