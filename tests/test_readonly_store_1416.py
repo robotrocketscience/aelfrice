@@ -324,6 +324,11 @@ def test_only_the_sanctioned_commands_take_the_read_only_path() -> None:
     * `_cmd_core` composes `list_locked_beliefs`, `list_belief_ids` and
       `get_belief`. Reads only, and carries the same expired-lock finding
       as `stale`, since `locked` is one of the three sets it unions.
+    * `_cmd_backfill` (#2031) uses `_open_store_for_report` for its
+      read-only modes (`--emit-candidates`, `--emit-disagreements`, and
+      dry-run passes without `--accept-labels`), reading `beliefs` and
+      `belief_corroborations` without writing; `--accept-labels` routes
+      through `_open_store()` instead.
 
     The audit is asserted, not just asserted-to: `test_observational_
     commands_report_instead_of_tracebacking` drives all four against a
@@ -354,7 +359,7 @@ def test_only_the_sanctioned_commands_take_the_read_only_path() -> None:
     assert routed == {
         "_cmd_search", "_cmd_stats", "_cmd_locked", "_cmd_speculative",
         "_cmd_show", "_cmd_graph", "_cmd_stale", "_cmd_introspect",
-        "_cmd_core",
+        "_cmd_core", "_cmd_backfill",
     }, "amend the #1416 ruling before routing another command"
     # The adjacent writers, named so a future edit that lands one line
     # off is caught here rather than in a user's store.
