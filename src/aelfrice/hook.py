@@ -6552,6 +6552,83 @@ def _pack_core_candidates(
     return packed
 
 
+def _select_core_candidates(
+    store: "MemoryStore",
+    locked_ids: set[str],
+    *,
+    cost_fn: Callable[["Belief"], int] | None = None,
+) -> list["Belief"]:
+    """Select, gate, rank, and budget-pack load-bearing unlocked beliefs."""
+    core_candidates: list[Belief] = []
+    episodes = store.corroboration_episodes()
+    candidates_fn = getattr(store, "list_unlocked_core_candidates", None)
+    if callable(candidates_fn):
+        raw_candidates = cast(
+            "list[Belief]",
+            candidates_fn(
+                min_corroboration=_CORE_MIN_CORROBORATION,
+                min_posterior=_CORE_MIN_POSTERIOR,
+                min_alpha_beta=_CORE_MIN_ALPHA_BETA,
+            ),
+        )
+        for b in raw_candidates:
+            if b.id in locked_ids or b.lock_level != LOCK_NONE:
+                continue
+            if _belief_qualifies_core(b, episodes.get(b.id, 0)):
+                core_candidates.append(b)
+    else:
+        for bid in store.list_belief_ids():
+            if bid in locked_ids:
+                continue
+            b = store.get_belief(bid)
+            if b is None:
+                continue
+            if b.lock_level != LOCK_NONE and b.id not in locked_ids:
+                # Locked but not surfaced via list_locked_beliefs — skip.
+                continue
+            if _belief_qualifies_core(b, episodes.get(b.id, 0)):
+                core_candidates.append(b)
+    # #1638: the content gate on the two non-lock arms, the same rule
+    # `aelf core` applies, with one label lookup for the selection. A
+    # belief with no label passes on today's rule; with no candidates the
+    # call returns before importing `core_gate`.
+    core_candidates, _ = store.gate_core_candidates(core_candidates, episodes)
+
+    # Sort core candidates by posterior_mean DESC, then id ASC for stability.
+    def _posterior_key(b: "Belief") -> tuple[float, str]:
+        ab = b.alpha + b.beta
+        mu = (b.alpha / ab) if ab > 0 else 0.0
+        return (-mu, b.id)
+
+    core_candidates.sort(key=_posterior_key)
+
+    # Cap the <core> section by token budget (#578 follow-up). The
+    # core-qualifying set is unbounded as the store matures — uncapped it
+    # injected ~700KB into the first prompt of every session. Pack
+    # highest-posterior-first (already sorted) up to the budget; a
+    # non-positive budget disables the cap. <locked> is intentionally NOT
+    # capped (always-injected ground truth, #379).
+    core_budget = _session_start_core_budget()
+    if core_budget > 0:
+        core_candidates = _pack_core_candidates(
+            core_candidates, core_budget, cost_fn=cost_fn,
+        )
+    return core_candidates
+
+
+def _retrieve_session_start_trusted_beliefs(
+    locked_ids: set[str],
+) -> list[Belief]:
+    """Retrieve the most-trusted unlocked beliefs for SessionStart (#2037)."""
+    store = _open_store()
+    try:
+        return _select_core_candidates(
+            store, locked_ids, cost_fn=_ups_belief_line_cost,
+        )
+    finally:
+        store.close()
+
+
 def _build_session_start_subblock(
     store: "MemoryStore", *, cwd: Path | None = None,
 ) -> str:
@@ -6597,42 +6674,7 @@ def _build_session_start_subblock(
         locked = list(all_locked)
     locked_ids: set[str] = {b.id for b in all_locked}
 
-    core_candidates: list[Belief] = []
-    episodes = store.corroboration_episodes()
-    for bid in store.list_belief_ids():
-        if bid in locked_ids:
-            continue
-        b = store.get_belief(bid)
-        if b is None:
-            continue
-        if b.lock_level != LOCK_NONE and b.id not in locked_ids:
-            # Locked but not surfaced via list_locked_beliefs — skip.
-            continue
-        if _belief_qualifies_core(b, episodes.get(b.id, 0)):
-            core_candidates.append(b)
-    # #1638: the content gate on the two non-lock arms, the same rule
-    # `aelf core` applies, with one label lookup for the selection. A
-    # belief with no label passes on today's rule; with no candidates the
-    # call returns before importing `core_gate`.
-    core_candidates, _ = store.gate_core_candidates(core_candidates, episodes)
-
-    # Sort core candidates by posterior_mean DESC, then id ASC for stability.
-    def _posterior_key(b: "Belief") -> tuple[float, str]:
-        ab = b.alpha + b.beta
-        mu = (b.alpha / ab) if ab > 0 else 0.0
-        return (-mu, b.id)
-
-    core_candidates.sort(key=_posterior_key)
-
-    # Cap the <core> section by token budget (#578 follow-up). The
-    # core-qualifying set is unbounded as the store matures — uncapped it
-    # injected ~700KB into the first prompt of every session. Pack
-    # highest-posterior-first (already sorted) up to the budget; a
-    # non-positive budget disables the cap. <locked> is intentionally NOT
-    # capped (always-injected ground truth, #379).
-    core_budget = _session_start_core_budget()
-    if core_budget > 0:
-        core_candidates = _pack_core_candidates(core_candidates, core_budget)
+    core_candidates = _select_core_candidates(store, locked_ids)
 
     recent_work_block = _build_recent_work_subblock(cwd=cwd)
 
@@ -7252,25 +7294,30 @@ def session_start(
     """Run the SessionStart hook. Always returns 0.
 
     Reads the SessionStart JSON payload from stdin (consumed for
-    protocol compatibility — only `session_id` is read for audit
-    cross-reference) and emits the locked-belief baseline block to
-    stdout. Fires once per session, before any user message.
+    protocol compatibility — `session_id` is read for audit
+    cross-reference, and `source`/`cwd`/`transcript_path` control
+    non-compaction vs compaction handling) and emits the baseline block
+    to stdout. Fires once per session, before any user message.
 
     v2.0 contract (#379, supersedes #373): locked beliefs are the
     always-injected pool. Every session opens with all
     `lock_state != LOCK_NONE` beliefs — no top-K, no scoring, no
     prompt-similarity gating. Lock count is the operator's
-    baseline-context budget knob. Top-K selection applies to the
-    non-locked retrieval surface at UserPromptSubmit, not here.
+    baseline-context budget knob. On non-compaction session starts
+    (`source != "compact"`), the baseline block also carries the
+    most-trusted unlocked core memories after the locked rules (#2037),
+    packed under `AELFRICE_SESSION_START_CORE_BUDGET`
+    (`DEFAULT_SESSION_START_CORE_TOKEN_BUDGET`).
 
-    Empty store / no locked beliefs: emit nothing (return 0). Per the
-    non-blocking hook contract, every failure path returns 0;
+    Empty store / no locked or trusted beliefs: emit nothing (return 0).
+    Per the non-blocking hook contract, every failure path returns 0;
     internal exceptions write to stderr and are otherwise swallowed.
 
-    The block takes no token budget. Under the #379 contract it is
-    bounded by the lock count, and the empty query it retrieves on
-    leaves nothing for a budget to trim; see the comment above
-    `DEFAULT_SESSION_START_CORE_TOKEN_BUDGET`.
+    Under the #379 contract the `<locked>` pool is unbudgeted and bounded by
+    lock count; on non-compaction session starts (`source != "compact"`), the
+    trailing trusted `<core>` memories are packed under
+    `AELFRICE_SESSION_START_CORE_BUDGET` (`DEFAULT_SESSION_START_CORE_TOKEN_BUDGET`)
+    and the overall block obeys `HOOK_PAYLOAD_CHAR_LIMIT` (#2037).
     """
     sin = stdin if stdin is not None else sys.stdin
     sout = stdout if stdout is not None else sys.stdout
@@ -7361,34 +7408,40 @@ def session_start(
         # #1681: see `_prime_user_locks`.
         _prime_user_locks(serr)
         hits, body = _retrieve_baseline_with_block()
+        if source != _SESSION_SOURCE_COMPACT:
+            # #2037 (IB-22): non-compaction session start carries the locked
+            # rules first, then the most-trusted unlocked memories. Fail soft
+            # so an error selecting trusted beliefs never drops locked rules.
+            try:
+                trusted_hits = _filter_session_exclusions(
+                    _retrieve_session_start_trusted_beliefs({h.id for h in hits}),
+                    session_id,
+                )
+                if trusted_hits:
+                    combined_hits = [*hits, *trusted_hits]
+                    combined_body = _format_baseline_hits(combined_hits)
+                    hits = combined_hits
+                    body = combined_body
+            except Exception as exc:
+                print(
+                    "aelfrice: session-start trusted memories failed "
+                    f"(non-fatal): {exc}",
+                    file=serr,
+                )
         if body:
             latency_ms = int((time.monotonic() - retrieve_start) * 1000)
-            # #1551: the third emit site, and the only one that was never
-            # bounded at all. The block comes from
-            # `_retrieve_baseline_with_block`, which calls
-            # `retrieve(store, "", ...)`, and `retrieve_with_tiers` gates
-            # every relevance lane on `query.strip()`, so L0 is the only
-            # tier that contributes and every element it renders carries
-            # `lock="user"`. Measured on a store of 200 unlocked
-            # core-qualifying beliefs plus 5 locks: 5 elements in the
-            # emitted baseline, 5 `lock="user"`, 0 `lock="none"`.
-            #
-            # So `dropped_ids` is always empty here and is not routed. The
-            # one thing the trim can remove is a lock, and only under the
-            # #1639 payload room: locks the room cannot hold are cut whole
-            # and named in the block's last line, and `omitted_lock_ids` below keeps them
-            # out of the ledger and the audit row.
-            # `.body` for the audit row below, as at both sibling sites:
-            # test_session_start_audit_row_records_the_block_it_emitted
+            # #1551 / #1639 / #2037: bound the emitted baseline block and drop
+            # any omitted locks or trimmed trusted beliefs from both the epoch
+            # ledger and the hook audit record before recording exposure.
             ss_outcome = _write_memory_block(
                 body, stdout=sout, stderr=serr, room_chars=payload_room,
             )
             body = ss_outcome.body
-            # #1639: a lock the payload bound cut was named, not shown, so
-            # it is not "shown verbatim" to the ledger or the audit row.
-            if ss_outcome.omitted_lock_ids:
-                omitted = set(ss_outcome.omitted_lock_ids)
-                hits = [h for h in hits if h.id not in omitted]
+            removed = set(ss_outcome.omitted_lock_ids) | set(
+                ss_outcome.dropped_ids
+            )
+            if removed:
+                hits = [h for h in hits if h.id not in removed]
             # Now that the baseline is on stdout, record what it showed
             # verbatim. Only reachable once the bytes are written.
             _begin_injection_epoch(session_id, hits)
@@ -7576,8 +7629,12 @@ def _format_baseline_hits(hits: list[Belief]) -> str:
     formatter) but wrapped in distinct <aelfrice-baseline> tags so
     the model can tell which channel a belief arrived through. Lock
     state is carried as a `lock` attribute on the inner <belief>.
+    Preserves caller order (`lane`: locks before trusted core hits)
+    regardless of global `order_policy`.
     """
-    belief_lines, manifest_lines = _split_belief_lines(hits)
+    belief_lines, manifest_lines = _split_belief_lines(
+        hits, order_policy="lane",
+    )
     lines: list[str] = [SESSION_START_OPEN_TAG, _framing_header_for(hits)]
     lines.extend(belief_lines)
     lines.extend(_manifest_block_lines(manifest_lines))

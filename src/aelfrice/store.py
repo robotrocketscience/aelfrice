@@ -9099,6 +9099,38 @@ class MemoryStore:
         )
         return [_row_to_belief(r) for r in cur.fetchall()]
 
+    def list_unlocked_core_candidates(
+        self,
+        *,
+        min_corroboration: int = 2,
+        min_posterior: float = 2.0 / 3.0,
+        min_alpha_beta: float = 4.0,
+        project_context: str | None = None,
+    ) -> list[Belief]:
+        """Return active unlocked beliefs meeting either core threshold."""
+        ctx_sql, ctx_params = self._exploration_project_context_sql(
+            project_context
+        )
+        cur = self._conn.execute(
+            f"""
+            SELECT b.*,
+                   (SELECT COUNT(*) FROM belief_corroborations bc
+                    WHERE bc.belief_id = b.id) AS corroboration_count
+            FROM beliefs b
+            WHERE b.valid_to IS NULL
+              AND b.lock_level = 'none'
+              AND (
+                (b.alpha + b.beta >= ? AND (b.alpha / (b.alpha + b.beta)) >= ?)
+                OR (SELECT COUNT(*) FROM belief_corroborations bc2
+                    WHERE bc2.belief_id = b.id) >= ?
+              )
+              {ctx_sql}
+            ORDER BY b.id ASC
+            """,
+            (min_alpha_beta, min_posterior, min_corroboration, *ctx_params),
+        )
+        return [_row_to_belief(r) for r in cur.fetchall()]
+
     # --- Setr: propagate_valence -----------------------------------------
 
     def propagate_valence(
