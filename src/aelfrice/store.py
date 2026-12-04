@@ -43,6 +43,8 @@ if TYPE_CHECKING:
 from aelfrice.models import (
     AUTO_WONDER_GENERATOR_FAMILY,
     BELIEF_SCOPE_PROJECT,
+    BELIEF_SPECULATIVE,
+    BELIEF_TYPES,
     CORE_GATE_ORIGIN_SESSION_END,
     CORROBORATION_EPISODE_GAP_SECONDS,
     CORROBORATION_MIN_EPISODES,
@@ -7472,6 +7474,30 @@ class MemoryStore:
         self._bump_belief_version(belief_id)
         self._commit_mutation()
 
+    def relabel_belief_type(self, belief_id: str, belief_type: str) -> bool:
+        """Update ``beliefs.type`` for one active, unlocked, non-speculative belief (#2031).
+
+        Locked beliefs (``lock_level != 'none'``), retired beliefs
+        (``valid_to IS NOT NULL``), and speculative beliefs
+        (``type == 'speculative'``) are never relabeled. Returns True if
+        an eligible row matched and was updated, False otherwise.
+        """
+        if belief_type not in BELIEF_TYPES or belief_type == BELIEF_SPECULATIVE:
+            raise ValueError(
+                f"Unknown or immutable belief_type {belief_type!r}; "
+                f"must be one of {sorted(BELIEF_TYPES - {BELIEF_SPECULATIVE})}"
+            )
+        cur = self._conn.execute(
+            "UPDATE beliefs SET type = ? "
+            "WHERE id = ? AND lock_level = ? AND valid_to IS NULL AND type != ?",
+            (belief_type, belief_id, LOCK_NONE, BELIEF_SPECULATIVE),
+        )
+        if cur.rowcount == 0:
+            return False
+        self._bump_belief_version(belief_id)
+        self._commit_mutation()
+        return True
+
     def count_beliefs_by_type(self) -> dict[str, int]:
         """Return a mapping of belief type → count across all beliefs."""
         cur = self._conn.execute(
@@ -8474,6 +8500,21 @@ class MemoryStore:
         cur = self._conn.execute(
             f"SELECT * FROM beliefs WHERE valid_to IS NULL "
             f"{order_sql} {limit_clause}"
+        )
+        return [_row_to_belief(r) for r in cur.fetchall()]
+
+    def list_unlocked_active_beliefs(self) -> list[Belief]:
+        """Return all active, unlocked, non-speculative beliefs ordered by id (#2031)."""
+        cur = self._conn.execute(
+            """
+            SELECT b.*,
+                   (SELECT COUNT(*) FROM belief_corroborations bc
+                    WHERE bc.belief_id = b.id) AS corroboration_count
+            FROM beliefs b
+            WHERE b.valid_to IS NULL AND b.lock_level = ? AND b.type != ?
+            ORDER BY b.id ASC
+            """,
+            (LOCK_NONE, BELIEF_SPECULATIVE),
         )
         return [_row_to_belief(r) for r in cur.fetchall()]
 

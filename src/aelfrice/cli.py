@@ -19,6 +19,7 @@ import argparse
 import dataclasses
 import json
 import os
+import random
 import re
 import subprocess
 import sys
@@ -700,6 +701,216 @@ def _run_regex_onboard(args: argparse.Namespace, out: object) -> int:
         f"{result.total_candidates} candidates seen",
         file=out,  # type: ignore[arg-type]
     )
+    return 0
+
+
+def _read_backfill_json(src: str, flag: str) -> Any:
+    """Read and parse JSON from a path or stdin ('-') for `aelf backfill`."""
+    try:
+        raw = sys.stdin.read() if src == "-" else Path(src).read_text(encoding="utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"{flag}: {src} is not valid UTF-8") from exc
+    except OSError as exc:
+        raise ValueError(f"{flag}: cannot read {src}: {exc}") from exc
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"{flag}: invalid JSON in {src}: {exc}") from exc
+
+
+def _parse_backfill_label_entries(raw: object, flag: str) -> list[Any]:
+    """Parse a JSON list of `{id, belief_type}` entries."""
+    from aelfrice.backfill import BackfillLabel
+
+    if not isinstance(raw, list):
+        raise ValueError(f"{flag}: expected a JSON array of {{id, belief_type}} objects")
+    labels: list[BackfillLabel] = []
+    for item in cast(list[Any], raw):
+        if not isinstance(item, dict):
+            raise ValueError(f"{flag}: each label entry must be an object")
+        entry = cast(dict[str, Any], item)
+        bid = entry.get("id")
+        btype = entry.get("belief_type")
+        if not isinstance(bid, str) or not bid or not isinstance(btype, str):
+            raise ValueError(f"{flag}: bad label entry {entry}: expected id and belief_type")
+        labels.append(BackfillLabel(id=bid, belief_type=btype))
+    return labels
+
+
+def _cmd_backfill(args: argparse.Namespace, out: object) -> int:
+    """`aelf backfill` -- relabel random batches of unlocked beliefs (#2031)."""
+    from aelfrice.backfill import (
+        BACKFILL_DEFAULT_BATCH,
+        apply_backfill_labels,
+        find_disagreements,
+        run_backfill,
+        select_backfill_batch,
+    )
+
+    w = cast("Any", out)
+    batch = int(getattr(args, "batch", BACKFILL_DEFAULT_BATCH))
+    if batch < 1:
+        print("aelf backfill: --batch must be at least 1.", file=sys.stderr)
+        return 2
+    emit_candidates = bool(getattr(args, "emit_candidates", False))
+    emit_disagreements = bool(getattr(args, "emit_disagreements", False))
+    accept_labels = bool(getattr(args, "accept_labels", False))
+    labels_file = cast("str | None", getattr(args, "labels_file", None))
+    second_labels_file = cast("str | None", getattr(args, "second_labels_file", None))
+    seed = cast("int | None", getattr(args, "seed", None))
+    as_json = bool(getattr(args, "json", False))
+
+    if sum((emit_candidates, emit_disagreements, accept_labels)) > 1:
+        print(
+            "aelf backfill: --emit-candidates, --emit-disagreements, and "
+            "--accept-labels are mutually exclusive.",
+            file=sys.stderr,
+        )
+        return 2
+    if emit_candidates and (labels_file is not None or second_labels_file is not None):
+        print(
+            "aelf backfill: --emit-candidates cannot be combined with "
+            "--labels-file or --second-labels-file.",
+            file=sys.stderr,
+        )
+        return 2
+    if labels_file == "-" and second_labels_file == "-":
+        print(
+            "aelf backfill: cannot read both --labels-file and "
+            "--second-labels-file from stdin.",
+            file=sys.stderr,
+        )
+        return 2
+    if accept_labels and labels_file is None:
+        print("aelf backfill: --accept-labels requires --labels-file.", file=sys.stderr)
+        return 2
+    if second_labels_file is not None and labels_file is None:
+        print(
+            "aelf backfill: --second-labels-file requires --labels-file.",
+            file=sys.stderr,
+        )
+        return 2
+
+    rng = random.Random(seed) if seed is not None else None
+
+    if emit_candidates:
+        store = _open_store_for_report("backfill")
+        try:
+            candidates = select_backfill_batch(store, batch_size=batch, rng=rng)
+        finally:
+            store.close()
+        print(json.dumps([dataclasses.asdict(c) for c in candidates]), file=w)
+        return 0
+
+    first_labels: list[Any] | None = None
+    second_labels: list[Any] | None = None
+    if labels_file is not None:
+        try:
+            payload = _read_backfill_json(labels_file, "--labels-file")
+            if isinstance(payload, dict):
+                obj = cast(dict[str, Any], payload)
+                raw_first = obj.get("labels")
+                if raw_first is None:
+                    raise ValueError(
+                        "--labels-file: object payload must include 'labels'"
+                    )
+                first_labels = _parse_backfill_label_entries(raw_first, "--labels-file")
+                if "second_labels" in obj and obj["second_labels"] is not None:
+                    second_labels = _parse_backfill_label_entries(
+                        obj["second_labels"], "--labels-file"
+                    )
+            else:
+                first_labels = _parse_backfill_label_entries(payload, "--labels-file")
+            if second_labels_file is not None:
+                sec_payload = _read_backfill_json(
+                    second_labels_file, "--second-labels-file"
+                )
+                if isinstance(sec_payload, dict):
+                    sec_obj = cast(dict[str, Any], sec_payload)
+                    sec_raw = sec_obj.get("second_labels", sec_obj.get("labels"))
+                    second_labels = _parse_backfill_label_entries(
+                        sec_raw, "--second-labels-file"
+                    )
+                else:
+                    second_labels = _parse_backfill_label_entries(
+                        sec_payload, "--second-labels-file"
+                    )
+        except ValueError as exc:
+            print(f"aelf backfill: {exc}", file=sys.stderr)
+            return 1
+
+    if emit_disagreements:
+        store = _open_store_for_report("backfill")
+        try:
+            if first_labels is not None:
+                disagreements, _, _, _, _ = find_disagreements(store, first_labels)
+            else:
+                disagreements = list(
+                    run_backfill(
+                        store, batch_size=batch, rng=rng, dry_run=True
+                    ).disagreements
+                )
+        except ValueError as exc:
+            print(f"aelf backfill: {exc}", file=sys.stderr)
+            return 1
+        finally:
+            store.close()
+        print(json.dumps([dataclasses.asdict(d) for d in disagreements]), file=w)
+        return 0
+
+    will_write = accept_labels
+    store = _open_store() if will_write else _open_store_for_report("backfill")
+    try:
+        try:
+            if first_labels is not None:
+                result = apply_backfill_labels(
+                    store, first_labels, second_labels, dry_run=not will_write
+                )
+            else:
+                result = run_backfill(
+                    store, batch_size=batch, rng=rng, dry_run=not will_write
+                )
+        except ValueError as exc:
+            print(f"aelf backfill: {exc}", file=sys.stderr)
+            return 1
+    finally:
+        store.close()
+
+    if will_write and result.relabeled_ids:
+        by_id = {d.id: d for d in result.disagreements}
+        for bid in result.relabeled_ids:
+            d = by_id.get(bid)
+            if d is not None:
+                _feed_log_event(
+                    "belief.relabeled",
+                    bid,
+                    None,
+                    old_type=d.old_type,
+                    new_type=d.new_type,
+                )
+
+    if as_json or accept_labels:
+        print(json.dumps(dataclasses.asdict(result)), file=w)
+    else:
+        print(
+            f"backfill: checked {result.batch_size} belief(s) "
+            f"({result.agreed} agreed, {result.relabeled} relabeled, "
+            f"{result.pending_second_label} pending second label, "
+            f"{result.escalated} escalated to user, "
+            f"{result.skipped_locked} locked skipped)",
+            file=w,
+        )
+        for d in result.disagreements:
+            print(
+                f"  disagreement {d.id}: {d.old_type} -> {d.new_type}",
+                file=w,
+            )
+        for esc in result.escalations:
+            print(
+                f"  escalated {esc.id}: stored={esc.old_type}, "
+                f"first={esc.first_type}, second={esc.second_type}",
+                file=w,
+            )
     return 0
 
 
@@ -10358,6 +10569,67 @@ def build_parser(*, show_advanced: bool = False) -> argparse.ArgumentParser:
         ),
     )
     p_onboard.set_defaults(func=_cmd_onboard)
+
+    # Hidden (#2031, IB-07): random-batch relabeling over unlocked beliefs
+    # with second-label verification on disagreements.
+    p_backfill = sub.add_parser(
+        "backfill",
+        help=argparse.SUPPRESS,
+        description=(
+            "Pick a random batch of active unlocked beliefs, relabel each, "
+            "and route disagreements to a second labeler. Locked beliefs are "
+            "never relabeled."
+        ),
+    )
+    p_backfill.add_argument(
+        "--emit-candidates",
+        dest="emit_candidates",
+        action="store_true",
+        help="emit a random batch of unlocked active beliefs as JSON",
+    )
+    p_backfill.add_argument(
+        "--emit-disagreements",
+        dest="emit_disagreements",
+        action="store_true",
+        help="emit disagreements between stored and new labels as JSON",
+    )
+    p_backfill.add_argument(
+        "--accept-labels",
+        dest="accept_labels",
+        action="store_true",
+        help="apply first-pass and second-pass labels to unlocked beliefs",
+    )
+    p_backfill.add_argument(
+        "--batch",
+        type=int,
+        default=50,
+        help="maximum number of beliefs in the random batch (default 50)",
+    )
+    p_backfill.add_argument(
+        "--seed",
+        type=int,
+        default=None,
+        help="optional RNG seed for batch sampling",
+    )
+    p_backfill.add_argument(
+        "--labels-file",
+        dest="labels_file",
+        default=None,
+        help="JSON file (or '-' for stdin) with first-pass labels",
+    )
+    p_backfill.add_argument(
+        "--second-labels-file",
+        dest="second_labels_file",
+        default=None,
+        help="JSON file (or '-' for stdin) with second-pass labels for disagreements",
+    )
+    p_backfill.add_argument(
+        "--json",
+        action="store_true",
+        default=False,
+        help="emit backfill summary as JSON",
+    )
+    p_backfill.set_defaults(func=_cmd_backfill)
 
     p_search = sub.add_parser("search", help="L0 locked + L2.5 entity-index + L1 FTS5 retrieval")
     p_search.add_argument("query", help="keyword query")
