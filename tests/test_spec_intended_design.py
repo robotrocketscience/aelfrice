@@ -832,7 +832,6 @@ def test_the_turn_logger_keeps_a_turn_whose_prompt_id_differs(tmp_path: Path) ->
 
 
 @spec("IB-22")
-@unmet(issue=2037, reason="session start carries the locked rules only")
 @pytest.mark.timeout(180)
 def test_session_start_carries_locked_rules_then_the_most_trusted_memories(
     tmp_path: Path,
