@@ -1005,7 +1005,6 @@ def test_unseen_memories_are_tried_only_after_confidence_moves(tmp_path: Path) -
 
 
 @spec("IB-29")
-@unmet(issue=2043, reason="a lock can't carry a trigger")
 @pytest.mark.timeout(120)
 def test_a_lock_trigger_fires_on_its_prompt_words_and_prints_once(tmp_path: Path) -> None:
     env = _store(tmp_path)

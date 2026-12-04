@@ -544,6 +544,12 @@ class Belief:
     correct without becoming `now`-aware. The column is *retained*
     after that flip as the audit trace of why the belief is unlocked,
     which is why a non-NULL value does not imply "still locked".
+
+    `lock_trigger` (#2043, IB-29) is an optional JSON blob describing a
+    prompt-word and/or next-action trigger for this lock. NULL means
+    unconditional (always injected when locked). Non-NULL restricts the
+    lock to fire only when its trigger matches; approved by the user
+    before it is written here.
     """
 
     id: str
@@ -566,6 +572,7 @@ class Belief:
     last_confirmed_at: str | None = None
     lock_tier: str = DEFAULT_LOCK_TIER
     lock_expires_at: str | None = None
+    lock_trigger: str | None = None
 
 
 ANCHOR_TEXT_MAX_LEN: Final[int] = 1000
@@ -756,6 +763,32 @@ class PhantomLifecycleCounts:
     promoted: int
     retired: int
     latest: str | None
+
+
+# --- Lock trigger proposals (#2043, IB-29) ---
+TRIGGER_PROPOSAL_PENDING: Final[str] = "pending"
+TRIGGER_PROPOSAL_APPROVED: Final[str] = "approved"
+TRIGGER_PROPOSAL_REJECTED: Final[str] = "rejected"
+TRIGGER_PROPOSAL_STATUSES: Final[frozenset[str]] = frozenset({
+    TRIGGER_PROPOSAL_PENDING,
+    TRIGGER_PROPOSAL_APPROVED,
+    TRIGGER_PROPOSAL_REJECTED,
+})
+
+
+@dataclass(frozen=True)
+class LockTriggerProposal:
+    """A proposed lock trigger waiting for user approval (#2043, IB-29)."""
+
+    id: str
+    belief_id: str | None
+    statement: str
+    trigger_json: str
+    proposed_by: str
+    session_id: str | None
+    created_at: str
+    status: str = TRIGGER_PROPOSAL_PENDING
+    resolved_at: str | None = None
 
 
 CORROBORATION_EPISODE_GAP_SECONDS: Final[int] = 3600

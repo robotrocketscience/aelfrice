@@ -241,6 +241,21 @@ def _do_inject(
         hits = l0_lock_set(
             store, user_locks=read_user_locks(store.db_path, stderr=stderr),
         )
+        from aelfrice.lock_triggers import (  # noqa: PLC0415
+            LockTrigger,
+            dedup_rules_once,
+            lock_fires_on_action,
+            lock_fires_on_prompt,
+        )
+
+        hits = [
+            b
+            for b in hits
+            if LockTrigger.from_json(getattr(b, "lock_trigger", None)) is None
+            or lock_fires_on_action(b.lock_trigger, payload)
+            or lock_fires_on_prompt(b.lock_trigger, prompt)
+        ]
+        hits = dedup_rules_once(hits)
         # Same filters as the UserPromptSubmit lane applies: the
         # worker inherits the parent session's project-context scoping
         # (#858) and session scope-outs (#856). Intra-package private
