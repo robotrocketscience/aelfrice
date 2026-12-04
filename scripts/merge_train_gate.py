@@ -190,6 +190,8 @@ FLOOR_NAMES: frozenset[str] = frozenset({
     "release-docs-check",       # staging-gate.yml
     "secrets-scan",             # staging-gate.yml
     "size-check",               # pr-size-soft-cap.yml
+    "stage0 (3.12)",            # ci.yml
+    "stage0 (3.13)",            # ci.yml
     "test-outcomes",            # ci.yml
     "typos",                    # typos.yml
     "zizmor",                   # zizmor.yml

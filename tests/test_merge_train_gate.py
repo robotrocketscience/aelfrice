@@ -1055,6 +1055,8 @@ _FLOOR_SOURCES: dict[str, frozenset[str]] = {
         "posterior-writers",
         "pytest (3.12)",
         "pytest (3.13)",
+        "stage0 (3.12)",
+        "stage0 (3.13)",
         "test-outcomes",
     }),
     "label-docs.yml": frozenset({"label"}),

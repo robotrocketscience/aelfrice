@@ -27,6 +27,8 @@ _CI_FLOOR_NAMES = frozenset({
     "derived-figures (3.13)",
     "pytest (3.12)",
     "pytest (3.13)",
+    "stage0 (3.12)",
+    "stage0 (3.13)",
 })
 
 # #1786: `pull_request.edited` fires on a title, body or base change. Of the

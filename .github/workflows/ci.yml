@@ -243,13 +243,11 @@ jobs:
       # producer, and up to eight of them start at once. The test still runs
       # locally.
       # tests/test_ci_pytest_job_hygiene.py ties the deselect to that job.
-      # Stage 0 tests wait on lsof to see which processes hold a file or sit
-      # in a folder, and the ubuntu-24.04 image doesn't ship it.
+      # `--ignore=tests/stage0` moves the stage 0 acceptance suite to the
+      # parallel `stage0` job below so each required `pytest` leg stays well
+      # under its 30-minute timeout.
       - if: steps.filter.outputs.code == 'true' || github.event_name == 'workflow_dispatch'
-        name: Install lsof for the stage 0 tests
-        run: command -v lsof || { sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends lsof; }
-      - if: steps.filter.outputs.code == 'true' || github.event_name == 'workflow_dispatch'
-        run: uv run pytest tests/ --ignore=tests/e2e -q -rfEsxX --durations=25 --deselect tests/test_derived_figures_1469.py::test_the_repo_passes_the_producer_checks --junitxml=junit-${{ matrix.python-version }}.xml
+        run: uv run pytest tests/ --ignore=tests/e2e --ignore=tests/stage0 -q -rfEsxX --durations=25 --deselect tests/test_derived_figures_1469.py::test_the_repo_passes_the_producer_checks --junitxml=junit-${{ matrix.python-version }}.xml
       # A PR that matches `tree_reads` and no `code` path runs the modules
       # that read every match of a glob or a CHANGELOG directory, not the
       # whole suite. No JUnit report: a partial run is not a record of the
@@ -487,3 +485,58 @@ jobs:
               --full-suite "$FULL_SUITE" --pytest-result "$JOB_RESULT" \
               --allowlist .github/test-outcome-allowlist.txt \
               --summary "$GITHUB_STEP_SUMMARY" --block
+
+  # Stage 0 (#2034) acceptance suite in its own parallel matrix so neither
+  # `pytest` nor `stage0` hits the 30-minute per-job timeout. Runs on the same
+  # pinned image and Python versions as `pytest`, and gates on code/stage0
+  # paths or manual dispatch.
+  stage0:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ['3.12', '3.13']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - if: github.event_name == 'pull_request'
+        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        id: filter
+        with:
+          filters: |
+            stage0:
+              - 'src/**'
+              - 'tests/stage0/**'
+              - 'tests/conftest.py'
+              - 'pyproject.toml'
+              - 'uv.lock'
+              - '.github/**'
+              - 'docs/user/COMMANDS.md'
+              - 'docs/user/CONFIG.md'
+              - 'docs/user/INSTALL.md'
+              - 'docs/design/intended_behavior.md'
+      - if: steps.filter.outputs.stage0 == 'true' || github.event_name == 'workflow_dispatch'
+        uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
+        with:
+          python-version: ${{ matrix.python-version }}
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+      - if: steps.filter.outputs.stage0 == 'true' || github.event_name == 'workflow_dispatch'
+        run: uv sync --frozen --group dev --extra archive
+      # Stage 0 tests wait on lsof to see which processes hold a file or sit
+      # in a folder, and the ubuntu-24.04 image does not ship it.
+      - if: steps.filter.outputs.stage0 == 'true' || github.event_name == 'workflow_dispatch'
+        name: Install lsof for the stage 0 tests
+        run: command -v lsof || { sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends lsof; }
+      - if: steps.filter.outputs.stage0 == 'true' || github.event_name == 'workflow_dispatch'
+        run: uv run pytest tests/stage0 -q -rfEsxX --durations=25 --junitxml=stage0-junit-${{ matrix.python-version }}.xml
+      - if: steps.filter.outputs.stage0 != 'true' && github.event_name != 'workflow_dispatch'
+        run: echo "No changed file matched stage0 paths; reporting pass."
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: stage0-junit-${{ matrix.python-version }}-${{ github.sha }}
+          path: stage0-junit-${{ matrix.python-version }}.xml
+          retention-days: 30
