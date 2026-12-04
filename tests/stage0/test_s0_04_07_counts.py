@@ -346,7 +346,11 @@ def _mirror(c: s.Case, k: int) -> dict[str, dict[str, int | str]]:
 def _agent(c: s.Case, k: int) -> dict[str, dict[str, int | str]]:
     dl = 0
     for i in range(k):
-        text = "look into the migration check" if i % 2 == 0 else LONG_MISS
+        text = (
+            "look into the migration check"
+            if i % 2 == 0
+            else "<aelfrice-worker-context>already injected</aelfrice-worker-context> look into the migration check"
+        )
         r = c.fire("aelf-agent-context-hook", "PreToolUse:Agent", text, sid=f"ag{i}")
         s.setup_ok(r.returncode == 0, "Agent fire exits 0")
         dl += 1 if ("updatedInput" in r.stdout and BELIEF_ID.search(r.stdout)) else 0
@@ -404,7 +408,7 @@ SCENARIOS: dict[
     "bash": (_hook_scen("K05", _bash, {"H07"}, lock=False), 2),
     "guard": (_hook_scen("K07", _guard, {"H08"}), 2),
     "mirror": (_hook_scen("K08", _mirror, {"H09"}), 2),
-    "agent": (_hook_scen("K06", _agent, {"H10"}, lock=False), 2),
+    "agent": (_hook_scen("K06", _agent, {"H10"}), 2),
     "commit": (_hook_scen("K10", _commit, {"H11"}), 2),
     "l15": (_hook_scen("L15", _peer_commands, {"L15"}), 6),
 }

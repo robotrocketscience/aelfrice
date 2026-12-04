@@ -717,16 +717,20 @@ def test_stage0_job_mirrors_pytest_matrix_image_and_reporting() -> None:
         if (_field(s, "run") or "").startswith("uv run pytest tests/stage0 ")
     ]
     assert len(suite_steps) == 1, f"expected one stage0 pytest step, got {len(suite_steps)}"
-    tokens = (_field(suite_steps[0], "run") or "").split()
+    run = _field(suite_steps[0], "run") or ""
+    m = re.search(r"--junitxml=((?:\$\{\{[^}]*\}\}|\S)+)", run)
+    assert m, f"the stage0 step writes no JUnit report: {run!r}"
+    junit = m.group(1)
+    assert junit == f"stage0-junit-${{{{ matrix.{key} }}}}.xml", junit
+    tokens = run.replace(f"--junitxml={junit}", "").split()
     for flag in ("tests/stage0", "-q", "-rfEsxX", "--durations=25"):
         assert flag in tokens, tokens
-    assert f"--junitxml=stage0-junit-${{{{ matrix.{key} }}}}.xml" in tokens, tokens
     uploads = [
         s for s in steps if "actions/upload-artifact@" in (_field(s, "uses") or "")
     ]
     assert len(uploads) == 1
     assert _field(uploads[0], "if") == "always()"
-    assert _field(uploads[0], "path") == f"stage0-junit-${{{{ matrix.{key} }}}}.xml"
+    assert _field(uploads[0], "path") == junit
     assert _field(uploads[0], "name") == (
         f"stage0-junit-${{{{ matrix.{key} }}}}-${{{{ github.sha }}}}"
     )
