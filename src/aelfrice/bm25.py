@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import math
 import os
 import re
 import sys
@@ -201,6 +202,21 @@ _TOKEN_PATTERN: Final[re.Pattern[str]] = re.compile(r"\w+", re.UNICODE)
 # this reference with a test name without checking that it resolves.
 _FTS5_TOKEN_PATTERN: Final[re.Pattern[str]] = re.compile(
     r"[^\W_]+", re.UNICODE,
+)
+
+# Pure grammatical articles, copulas, do-support, and wh-words ignored on
+# the query side ONLY when both (1) their corpus IDF is at or below
+# ln(2) (meaning df >= N/2 in this corpus) and (2) at least one other
+# in-vocabulary query token remains. Negation ("not"), pronouns ("it"),
+# and modal verbs stay intact (#2042).
+_HALF_CORPUS_IDF: Final[float] = math.log(2.0) + 1e-6
+_HIGH_DF_STOPWORD_STEMS: Final[frozenset[str]] = frozenset(
+    _stem(w)
+    for w in (
+        "a", "an", "the", "is", "are", "was", "were", "be", "been",
+        "being", "am", "do", "does", "did", "how", "what", "which",
+        "who", "whom", "whose", "when", "where", "why",
+    )
 )
 
 # Serialisation magic + version. Bumped if the on-disk layout
@@ -1182,11 +1198,19 @@ class BM25Index:
         # repeat, so `score("t") == score("t t t")` and any caller that
         # expressed a boost as a duplicated token was silently ignored.
         qf: dict[int, int] = {}
+        non_stop_qf: dict[int, int] = {}
         for t in q_tokens:
             j = self.vocabulary.get(t)
             if j is None:
                 continue
             qf[j] = qf.get(j, 0) + 1
+            if not (
+                t in _HIGH_DF_STOPWORD_STEMS
+                and float(self.idf[j]) <= _HALF_CORPUS_IDF
+            ):
+                non_stop_qf[j] = non_stop_qf.get(j, 0) + 1
+        if non_stop_qf:
+            qf = non_stop_qf
         if not qf:
             return []
         q_vec = np.zeros(self.tf.shape[1], dtype=np.float32)

@@ -958,6 +958,30 @@ SCHEMA_META_ORIGIN_BACKFILL: Final[str] = "origin_backfill_complete"
 # as 0, so a store written by an older binary needs no upgrade pass.
 SCHEMA_META_EXPLORATION_FIRE_IDX: Final[str] = "exploration_fire_idx"
 
+# #2042: set on the first non-zero posterior move (`bump_posterior`) so
+# unseen memories are tried only after confidence has moved.
+SCHEMA_META_CONFIDENCE_MOVED: Final[str] = "confidence_moved"
+
+_EXPLORATION_UNSEEN_WHERE: Final[str] = (
+    "  b.valid_to IS NULL "
+    "  AND b.lock_level != 'user' "
+    "  AND NOT EXISTS ("
+    "    SELECT 1 FROM feedback_history fh WHERE fh.belief_id = b.id) "
+    "  AND NOT EXISTS ("
+    "    SELECT 1 FROM injection_events ie WHERE ie.belief_id = b.id) "
+)
+
+_NON_POSTERIOR_FEEDBACK_SOURCES: Final[frozenset[str]] = (
+    EXPOSURE_ONLY_FEEDBACK_SOURCES
+    | frozenset({
+        "user_deleted",
+        "user_deleted_force",
+        "user_retired",
+        "user_retired_force",
+        "user_restored",
+    })
+)
+
 # #1314 time-boxed locks. Timestamp and row count of the most recent
 # open-time sweep that actually flipped at least one lock. Written only
 # when the count is non-zero: an unconditional per-open write would take
@@ -1905,6 +1929,7 @@ class MemoryStore:
         self._conn.execute(f"PRAGMA busy_timeout={int(busy_timeout_ms)}")
         self._conn.execute("PRAGMA foreign_keys=ON")
         self._invalidation_callbacks: list[Callable[[], None]] = []
+        self._confidence_moved_cache: bool = False
         # #1310: the whole open-time schema window runs under one
         # schema-cookie retry, not just the DDL loops. Every statement
         # in it — the `_drop_stale_ingest_log` reads, the schema_meta
@@ -3861,6 +3886,14 @@ class MemoryStore:
         ).fetchone()
         if row is None:  # pragma: no cover - deleted between the two statements
             return None
+        if d_alpha != 0.0 or d_beta != 0.0:
+            self._conn.execute(
+                "INSERT OR IGNORE INTO schema_meta (key, value) "
+                "VALUES (?, '1')",
+                (SCHEMA_META_CONFIDENCE_MOVED,),
+            )
+            if self._txn_depth == 0:
+                self._confidence_moved_cache = True
         self._bump_belief_version(belief_id)
         self._commit_mutation()
         return (float(row["alpha"]), float(row["beta"]))
@@ -4906,16 +4939,62 @@ class MemoryStore:
         cur = self._conn.execute(
             "SELECT b.id FROM beliefs b JOIN beliefs_fts f ON f.id = b.id "
             "WHERE beliefs_fts MATCH ? "
-            "  AND b.valid_to IS NULL "
-            "  AND b.lock_level != 'user' "
-            "  AND NOT EXISTS ("
-            "    SELECT 1 FROM feedback_history fh WHERE fh.belief_id = b.id) "
-            "  AND NOT EXISTS ("
-            "    SELECT 1 FROM injection_events ie WHERE ie.belief_id = b.id) "
+            f"  AND {_EXPLORATION_UNSEEN_WHERE} "
             "ORDER BY bm25(beliefs_fts), b.id LIMIT ?",
             (escaped, limit),
         )
         return [str(r["id"]) for r in cur.fetchall()]
+
+    def unseen_exploration_pool(
+        self, *, limit: int | None = None,
+    ) -> list[str]:
+        """Active, unlocked belief ids never shown or given feedback (#2042).
+
+        Unrestricted fallback for `exploration_pool(query)` when no FTS5
+        match remains in the unseen set, so an unrelated unseen memory can
+        be tried uniformly across the whole store after confidence moves.
+        """
+        sql = (
+            "SELECT b.id FROM beliefs b "
+            f"WHERE {_EXPLORATION_UNSEEN_WHERE} "
+            "ORDER BY b.id ASC"
+        )
+        if limit is not None:
+            cur = self._conn.execute(f"{sql} LIMIT ?", (limit,))
+        else:
+            cur = self._conn.execute(sql)
+        return [str(r["id"]) for r in cur.fetchall()]
+
+    def has_confidence_moved(self) -> bool:
+        """Return True once any belief's posterior has moved on evidence (#2042).
+
+        Reads the `SCHEMA_META_CONFIDENCE_MOVED` marker written by
+        `bump_posterior`, with a read-only fallback to `feedback_history`
+        for stores whose feedback landed before that marker existed
+        (excluding exposure and lifecycle-audit rows, and unlocked beliefs
+        only so a lock-floor no-op does not count). Once True, cached on
+        the store instance so repeated checks in one process do not rescan.
+        """
+        if self._confidence_moved_cache:
+            return True
+        if self.get_schema_meta(SCHEMA_META_CONFIDENCE_MOVED) == "1":
+            self._confidence_moved_cache = True
+            return True
+        ignored_json = json.dumps(sorted(_NON_POSTERIOR_FEEDBACK_SOURCES))
+        row = self._conn.execute(
+            "SELECT 1 FROM feedback_history fh "
+            "JOIN beliefs b ON b.id = fh.belief_id "
+            "WHERE fh.valence != 0.0 "
+            "  AND b.lock_level != 'user' "
+            "  AND fh.source NOT IN ("
+            "    SELECT je.value FROM json_each(?) je) "
+            "LIMIT 1",
+            (ignored_json,),
+        ).fetchone()
+        if row is not None:
+            self._confidence_moved_cache = True
+            return True
+        return False
 
     def next_exploration_fire_idx(self) -> int:
         """Claim the next global exploration fire index (#1294).
