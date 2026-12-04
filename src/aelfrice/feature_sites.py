@@ -92,6 +92,7 @@ def helper_finished(helper: str, row: str, store_path: Path | None,
         run.finished(row, **extra)
         run.finish()
     except Exception:
+        # Fail-soft: helper counters never affect the helper exit code.
         pass
 
 
@@ -125,6 +126,7 @@ def _span(run: Any) -> Generator[None]:
         try:
             cm.__exit__(None, None, None)
         except Exception:
+            # Fail-soft: timing teardown never raises into hook code.
             pass
 
 
@@ -199,6 +201,7 @@ def flush() -> None:
     try:
         run.flush()
     except Exception:
+        # Fail-soft: counter flush errors never reach hook callers.
         pass
 
 
@@ -210,6 +213,7 @@ def join_store() -> None:
     try:
         run.join_store()
     except Exception:
+        # Fail-soft: store-list registration never raises into hook code.
         pass
 
 
@@ -221,6 +225,7 @@ def finish() -> None:
     try:
         run.finish()
     except Exception:
+        # Fail-soft: counter finish errors never change hook exit codes.
         pass
 
 

@@ -2522,6 +2522,7 @@ def _add_step_fields(record: dict[str, object]) -> None:
         if block is not None:
             record[fs.BLOCK_STEPS_KEY] = block
     except Exception:
+        # Fail-soft: step tags never alter prompt output or audit writes.
         pass
 
 

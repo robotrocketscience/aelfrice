@@ -295,7 +295,7 @@ def test_s0_07_first_delivery_zero_before_first_write(run: s.RunFolder) -> None:
         s.assert_count(
             g.cell(rid, "delivered"), 0, f"{rid} delivered before the first write"
         )
-    r = c.aelf("confirm", c.belief_ids()[0])
+    c.aelf("confirm", c.belief_ids()[0])
     s.setup_ok((c.store_dir / "feed.jsonl").exists(), "confirm made feed.jsonl")
     s.setup_ok(
         not [
@@ -305,7 +305,7 @@ def test_s0_07_first_delivery_zero_before_first_write(run: s.RunFolder) -> None:
         ],
         "no wonder.gc row",
     )
-    r = c.fire("aelf-session-start-hook", "SessionStart", sid="f3")
+    c.fire("aelf-session-start-hook", "SessionStart", sid="f3")
     c.wait_no_cwd_procs()
     s.setup_ok(
         (c.store_dir / "hook_audit.jsonl").exists(),

@@ -97,7 +97,7 @@ def test_s0_10_ring_drops_the_shifted_records(run: s.RunFolder) -> None:
         rows = s.jsonl(ring)
         if len(rows) >= 1000 and all(s.ts_date(x.get("timestamp")) == d0 for x in rows):
             break
-        r = c.fire(
+        c.fire(
             "aelf-search-tool-hook",
             "PreToolUse:Bash",
             "grep -rn migration .",
