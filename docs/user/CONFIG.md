@@ -724,7 +724,7 @@ Precedence (the first decisive tier applies): environment variable `AELFRICE_FAN
 
 ### `exploration_enabled` / `exploration_cadence` / `exploration_slots`
 
-One boolean and two integers, defaults `false` / `20` / `1` (v4.x+, [#1279](https://github.com/robotrocketscience/aelfrice/issues/1279), [#1294](https://github.com/robotrocketscience/aelfrice/issues/1294), [#1176](https://github.com/robotrocketscience/aelfrice/issues/1176) proposal 5). These keys give a **never-injected** belief a slot in the injected block on every *n*-th turn.
+One boolean and two integers, defaults `false` (until confidence moves, [#2042](https://github.com/robotrocketscience/aelfrice/issues/2042)) / `20` / `1` (v4.x+, [#1279](https://github.com/robotrocketscience/aelfrice/issues/1279), [#1294](https://github.com/robotrocketscience/aelfrice/issues/1294), [#1176](https://github.com/robotrocketscience/aelfrice/issues/1176) proposal 5). These keys give a **never-injected** belief a slot in the injected block on the first eligible turn after confidence moves and then on every *n*-th turn.
 
 **The cadence counts the turns globally, across all sessions** ([#1294](https://github.com/robotrocketscience/aelfrice/issues/1294)). `fire_idx` is a monotonic counter at store level, held in `schema_meta`, so `exploration_cadence = 20` means one turn in twenty and the realised rate doesn't depend on how you segment your sessions. The value was **3** in #1279, when the counter counted per session: the index came from the session ring, which holds exactly one session, so it restarted constantly. A cadence of 20 then reached a firing turn on **8 of 956** turns for all time, and since the regime break of 2026-06-30, on **0 of 259** turns. The lane would have been enabled and would never have run.
 
@@ -735,7 +735,7 @@ The slot targets a loop the ranker cannot leave on its own: a belief that starts
 On a firing turn the slot does three things:
 
 1. It claims the next `fire_idx` at store level. The claim is a read-modify-write inside an immediate transaction, so two sister sessions sharing the store cannot receive the same index.
-2. It draws from `MemoryStore.exploration_pool` with a seed derived from `(session, fire_idx, query)`.
+2. It draws from `MemoryStore.exploration_pool`, falling back to `MemoryStore.unseen_exploration_pool` when confidence has moved and no topic match remains unseen, with a seed derived from `(session, fire_idx, query)`.
 3. It appends one `exploration_events` row, recording the seed, the candidate list, the drawn ids, **and the displaced ids**.
 
 A single row therefore answers the question "why was this belief in my context?", and the counterfactual pack is reconstructable.
@@ -750,9 +750,9 @@ Three properties are contractual rather than incidental:
 
 The path is fail-soft end to end: any error in it, such as a pool query that raises, leaves the pack exactly as retrieval produced it. The path is deterministic per #605, since the same `(session, fire_idx, query, pool)` draws the same belief, and that is what makes the ledger replayable.
 
-Precedence (the first decisive tier applies): environment variable `AELFRICE_EXPLORATION` / `AELFRICE_EXPLORATION_CADENCE` / `AELFRICE_EXPLORATION_SLOTS` > explicit Python kwarg > `[retrieval] exploration_enabled` / `exploration_cadence` / `exploration_slots` in `.aelfrice.toml` > the defaults above. A cadence of `0` or less disables exploration; it does not raise.
+Precedence (the first decisive tier applies): environment variable `AELFRICE_EXPLORATION` / `AELFRICE_EXPLORATION_CADENCE` / `AELFRICE_EXPLORATION_SLOTS` > explicit Python kwarg > `[retrieval] exploration_enabled` / `exploration_cadence` / `exploration_slots` in `.aelfrice.toml` > store confidence movement (`MemoryStore.has_confidence_moved()` for `exploration_enabled`) > the defaults above. A cadence of `0` or less disables exploration; it does not raise.
 
-**The default is off, and the correct measurement gates the flip.** This slot is *not* a ranking change, and you must not run an A/B on it as one. Its outcome is the **coverage of the never-injected pool over time**, which you can count from `exploration_events` and `injection_events` without a judge and without a gold set. Count the join, not `drawn_ids` on its own: a draw the block ceiling deleted has a ledger row and no `injection_events` row, so `drawn_ids` alone over-counts coverage. The draw is deliberately **uniform**, because the A-Res weighting the original specification keyed on `scoring.uncertainty_score` is invalid: that function is the Beta *differential* entropy, which is `<= 0` on `[0, 1]`, so the reservoir key divides by zero. After either natural repair of the sign, that weighting is indistinguishable from a uniform draw at a total-variation distance of 0.0586.
+**While confidence is unchanged, the default stays off; once confidence moves on evidence, the slot activates automatically unless explicitly disabled.** This slot is *not* a ranking change, and you must not run an A/B on it as one. Its outcome is the **coverage of the never-injected pool over time**, which you can count from `exploration_events` and `injection_events` without a judge and without a gold set. Count the join, not `drawn_ids` on its own: a draw the block ceiling deleted has a ledger row and no `injection_events` row, so `drawn_ids` alone over-counts coverage. The draw is deliberately **uniform**, because the A-Res weighting the original specification keyed on `scoring.uncertainty_score` is invalid: that function is the Beta *differential* entropy, which is `<= 0` on `[0, 1]`, so the reservoir key divides by zero. After either natural repair of the sign, that weighting is indistinguishable from a uniform draw at a total-variation distance of 0.0586.
 
 ### `utterance_prior_weight`
 

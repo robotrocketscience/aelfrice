@@ -4453,7 +4453,7 @@ def _substitute_exploration_slots(
     *,
     session_id: str,
     query: str,
-    store: object | None,
+    store: MemoryStore | None,
     serr: IO[str],
     cwd: Path | None = None,
 ) -> list[Belief]:
@@ -4534,7 +4534,7 @@ def _substitute_exploration_slots(
 
         if not hits or not session_id or store is None:
             return hits
-        if not is_exploration_enabled(start=cwd):
+        if not is_exploration_enabled(start=cwd, store=store):
             return hits
 
         from aelfrice.exploration import (  # noqa: PLC0415
@@ -4543,21 +4543,39 @@ def _substitute_exploration_slots(
             should_explore,
         )
 
-        # #1294: a store-level counter, not the session ring. The ring
-        # holds exactly one session and `read_ring_state` returns `{}` on
-        # a mismatch, so `fire_idx` restarted constantly and `cadence`
-        # meant "one turn in n *of a session*" — at the specified 20 the
-        # slot reached a firing turn on 0 of 259 turns in the current
-        # regime. Claimed *after* the enabled check so a default-off
-        # install takes no write on the hot path.
+        confidence_moved = store.has_confidence_moved()
+        cadence = resolve_exploration_cadence(start=cwd)
+
+        # #1294 / #2042: a store-level counter, not the session ring.
+        # Claimed *after* the enabled check so a store whose confidence has
+        # not moved takes no write on the hot path. The very first claim
+        # after confidence moves (`fire_idx == 1`) tries an unseen memory
+        # immediately rather than waiting `cadence` turns; subsequent turns
+        # follow `should_explore` even if that first draw was skipped.
         fire_idx = store.next_exploration_fire_idx()
-        if not should_explore(
-            fire_idx, cadence=resolve_exploration_cadence(start=cwd)
+        first_after_move = (
+            confidence_moved and cadence > 0 and fire_idx == 1
+        )
+        if not first_after_move and not should_explore(
+            fire_idx, cadence=cadence
         ):
             return hits
 
         present = {h.id for h in hits}
-        pool = [b for b in store.exploration_pool(query) if b not in present]
+        active_ctx = active_project_context()
+        pool = [
+            b
+            for b in store.exploration_pool(query, project_context=active_ctx)
+            if b not in present
+        ]
+        if not pool and confidence_moved:
+            pool = [
+                b
+                for b in store.unseen_exploration_pool(
+                    project_context=active_ctx
+                )
+                if b not in present
+            ]
         if not pool:
             return hits
 
@@ -4571,7 +4589,12 @@ def _substitute_exploration_slots(
             _add_rendered(rendered, h)
         drawn: list[Belief] = []
         for b in (store.get_belief(i) for i in drawn_ids):
-            if b is None or _repeats_rendered_text(b, rendered):
+            if (
+                b is None
+                or b.valid_to is not None
+                or b.lock_level == LOCK_USER
+                or _repeats_rendered_text(b, rendered)
+            ):
                 continue
             drawn.append(b)
             _add_rendered(rendered, b)

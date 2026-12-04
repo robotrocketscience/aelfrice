@@ -69,5 +69,3 @@ tests.test_spec_intended_design::test_the_pack_keeps_decisions_whole_and_shrinks
 tests.test_spec_intended_design::test_every_compaction_restores_locked_rules_then_core_beliefs
 # #2041: known failure, IB-27
 tests.test_spec_intended_design::test_lock_overflow_keeps_the_closest_rules_a_hook_can_block_and_nothing_autolocks
-# #2042: known failure, IB-28
-tests.test_spec_intended_design::test_unseen_memories_are_tried_only_after_confidence_moves
