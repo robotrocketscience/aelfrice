@@ -8383,6 +8383,21 @@ def stop(
                         f"(non-fatal): {exc}",
                         file=serr,
                     )
+                # #2040: fade unlocked beliefs retrieved in this session
+                # that received no positive use feedback in this session.
+                try:
+                    from aelfrice.feedback import (  # noqa: PLC0415
+                        fade_unused_session_beliefs,
+                    )
+                    fade_unused_session_beliefs(
+                        store, session_id, env=env,
+                    )
+                except Exception as exc:
+                    print(
+                        "aelfrice: session fade failed "
+                        f"(non-fatal): {exc}",
+                        file=serr,
+                    )
             finally:
                 store.close()
         # Cadence checkpoint (#749 P1) runs independently of the lock-

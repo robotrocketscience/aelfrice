@@ -45,7 +45,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Final
 
-from aelfrice.models import LOCK_USER, Belief
+from aelfrice.models import EXPOSURE_ONLY_FEEDBACK_SOURCES, LOCK_USER, Belief
 from aelfrice.store import MemoryStore
 
 POSITIVE: Final[str] = "positive"
@@ -62,9 +62,35 @@ ENV_VALENCE_PROPAGATION: Final[str] = "AELFRICE_VALENCE_PROPAGATION"
 # (e.g. "propagation:user").
 PROPAGATION_SOURCE_PREFIX: Final[str] = "propagation:"
 
+# #2040 session fading: unlocked beliefs retrieved in a session that
+# receive no positive use feedback in that session get one negative
+# observation on beta so unused memories fade over sessions.
+SESSION_FADE_DELTA: Final[float] = 0.5
+SESSION_FADE_MIN_BETA: Final[float] = 0.5
+SESSION_FADE_SOURCE_PREFIX: Final[str] = "session_fade:"
+SESSION_FADE_REVERT_SOURCE_PREFIX: Final[str] = "session_fade_reverted:"
+ENV_SESSION_FADE: Final[str] = "AELFRICE_SESSION_FADE"
+_SESSION_FADE_FALSY: Final[frozenset[str]] = frozenset(
+    {"0", "false", "no", "off"},
+)
+_SESSION_USE_EXCLUDE_SOURCES: Final[frozenset[str]] = (
+    EXPOSURE_ONLY_FEEDBACK_SOURCES
+    | frozenset({"user_restored", "retrieval_driven_feedback"})
+)
+_SESSION_USE_EXCLUDE_PREFIXES: Final[tuple[str, ...]] = (
+    PROPAGATION_SOURCE_PREFIX,
+    SESSION_FADE_SOURCE_PREFIX,
+    SESSION_FADE_REVERT_SOURCE_PREFIX,
+)
+
 
 def _propagation_enabled() -> bool:
     return os.environ.get(ENV_VALENCE_PROPAGATION, "1") != "0"
+
+
+def _session_fade_enabled(env: dict[str, str] | None = None) -> bool:
+    source = env if env is not None else os.environ
+    return source.get(ENV_SESSION_FADE, "1").strip().lower() not in _SESSION_FADE_FALSY
 
 
 @dataclass
@@ -292,3 +318,104 @@ def apply_feedback(
             result.propagated.append(downstream)
 
     return result
+
+
+def _plan_session_fade_actions(
+    store: MemoryStore,
+    session_id: str,
+    delta: float,
+    fade_source: str,
+    revert_source: str,
+) -> list[tuple[str, str, float]]:
+    """Compute pending `("fade" | "revert", belief_id, amount)` actions."""
+    beliefs = store.list_session_injected_beliefs(session_id)
+    if not beliefs:
+        return []
+    summary = store.session_fade_feedback_summary(
+        session_id,
+        [b.id for b in beliefs],
+        exclude_use_sources=_SESSION_USE_EXCLUDE_SOURCES,
+        exclude_use_prefixes=_SESSION_USE_EXCLUDE_PREFIXES,
+        fade_source=fade_source,
+        revert_source=revert_source,
+        fade_prefix=SESSION_FADE_SOURCE_PREFIX,
+        revert_prefix=SESSION_FADE_REVERT_SOURCE_PREFIX,
+    )
+    actions: list[tuple[str, str, float]] = []
+    for belief in beliefs:
+        if belief.valid_to is not None or belief.lock_level == LOCK_USER:
+            continue
+        try:
+            store.assert_local_ownership(belief.id)
+        except ValueError:
+            continue
+        helped, faded_amount, reverted, neg_in_session = summary[belief.id]
+        if helped:
+            if faded_amount > 0.0 and not reverted:
+                actions.append(("revert", belief.id, faded_amount))
+            continue
+        if faded_amount > 0.0:
+            continue
+        effective_delta = delta - neg_in_session
+        if effective_delta > 0.0:
+            actions.append(("fade", belief.id, effective_delta))
+    return actions
+
+
+def fade_unused_session_beliefs(
+    store: MemoryStore,
+    session_id: str,
+    *,
+    delta: float = SESSION_FADE_DELTA,
+    now: str | None = None,
+    env: dict[str, str] | None = None,
+) -> list[FeedbackResult]:
+    """Fade unlocked beliefs retrieved in `session_id` that did not help.
+
+    Runs on Stop (#2040). Pre-checks candidates read-only before taking a
+    write lock so non-firing Stop calls never open `BEGIN IMMEDIATE`. When
+    work is pending, re-reads inside one `BEGIN IMMEDIATE` transaction:
+    each active unlocked local belief injected during `session_id` that
+    received no direct positive use feedback in `session_id` receives a
+    negative observation (`beta += max(0, delta - neg_in_session)`) at
+    most once per session. User-locked beliefs (`lock_level == LOCK_USER`)
+    never fade.
+
+    If Stop ran on an earlier turn and tentatively faded a belief that
+    later received positive use feedback in the same `session_id`, the
+    tentative fade on `beta` is reverted so turn-by-turn Stop calls match
+    a single end-of-session Stop call.
+    """
+    if not session_id or delta <= 0.0 or not _session_fade_enabled(env):
+        return []
+    fade_source = f"{SESSION_FADE_SOURCE_PREFIX}{session_id}"
+    revert_source = f"{SESSION_FADE_REVERT_SOURCE_PREFIX}{session_id}"
+    if not _plan_session_fade_actions(
+        store, session_id, delta, fade_source, revert_source,
+    ):
+        return []
+    timestamp = now if now is not None else _utc_now_iso()
+    results: list[FeedbackResult] = []
+    with store.transaction(immediate=True):
+        for action, belief_id, amount in _plan_session_fade_actions(
+            store, session_id, delta, fade_source, revert_source,
+        ):
+            if action == "revert":
+                store.revert_session_fade(
+                    belief_id,
+                    amount,
+                    min_beta=SESSION_FADE_MIN_BETA,
+                    source=revert_source,
+                    now=timestamp,
+                )
+            else:
+                res = apply_feedback(
+                    store,
+                    belief_id,
+                    valence=-amount,
+                    source=fade_source,
+                    now=timestamp,
+                    propagate=False,
+                )
+                results.append(res)
+    return results

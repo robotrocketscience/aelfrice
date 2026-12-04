@@ -65,7 +65,10 @@ AUTOMATIC_FEEDBACK_SOURCES: frozenset[str] = frozenset({
 # A source that starts with one of these is automatic too. `propagation:`
 # marks the share of a feedback event that reaches a neighboring belief,
 # whatever the source of the event itself.
-AUTOMATIC_FEEDBACK_SOURCE_PREFIXES: tuple[str, ...] = ("propagation:",)
+AUTOMATIC_FEEDBACK_SOURCE_PREFIXES: tuple[str, ...] = (
+    "propagation:",
+    "session_fade_reverted:",
+)
 
 
 @dataclass
