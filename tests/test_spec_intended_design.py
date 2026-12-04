@@ -360,6 +360,19 @@ def test_onboarding_reads_git_history(tmp_path: Path) -> None:
     assert set(_COMMITS) <= _beliefs(env).keys()
 
 
+@spec("IB-04c")
+@pytest.mark.timeout(120)
+def test_onboarding_reads_past_transcripts_in_the_folder(tmp_path: Path) -> None:
+    env = _store(tmp_path)
+    repo = _corpus_repo(tmp_path / "repo")
+    said = "The billing worker must retry each failed charge three times."
+    _write_turns(repo / "sessions" / "turns.jsonl", [("user", said)])
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "docs: keep the first session's transcript")
+    _ok(_run(env, "aelf", "onboard", str(repo)))
+    assert said in _beliefs(env)
+
+
 @spec("IB-04d")
 @pytest.mark.timeout(120)
 def test_onboarding_reads_any_folder_it_is_given(tmp_path: Path) -> None:
@@ -710,20 +723,6 @@ def test_the_api_key_classifier_routes_are_gone(tmp_path: Path) -> None:
 
 
 # -------------------------------------------------------------- unmet rows
-
-
-@spec("IB-04c")
-@unmet(issue=2030, reason="onboarding skips past transcripts in the folder")
-@pytest.mark.timeout(120)
-def test_onboarding_reads_past_transcripts_in_the_folder(tmp_path: Path) -> None:
-    env = _store(tmp_path)
-    repo = _corpus_repo(tmp_path / "repo")
-    said = "The billing worker must retry each failed charge three times."
-    _write_turns(repo / "sessions" / "turns.jsonl", [("user", said)])
-    _git(repo, "add", "-A")
-    _git(repo, "commit", "-q", "-m", "docs: keep the first session's transcript")
-    _ok(_run(env, "aelf", "onboard", str(repo)))
-    assert said in _beliefs(env)
 
 
 @spec("IB-07")

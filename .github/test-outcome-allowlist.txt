@@ -55,8 +55,6 @@ tests.test_collate_changelog::test_the_committed_v4_changelog_collates_without_l
 # Strict expected failures for the unmet rows of docs/design/intended_behavior.md.
 # Each fails on its own assertion until its issue lands; the fixing PR removes the
 # marker and the entry.
-# #2030: known failure, IB-04c
-tests.test_spec_intended_design::test_onboarding_reads_past_transcripts_in_the_folder
 # #2031: known failure, IB-07
 tests.test_spec_intended_design::test_a_backfill_relabels_a_random_batch_and_never_a_locked_belief
 # #2032: known failure, IB-13
