@@ -741,7 +741,6 @@ def test_a_backfill_relabels_a_random_batch_and_never_a_locked_belief(
 
 
 @spec("IB-13")
-@unmet(issue=2032, reason="no store upgrade runs on a copy behind a confirmation")
 @pytest.mark.timeout(120)
 def test_a_store_upgrade_works_on_a_copy_and_swaps_only_after_confirmation(
     tmp_path: Path,

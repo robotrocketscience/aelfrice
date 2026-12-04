@@ -36,9 +36,12 @@ from aelfrice.auditor import (
 )
 from aelfrice.feedback import apply_feedback
 from aelfrice.migrate import (
+    ConcurrentStoreWriteError,
     MigrateReport,
+    UpgradeReport,
     default_legacy_db_path,
     migrate as _migrate_action,
+    upgrade_store as _upgrade_store_action,
 )
 from aelfrice.health import (
     REGIME_INSUFFICIENT_DATA,
@@ -221,6 +224,7 @@ from aelfrice.db_paths import (
     open_user_store,
     open_user_store_if_present,
     resolve_store,
+    store_identity,
     user_db_path,
 )
 from aelfrice.store import MemoryStore, ReadOnlyStoreUnavailable
@@ -8224,8 +8228,16 @@ def _cmd_migrate(args: argparse.Namespace, out: object) -> int:
     Exits 0 on success or no-op, 1 when source DB is missing or refuses
     to open.
     """
+    if getattr(args, "remove_mcp_config", False) and getattr(args, "upgrade", False):
+        print(
+            "aelf migrate: --upgrade cannot be combined with --remove-mcp-config",
+            file=sys.stderr,
+        )
+        return 2
     if getattr(args, "remove_mcp_config", False):
         return _remove_mcp_config(out)
+    if getattr(args, "upgrade", False):
+        return _cmd_migrate_upgrade(args, out)
     legacy = (
         Path(args.from_path) if args.from_path
         else default_legacy_db_path()
@@ -8290,6 +8302,130 @@ def _print_migrate_report(report: MigrateReport, out: object) -> None:
             "(add --all to skip the project-mention filter).",
             file=out,  # type: ignore[arg-type]
         )
+
+
+def _cmd_migrate_upgrade(args: argparse.Namespace, out: object) -> int:
+    """Upgrade the active store on a copy and swap it in only after confirmation."""
+    import sqlite3
+
+    if args.from_path is not None or args.apply or args.copy_all:
+        print(
+            "aelf migrate: --upgrade cannot be combined with --from, --apply, or --all",
+            file=sys.stderr,
+        )
+        return 2
+
+    selection = resolve_store()
+    target = selection.path
+    if str(target) == ":memory:":
+        print(
+            "aelf migrate --upgrade: cannot upgrade an in-memory store",
+            file=sys.stderr,
+        )
+        return 1
+
+    project_ctx = store_identity(selection, create=False)
+    aborted_eof = False
+
+    def _confirm(report: UpgradeReport) -> bool:
+        nonlocal aborted_eof
+        _print_upgrade_report(report, out=out)
+        if args.yes:
+            return True
+        prompt = f"Swap upgraded copy into {report.store_path}? [y/N]: "
+        print(prompt, end="", flush=True, file=out)  # type: ignore[arg-type]
+        try:
+            answer = input().strip().lower()
+        except EOFError:
+            aborted_eof = True
+            return False
+        return answer in ("y", "yes")
+
+    try:
+        report = _upgrade_store_action(
+            target,
+            project_context_default=project_ctx,
+            confirm=_confirm,
+            yes=args.yes,
+        )
+    except FileNotFoundError:
+        print(
+            f"aelf migrate --upgrade: no store exists at {target}",
+            file=sys.stderr,
+        )
+        return 1
+    except (
+        ConcurrentStoreWriteError,
+        sqlite3.DatabaseError,
+        OSError,
+        ValueError,
+    ) as exc:
+        print(f"aelf migrate --upgrade failed: {exc}", file=sys.stderr)
+        return 1
+
+    if report.failed_migrations:
+        _print_upgrade_report(report, out=out)
+        for name, err in sorted(report.failed_migrations.items()):
+            print(
+                f"aelf migrate --upgrade: migration {name} failed: {err}",
+                file=sys.stderr,
+            )
+        return 1
+
+    if aborted_eof:
+        print(
+            "aborted: no confirmation was read; pass --yes to swap without prompting.",
+            file=sys.stderr,
+        )
+        return 1
+
+    if report.swapped:
+        print(f"upgraded store swapped into {report.store_path}.", file=out)  # type: ignore[arg-type]
+    else:
+        print("upgrade cancelled; store unchanged.", file=out)  # type: ignore[arg-type]
+    return 0
+
+
+def _print_upgrade_report(report: UpgradeReport, out: object) -> None:
+    b = report.before
+    a = report.after
+    print("migrate (--upgrade):", file=out)  # type: ignore[arg-type]
+    print(f"  store: {report.store_path}", file=out)  # type: ignore[arg-type]
+    for label, snap in (("Before", b), ("After", a)):
+        print(f"  {label}:", file=out)  # type: ignore[arg-type]
+        print(
+            f"    beliefs:        {snap.beliefs} "
+            f"(active: {snap.active_beliefs}, retired: {snap.retired_beliefs}, "
+            f"locked: {snap.locked_beliefs})",
+            file=out,  # type: ignore[arg-type]
+        )
+        print(f"    edges:          {snap.edges}", file=out)  # type: ignore[arg-type]
+        print(f"    corroborations: {snap.corroborations}", file=out)  # type: ignore[arg-type]
+        print(f"    tables:         {snap.tables}", file=out)  # type: ignore[arg-type]
+        print(f"    belief columns: {snap.belief_columns}", file=out)  # type: ignore[arg-type]
+        print(f"    schema markers: {snap.schema_markers}", file=out)  # type: ignore[arg-type]
+        print(f"    size bytes:     {snap.size_bytes}", file=out)  # type: ignore[arg-type]
+    deltas = [
+        (name, getattr(a, attr) - getattr(b, attr))
+        for name, attr in (
+            ("beliefs", "beliefs"),
+            ("active beliefs", "active_beliefs"),
+            ("retired beliefs", "retired_beliefs"),
+            ("locked beliefs", "locked_beliefs"),
+            ("edges", "edges"),
+            ("corroborations", "corroborations"),
+            ("tables", "tables"),
+            ("belief columns", "belief_columns"),
+            ("schema markers", "schema_markers"),
+            ("size bytes", "size_bytes"),
+        )
+        if getattr(a, attr) != getattr(b, attr)
+    ]
+    if deltas:
+        summary = ", ".join(f"{name}: {delta:+d}" for name, delta in deltas)
+        print(f"  Changes: {summary}", file=out)  # type: ignore[arg-type]
+    else:
+        print("  Changes: none (schema and counts unchanged)", file=out)  # type: ignore[arg-type]
 
 
 def _cmd_store(args: argparse.Namespace, out: object) -> int:
@@ -11706,7 +11842,14 @@ def build_parser(*, show_advanced: bool = False) -> argparse.ArgumentParser:
     )
     p_migrate.add_argument(
         "--yes", action="store_true",
-        help="skip the confirmation prompt under --apply",
+        help="skip the confirmation prompt under --apply or --upgrade",
+    )
+    p_migrate.add_argument(
+        "--upgrade", action="store_true",
+        help=(
+            "upgrade the active store on a copy, print a before-and-after "
+            "report, and swap it in after confirmation"
+        ),
     )
     p_migrate.add_argument(
         "--remove-mcp-config", dest="remove_mcp_config", action="store_true",

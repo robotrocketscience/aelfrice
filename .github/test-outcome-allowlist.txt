@@ -57,8 +57,6 @@ tests.test_collate_changelog::test_the_committed_v4_changelog_collates_without_l
 # marker and the entry.
 # #2031: known failure, IB-07
 tests.test_spec_intended_design::test_a_backfill_relabels_a_random_batch_and_never_a_locked_belief
-# #2032: known failure, IB-13
-tests.test_spec_intended_design::test_a_store_upgrade_works_on_a_copy_and_swaps_only_after_confirmation
 # #2033: known failure, IB-14
 tests.test_spec_intended_design::test_every_public_claim_links_to_a_test_that_passes
 # #2034: known failure, IB-15
