@@ -175,6 +175,7 @@ NONGATING_WHILE_PENDING: frozenset[str] = frozenset({
 # notice until #1786.
 FLOOR_NAMES: frozenset[str] = frozenset({
     "bench-smoke",              # bench-smoke.yml
+    "claims-ledger",            # ci.yml
     "commit-msg-prefix",        # staging-gate.yml
     "derived-figures (3.12)",   # ci.yml
     "derived-figures (3.13)",   # ci.yml

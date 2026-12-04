@@ -759,14 +759,18 @@ def test_a_store_upgrade_works_on_a_copy_and_swaps_only_after_confirmation(
 
 
 @spec("IB-14")
-@unmet(issue=2033, reason="no claims ledger ties public claims to passing tests")
 @pytest.mark.timeout(120)
 def test_every_public_claim_links_to_a_test_that_passes(tmp_path: Path) -> None:
     checker = _REPO / "scripts" / "check_claims_ledger.py"
     fixture = tmp_path / "fixture"
     fixture.mkdir()
+    (fixture / "docs" / "design").mkdir(parents=True)
     (fixture / "README.md").write_text(
         "aelfrice ranks every belief by the phase of the moon.\n", encoding="utf-8",
+    )
+    (fixture / "docs" / "design" / "claims_ledger.json").write_text(
+        '{"version": 1, "sources": ["README.md"], "claims": [], "non_claims": []}\n',
+        encoding="utf-8",
     )
     assert (_py(checker, "--root", str(_REPO)), _py(checker, "--root", str(fixture)) != 0) == (
         0, True,

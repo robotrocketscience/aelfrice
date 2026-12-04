@@ -55,8 +55,6 @@ tests.test_collate_changelog::test_the_committed_v4_changelog_collates_without_l
 # Strict expected failures for the unmet rows of docs/design/intended_behavior.md.
 # Each fails on its own assertion until its issue lands; the fixing PR removes the
 # marker and the entry.
-# #2033: known failure, IB-14
-tests.test_spec_intended_design::test_every_public_claim_links_to_a_test_that_passes
 # Stage 0 (#2034): runs main a1087964a's `aelf status` for the stderr to match, through AELF_S0_MAIN_BIN, which only the stage 0 harness sets.
 tests.stage0.test_s0_bad_lines::test_s0_01_malformed_config_status_stderr_matches_main
 

@@ -342,6 +342,23 @@ jobs:
       - run: uv sync --frozen --group dev
       - run: uv run python scripts/check_posterior_writers.py
 
+  # #2033: verify every public behavioral claim maps to a passing,
+  # mutant-killed test. Runs in parallel so pytest legs stay fast.
+  claims-ledger:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
+        with:
+          python-version: '3.13'
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+      - run: uv sync --frozen --group dev --extra archive
+      - run: uv run python scripts/check_claims_ledger.py --root . --verify-mutants
+
   # #1786 shape A: the per-PR test outcome record. Turns the JUnit reports
   # the two `pytest` legs upload into one record of every test's outcome
   # (passed, failed, error, skipped, xfailed, xpassed, or never executed for
