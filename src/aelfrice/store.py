@@ -81,11 +81,14 @@ from aelfrice.models import (
     RETENTION_UNKNOWN,
     SUPPORT_EVIDENCE_KINDS,
     CORE_GATE_ORIGIN_DOCTOR,
+    TRIGGER_PROPOSAL_PENDING,
+    TRIGGER_PROPOSAL_STATUSES,
     Belief,
     CoreGateBatch,
     CoreGateBatchItem,
     Edge,
     FeedbackEvent,
+    LockTriggerProposal,
     OnboardSession,
     PhantomLifecycleCounts,
     Session,
@@ -413,7 +416,10 @@ _SCHEMA: tuple[str, ...] = (
         -- of why the belief is unlocked, so non-NULL does NOT imply
         -- "still locked". No CHECK — nothing to enumerate, and ALTER
         -- ADD COLUMN cannot carry one reliably anyway.
-        lock_expires_at     TEXT
+        lock_expires_at     TEXT,
+        -- #2043 (IB-29) lock triggers. Canonical JSON of prompt-word /
+        -- next-action triggers. NULL = unconditional lock.
+        lock_trigger        TEXT
     )
     """,
     """
@@ -1059,7 +1065,7 @@ SCHEMA_META_CORROBORATION_SOURCE_DEDUP: Final[str] = (
 # whether a lock was actually ended.
 _CLEAR_LOCK_SQL: Final[str] = (
     "UPDATE beliefs SET lock_level = ?, locked_at = NULL, "
-    "lock_expires_at = NULL WHERE id = ? AND lock_level != ?"
+    "lock_expires_at = NULL, lock_trigger = NULL WHERE id = ? AND lock_level != ?"
 )
 
 # v1.0 -> v1.2 column additions. Each ALTER runs after _SCHEMA. ALTERs
@@ -1367,6 +1373,9 @@ def _row_to_belief(row: sqlite3.Row) -> Belief:
     lock_expires_at = (
         row["lock_expires_at"] if "lock_expires_at" in keys else None
     )
+    lock_trigger = (
+        row["lock_trigger"] if "lock_trigger" in keys else None
+    )
     return Belief(
         id=row["id"],
         content=row["content"],
@@ -1388,6 +1397,7 @@ def _row_to_belief(row: sqlite3.Row) -> Belief:
         last_confirmed_at=last_confirmed_at,
         lock_tier=lock_tier,
         lock_expires_at=lock_expires_at,
+        lock_trigger=lock_trigger,
     )
 
 
@@ -2007,6 +2017,75 @@ class MemoryStore:
         self._peer_deps: list = []  # list[federation.PeerDep]; lazy fill
         self._peer_handles: dict[str, sqlite3.Connection] = {}
         self._peer_deps_loaded: bool = False
+        # #2043: lazy schema helpers keep open-time statement counts at zero.
+        self._lock_trigger_column_checked: bool = False
+        self._lock_trigger_proposals_ensured: bool = False
+
+    def _ensure_lock_trigger_column(self) -> bool:
+        """Ensure ``beliefs.lock_trigger`` exists on a writable store (#2043).
+
+        Fresh stores include ``lock_trigger`` directly in ``_SCHEMA``; this
+        lazy upgrade only runs when writing to a legacy store created before
+        #2043, keeping ``MemoryStore.__init__`` statement counts unchanged.
+        """
+        if self._read_only:
+            return False
+        if self._lock_trigger_column_checked:
+            return True
+        cols = {
+            str(r[1])
+            for r in self._conn.execute("PRAGMA table_info(beliefs)").fetchall()
+        }
+        if "lock_trigger" not in cols:
+            _execute_reprepare(
+                self._conn,
+                "ALTER TABLE beliefs ADD COLUMN lock_trigger TEXT",
+            )
+        self._lock_trigger_column_checked = True
+        return True
+
+    def _ensure_lock_trigger_proposals_table(self) -> None:
+        """Create ``lock_trigger_proposals`` lazily on first proposal write."""
+        if self._lock_trigger_proposals_ensured:
+            return
+        _execute_reprepare(
+            self._conn,
+            """
+            CREATE TABLE IF NOT EXISTS lock_trigger_proposals (
+                id           TEXT PRIMARY KEY,
+                belief_id    TEXT,
+                statement    TEXT NOT NULL,
+                trigger_json TEXT NOT NULL,
+                proposed_by  TEXT NOT NULL DEFAULT 'agent',
+                session_id   TEXT,
+                created_at   TEXT NOT NULL,
+                status       TEXT NOT NULL DEFAULT 'pending'
+                    CHECK (status IN ('pending', 'approved', 'rejected')),
+                resolved_at  TEXT
+            )
+            """,
+        )
+        _execute_reprepare(
+            self._conn,
+            "CREATE INDEX IF NOT EXISTS idx_lock_trigger_proposals_status "
+            "ON lock_trigger_proposals(status, created_at DESC)",
+        )
+        self._lock_trigger_proposals_ensured = True
+
+    def _execute_clear_lock(
+        self, sql: str, params: tuple[object, ...],
+    ) -> sqlite3.Cursor:
+        """Execute a lock-clearing UPDATE, upgrading legacy schemas if needed."""
+        try:
+            return self._conn.execute(sql, params)
+        except sqlite3.OperationalError as exc:
+            if "lock_trigger" not in str(exc).lower():
+                raise
+            if self._ensure_lock_trigger_column():
+                return self._conn.execute(sql, params)
+            return self._conn.execute(
+                sql.replace(", lock_trigger = NULL", ""), params,
+            )
 
     def _apply_open_schema(self) -> str:
         """Run the open-time DDL + seed + backfill window; return scope id.
@@ -3575,24 +3654,36 @@ class MemoryStore:
                 "timestamp (#1629)"
             ) from None
         project_context = self._project_context_for_insert(b)
-        self._conn.execute(
-            """
-            INSERT INTO beliefs (
-                id, content, content_hash, alpha, beta, type,
-                lock_level, locked_at,
-                created_at, last_retrieved_at, session_id, origin,
-                retention_class, valid_to, scope, project_context,
-                last_confirmed_at, lock_tier, lock_expires_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                b.id, b.content, b.content_hash, b.alpha, b.beta, b.type,
-                b.lock_level, b.locked_at,
-                b.created_at, b.last_retrieved_at, b.session_id, b.origin,
-                b.retention_class, b.valid_to, b.scope, project_context,
-                b.last_confirmed_at, b.lock_tier, b.lock_expires_at,
-            ),
+        insert_params = (
+            b.id, b.content, b.content_hash, b.alpha, b.beta, b.type,
+            b.lock_level, b.locked_at,
+            b.created_at, b.last_retrieved_at, b.session_id, b.origin,
+            b.retention_class, b.valid_to, b.scope, project_context,
+            b.last_confirmed_at, b.lock_tier, b.lock_expires_at,
+            b.lock_trigger,
         )
+        for attempt in range(2):
+            try:
+                self._conn.execute(
+                    """
+                    INSERT INTO beliefs (
+                        id, content, content_hash, alpha, beta, type,
+                        lock_level, locked_at,
+                        created_at, last_retrieved_at, session_id, origin,
+                        retention_class, valid_to, scope, project_context,
+                        last_confirmed_at, lock_tier, lock_expires_at, lock_trigger
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    insert_params,
+                )
+                break
+            except sqlite3.OperationalError as exc:
+                if (
+                    attempt != 0
+                    or "lock_trigger" not in str(exc).lower()
+                    or not self._ensure_lock_trigger_column()
+                ):
+                    raise
         self._conn.execute(
             "INSERT INTO beliefs_fts (id, content) VALUES (?, ?)",
             (b.id, b.content),
@@ -3777,38 +3868,51 @@ class MemoryStore:
                 f"must be one of {sorted(LOCK_TIERS)}"
             )
         validate_belief_scope(b.scope)
-        self._conn.execute(
-            """
-            UPDATE beliefs SET
-                content = ?,
-                content_hash = ?,
-                alpha = ?,
-                beta = ?,
-                type = ?,
-                lock_level = ?,
-                locked_at = ?,
-                created_at = ?,
-                last_retrieved_at = ?,
-                session_id = ?,
-                origin = ?,
-                retention_class = ?,
-                valid_to = ?,
-                scope = ?,
-                project_context = ?,
-                last_confirmed_at = ?,
-                lock_tier = ?,
-                lock_expires_at = ?
-            WHERE id = ?
-            """,
-            (
-                b.content, b.content_hash, b.alpha, b.beta, b.type,
-                b.lock_level, b.locked_at,
-                b.created_at, b.last_retrieved_at, b.session_id,
-                b.origin,
-                b.retention_class, b.valid_to, b.scope, b.project_context,
-                b.last_confirmed_at, b.lock_tier, b.lock_expires_at, b.id,
-            ),
+        update_params = (
+            b.content, b.content_hash, b.alpha, b.beta, b.type,
+            b.lock_level, b.locked_at,
+            b.created_at, b.last_retrieved_at, b.session_id,
+            b.origin,
+            b.retention_class, b.valid_to, b.scope, b.project_context,
+            b.last_confirmed_at, b.lock_tier, b.lock_expires_at,
+            b.lock_trigger, b.id,
         )
+        for attempt in range(2):
+            try:
+                self._conn.execute(
+                    """
+                    UPDATE beliefs SET
+                        content = ?,
+                        content_hash = ?,
+                        alpha = ?,
+                        beta = ?,
+                        type = ?,
+                        lock_level = ?,
+                        locked_at = ?,
+                        created_at = ?,
+                        last_retrieved_at = ?,
+                        session_id = ?,
+                        origin = ?,
+                        retention_class = ?,
+                        valid_to = ?,
+                        scope = ?,
+                        project_context = ?,
+                        last_confirmed_at = ?,
+                        lock_tier = ?,
+                        lock_expires_at = ?,
+                        lock_trigger = ?
+                    WHERE id = ?
+                    """,
+                    update_params,
+                )
+                break
+            except sqlite3.OperationalError as exc:
+                if (
+                    attempt != 0
+                    or "lock_trigger" not in str(exc).lower()
+                    or not self._ensure_lock_trigger_column()
+                ):
+                    raise
         self._conn.execute("DELETE FROM beliefs_fts WHERE id = ?", (b.id,))
         self._conn.execute(
             "INSERT INTO beliefs_fts (id, content) VALUES (?, ?)",
@@ -3970,8 +4074,8 @@ class MemoryStore:
             self._conn.execute(
                 "DELETE FROM beliefs_fts WHERE id = ?", (belief_id,)
             )
-            unlocked = self._conn.execute(
-                _CLEAR_LOCK_SQL, (LOCK_NONE, belief_id, LOCK_NONE)
+            unlocked = self._execute_clear_lock(
+                _CLEAR_LOCK_SQL, (LOCK_NONE, belief_id, LOCK_NONE),
             )
             if unlocked.rowcount > 0:
                 self._conn.execute(
@@ -4019,8 +4123,8 @@ class MemoryStore:
                 "(belief_id, valence, source, created_at) VALUES (?, 0.0, ?, ?)",
                 (belief_id, source, now),
             )
-            unlocked = self._conn.execute(
-                _CLEAR_LOCK_SQL, (LOCK_NONE, belief_id, LOCK_NONE)
+            unlocked = self._execute_clear_lock(
+                _CLEAR_LOCK_SQL, (LOCK_NONE, belief_id, LOCK_NONE),
             )
             if unlocked.rowcount > 0:
                 self._conn.execute(
@@ -4047,8 +4151,8 @@ class MemoryStore:
         three-column write cannot clobber a concurrent writer's columns
         the way a whole-row snapshot can (#1168).
         """
-        cur = self._conn.execute(
-            _CLEAR_LOCK_SQL, (LOCK_NONE, belief_id, LOCK_NONE)
+        cur = self._execute_clear_lock(
+            _CLEAR_LOCK_SQL, (LOCK_NONE, belief_id, LOCK_NONE),
         )
         if cur.rowcount == 0:
             return False
@@ -6996,7 +7100,7 @@ class MemoryStore:
         ]
         cleared = [
             bid for bid in due
-            if self._conn.execute(
+            if self._execute_clear_lock(
                 _CLEAR_LOCK_SQL + " AND valid_to IS NOT NULL",
                 (LOCK_NONE, bid, LOCK_NONE),
             ).rowcount > 0
@@ -7069,10 +7173,12 @@ class MemoryStore:
         if not due:
             return 0
         marks = ",".join("?" * len(due))
-        # Only `lock_level` moves. Listing the untouched columns would
-        # invite a future edit to "tidy" them into the SET clause.
-        self._conn.execute(
-            f"UPDATE beliefs SET lock_level = ? WHERE id IN ({marks})",
+        # Flip `lock_level` and clear `lock_trigger` (#2043) so re-locking
+        # an expired lock without trigger flags does not resurrect an old
+        # trigger; `locked_at` and `lock_expires_at` stay as the audit trace.
+        self._execute_clear_lock(
+            f"UPDATE beliefs SET lock_level = ?, lock_trigger = NULL "
+            f"WHERE id IN ({marks})",
             (LOCK_NONE, *due),
         )
         self._conn.executemany(
@@ -7176,6 +7282,151 @@ class MemoryStore:
             """
         )
         return [_row_to_belief(r) for r in cur.fetchall()]
+
+    @staticmethod
+    def _row_to_trigger_proposal(row: sqlite3.Row) -> LockTriggerProposal:
+        return LockTriggerProposal(
+            id=str(row["id"]),
+            belief_id=row["belief_id"],
+            statement=str(row["statement"]),
+            trigger_json=str(row["trigger_json"]),
+            proposed_by=str(row["proposed_by"]),
+            session_id=row["session_id"],
+            created_at=str(row["created_at"]),
+            status=str(row["status"]),
+            resolved_at=row["resolved_at"],
+        )
+
+    def create_trigger_proposal(
+        self,
+        *,
+        statement: str,
+        trigger_json: str,
+        belief_id: str | None = None,
+        proposed_by: str = "agent",
+        session_id: str | None = None,
+        created_at: str | None = None,
+    ) -> LockTriggerProposal:
+        """Record a proposed lock trigger awaiting user approval (#2043)."""
+        self._ensure_lock_trigger_proposals_table()
+        ts = created_at or datetime.now(timezone.utc).isoformat()
+        pid = ulid().lower()[:16]
+        self._conn.execute(
+            """
+            INSERT INTO lock_trigger_proposals (
+                id, belief_id, statement, trigger_json,
+                proposed_by, session_id, created_at, status, resolved_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)
+            """,
+            (
+                pid, belief_id, statement, trigger_json,
+                proposed_by, session_id, ts, TRIGGER_PROPOSAL_PENDING,
+            ),
+        )
+        self._commit()
+        return LockTriggerProposal(
+            id=pid,
+            belief_id=belief_id,
+            statement=statement,
+            trigger_json=trigger_json,
+            proposed_by=proposed_by,
+            session_id=session_id,
+            created_at=ts,
+            status=TRIGGER_PROPOSAL_PENDING,
+            resolved_at=None,
+        )
+
+    def get_trigger_proposal(
+        self, proposal_id: str,
+    ) -> LockTriggerProposal | None:
+        """Fetch one trigger proposal by id, or None if absent."""
+        try:
+            row = self._conn.execute(
+                "SELECT * FROM lock_trigger_proposals WHERE id = ?",
+                (proposal_id,),
+            ).fetchone()
+        except sqlite3.OperationalError as exc:
+            if "no such table" in str(exc).lower():
+                return None
+            raise
+        return self._row_to_trigger_proposal(row) if row is not None else None
+
+    def list_trigger_proposals(
+        self, *, status: str | None = TRIGGER_PROPOSAL_PENDING,
+    ) -> list[LockTriggerProposal]:
+        """List trigger proposals, optionally filtered by status."""
+        if status is not None and status not in TRIGGER_PROPOSAL_STATUSES:
+            raise ValueError(
+                f"invalid proposal status {status!r}; "
+                f"must be one of {sorted(TRIGGER_PROPOSAL_STATUSES)}"
+            )
+        try:
+            if status is None:
+                cur = self._conn.execute(
+                    "SELECT * FROM lock_trigger_proposals "
+                    "ORDER BY created_at DESC, id ASC"
+                )
+            else:
+                cur = self._conn.execute(
+                    "SELECT * FROM lock_trigger_proposals WHERE status = ? "
+                    "ORDER BY created_at DESC, id ASC",
+                    (status,),
+                )
+        except sqlite3.OperationalError as exc:
+            if "no such table" in str(exc).lower():
+                return []
+            raise
+        return [self._row_to_trigger_proposal(r) for r in cur.fetchall()]
+
+    def find_pending_trigger_proposals(
+        self, target: str,
+    ) -> list[LockTriggerProposal]:
+        """Find pending proposals matching id, id prefix, belief_id, or statement."""
+        pending = self.list_trigger_proposals(status=TRIGGER_PROPOSAL_PENDING)
+        exact_id = [p for p in pending if p.id == target]
+        if exact_id:
+            return exact_id
+        prefix_id = [p for p in pending if p.id.startswith(target)]
+        if prefix_id:
+            return prefix_id
+        by_belief = [p for p in pending if p.belief_id == target]
+        if by_belief:
+            return by_belief
+        return [p for p in pending if p.statement == target]
+
+    def resolve_trigger_proposal(
+        self,
+        proposal_id: str,
+        *,
+        status: str,
+        resolved_at: str | None = None,
+        belief_id: str | None = None,
+    ) -> bool:
+        """Transition a pending proposal to approved or rejected."""
+        if status not in TRIGGER_PROPOSAL_STATUSES or status == TRIGGER_PROPOSAL_PENDING:
+            raise ValueError(f"invalid resolution status {status!r}")
+        ts = resolved_at or datetime.now(timezone.utc).isoformat()
+        try:
+            if belief_id is not None:
+                cur = self._conn.execute(
+                    "UPDATE lock_trigger_proposals "
+                    "SET status = ?, resolved_at = ?, belief_id = ? "
+                    "WHERE id = ? AND status = ?",
+                    (status, ts, belief_id, proposal_id, TRIGGER_PROPOSAL_PENDING),
+                )
+            else:
+                cur = self._conn.execute(
+                    "UPDATE lock_trigger_proposals "
+                    "SET status = ?, resolved_at = ? "
+                    "WHERE id = ? AND status = ?",
+                    (status, ts, proposal_id, TRIGGER_PROPOSAL_PENDING),
+                )
+        except sqlite3.OperationalError as exc:
+            if "no such table" in str(exc).lower():
+                return False
+            raise
+        self._commit()
+        return cur.rowcount > 0
 
     def list_speculative_beliefs(
         self,

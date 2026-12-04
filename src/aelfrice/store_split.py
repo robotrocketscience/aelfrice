@@ -160,7 +160,8 @@ _BELIEF_COLUMNS: Final[str] = (
     "b.id, b.content, b.content_hash, b.alpha, b.beta, b.type, "
     "b.lock_level, b.locked_at, b.created_at, b.last_retrieved_at, "
     "b.session_id, b.origin, b.retention_class, b.valid_to, b.scope, "
-    "b.project_context, b.last_confirmed_at, b.lock_tier, b.lock_expires_at"
+    "b.project_context, b.last_confirmed_at, b.lock_tier, b.lock_expires_at, "
+    "b.lock_trigger"
 )
 
 
@@ -788,20 +789,29 @@ def _row_belief(r: tuple[Any, ...]) -> Belief:
         scope=str(r[14]), project_context=str(r[15] or ""),
         last_confirmed_at=text(r[16]), lock_tier=str(r[17]),
         lock_expires_at=text(r[18]),
+        lock_trigger=text(r[19]) if len(r) > 19 else None,
     )
 
 
 def _read_rows(conn: sqlite3.Connection, ids: set[str]) -> _SourceRows:
     """Read the candidate beliefs and every row a copy may carry."""
     cand = json.dumps(sorted(ids))
-    beliefs = {
-        str(r[0]): _row_belief(tuple(r))
-        for r in conn.execute(
+    try:
+        belief_rows = conn.execute(
             f"SELECT {_BELIEF_COLUMNS} FROM beliefs b "
             "JOIN json_each(?) AS c ON c.value = b.id",
             (cand,),
         ).fetchall()
-    }
+    except sqlite3.OperationalError as exc:
+        if "lock_trigger" not in str(exc).lower():
+            raise
+        legacy_cols = _BELIEF_COLUMNS.replace(", b.lock_trigger", "")
+        belief_rows = conn.execute(
+            f"SELECT {legacy_cols} FROM beliefs b "
+            "JOIN json_each(?) AS c ON c.value = b.id",
+            (cand,),
+        ).fetchall()
+    beliefs = {str(r[0]): _row_belief(tuple(r)) for r in belief_rows}
     documents = [
         _DocRow(str(r[0]), str(r[1]), str(r[2]),
                 None if r[3] is None else str(r[3]), float(r[4]))

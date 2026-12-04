@@ -70,6 +70,7 @@ from aelfrice.models import (
     ORIGIN_USER_VALIDATED,
     CORE_GATE_ORIGIN_DOCTOR,
     Belief,
+    LockTriggerProposal,
     Phantom,
 )
 from aelfrice.bfs_multihop import expand_bfs
@@ -2024,6 +2025,30 @@ _PROMOTE_USER_REJECTED_LOCK_FLAGS: Final[tuple[tuple[str, str, str], ...]] = (
         "lock_until", "--until",
         "the copy keeps the repository lock's expiry",
     ),
+    (
+        "triggers", "--trigger",
+        "the copy keeps the repository lock's trigger",
+    ),
+    (
+        "clear_trigger", "--clear-trigger",
+        "the copy keeps the repository lock's trigger",
+    ),
+    (
+        "propose_triggers", "--propose-trigger",
+        "cannot propose a trigger during --promote-user",
+    ),
+    (
+        "approve_trigger", "--approve-trigger",
+        "cannot approve a trigger during --promote-user",
+    ),
+    (
+        "reject_trigger", "--reject-trigger",
+        "cannot reject a trigger during --promote-user",
+    ),
+    (
+        "list_proposals", "--proposals",
+        "cannot list proposals during --promote-user",
+    ),
 )
 
 
@@ -2186,6 +2211,7 @@ def _write_promoted_copy(
             row.origin = ORIGIN_USER_STATED
         row.lock_tier = repo_lock.lock_tier
         row.lock_expires_at = repo_lock.lock_expires_at
+        row.lock_trigger = repo_lock.lock_trigger
         store.update_belief(row)
         # The predicate `aelf locked` lists by: never report a lock that
         # did not happen (#1620).
@@ -2484,15 +2510,137 @@ def _cmd_lock_promote_user(args: argparse.Namespace, out: object) -> int:
     return 0
 
 
+def _list_trigger_proposals_cmd(
+    *, user_scope: bool, out: object,
+) -> int:
+    """List pending lock-trigger proposals (#2043, IB-29)."""
+    import sqlite3
+
+    from aelfrice.lock_triggers import format_trigger
+
+    if user_scope:
+        if _user_store_is_repo_store():
+            print(_user_scope_conflict_message("lock"), file=sys.stderr)
+            return 1
+        try:
+            user_store = open_user_store_if_present()
+        except (sqlite3.Error, OSError, ReadOnlyStoreUnavailable) as exc:
+            print(
+                f"aelf lock --proposals: cannot read the user lock store at "
+                f"{user_db_path()}: {exc}",
+                file=sys.stderr,
+            )
+            return 1
+        if user_store is None:
+            print("no pending trigger proposals", file=out)  # type: ignore[arg-type]
+            return 0
+        store = user_store
+    else:
+        store = _open_store_for_report("lock")
+    try:
+        proposals = store.list_trigger_proposals()
+    finally:
+        store.close()
+    if not proposals:
+        print("no pending trigger proposals", file=out)  # type: ignore[arg-type]
+        return 0
+    for prop in proposals:
+        rendered = format_trigger(prop.trigger_json) or prop.trigger_json
+        target = f" belief={prop.belief_id}" if prop.belief_id else ""
+        msg = f"{prop.id}{target} [{rendered}]: {prop.statement}"
+        print(msg, file=out)  # type: ignore[arg-type]
+    return 0
+
+
+def _resolve_proposal_target(
+    store: MemoryStore, target: str, verb: str,
+) -> tuple["LockTriggerProposal | None", int]:
+    """Find a unique pending trigger proposal for ``target``."""
+    matches = store.find_pending_trigger_proposals(target)
+    if not matches:
+        print(
+            f"aelf lock --{verb}: no pending trigger proposal matching "
+            f"{target!r}. Run `aelf lock --proposals` to list them.",
+            file=sys.stderr,
+        )
+        return None, 1
+    exact_id = [p for p in matches if p.id == target]
+    if exact_id:
+        return exact_id[0], 0
+    # Ambiguous id prefix across distinct targets/statements.
+    prefix_matches = [p for p in matches if p.id.startswith(target)]
+    if len(prefix_matches) > 1:
+        print(
+            f"aelf lock --{verb}: ambiguous proposal id prefix {target!r}: "
+            f"{len(prefix_matches)} pending proposals start with it",
+            file=sys.stderr,
+        )
+        return None, 1
+    # Multiple proposals for the same belief_id or exact statement -> latest.
+    return matches[0], 0
+
+
+_PROPOSAL_NON_LOCK_REJECTED_FLAGS: Final[tuple[tuple[str, str], ...]] = (
+    ("lock_tier", "--reference/--frozen"),
+    ("lock_for", "--for"),
+    ("lock_until", "--until"),
+    ("doc_uri", "--doc"),
+    ("category", "--category"),
+)
+
+
 def _cmd_lock(args: argparse.Namespace, out: object) -> int:
     from aelfrice.lock_expiry import LockExpiryError, parse_for, parse_until
+    from aelfrice.lock_triggers import (
+        LockTriggerError,
+        format_trigger,
+        parse_trigger_specs,
+    )
+    from aelfrice.models import (
+        TRIGGER_PROPOSAL_APPROVED,
+        TRIGGER_PROPOSAL_REJECTED,
+        LockTriggerProposal,
+    )
+
+    user_scope = bool(getattr(args, "user_scope", False))
+    list_proposals = bool(getattr(args, "list_proposals", False))
+    propose_specs_raw: object = getattr(args, "propose_triggers", None)
+    reject_trigger = bool(getattr(args, "reject_trigger", False))
+
+    if list_proposals:
+        for attr, flag in _PROPOSAL_NON_LOCK_REJECTED_FLAGS:
+            if getattr(args, attr, None):
+                print(
+                    f"aelf lock: {flag} cannot be used with --proposals.",
+                    file=sys.stderr,
+                )
+                return 1
+        return _list_trigger_proposals_cmd(user_scope=user_scope, out=out)
+
+    raw_statement: object = getattr(args, "statement", None)
+    if not isinstance(raw_statement, str) or not raw_statement:
+        print(
+            "aelf lock: statement (or id with --promote-user, "
+            "--approve-trigger, or --reject-trigger) is required.",
+            file=sys.stderr,
+        )
+        return 2
 
     if getattr(args, "promote_user", False):
         return _cmd_lock_promote_user(args, out)
 
+    if propose_specs_raw is not None or reject_trigger:
+        verb = "--propose-trigger" if propose_specs_raw is not None else "--reject-trigger"
+        for attr, flag in _PROPOSAL_NON_LOCK_REJECTED_FLAGS:
+            if getattr(args, attr, None):
+                print(
+                    f"aelf lock: {flag} cannot be used with {verb}.",
+                    file=sys.stderr,
+                )
+                return 1
+
     # #1681: refuse a flag the user scope cannot honour BEFORE anything is
     # resolved or opened, so a rejected command writes nothing.
-    user_scope = bool(getattr(args, "user_scope", False))
     if user_scope:
         for attr, flag, why in _USER_SCOPE_REJECTED_LOCK_FLAGS:
             if getattr(args, attr, None):
@@ -2505,11 +2653,36 @@ def _cmd_lock(args: argparse.Namespace, out: object) -> int:
             print(_user_scope_conflict_message("lock"), file=sys.stderr)
             return 1
 
+    # #2043 (IB-29): parse and validate trigger specs BEFORE opening the store.
+    trigger_specs_raw: object = getattr(args, "triggers", None)
+    clear_trigger = bool(getattr(args, "clear_trigger", False))
+    approve_trigger = bool(getattr(args, "approve_trigger", False))
+
+    parsed_trigger_json: str | None = None
+    if isinstance(trigger_specs_raw, list):
+        trigger_specs = [str(s) for s in cast("list[object]", trigger_specs_raw)]
+        try:
+            parsed_trigger_json = parse_trigger_specs(trigger_specs).to_json()
+        except LockTriggerError as exc:
+            print(f"aelf lock: {exc}", file=sys.stderr)
+            return 1
+
+    proposed_trigger_json: str | None = None
+    if isinstance(propose_specs_raw, list):
+        propose_specs = [str(s) for s in cast("list[object]", propose_specs_raw)]
+        try:
+            proposed_trigger_json = parse_trigger_specs(propose_specs).to_json()
+        except LockTriggerError as exc:
+            print(f"aelf lock: {exc}", file=sys.stderr)
+            return 1
+
     # #1314: resolve the window to an absolute instant BEFORE opening the
     # store, so a malformed `--for` fails without having written a
     # permanent lock the user then has to notice and undo.
-    lock_for = getattr(args, "lock_for", None)
-    lock_until = getattr(args, "lock_until", None)
+    lock_for_obj: object = getattr(args, "lock_for", None)
+    lock_until_obj: object = getattr(args, "lock_until", None)
+    lock_for = lock_for_obj if isinstance(lock_for_obj, str) else None
+    lock_until = lock_until_obj if isinstance(lock_until_obj, str) else None
     window_given = lock_for is not None or lock_until is not None
     # #1443: ONE read of the clock, shared by the window resolution here
     # and by the `locked_at` stamped below, so that
@@ -2570,13 +2743,71 @@ def _cmd_lock(args: argparse.Namespace, out: object) -> int:
             getattr(args, "session_id", None),
             surface_name="aelf lock",
         )
+        # #2043 (IB-29): agent trigger proposal writes ONLY to
+        # `lock_trigger_proposals` and never creates or modifies a lock.
+        if proposed_trigger_json is not None:
+            existing = store.get_belief(raw_statement)
+            if existing is None:
+                import hashlib as _hashlib
+
+                existing = store.get_belief_by_content_hash(
+                    _hashlib.sha256(raw_statement.encode("utf-8")).hexdigest()
+                )
+            prop_statement = existing.content if existing is not None else raw_statement
+            prop_belief_id = existing.id if existing is not None else None
+            prop = store.create_trigger_proposal(
+                statement=prop_statement,
+                trigger_json=proposed_trigger_json,
+                belief_id=prop_belief_id,
+                proposed_by="agent",
+                session_id=sid,
+                created_at=now,
+            )
+            print(f"proposed trigger: {prop.id}", file=out)  # type: ignore[arg-type]
+            if prop.belief_id is not None:
+                print(f"  belief: {prop.belief_id}", file=out)  # type: ignore[arg-type]
+            print(f"  statement: {prop.statement}", file=out)  # type: ignore[arg-type]
+            trig_line = f"  trigger: {format_trigger(prop.trigger_json)}"
+            print(trig_line, file=out)  # type: ignore[arg-type]
+            status_line = (
+                f"  status: pending user approval (run "
+                f"`aelf lock --approve-trigger {prop.id}`)"
+            )
+            print(status_line, file=out)  # type: ignore[arg-type]
+            return 0
+
+        if reject_trigger:
+            prop, rc = _resolve_proposal_target(
+                store, raw_statement, "reject-trigger",
+            )
+            if prop is None:
+                return rc
+            store.resolve_trigger_proposal(
+                prop.id,
+                status=TRIGGER_PROPOSAL_REJECTED,
+                resolved_at=now,
+            )
+            print(f"rejected trigger proposal: {prop.id}", file=out)  # type: ignore[arg-type]
+            return 0
+
+        approved_proposal: LockTriggerProposal | None = None
+        statement_to_lock: str = raw_statement
+        if approve_trigger:
+            approved_proposal, rc = _resolve_proposal_target(
+                store, raw_statement, "approve-trigger",
+            )
+            if approved_proposal is None:
+                return rc
+            statement_to_lock = approved_proposal.statement
+            parsed_trigger_json = approved_proposal.trigger_json
+
         # #264 slice 2: route through the derivation worker. The worker
         # owns record_ingest -> derive -> insert_or_corroborate; the
         # entry point applies the re-lock semantic on an existing
         # lock-id belief (worker would otherwise just record a
         # corroboration without touching lock_level / locked_at).
         derived = derive(DerivationInput(
-            raw_text=args.statement,
+            raw_text=statement_to_lock,
             source_kind=INGEST_SOURCE_CLI_REMEMBER,
             ts=now,
             session_id=sid,
@@ -2588,194 +2819,159 @@ def _cmd_lock(args: argparse.Namespace, out: object) -> int:
         # belief. Under the default a tombstone reads as absent, so the
         # lock-upgrade branch below is skipped and `aelf lock` on a retired
         # statement reports success without ever setting lock_level.
-        pre_existing_at_lock_id = store.get_belief(lock_bid, include_retired=True) is not None
-        ids_before: set[str] = set(store.list_belief_ids())
-        log_id = _record_lock_ingest(store, args.statement, sid, now)
-        run_worker(store)
-        entry = store.get_ingest_log_entry(log_id)
-        derived_ids = (
-            entry.get("derived_belief_ids") if entry is not None else None
-        )
-        if not isinstance(derived_ids, list) or not derived_ids:
-            # cli_remember always derives a belief; an empty list
-            # indicates a downstream bug. Surface and bail.
-            print("aelf lock: derivation produced no belief", file=out)  # type: ignore[arg-type]
-            return 1
-        actual_id = str(derived_ids[0])
-        # Apply the lock to the RESOLVED belief id, not the minted lock id.
-        # `_lock_id(text)` keys on "lock\0<text>" but `content_hash` is a plain
-        # sha256 of the text for every source, so text already ingested from a
-        # file / transcript / commit resolves `actual_id` to that pre-existing
-        # row — whose id is not `lock_bid`. Gating the upgrade on
-        # `actual_id == lock_bid` therefore skipped the write entirely and the
-        # CLI still printed success. Unconditional here; a no-op for a freshly
-        # derived lock, which `derive()` already stamps LOCK_USER.
-        # Speculative phantoms are excluded: #550 Surface B below owns them
-        # and promotes to ORIGIN_USER_VALIDATED via `promote_phantom`, and
-        # `find_phantom_lock_matches` only sees rows still carrying
-        # ORIGIN_SPECULATIVE. Rewriting origin here would silently disqualify
-        # the phantom from its own promotion path.
-        # include_retired (#1210): `actual_id` may be a retired row that
-        # insert_belief's collision guard corroborated rather than inserted.
-        # #550 Surface B: promote any speculative phantom whose
-        # content_hash or normalized text (Jaccard >= 0.9) matches the
-        # lock statement. promote() commits on each call, which is safe
-        # here because each promote is idempotent.
-        #
-        # #1620: this runs BEFORE the lock write, not after it. Two
-        # things fall out of that order and both are the point.
-        #
-        # `find_phantom_lock_matches` only sees rows still carrying
-        # ORIGIN_SPECULATIVE, so promoting first means the lock write
-        # below can no longer disqualify a phantom from its own path —
-        # which is the entire reason the write used to skip speculative
-        # rows. With promotion already done, the skip is unnecessary.
-        #
-        # And a user who typed `lock` must end up with a locked
-        # statement. The skipped write printed "locked: <id>" and exited
-        # 0 for something `aelf locked` did not list.
-        #
-        # Honest scope: that skip is INERT on today's writers, so this
-        # reordering is hardening rather than a fix for an observed
-        # failure. `actual_id` resolves by `sha256(text)`, and the only
-        # producer of ORIGIN_SPECULATIVE is `wonder/lifecycle.py`, which
-        # keys `content_hash` on `_constituent_key` — sha256 of the
-        # constituent ids plus the generator, explicitly NOT the content.
-        # So `actual_id` cannot land on a real phantom row, and pre- and
-        # post-change code produce identical store state on one. Two
-        # independent reviews established this; do not re-assert that
-        # restoring the skip is caught by a test, because it is not.
-        from aelfrice.promotion import (
-            SOURCE_PROMOTE_PHANTOM_LOCK_MATCH,
-            find_phantom_lock_matches,
-            promote,
-        )
-        promoted_ids: list[str] = []
-        for phantom_id in find_phantom_lock_matches(store, args.statement):
-            promote(
-                store,
-                phantom_id,
-                source_label=SOURCE_PROMOTE_PHANTOM_LOCK_MATCH,
-                now=now,
-            )
-            promoted_ids.append(str(phantom_id))
-            print(f"promoted phantom: {phantom_id}", file=out)  # type: ignore[arg-type]
+        class _LockTxnAbort(Exception):
+            pass
 
-        resolved = store.get_belief(actual_id, include_retired=True)
-        if resolved is not None and resolved.lock_level != LOCK_USER:
-            resolved.lock_level = LOCK_USER
-            resolved.locked_at = now
-            # Do not overwrite a promotion. If Surface B just promoted
-            # this row, its origin is ORIGIN_USER_VALIDATED, which is a
-            # STRONGER provenance than ORIGIN_USER_STATED — the user
-            # both asserted the statement and validated a phantom that
-            # already carried it. Locking records that it is ground
-            # truth; it should not demote how the row got there.
-            if resolved.origin != ORIGIN_USER_VALIDATED:
-                resolved.origin = ORIGIN_USER_STATED
-            store.update_belief(resolved)
-
-        # #1620: never report a lock that did not happen.
-        #
-        # Checked against the SAME predicate `aelf locked` uses, which is
-        # the surface the message below sends the reader to:
-        # `list_locked_beliefs` filters `valid_to IS NULL`, so reading
-        # with `include_retired=True` would pass a retired-but-locked row
-        # and then tell the user to confirm it in a listing that excludes
-        # it. Not reachable today — #1215 revives a retired row on an
-        # explicit user corroboration, and `cli_remember` is one — but a
-        # guard written against the wrong predicate for the exact failure
-        # class it exists to catch is a guard waiting to be wrong.
-        verified = store.get_belief(actual_id)
-        if verified is None or verified.lock_level != LOCK_USER:
-            print(
-                f"aelf lock: FAILED — {actual_id} is not locked.",
-                file=sys.stderr,
-            )
-            if promoted_ids:
-                # Say what DID change. Surface B commits per call, so
-                # "nothing happened" would be false about the store.
-                print(
-                    f"  {len(promoted_ids)} phantom(s) were promoted and that "
-                    f"is committed: {', '.join(promoted_ids)}",
-                    file=sys.stderr,
+        messages_out: list[str] = []
+        actual_id: str = lock_bid
+        try:
+            with store.transaction(immediate=True):
+                pre_existing_at_lock_id = (
+                    store.get_belief(lock_bid, include_retired=True) is not None
                 )
-            print(
-                "  Nothing was added to the locked set. Confirm with "
-                "`aelf locked` — this statement is NOT in it.",
-                file=sys.stderr,
-            )
-            return 1
-        if pre_existing_at_lock_id and actual_id == lock_bid:
-            print(f"upgraded existing belief to lock: {actual_id}", file=out)  # type: ignore[arg-type]
-            _feed_log_event(
-                "belief.locked", actual_id, args, kind="upgrade", **feed_scope,
-            )
-        elif actual_id in ids_before:
-            # content_hash collision with a different-source belief —
-            # worker corroborated; preserve the prior surface message.
-            print(f"locked: {actual_id} (corroborated existing)", file=out)  # type: ignore[arg-type]
-            _feed_log_event(
-                "belief.locked", actual_id, args, kind="corroborated",
-                **feed_scope,
-            )
-        else:
-            print(f"locked: {actual_id}", file=out)  # type: ignore[arg-type]
-            _feed_log_event(
-                "belief.locked", actual_id, args, kind="new", **feed_scope,
-            )
-        if user_scope:
-            # #1681: said here so a user knows where the lock went and why
-            # a repository might inject its own wording instead.
-            print(f"  scope: user ({user_db_path()})", file=out)  # type: ignore[arg-type]
-            print(
-                "  note: user locks are injected in every repository; where "
-                "a repository lock says nearly the same thing, the "
-                "repository copy is injected instead (#1681).",
-                file=out,  # type: ignore[arg-type]
-            )
+                ids_before: set[str] = set(store.list_belief_ids())
+                log_id = _record_lock_ingest(store, statement_to_lock, sid, now)
+                run_worker(store)
+                entry = store.get_ingest_log_entry(log_id)
+                derived_ids = (
+                    entry.get("derived_belief_ids") if entry is not None else None
+                )
+                if not isinstance(derived_ids, list) or not derived_ids:
+                    # cli_remember always derives a belief; an empty list
+                    # indicates a downstream bug. Surface and bail.
+                    print("aelf lock: derivation produced no belief", file=out)  # type: ignore[arg-type]
+                    raise _LockTxnAbort
+                actual_id = str(derived_ids[0])
+                # Apply the lock to the RESOLVED belief id, not the minted lock id.
+                # #550 Surface B promotes matching speculative phantoms first (#1620).
+                from aelfrice.promotion import (
+                    SOURCE_PROMOTE_PHANTOM_LOCK_MATCH,
+                    find_phantom_lock_matches,
+                    promote,
+                )
+                promoted_ids: list[str] = []
+                for phantom_id in find_phantom_lock_matches(store, statement_to_lock):
+                    promote(
+                        store,
+                        phantom_id,
+                        source_label=SOURCE_PROMOTE_PHANTOM_LOCK_MATCH,
+                        now=now,
+                    )
+                    promoted_ids.append(str(phantom_id))
+                    messages_out.append(f"promoted phantom: {phantom_id}")
 
-        # #1016-B layered locks: apply an explicit --reference/--frozen
-        # tier. None = no flag → leave the tier as-is (new locks keep the
-        # insert default 'frozen'; re-locks preserve their existing tier).
-        desired_tier = getattr(args, "lock_tier", None)
-        if desired_tier is not None:
-            # include_retired (#1210): `actual_id` may be a retired row that
-            # insert_belief's collision guard corroborated rather than inserted.
-            tier_belief = store.get_belief(actual_id, include_retired=True)
-            if tier_belief is not None and tier_belief.lock_tier != desired_tier:
-                tier_belief.lock_tier = desired_tier
-                store.update_belief(tier_belief)
-                print(f"  tier: {desired_tier}", file=out)  # type: ignore[arg-type]
+                resolved = store.get_belief(actual_id, include_retired=True)
+                if resolved is not None and resolved.lock_level != LOCK_USER:
+                    resolved.lock_level = LOCK_USER
+                    resolved.locked_at = now
+                    # Do not overwrite a promotion (ORIGIN_USER_VALIDATED > ORIGIN_USER_STATED).
+                    if resolved.origin != ORIGIN_USER_VALIDATED:
+                        resolved.origin = ORIGIN_USER_STATED
+                    store.update_belief(resolved)
 
-        # #1314 time-boxed locks. Applied to the resolved belief in its own
-        # block, not folded into the lock-upgrade branch above: that branch
-        # only fires when the belief was NOT already locked, and a re-lock
-        # has to be able to move the window too.
-        #
-        # The absence of the flag is meaningful here, which is why this is
-        # not shaped like the tier block above. Re-locking a time-boxed
-        # lock with no window says "this one is permanent now" — the one
-        # genuinely ambiguous case in the surface, decided on the issue so
-        # the implementation does not have to guess.
-        window_belief = store.get_belief(actual_id, include_retired=True)
-        if window_belief is not None:
-            if window_given:
-                if window_belief.lock_expires_at != expires_at:
-                    window_belief.lock_expires_at = expires_at
-                    store.update_belief(window_belief)
-                if expires_at is None:
-                    print("  window: permanent (no expiry)", file=out)  # type: ignore[arg-type]
+                # #1620: never report a lock that did not happen, checked against
+                # the same predicate `aelf locked` uses (`valid_to IS NULL`).
+                verified = store.get_belief(actual_id)
+                if verified is None or verified.lock_level != LOCK_USER:
+                    print(
+                        f"aelf lock: FAILED — {actual_id} is not locked.",
+                        file=sys.stderr,
+                    )
+                    if promoted_ids:
+                        print(
+                            f"  {len(promoted_ids)} phantom(s) were promoted: "
+                            f"{', '.join(promoted_ids)}",
+                            file=sys.stderr,
+                        )
+                    print(
+                        "  Nothing was added to the locked set. Confirm with "
+                        "`aelf locked` — this statement is NOT in it.",
+                        file=sys.stderr,
+                    )
+                    raise _LockTxnAbort
+
+                feed_kind: str
+                if pre_existing_at_lock_id and actual_id == lock_bid:
+                    messages_out.append(
+                        f"upgraded existing belief to lock: {actual_id}"
+                    )
+                    feed_kind = "upgrade"
+                elif actual_id in ids_before:
+                    messages_out.append(
+                        f"locked: {actual_id} (corroborated existing)"
+                    )
+                    feed_kind = "corroborated"
                 else:
-                    print(f"  window: expires {expires_at}", file=out)  # type: ignore[arg-type]
-            elif window_belief.lock_expires_at is not None:
-                window_belief.lock_expires_at = None
-                store.update_belief(window_belief)
-                print(  # type: ignore[arg-type]
-                    "  window: expiry cleared — this lock is now permanent "
-                    "(re-lock with --for to time-box it again)",
-                    file=out,
-                )
+                    messages_out.append(f"locked: {actual_id}")
+                    feed_kind = "new"
+
+                if user_scope:
+                    # #1681: said here so a user knows where the lock went and why
+                    # a repository might inject its own wording instead.
+                    messages_out.append(f"  scope: user ({user_db_path()})")
+                    messages_out.append(
+                        "  note: user locks are injected in every repository; where "
+                        "a repository lock says nearly the same thing, the "
+                        "repository copy is injected instead (#1681)."
+                    )
+
+                # #1016-B layered locks, #1314 window, #2043 trigger: all written
+                # inside the same immediate transaction as the lock itself so no
+                # reader can observe a triggered lock without its trigger.
+                desired_tier = getattr(args, "lock_tier", None)
+                meta_belief = store.get_belief(actual_id, include_retired=True)
+                if meta_belief is not None:
+                    meta_dirty = False
+                    if desired_tier is not None and meta_belief.lock_tier != desired_tier:
+                        meta_belief.lock_tier = desired_tier
+                        meta_dirty = True
+                        messages_out.append(f"  tier: {desired_tier}")
+                    if window_given:
+                        if meta_belief.lock_expires_at != expires_at:
+                            meta_belief.lock_expires_at = expires_at
+                            meta_dirty = True
+                        messages_out.append(
+                            "  window: permanent (no expiry)"
+                            if expires_at is None
+                            else f"  window: expires {expires_at}"
+                        )
+                    elif meta_belief.lock_expires_at is not None:
+                        meta_belief.lock_expires_at = None
+                        meta_dirty = True
+                        messages_out.append(
+                            "  window: expiry cleared — this lock is now permanent "
+                            "(re-lock with --for to time-box it again)"
+                        )
+                    if parsed_trigger_json is not None or clear_trigger:
+                        new_trigger = None if clear_trigger else parsed_trigger_json
+                        if meta_belief.lock_trigger != new_trigger:
+                            meta_belief.lock_trigger = new_trigger
+                            meta_dirty = True
+                        if new_trigger is None:
+                            messages_out.append("  trigger: cleared (always active)")
+                        else:
+                            messages_out.append(
+                                f"  trigger: {format_trigger(new_trigger)}"
+                            )
+                    if meta_dirty:
+                        store.update_belief(meta_belief)
+
+                if approved_proposal is not None:
+                    store.resolve_trigger_proposal(
+                        approved_proposal.id,
+                        status=TRIGGER_PROPOSAL_APPROVED,
+                        resolved_at=now,
+                        belief_id=actual_id,
+                    )
+                    messages_out.append(
+                        f"  approved proposal: {approved_proposal.id}"
+                    )
+        except _LockTxnAbort:
+            return 1
+
+        for msg in messages_out:
+            print(msg, file=out)  # type: ignore[arg-type]
+        _feed_log_event("belief.locked", actual_id, args, kind=feed_kind, **feed_scope)
 
         # #1016-C lock-dedup hygiene: warn when this lock is a near-
         # duplicate of an existing lock. Locks are injected unbounded and
@@ -2784,7 +2980,7 @@ def _cmd_lock(args: argparse.Namespace, out: object) -> int:
         # (it is user-asserted ground truth); the user decides what to prune.
         from aelfrice.dedup import find_near_duplicate_locks
         near_dups = find_near_duplicate_locks(
-            store, args.statement, exclude_id=actual_id
+            store, statement_to_lock, exclude_id=actual_id
         )
         if near_dups:
             shown = ", ".join(p.belief_a_id for p in near_dups[:3])
@@ -2907,7 +3103,18 @@ def _cmd_locked(args: argparse.Namespace, out: object) -> int:
     }
     if getattr(args, "json", False):
         import json as _json
-        rows = [
+        from aelfrice.lock_triggers import LockTrigger as _LockTrigger
+
+        def _trigger_dict(raw: object) -> dict[str, list[str]] | None:
+            parsed = _LockTrigger.from_json(raw if isinstance(raw, str) else None)
+            if parsed is None:
+                return None
+            return {
+                "keywords": list(parsed.keywords),
+                "actions": list(parsed.actions),
+            }
+
+        rows: list[dict[str, object]] = [
             {
                 "id": b.id,
                 "scope": scope,
@@ -2915,6 +3122,7 @@ def _cmd_locked(args: argparse.Namespace, out: object) -> int:
                 "lock_tier": getattr(b, "lock_tier", "frozen"),
                 "locked_at": b.locked_at,
                 "lock_expires_at": getattr(b, "lock_expires_at", None),
+                "lock_trigger": _trigger_dict(b.lock_trigger),
                 "in_both_scopes": (scope, b.id) in in_both,
             }
             for scope, b in scoped
@@ -2924,6 +3132,8 @@ def _cmd_locked(args: argparse.Namespace, out: object) -> int:
     if not scoped:
         print("no locked beliefs", file=out)  # type: ignore[arg-type]
         return 0
+    from aelfrice.lock_triggers import format_trigger
+
     now = datetime.now(timezone.utc)
     for scope, b in scoped:
         # #1016-B: annotate the bounded 'reference' tier; 'frozen' (the
@@ -2947,7 +3157,9 @@ def _cmd_locked(args: argparse.Namespace, out: object) -> int:
         tag = " [user]" if scope == "user" else ""
         if (scope, b.id) in in_both:
             tag += " [also locked in the other scope]"
-        print(f"{b.id}{tag}{marker} [{window}]: {b.content}", file=out)  # type: ignore[arg-type]
+        trig_text = format_trigger(getattr(b, "lock_trigger", None))
+        trig_tag = f" [trigger: {trig_text}]" if trig_text else ""
+        print(f"{b.id}{tag}{marker}{trig_tag} [{window}]: {b.content}", file=out)  # type: ignore[arg-type]
     for rid, uid in both_pairs:
         which = (
             f"{rid} is locked in both scopes" if rid == uid
@@ -3474,6 +3686,13 @@ def _print_show_record(b: Belief, where: str | None, out: object) -> None:
     )
     print(f"origin: {b.origin}", file=out)  # type: ignore[arg-type]
     print(f"lock: {b.lock_level}", file=out)  # type: ignore[arg-type]
+    raw_trigger = getattr(b, "lock_trigger", None)
+    if raw_trigger:
+        from aelfrice.lock_triggers import format_trigger
+
+        trig_text = format_trigger(raw_trigger)
+        if trig_text:
+            print(f"trigger: {trig_text}", file=out)  # type: ignore[arg-type]
     print(f"retention: {b.retention_class}", file=out)  # type: ignore[arg-type]
     print(
         f"posterior: {posterior_mean(b.alpha, b.beta):.3f} "
@@ -10641,9 +10860,13 @@ def build_parser(*, show_advanced: bool = False) -> argparse.ArgumentParser:
     p_lock = sub.add_parser("lock", help="insert (or upgrade) a user-locked belief")
     p_lock.add_argument(
         "statement",
+        nargs="?",
+        default=None,
         help=(
             "belief text to lock as ground truth; with --promote-user, "
-            "the id of the repository lock to copy"
+            "the id of the repository lock to copy; with "
+            "--approve-trigger or --reject-trigger, the proposal id, "
+            "belief id, or statement"
         ),
     )
     p_lock.add_argument(
@@ -10732,8 +10955,54 @@ def build_parser(*, show_advanced: bool = False) -> argparse.ArgumentParser:
             "tier and expiry. Nothing is added when the user store "
             "already has the same id or a near-duplicate. Cannot be "
             "combined with --doc, --category, --reference, --frozen, "
-            "--for, or --until."
+            "--for, --until, or trigger flags."
         ),
+    )
+    lock_trigger_group = p_lock.add_mutually_exclusive_group()
+    lock_trigger_group.add_argument(
+        "--trigger", dest="triggers", action="append", default=None,
+        metavar="SPEC",
+        help=(
+            "attach an activation trigger (#2043, IB-29): 'word:<phrase>' "
+            "for prompt words, 'action:<pattern>' for a PreToolUse action, "
+            "or 'next-action' for any next action. Repeatable."
+        ),
+    )
+    lock_trigger_group.add_argument(
+        "--clear-trigger", dest="clear_trigger", action="store_true",
+        default=False,
+        help=(
+            "clear any trigger on this lock so it is always injected (#2043)."
+        ),
+    )
+    lock_trigger_group.add_argument(
+        "--propose-trigger", dest="propose_triggers", action="append",
+        default=None, metavar="SPEC",
+        help=(
+            "propose a trigger for user approval without writing or "
+            "activating a lock (#2043, IB-29). Repeatable."
+        ),
+    )
+    lock_trigger_group.add_argument(
+        "--approve-trigger", dest="approve_trigger", action="store_true",
+        default=False,
+        help=(
+            "approve a pending trigger proposal by proposal id, belief id, "
+            "or statement and write the triggered lock (#2043, IB-29)."
+        ),
+    )
+    lock_trigger_group.add_argument(
+        "--reject-trigger", dest="reject_trigger", action="store_true",
+        default=False,
+        help=(
+            "reject a pending trigger proposal by proposal id, belief id, "
+            "or statement (#2043, IB-29)."
+        ),
+    )
+    lock_trigger_group.add_argument(
+        "--proposals", dest="list_proposals", action="store_true",
+        default=False,
+        help="list pending trigger proposals (#2043, IB-29).",
     )
     p_lock.set_defaults(func=_cmd_lock)
 

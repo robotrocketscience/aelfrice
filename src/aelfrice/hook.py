@@ -3528,7 +3528,12 @@ def user_prompt_submit(
             # so a belief the ceiling is about to delete collects the row
             # anyway. The write moved to the emit boundary below, where
             # the emitted set is known; this call is the read alone.
-            hits = _retrieve(retrieval_query, budget, store=ups_store)
+            from aelfrice.lock_triggers import (  # noqa: PLC0415
+                prompt_override_scope,
+            )
+
+            with prompt_override_scope(prompt):
+                hits = _retrieve(retrieval_query, budget, store=ups_store)
             # #858 defect 3: drop hits whose stored project_context is
             # non-empty AND does not match the active in-process
             # context. '' on either side means "no filter": legacy
@@ -3612,6 +3617,10 @@ def user_prompt_submit(
             # render as the same element, so drop by the rendered text.
             # An exact repeat stays with the option above.
             hits = _dedup_by_rendered_text(hits)
+            # #2043 (IB-29): ensure each rule/id prints at most once per output.
+            from aelfrice.lock_triggers import dedup_rules_once  # noqa: PLC0415
+
+            hits = dedup_rules_once(hits)
             # #1279: the exploration slot substitutes a never-injected
             # belief into the non-locked tail. Placed here, upstream of
             # both the rebuild log and `_record_injection_events`, so the
@@ -3868,6 +3877,7 @@ def user_prompt_submit(
                 latency_ms=latency_ms,
                 expansion_gate_reason=tel.expansion_gate_reason or None,
                 expansion_gate_skipped_bfs=tel.expansion_gate_skipped_bfs,
+                prompt_shape_gate_skip=gate_reason,
                 order_policy=_audit_order_policy(),
                 sidecar_outcome=_last_sidecar_outcome(),
                 stderr=serr,
@@ -4032,7 +4042,33 @@ def user_prompt_submit(
                 stderr=serr,
             )
             latency_ms = int((time.monotonic() - retrieve_start) * 1000)
-            if session_start_block and emit_memory_block:
+            gate_triggered: list[Belief] = []
+            if emit_memory_block and not (gate_reason or "").startswith("system-tag:"):
+                from aelfrice.user_locks import l0_lock_set  # noqa: PLC0415
+
+                with _store_handle(ups_store) as trigger_store:
+                    if trigger_store is not None:
+                        all_l0 = l0_lock_set(trigger_store)
+                        if any(getattr(b, "lock_trigger", None) for b in all_l0):
+                            from aelfrice.lock_triggers import (  # noqa: PLC0415
+                                dedup_rules_once,
+                                lock_fires_on_prompt,
+                            )
+
+                            matched = [
+                                b
+                                for b in all_l0
+                                if getattr(b, "lock_trigger", None)
+                                and lock_fires_on_prompt(b.lock_trigger, prompt)
+                            ]
+                            if matched:
+                                matched = _filter_by_project_context(matched)
+                                matched = _filter_session_exclusions(
+                                    matched, session_id,
+                                )
+                                gate_triggered = dedup_rules_once(matched)
+            emitted_gate: list[Belief] = []
+            if emit_memory_block and (session_start_block or gate_triggered):
                 # #1359: the same <aelfrice-memory> envelope, so it carries
                 # the same hint and answers to the same off-switch.
                 # #1551: through `_write_memory_block`, because this
@@ -4048,28 +4084,43 @@ def user_prompt_submit(
                 # which disables the ceiling to measure what this branch
                 # emitted before the routing below.
                 # <!-- derived: scripts/measure_block_ceiling.py#gate_skip_tokens_300_locks_150 = 17201 -->
-                body = (
-                    _format_hits_with_session_start([], session_start_block)
-                    + MEMORY_BLOCK_HINT
-                )
+                if session_start_block:
+                    body = (
+                        _format_hits_with_session_start(
+                            gate_triggered, session_start_block,
+                        )
+                        + MEMORY_BLOCK_HINT
+                    )
+                else:
+                    body = _format_hits(gate_triggered) + MEMORY_BLOCK_HINT
                 # Reassigned for the audit row below, as in the sibling
-                # branch. This branch writes no `beliefs[]`, so
-                # `rendered_block` is the only description of it the log
-                # holds. The test that reds:
+                # branch. This branch writes no `beliefs[]` unless a
+                # triggered lock fired on the prompt; `rendered_block` is
+                # the description of it the log holds. The test that reds:
                 # test_gate_skip_audit_row_records_the_block_it_emitted
-                body = _write_memory_block(
+                outcome = _write_memory_block(
                     body, stdout=sout, stderr=serr, room_chars=envelope_room,
-                ).body
+                )
+                body = outcome.body
+                if gate_triggered:
+                    dropped_ids = set(outcome.dropped_ids) | set(
+                        outcome.omitted_lock_ids
+                    )
+                    emitted_gate = (
+                        [b for b in gate_triggered if b.id not in dropped_ids]
+                        if dropped_ids
+                        else gate_triggered
+                    )
             else:
                 body = ""
             _write_hook_audit_record(
                 hook=AUDIT_HOOK_USER_PROMPT_SUBMIT,
                 prompt=prompt,
                 rendered_block=body,
-                n_beliefs=0,
-                n_locked=0,
+                n_beliefs=len(emitted_gate),
+                n_locked=len(emitted_gate),
                 session_id=session_id,
-                beliefs=[],
+                beliefs=emitted_gate,
                 latency_ms=latency_ms,
                 prompt_shape_gate_skip=gate_reason,
                 # #1407: a gate-skipped fire is not automatically a fire that
@@ -5952,9 +6003,21 @@ def _apply_category_boost(
             promoted: list[Belief] = []   # already-retrieved: reorder only
             extras: list[Belief] = []     # retrieval-missed: must be filtered
             seen: set[str] = set()
+            from aelfrice.lock_triggers import (  # noqa: PLC0415
+                lock_fires_on_prompt,
+            )
+
             for cat in fired:
                 for member in store.get_beliefs_for_category(cat.name):
                     if member.id in seen:
+                        continue
+                    if (
+                        member.lock_level == LOCK_USER
+                        and getattr(member, "lock_trigger", None)
+                        and not lock_fires_on_prompt(
+                            member.lock_trigger, prompt,
+                        )
+                    ):
                         continue
                     seen.add(member.id)
                     existing = hit_by_id.get(member.id)
@@ -6406,8 +6469,21 @@ def _build_session_start_subblock(
     """
     from aelfrice.user_locks import l0_lock_set  # noqa: PLC0415
 
-    locked = l0_lock_set(store)
-    locked_ids: set[str] = {b.id for b in locked}
+    all_locked = l0_lock_set(store)
+    # Triggered locks fire only when their prompt/action trigger matches,
+    # never unconditionally at session start. Keep all lock ids in
+    # `locked_ids` so `<core>` still skips every lock. Avoid importing
+    # `lock_triggers` unless at least one lock carries a trigger (#1527).
+    if any(getattr(b, "lock_trigger", None) for b in all_locked):
+        from aelfrice.lock_triggers import LockTrigger  # noqa: PLC0415
+
+        locked = [
+            b for b in all_locked
+            if LockTrigger.from_json(getattr(b, "lock_trigger", None)) is None
+        ]
+    else:
+        locked = list(all_locked)
+    locked_ids: set[str] = {b.id for b in all_locked}
 
     core_candidates: list[Belief] = []
     episodes = store.corroboration_episodes()
