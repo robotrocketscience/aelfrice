@@ -30,6 +30,7 @@ from aelfrice.classification_core import INGEST_CLASSIFIER_VERSION, rule_set_has
 from aelfrice.derivation_worker import run_worker
 from aelfrice.extraction import CODE_FENCE_RE
 from aelfrice.inedible import is_inedible
+from aelfrice.ingest import ingest_jsonl_with_counts
 from aelfrice.models import (
     CORROBORATION_SOURCE_FILESYSTEM_INGEST,
     INGEST_SOURCE_FILESYSTEM,
@@ -73,6 +74,8 @@ _DOC_EXTENSIONS: Final[frozenset[str]] = frozenset({
     ".txt",
     ".adoc",
 })
+
+_TRANSCRIPT_EXTENSION: Final[str] = ".jsonl"
 
 # Minimum paragraph length (in chars) to treat as a belief candidate.
 # Stops trivial one-liners from polluting the store.
@@ -340,21 +343,44 @@ def scan_repo(
                     # (two log rows hashed to the same id).
                     skipped_existing += 1
 
+    total_candidates = len(candidates)
+    for transcript_path in _iter_transcript_files(root):
+        try:
+            tr_result, tr_existing, tr_non_persisting, tr_seen = (
+                ingest_jsonl_with_counts(
+                    store,
+                    transcript_path,
+                    inedible_root=root,
+                    encoding_errors="replace",
+                )
+            )
+        except OSError:
+            continue
+        inserted += tr_result.beliefs_inserted
+        skipped_existing += tr_existing
+        skipped_non_persisting += tr_non_persisting
+        total_candidates += tr_seen
+
     return ScanResult(
         inserted=inserted,
         skipped_existing=skipped_existing,
         skipped_non_persisting=skipped_non_persisting,
-        total_candidates=len(candidates),
+        total_candidates=total_candidates,
         skipped_noise=skipped_noise,
     )
 
 
-def _iter_doc_files(root: Path) -> list[Path]:
-    """Return the doc files under root in deterministic sorted order.
+def _iter_files(
+    root: Path,
+    extensions: frozenset[str],
+    *,
+    lowercase_suffix: bool = True,
+) -> list[Path]:
+    """Return files under root matching `extensions` in deterministic sorted order.
 
-    Skips _SKIP_DIRS at every level. Symlinks are not followed (avoids
-    infinite loops and lets users opt out of scanning shared volumes by
-    symlinking them in).
+    Skips _SKIP_DIRS at every level and INEDIBLE entries. Symlinks are not
+    followed (avoids infinite loops and lets users opt out of scanning
+    shared volumes by symlinking them in).
     """
     out: list[Path] = []
     if not root.exists() or not root.is_dir():
@@ -378,12 +404,23 @@ def _iter_doc_files(root: Path) -> list[Path]:
                     continue
                 stack.append(entry)
                 continue
-            if entry.suffix.lower() in _DOC_EXTENSIONS:
+            suffix = entry.suffix.lower() if lowercase_suffix else entry.suffix
+            if suffix in extensions:
                 if is_inedible(entry):
                     continue
                 out.append(entry)
     out.sort()
     return out
+
+
+def _iter_doc_files(root: Path) -> list[Path]:
+    """Return the doc files under root in deterministic sorted order."""
+    return _iter_files(root, _DOC_EXTENSIONS)
+
+
+def _iter_transcript_files(root: Path) -> list[Path]:
+    """Return past session transcript files (.jsonl) under root in sorted order."""
+    return _iter_files(root, frozenset({_TRANSCRIPT_EXTENSION}))
 
 
 def _split_paragraphs(text: str) -> list[str]:
@@ -622,32 +659,7 @@ def _iter_py_files(root: Path) -> list[Path]:
 
     Honors the same _SKIP_DIRS exclusions as the doc walk.
     """
-    out: list[Path] = []
-    if not root.exists() or not root.is_dir():
-        return out
-    stack: list[Path] = [root]
-    while stack:
-        current = stack.pop()
-        try:
-            entries = sorted(current.iterdir(), key=lambda p: p.name)
-        except (PermissionError, OSError):
-            continue
-        for entry in entries:
-            if entry.is_symlink():
-                continue
-            if entry.is_dir():
-                if entry.name in _SKIP_DIRS:
-                    continue
-                if is_inedible(entry):
-                    continue
-                stack.append(entry)
-                continue
-            if entry.suffix == _PY_EXTENSION:
-                if is_inedible(entry):
-                    continue
-                out.append(entry)
-    out.sort()
-    return out
+    return _iter_files(root, frozenset({_PY_EXTENSION}), lowercase_suffix=False)
 
 
 def _extract_from_module(

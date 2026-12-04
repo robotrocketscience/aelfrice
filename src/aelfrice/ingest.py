@@ -681,6 +681,7 @@ def ingest_jsonl(
     jsonl_path: Path | str,
     *,
     source_label: str = "transcript",
+    inedible_root: Path | None = None,
 ) -> IngestJsonlResult:
     """Ingest a turns.jsonl produced by the transcript-logger hooks
     OR a Claude Code internal session JSONL from `~/.claude/projects/`.
@@ -726,6 +727,23 @@ def ingest_jsonl(
     `aelfrice.supports_log`). Nothing is applied, and a failure in that
     pass never fails or rolls back ingest.
     """
+    result, _, _, _ = ingest_jsonl_with_counts(
+        store, jsonl_path, source_label=source_label,
+        inedible_root=inedible_root,
+    )
+    return result
+
+
+def ingest_jsonl_with_counts(
+    store: MemoryStore,
+    jsonl_path: Path | str,
+    *,
+    source_label: str = "transcript",
+    inedible_root: Path | None = None,
+    encoding_errors: str = "strict",
+) -> tuple[IngestJsonlResult, int, int, int]:
+    """Ingest a JSONL transcript and also return per-sentence scan counts:
+    `(result, beliefs_existing, beliefs_non_persisting, sentences_seen)`."""
     from aelfrice.inedible import is_inedible_path
     from aelfrice.print_mode import (
         is_print_mode_capture_enabled,
@@ -740,6 +758,9 @@ def ingest_jsonl(
     lines_read = 0
     turns_ingested = 0
     beliefs_inserted = 0
+    beliefs_existing = 0
+    beliefs_non_persisting = 0
+    sentences_seen = 0
     edges_inserted = 0
     skipped = 0
     last_per_session: dict[str, tuple[str, str]] = {}
@@ -748,14 +769,14 @@ def ingest_jsonl(
     log_support: bool | None = None
 
     if not path.is_file():
-        return IngestJsonlResult(0, 0, 0, 0, 0)
-    if is_inedible_path(path):
+        return IngestJsonlResult(0, 0, 0, 0, 0), 0, 0, 0
+    if is_inedible_path(path, root=inedible_root):
         # Privacy opt-out — file (or an ancestor directory) carries the
         # INEDIBLE marker, so it is excluded from the brain graph by
         # name. No content read, zero side effects on the store (#958).
-        return IngestJsonlResult(0, 0, 0, 0, 0)
+        return IngestJsonlResult(0, 0, 0, 0, 0), 0, 0, 0
 
-    with path.open("r", encoding="utf-8") as f:
+    with path.open("r", encoding="utf-8", errors=encoding_errors) as f:
         for raw in f:
             lines_read += 1
             line = raw.strip()
@@ -821,7 +842,12 @@ def ingest_jsonl(
                 role=cast(str, role) if isinstance(role, str) else None,
             )
             turns_ingested += 1
-            beliefs_inserted += len(turn.inserted)
+            new_count = len(turn.inserted)
+            resolved_count = sum(1 for bid in turn.resolved if bid is not None)
+            beliefs_inserted += new_count
+            beliefs_existing += resolved_count - new_count
+            beliefs_non_persisting += len(turn.resolved) - resolved_count
+            sentences_seen += len(turn.resolved)
             # #1650: log reworded restatements by the sentences this user
             # turn inserted. The turn has committed, and the pass fails
             # open, so it never undoes the turn. Resolved once, on the
@@ -860,12 +886,17 @@ def ingest_jsonl(
                         edges_inserted += 1
             last_per_session[sess_str] = (head_id, speech)
 
-    return IngestJsonlResult(
-        lines_read=lines_read,
-        turns_ingested=turns_ingested,
-        beliefs_inserted=beliefs_inserted,
-        edges_inserted=edges_inserted,
-        skipped_lines=skipped,
+    return (
+        IngestJsonlResult(
+            lines_read=lines_read,
+            turns_ingested=turns_ingested,
+            beliefs_inserted=beliefs_inserted,
+            edges_inserted=edges_inserted,
+            skipped_lines=skipped,
+        ),
+        beliefs_existing,
+        beliefs_non_persisting,
+        sentences_seen,
     )
 
 
