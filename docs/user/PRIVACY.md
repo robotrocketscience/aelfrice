@@ -104,7 +104,7 @@ Resolution order:
 
 ## You control all writes
 
-- aelfrice inserts the new beliefs from `onboard` and from the ingest hooks unlocked. Only an explicit `aelf lock` or `/aelf:lock` marks a belief permanent. The one exception is `AELF_AUTOLOCK_CORRECTIONS=1`, which you have to opt into: it lets the Stop hook auto-lock the session corrections at the end of a turn.
+- aelfrice inserts the new beliefs from `onboard` and from the ingest hooks unlocked. Only an explicit `aelf lock` or `/aelf:lock` marks a belief permanent. Nothing locks a belief automatically.
 - The lock prior is `(α, β) = (9.0, 0.5)`, which is durable. Passive feedback doesn't move a lock; aelfrice audits the event and holds the posterior ([#1168](https://github.com/robotrocketscience/aelfrice/issues/1168)). `aelf confirm` is an explicit affirmation, and it is exempt from that rule. The same behavior holds at v3.x, because [#814](https://github.com/robotrocketscience/aelfrice/issues/814) removed the v2.x auto-demote. To change a lock, run `aelf unlock`, `aelf delete`, or `aelf demote`.
 - `aelf demote` removes a lock immediately. The belief itself remains, and you can also delete that belief through the store API.
 - Every Bayesian update writes one `feedback_history` audit row. The explicit signals write that row through `apply_feedback`. The manual sweep of deferred retrieval exposure writes that row through its own atomic update and insert. Automatic retrieval *exposure* is audit-only by default since #1086: it writes a `feedback_history` row for the recurrence record, but it doesn't move the posterior, as [the limitations list](LIMITATIONS.md) describes. You can query the provenance in both cases.

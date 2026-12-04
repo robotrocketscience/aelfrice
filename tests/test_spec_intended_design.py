@@ -947,7 +947,6 @@ def test_memories_that_stop_helping_fade_and_locked_rules_never_do(tmp_path: Pat
 
 
 @spec("IB-27")
-@unmet(issue=2041, reason="locks overflow by age, no before-action hook blocks, auto-lock ships")
 @pytest.mark.timeout(300)
 def test_lock_overflow_keeps_the_closest_rules_a_hook_can_block_and_nothing_autolocks(
     tmp_path: Path,

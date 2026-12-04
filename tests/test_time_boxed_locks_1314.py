@@ -499,36 +499,6 @@ def _survives_a_reopen(db: Path, bid: str) -> bool:
         store.close()
 
 
-def test_autolock_relocking_an_expired_lock_survives_the_next_sweep(
-    tmp_path: Path,
-) -> None:
-    """The hook's auto-lock path must clear the stale window.
-
-    Distinguishing: the assertion is made *after* a reopen, not on the
-    in-memory object. Before the fix the belief read back as `user`
-    immediately — the hook even printed "auto-locked" — and reverted to
-    `none` on the next open, which is the silent-vanishing failure the
-    feature exists to avoid.
-    """
-    import io
-
-    from aelfrice.hook import _autolock_candidates
-
-    db = tmp_path / "autolock.db"
-    store = MemoryStore(str(db))
-    try:
-        bid = _expired_lock(store, "autolock_target")
-        assert _autolock_candidates(store, [store.get_belief(bid)], io.StringIO()) == 1
-        assert store.get_belief(bid).lock_level == LOCK_USER
-    finally:
-        store.close()
-
-    assert _survives_a_reopen(db, bid), (
-        "auto-lock reported success and the lock was swept away on the "
-        "next open: the retained expiry was not cleared"
-    )
-
-
 def test_review_lock_verdict_on_an_expired_lock_survives_the_next_sweep(
     tmp_path: Path,
 ) -> None:

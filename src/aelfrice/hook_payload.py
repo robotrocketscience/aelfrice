@@ -22,8 +22,10 @@ import `aelfrice.hook`.
 """
 from __future__ import annotations
 
+import math
 import re
-from collections.abc import Mapping
+from collections import Counter
+from collections.abc import Iterable, Mapping, Sequence
 from typing import Final
 
 HOOK_PAYLOAD_CHAR_LIMIT: Final[int] = 9_500
@@ -172,3 +174,794 @@ def payload_prompt_id(payload: Mapping[str, object]) -> str | None:
     if _PROMPT_ID_RE.fullmatch(value) is None:
         return None
     return value
+
+
+# ---------------------------------------------------------------------------
+# Lock relevance ranking on overflow & before-action lock blocking (#2041)
+# ---------------------------------------------------------------------------
+
+_RELEVANCE_TOKEN_RE: Final[re.Pattern[str]] = re.compile(r"[a-z0-9]{2,}")
+
+_RELEVANCE_STOPWORDS: Final[frozenset[str]] = frozenset({
+    "a", "an", "and", "any", "are", "as", "at", "be", "been", "being", "but",
+    "by", "can", "could", "did", "do", "does", "for", "from", "had", "has",
+    "have", "he", "her", "here", "his", "how", "if", "in", "into", "is", "it",
+    "its", "may", "might", "must", "my", "no", "not", "of", "on", "onto",
+    "or", "our", "out", "over", "shall", "she", "should", "so", "some",
+    "such", "than", "that", "the", "their", "them", "then", "there", "these",
+    "they", "this", "those", "to", "too", "very", "was", "we", "were",
+    "what", "when", "where", "which", "who", "why", "will", "with", "would",
+    "you", "your",
+})
+
+
+def _relevance_tokens(text: str) -> list[str]:
+    """Tokenize *text* into lowercase alphanumeric terms, dropping stopwords."""
+    raw = _RELEVANCE_TOKEN_RE.findall(text.lower())
+    filtered = [tok for tok in raw if tok not in _RELEVANCE_STOPWORDS]
+    return filtered if filtered else raw
+
+
+def score_lock_relevance(
+    query: str, locks: Sequence[tuple[str, str]],
+) -> dict[str, float]:
+    """Score each `(lock_id, lock_text)` against *query* with BM25.
+
+    Pure stdlib so leaf hook modules never load numpy/scipy. Empty queries
+    or queries with no overlapping terms yield 0.0 for every lock.
+    """
+    if not locks:
+        return {}
+    scores: dict[str, float] = {bid: 0.0 for bid, _ in locks}
+    q_tokens = _relevance_tokens(query)
+    if not q_tokens:
+        return scores
+
+    docs: list[tuple[str, list[str]]] = []
+    seen: set[str] = set()
+    df: Counter[str] = Counter()
+    total_len = 0
+    for bid, text in locks:
+        if bid in seen:
+            continue
+        seen.add(bid)
+        toks = _relevance_tokens(text)
+        docs.append((bid, toks))
+        total_len += len(toks)
+        for tok in set(toks):
+            df[tok] += 1
+
+    if not docs or total_len == 0:
+        return scores
+
+    n_docs = len(docs)
+    avgdl = total_len / n_docs
+    k1 = 1.5
+    b = 0.75
+    q_unique = set(q_tokens)
+    for bid, toks in docs:
+        if not toks:
+            continue
+        tf = Counter(toks)
+        dl = len(toks)
+        score = 0.0
+        for term in q_unique:
+            freq = tf.get(term, 0)
+            if freq <= 0:
+                continue
+            doc_freq = df.get(term, 0)
+            idf = math.log((n_docs - doc_freq + 0.5) / (doc_freq + 0.5) + 1.0)
+            denom = freq + k1 * (1.0 - b + b * dl / avgdl)
+            score += idf * (freq * (k1 + 1.0)) / denom
+        scores[bid] = score
+    return scores
+
+
+def rank_locks_by_relevance(
+    locks: Sequence[tuple[str, str]], query: str,
+) -> list[str]:
+    """Return lock ids ordered by relevance to *query* descending.
+
+    Ties (including empty queries or zero-match locks) preserve input order.
+    """
+    ordered: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for bid, text in locks:
+        if bid not in seen:
+            seen.add(bid)
+            ordered.append((bid, text))
+    if not ordered:
+        return []
+    if not query.strip():
+        return [bid for bid, _ in ordered]
+    scores = score_lock_relevance(query, ordered)
+    indexed = list(enumerate(ordered))
+    indexed.sort(key=lambda item: (-scores.get(item[1][0], 0.0), item[0]))
+    return [bid for _, (bid, _) in indexed]
+
+
+# ---------------------------------------------------------------------------
+# Before-action prohibitive lock enforcement (#2041)
+# ---------------------------------------------------------------------------
+
+_PROHIBITION_RE: Final[re.Pattern[str]] = re.compile(
+    r"\b(?:never|do not|don't|must not|mustn't|cannot|can't|"
+    r"forbidden|forbid|prohibited|prohibit|disallowed|disallow|not allowed)\b",
+    re.IGNORECASE,
+)
+
+_NARRATION_RE: Final[re.Pattern[str]] = re.compile(
+    r"\bi\s+(?:never|don't|do not|cannot|can't|must not)\b"
+    r"(?:\s+\w+){1,8}\s+(?:when|while|if|because|since)\b",
+    re.IGNORECASE,
+)
+
+_EXCEPTION_SPLIT_RE: Final[re.Pattern[str]] = re.compile(
+    r"\b(?:without|unless|except)\b", re.IGNORECASE,
+)
+
+_CLAUSE_SPLIT_RE: Final[re.Pattern[str]] = re.compile(
+    r"[.;\n]+|,\s*(?=(?:use|prefer|always|never|do not|don't|must|instead|run)\b)",
+    re.IGNORECASE,
+)
+
+_ACTION_LEMMAS: Final[dict[str, str]] = {
+    "edit": "edit", "editing": "edit", "edited": "edit",
+    "modify": "modify", "modifying": "modify", "modified": "modify",
+    "write": "write", "writing": "write", "written": "write",
+    "update": "update", "updating": "update", "updated": "update",
+    "change": "change", "changing": "change", "changed": "change",
+    "alter": "alter", "altering": "alter", "altered": "alter",
+    "patch": "patch", "patching": "patch", "patched": "patch",
+    "replace": "replace", "replacing": "replace", "replaced": "replace",
+    "overwrite": "overwrite", "overwriting": "overwrite",
+    "touch": "touch", "touching": "touch",
+    "delete": "delete", "deleting": "delete", "deleted": "delete",
+    "remove": "remove", "removing": "remove", "removed": "remove",
+    "rm": "rm", "drop": "drop", "dropping": "drop",
+    "truncate": "truncate", "truncating": "truncate",
+    "unlink": "unlink", "purge": "purge", "wipe": "wipe",
+    "destroy": "destroy", "erase": "erase", "rmdir": "rmdir",
+    "push": "push", "pushing": "push", "pushed": "push",
+    "commit": "commit", "committing": "commit", "committed": "commit",
+    "merge": "merge", "merging": "merge", "merged": "merge",
+    "rebase": "rebase", "rebasing": "rebase",
+    "reset": "reset", "resetting": "reset",
+    "checkout": "checkout", "force": "force",
+    "run": "run", "running": "run",
+    "exec": "execute", "execute": "execute", "executing": "execute",
+    "use": "use", "using": "use", "used": "use",
+    "invoke": "invoke", "call": "call",
+    "install": "install", "installing": "install",
+    "read": "read", "reading": "read",
+    "search": "search", "searching": "search",
+    "fetch": "fetch", "fetching": "fetch",
+}
+
+_EDIT_ACTIONS: Final[frozenset[str]] = frozenset({
+    "edit", "modify", "write", "update", "change", "alter", "patch",
+    "replace", "overwrite", "touch",
+})
+_DELETE_ACTIONS: Final[frozenset[str]] = frozenset({
+    "delete", "remove", "rm", "drop", "truncate", "unlink", "purge",
+    "wipe", "destroy", "erase", "rmdir",
+})
+_GIT_ACTIONS: Final[frozenset[str]] = frozenset({
+    "push", "commit", "merge", "rebase", "reset", "checkout", "force",
+})
+_EXEC_ACTIONS: Final[frozenset[str]] = frozenset({
+    "run", "execute", "use", "invoke", "call", "install",
+})
+_READ_ACTIONS: Final[frozenset[str]] = frozenset({"read", "search", "fetch"})
+
+_PROHIBITION_META_WORDS: Final[frozenset[str]] = frozenset({
+    "never", "don", "must", "mustn", "cannot", "can", "forbidden", "forbid",
+    "prohibited", "prohibit", "disallowed", "disallow", "allowed", "ever",
+    "always", "directly", "anymore", "instead", "please",
+})
+
+_GENERIC_EXCEPTION_WORDS: Final[frozenset[str]] = frozenset({
+    "file", "files", "step", "steps", "way", "first", "one",
+})
+_GENERIC_TARGET_WORDS: Final[frozenset[str]] = frozenset({
+    "file", "files", "directory", "directories", "folder", "folders",
+    "path", "paths",
+})
+_GIT_GLOBAL_FLAGS_WITH_ARG: Final[frozenset[str]] = frozenset({
+    "-C", "-c", "--git-dir", "--work-tree", "--namespace",
+})
+
+_FILE_EDIT_TOOLS: Final[frozenset[str]] = frozenset({
+    "Edit", "Write", "MultiEdit", "NotebookEdit", "apply_patch",
+})
+_READ_SEARCH_TOOLS: Final[frozenset[str]] = frozenset({
+    "Read", "Grep", "Glob", "WebSearch", "WebFetch",
+})
+_READONLY_SHELL_CMDS: Final[frozenset[str]] = frozenset({
+    "cat", "head", "tail", "less", "more", "grep", "egrep", "fgrep", "rg",
+    "ripgrep", "ack", "ag", "find", "fd", "fdfind", "ls", "ll", "stat",
+    "file", "wc", "diff", "cmp", "pwd", "which", "type", "echo", "printf",
+})
+_READONLY_GIT_SUBCMDS: Final[frozenset[str]] = frozenset({
+    "status", "log", "diff", "show", "grep", "rev-parse", "describe",
+    "ls-files",
+})
+_WRITE_SHELL_CMDS: Final[frozenset[str]] = frozenset({
+    "tee", "cp", "mv", "dd", "truncate", "patch", "touch", "mkdir",
+    "chmod", "chown",
+})
+_DELETE_SHELL_CMDS: Final[frozenset[str]] = frozenset({
+    "rm", "rmdir", "unlink", "shred",
+})
+_PKG_SHELL_CMDS: Final[frozenset[str]] = frozenset({
+    "pip", "pip3", "npm", "pnpm", "yarn", "uv", "cargo", "brew", "apt",
+    "apt-get",
+})
+
+
+_HEREDOC_OP_RE: Final[re.Pattern[str]] = re.compile(
+    r"<<(-?)\s*(?:'([^']+)'|\"([^\"]+)\"|([A-Za-z_][A-Za-z0-9_]*))"
+)
+
+
+def _strip_heredocs(command: str) -> str:
+    """Drop heredoc body lines while preserving the command header line."""
+    if "<<" not in command:
+        return command
+    lines = command.splitlines()
+    out: list[str] = []
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        out.append(line)
+        # Collect heredoc delimiters on this line (in appearance order).
+        delims: list[tuple[bool, str]] = []
+        quote = ""
+        escaped = False
+        idx = 0
+        n = len(line)
+        while idx < n:
+            ch = line[idx]
+            if escaped:
+                escaped = False
+            elif ch == "\\" and quote != "'":
+                escaped = True
+            elif quote:
+                if ch == quote:
+                    quote = ""
+            elif ch in ("'", '"'):
+                quote = ch
+            elif line.startswith("<<", idx) and not line.startswith("<<<", idx):
+                m = _HEREDOC_OP_RE.match(line, idx)
+                if m is not None:
+                    strip_tabs = bool(m.group(1))
+                    delim = m.group(2) or m.group(3) or m.group(4) or ""
+                    if delim:
+                        delims.append((strip_tabs, delim))
+                    idx = m.end() - 1
+            idx += 1
+        i += 1
+        for strip_tabs, delim in delims:
+            while i < len(lines):
+                body_line = lines[i].lstrip("\t") if strip_tabs else lines[i]
+                i += 1
+                if body_line == delim:
+                    break
+    return "\n".join(out)
+
+
+def _read_redirect_target(command: str, gt_pos: int) -> tuple[str | None, int]:
+    """Return `(file_target_or_None, last_consumed_index)` for an unquoted `>`."""
+    n = len(command)
+    j = gt_pos + 1
+    if j < n and command[j] in (">", "|"):
+        j += 1
+    while j < n and command[j] in (" ", "\t"):
+        j += 1
+    if j >= n:
+        return None, gt_pos
+    if command[j] == "&":
+        k = j + 1
+        while k < n and (command[k].isdigit() or command[k] == "-"):
+            k += 1
+        return None, k - 1
+    k = j
+    quote = ""
+    while k < n:
+        ch = command[k]
+        if quote:
+            if ch == quote:
+                quote = ""
+            k += 1
+        elif ch in ("'", '"'):
+            quote = ch
+            k += 1
+        elif ch in (" ", "\t", "\n", ";", "|", "&", "<", ">"):
+            break
+        else:
+            k += 1
+    raw = command[j:k]
+    target = raw[1:-1] if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in ("'", '"') else raw
+    if not target or target == "/dev/null":
+        return None, k - 1
+    return target, k - 1
+
+
+def _split_shell_stages_with_redirects(
+    command: str,
+) -> list[tuple[list[str], list[str]]]:
+    """Split *command* into `(stage_tokens, file_redirect_targets)`."""
+    cleaned = _strip_heredocs(command)
+    stages: list[tuple[list[str], list[str]]] = []
+    tokens: list[str] = []
+    redirects: list[str] = []
+    cur: list[str] = []
+    has_token = False
+    quote = ""
+    escaped = False
+    i = 0
+    n = len(cleaned)
+
+    def flush_token() -> None:
+        nonlocal has_token
+        if has_token:
+            tokens.append("".join(cur))
+            cur.clear()
+            has_token = False
+
+    def flush_stage() -> None:
+        flush_token()
+        if tokens or redirects:
+            stages.append((list(tokens), list(redirects)))
+            tokens.clear()
+            redirects.clear()
+
+    while i < n:
+        ch = cleaned[i]
+        if escaped:
+            cur.append(ch)
+            has_token = True
+            escaped = False
+        elif ch == "\\" and quote != "'":
+            escaped = True
+        elif quote:
+            if ch == quote:
+                quote = ""
+            else:
+                cur.append(ch)
+            has_token = True
+        elif ch in ("'", '"'):
+            quote = ch
+            has_token = True
+        elif ch in (" ", "\t"):
+            flush_token()
+        elif cleaned.startswith(("&&", "||"), i):
+            flush_stage()
+            i += 1
+        elif ch in ("|", ";", "\n"):
+            flush_stage()
+        elif ch == ">":
+            # Drop optional fd digit / `&` prefix glued to `>` (e.g. `2>`, `&>`).
+            if cur and ("".join(cur).isdigit() or "".join(cur) == "&"):
+                cur.clear()
+                has_token = False
+            else:
+                flush_token()
+            target, adv = _read_redirect_target(cleaned, i)
+            if target is not None:
+                redirects.append(target)
+            i = adv
+        else:
+            cur.append(ch)
+            has_token = True
+        i += 1
+    flush_stage()
+    return stages
+
+
+def _strip_shell_stage_prefix(tokens: list[str]) -> list[str]:
+    """Drop leading env assignments and wrapper builtins from one stage."""
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if "=" in tok and tok.split("=", 1)[0].isidentifier():
+            i += 1
+            continue
+        if tok in ("nohup", "time", "command", "exec"):
+            i += 1
+            continue
+        return tokens[i:]
+    return []
+
+
+def _git_subcommand_and_args(args: list[str]) -> tuple[str, list[str]]:
+    """Return `(subcommand, remaining_args)` skipping git global options."""
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg in _GIT_GLOBAL_FLAGS_WITH_ARG:
+            i += 2
+            continue
+        if arg.startswith("-"):
+            i += 1
+            continue
+        return arg.lower(), args[i + 1 :]
+    return "", []
+
+
+def _strip_git_commit_messages(tokens: list[str]) -> list[str]:
+    """Drop `-m <msg>` / `--message=<msg>` / `-F <file>` from a commit stage."""
+    out: list[str] = []
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok in ("-m", "--message", "-F", "--file"):
+            i += 2
+            continue
+        if tok.startswith(("--message=", "--file=")) or (
+            tok.startswith("-m") and len(tok) > 2
+        ):
+            i += 1
+            continue
+        out.append(tok)
+        i += 1
+    return out
+
+
+def _classify_bash_stages(
+    command: str,
+) -> list[tuple[set[str], set[str], set[str]]]:
+    """Return per-stage `(actions, invoked_commands, target_tokens)`."""
+    parsed_stages = _split_shell_stages_with_redirects(command)
+    if not parsed_stages:
+        return []
+
+    out: list[tuple[set[str], set[str], set[str]]] = []
+    for raw_tokens, redirects in parsed_stages:
+        stage = _strip_shell_stage_prefix(raw_tokens)
+        if not stage and not redirects:
+            continue
+
+        actions: set[str] = set()
+        invoked: set[str] = set()
+        token_parts: list[str] = list(redirects)
+
+        if not stage:
+            actions.update(_EDIT_ACTIONS)
+            out.append((actions, invoked, set(_relevance_tokens(" ".join(token_parts)))))
+            continue
+
+        cmd = stage[0].rsplit("/", 1)[-1].lower()
+        args = stage[1:]
+        subcmd = ""
+        sub_args = args
+        if cmd == "git":
+            subcmd, sub_args = _git_subcommand_and_args(args)
+        elif cmd in ("python", "python3"):
+            for idx, arg in enumerate(args):
+                if arg == "-m" and idx + 1 < len(args):
+                    subcmd = args[idx + 1].lower()
+                    break
+
+        is_readonly_cmd = False
+        if cmd in _READONLY_SHELL_CMDS:
+            if (
+                cmd == "find"
+                and any(a in ("-delete", "-exec", "-execdir") for a in args)
+            ):
+                is_readonly_cmd = False
+            elif cmd == "tail" and any(a in ("-f", "-F", "--follow") for a in args):
+                is_readonly_cmd = False
+            else:
+                is_readonly_cmd = True
+        elif cmd == "git" and subcmd in _READONLY_GIT_SUBCMDS:
+            is_readonly_cmd = True
+        elif cmd == "aelf" and args and args[0].lower() in (
+            "search", "status", "show", "locked", "core",
+        ):
+            is_readonly_cmd = True
+
+        if is_readonly_cmd:
+            if redirects:
+                # Only the redirect destination is being written; read inputs stay safe.
+                actions.update(_EDIT_ACTIONS)
+                out.append((
+                    actions,
+                    invoked,
+                    set(_relevance_tokens(" ".join(redirects))),
+                ))
+            else:
+                out.append((
+                    {"read", "search"},
+                    invoked,
+                    set(_relevance_tokens(" ".join(raw_tokens))),
+                ))
+            continue
+
+        invoked.add(cmd)
+        if cmd == "git" and subcmd:
+            invoked.add(subcmd)
+        elif cmd in ("python", "python3") and subcmd:
+            invoked.add(subcmd)
+        elif cmd == "uv" and args and args[0] == "run":
+            for arg in args[1:]:
+                if not arg.startswith("-"):
+                    invoked.add(arg.rsplit("/", 1)[-1].lower())
+                    break
+        elif cmd in ("sh", "bash", "zsh"):
+            for arg in args:
+                if not arg.startswith("-"):
+                    invoked.add(arg.rsplit("/", 1)[-1].lower())
+                    break
+
+        actions.update({"execute", "run", "use"})
+        if redirects:
+            actions.update(_EDIT_ACTIONS)
+
+        if cmd == "git" and subcmd == "commit":
+            token_parts.extend(_strip_git_commit_messages(raw_tokens))
+        else:
+            token_parts.extend(raw_tokens)
+
+        if cmd in _WRITE_SHELL_CMDS:
+            actions.update(_EDIT_ACTIONS)
+        elif cmd in ("sed", "perl", "ruby"):
+            if any(
+                a == "--in-place"
+                or a.startswith("--in-place=")
+                or (a.startswith("-") and "i" in a[1:])
+                for a in args
+            ):
+                actions.update(_EDIT_ACTIONS)
+        elif cmd in _DELETE_SHELL_CMDS:
+            actions.update(_DELETE_ACTIONS)
+        elif cmd == "find" and any(a == "-delete" for a in args):
+            actions.update(_DELETE_ACTIONS)
+        elif cmd == "git":
+            if subcmd in _GIT_ACTIONS:
+                actions.add(subcmd)
+            if subcmd in ("rm", "clean"):
+                actions.update(_DELETE_ACTIONS)
+            if any(
+                a in ("-f", "--force", "--force-with-lease", "--force-if-includes")
+                or a.startswith("--force-")
+                for a in sub_args
+            ):
+                actions.add("force")
+        elif cmd in _PKG_SHELL_CMDS and "install" in args:
+            actions.add("install")
+
+        out.append((actions, invoked, set(_relevance_tokens(" ".join(token_parts)))))
+    return out
+
+
+def _classify_tool_stages(
+    *,
+    tool_name: str,
+    tool_input: Mapping[str, object],
+    shell_tool_name: str,
+) -> list[tuple[set[str], set[str], set[str]]]:
+    """Return per-stage `(actions, invoked_commands, target_tokens)`."""
+    if tool_name == shell_tool_name or tool_name in ("Bash", "shell"):
+        cmd = tool_input.get("command")
+        if not isinstance(cmd, str) or not cmd.strip():
+            return []
+        return _classify_bash_stages(cmd)
+
+    if tool_name in _FILE_EDIT_TOOLS:
+        parts: list[str] = []
+        for key in ("file_path", "path", "notebook_path", "target_file"):
+            val = tool_input.get(key)
+            if isinstance(val, str) and val.strip():
+                parts.append(val)
+        if tool_name == "apply_patch" and not parts:
+            patch_val = tool_input.get("patch") or tool_input.get("input")
+            if isinstance(patch_val, str):
+                for line in patch_val.splitlines():
+                    if line.startswith("*** ") and "File:" in line:
+                        parts.append(line.split("File:", 1)[1])
+        if not parts:
+            return []
+        actions = set(_EDIT_ACTIONS)
+        if tool_name == "apply_patch":
+            patch_val = tool_input.get("patch") or tool_input.get("input")
+            if isinstance(patch_val, str) and "*** Delete File:" in patch_val:
+                actions.update(_DELETE_ACTIONS)
+        return [(actions, set(), set(_relevance_tokens(" ".join(parts))))]
+
+    if tool_name in _READ_SEARCH_TOOLS:
+        parts = []
+        for key in ("file_path", "path", "pattern", "query", "prompt", "url"):
+            val = tool_input.get(key)
+            if isinstance(val, str) and val.strip():
+                parts.append(val)
+        if not parts:
+            return []
+        if tool_name == "Read":
+            actions = {"read"}
+        elif tool_name == "WebFetch":
+            actions = {"fetch", "read"}
+        else:
+            actions = {"search"}
+        return [(actions, set(), set(_relevance_tokens(" ".join(parts))))]
+
+    return []
+
+
+def _parse_prohibitive_clauses(
+    lock_content: str,
+) -> list[tuple[set[str], set[str], list[str], list[str]]]:
+    """Extract `(prohibited_actions, required_actions, target_tokens, exception_tokens)`."""
+    stripped = lock_content.strip()
+    if not stripped or stripped.endswith("?") or _NARRATION_RE.search(stripped):
+        return []
+
+    clauses: list[tuple[set[str], set[str], list[str], list[str]]] = []
+    for raw_clause in _CLAUSE_SPLIT_RE.split(stripped):
+        clause = raw_clause.strip()
+        if not clause:
+            continue
+        match = _PROHIBITION_RE.search(clause)
+        if match is None:
+            continue
+
+        parts = _EXCEPTION_SPLIT_RE.split(clause, maxsplit=1)
+        main_part = parts[0]
+        exc_part = parts[1] if len(parts) > 1 else ""
+
+        actions: set[str] = set()
+        required_actions: set[str] = set()
+        target_tokens: list[str] = []
+        seen_target: set[str] = set()
+        for tok in _relevance_tokens(main_part):
+            if tok in _PROHIBITION_META_WORDS:
+                continue
+            lemma = _ACTION_LEMMAS.get(tok)
+            if lemma is not None:
+                if lemma in _EDIT_ACTIONS:
+                    actions.update(_EDIT_ACTIONS)
+                    required_actions.add("edit")
+                elif lemma in _DELETE_ACTIONS:
+                    actions.update(_DELETE_ACTIONS)
+                    required_actions.add("delete")
+                elif lemma in _GIT_ACTIONS:
+                    actions.add(lemma)
+                    required_actions.add(lemma)
+                elif lemma in _EXEC_ACTIONS:
+                    actions.update({"run", "execute", "use"})
+                    if lemma == "install":
+                        actions.add("install")
+                elif lemma in _READ_ACTIONS:
+                    actions.add(lemma)
+                continue
+            if tok not in seen_target:
+                seen_target.add(tok)
+                target_tokens.append(tok)
+
+        exc_tokens_all = [
+            tok for tok in _relevance_tokens(exc_part)
+            if tok not in _PROHIBITION_META_WORDS and tok not in _ACTION_LEMMAS
+        ]
+        exc_substantive = [
+            tok for tok in exc_tokens_all if tok not in _GENERIC_EXCEPTION_WORDS
+        ]
+        exc_tokens = exc_substantive if exc_substantive else exc_tokens_all
+
+        non_generic = [
+            tok for tok in target_tokens if tok not in _GENERIC_TARGET_WORDS
+        ]
+        effective_targets = non_generic if non_generic else target_tokens
+
+        if effective_targets:
+            if not actions:
+                actions = set(_EXEC_ACTIONS)
+            clauses.append((actions, set(), effective_targets, exc_tokens))
+        elif len(required_actions) >= 2:
+            # Multi-verb action-only prohibition such as "Never force push."
+            clauses.append((actions, required_actions, [], exc_tokens))
+    return clauses
+
+
+def _token_present_with_plural(tok: str, bag: Iterable[str]) -> bool:
+    bag_set = bag if isinstance(bag, (set, frozenset)) else set(bag)
+    if tok in bag_set or f"{tok}s" in bag_set or f"{tok}es" in bag_set:
+        return True
+    if tok.endswith("s") and len(tok) > 3 and tok[:-1] in bag_set:
+        return True
+    return False
+
+
+def is_actionable_tool_call(
+    *,
+    tool_name: str,
+    tool_input: Mapping[str, object],
+    shell_tool_name: str = "Bash",
+) -> bool:
+    """True when any stage performs a non-read-only action worth checking."""
+    stages = _classify_tool_stages(
+        tool_name=tool_name,
+        tool_input=tool_input,
+        shell_tool_name=shell_tool_name,
+    )
+    return any(
+        actions and tokens and not (actions <= _READ_ACTIONS)
+        for actions, _invoked, tokens in stages
+    )
+
+
+def check_lock_violation(
+    locks: Sequence[tuple[str, str]],
+    *,
+    tool_name: str,
+    tool_input: Mapping[str, object],
+    shell_tool_name: str = "Bash",
+) -> tuple[str, str] | None:
+    """Return `(lock_id, lock_content)` if the tool call breaks a prohibitive lock.
+
+    Deterministic and read-only. Returns None when every stage is read-only
+    relative to the rule, satisfies an explicit exception (`without`/`unless`),
+    or does not match any prohibitive lock target strongly enough.
+    """
+    if not locks:
+        return None
+    stages = _classify_tool_stages(
+        tool_name=tool_name,
+        tool_input=tool_input,
+        shell_tool_name=shell_tool_name,
+    )
+    actionable = [
+        (actions, invoked, tokens)
+        for actions, invoked, tokens in stages
+        if actions and tokens and not (actions <= _READ_ACTIONS)
+    ]
+    if not actionable:
+        return None
+
+    all_stage_tokens: set[str] = set()
+    for _actions, _invoked, tokens in stages:
+        all_stage_tokens.update(tokens)
+
+    for bid, content in locks:
+        clauses = _parse_prohibitive_clauses(content)
+        if not clauses:
+            continue
+        for stage_actions, invoked, stage_tokens in actionable:
+            for prohibited_actions, required_actions, target_tokens, exc_tokens in clauses:
+                if prohibited_actions and not (stage_actions & prohibited_actions):
+                    continue
+                if required_actions and not (required_actions <= stage_actions):
+                    continue
+                if not target_tokens:
+                    if exc_tokens and all(
+                        _token_present_with_plural(tok, all_stage_tokens)
+                        for tok in exc_tokens
+                    ):
+                        continue
+                    return bid, content
+
+                if (
+                    invoked
+                    and prohibited_actions <= _EXEC_ACTIONS
+                    and not (invoked & set(target_tokens))
+                ):
+                    continue
+
+                matched = sum(
+                    1 for tok in target_tokens
+                    if _token_present_with_plural(tok, stage_tokens)
+                )
+                n_target = len(target_tokens)
+                if n_target <= 3:
+                    target_hit = matched == n_target
+                else:
+                    target_hit = matched >= 2 and (matched / n_target) >= 0.75
+                if not target_hit:
+                    continue
+
+                if exc_tokens and all(
+                    _token_present_with_plural(tok, all_stage_tokens)
+                    for tok in exc_tokens
+                ):
+                    continue
+                return bid, content
+    return None
