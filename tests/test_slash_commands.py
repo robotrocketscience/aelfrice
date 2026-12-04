@@ -403,6 +403,10 @@ HIDDEN_SUBCOMMANDS = frozenset({
     # that `[store]` markers select. Hidden: a one-shot migration
     # surface, like `migrate`, not a workflow verb.
     "store",
+    # `backfill` (#2031, IB-07) relabels random batches of unlocked
+    # beliefs with second-label verification. Hidden: a maintenance and
+    # relabeling surface, like `core-gate` and `spine`, not a daily verb.
+    "backfill",
 })
 
 

@@ -745,6 +745,9 @@ def test_the_cli_has_no_unexpected_locale_stdin_read() -> None:
         # #1638: the classifier reply. Reached only through `main()`,
         # whose entry-point pin covers it like the onboard pipe above.
         "_cmd_core_gate",
+        # #2031: backfill labels pipe. Reached only through `_cmd_backfill`
+        # and `main()`, whose entry-point pin covers it.
+        "_read_backfill_json",
     }
 
     assert not unexpected, (

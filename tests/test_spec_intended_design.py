@@ -726,7 +726,6 @@ def test_the_api_key_classifier_routes_are_gone(tmp_path: Path) -> None:
 
 
 @spec("IB-07")
-@unmet(issue=2031, reason="no backfill command relabels stored beliefs")
 @pytest.mark.timeout(120)
 def test_a_backfill_relabels_a_random_batch_and_never_a_locked_belief(
     tmp_path: Path,
