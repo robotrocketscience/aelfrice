@@ -13015,9 +13015,7 @@ def build_parser(*, show_advanced: bool = False) -> argparse.ArgumentParser:
             "correction-class beliefs (see #582) and directive beliefs "
             "(see #1315) created in this session. Coexists with the "
             "transcript-ingest Stop entry. Default: ON. Pass "
-            "--no-stop-hook to skip. Set AELF_AUTOLOCK_CORRECTIONS=1 to "
-            "auto-lock the correction-class ones instead of prompting; "
-            "directives are always proposed, never written unasked."
+            "--no-stop-hook to skip."
         ),
     )
     p_setup.add_argument(

@@ -61,5 +61,3 @@ tests.test_spec_intended_design::test_every_public_claim_links_to_a_test_that_pa
 tests.test_spec_intended_design::test_status_shows_each_feature_state_and_its_fires_over_seven_days
 # #2035: known failure, IB-16
 tests.test_spec_intended_design::test_pr_bodies_and_changelog_entries_state_the_fixed_lines
-# #2041: known failure, IB-27
-tests.test_spec_intended_design::test_lock_overflow_keeps_the_closest_rules_a_hook_can_block_and_nothing_autolocks

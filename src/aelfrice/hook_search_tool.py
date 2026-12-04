@@ -27,8 +27,10 @@ Hook contract (Claude Code PreToolUse):
       `prompt` for WebFetch. The prompt, not the URL — a bare URL
       tokenises into host fragments that match nothing useful, so
       searching it would satisfy the matcher while defeating the point.
-- All failure modes return exit 0 silently. The hook may NEVER cause a
-  search tool to feel broken.
+- Failure modes return exit 0 silently so a search tool never feels
+  broken. When an actionable tool call breaks an active prohibitive user
+  lock (#2041), the hook prints the violated lock to stderr and exits 2
+  to block the call.
 
 Latency budget per docs/design/search_tool_hook.md:
     median <= 50 ms, p95 <= 200 ms
@@ -54,13 +56,19 @@ import time
 import traceback
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import IO, Final, cast
+from typing import TYPE_CHECKING, IO, Final, cast
+
+if TYPE_CHECKING:
+    from aelfrice.models import Belief
 
 from aelfrice.hook_payload import (
     HOOK_PAYLOAD_CHAR_LIMIT,
+    check_lock_violation,
     escape_attr,
     escape_for_hook_block,
+    is_actionable_tool_call,
     lock_overflow_line,
+    score_lock_relevance,
 )
 from aelfrice.render_cost import chars_to_tokens
 from aelfrice.hosts import DEFAULT_HOST
@@ -1110,12 +1118,14 @@ def _format_results_with_ids(
         attrs = f'query="{escape_attr(_cap_attr(query))}"'
     lines: list[str] = []
     line_ids: list[tuple[str, bool]] = []
+    line_contents: list[str] = []
     for b in beliefs:
         line = _belief_line(b, locked_ids)
         if line is not None:
             lines.append(line)
             bid = str(getattr(b, "id", "") or "")
             line_ids.append((bid, bid in locked_ids))
+            line_contents.append(str(getattr(b, "content", "") or ""))
     if not lines:
         if suppressed_recent > 0:
             turn_attr = (
@@ -1153,44 +1163,60 @@ def _format_results_with_ids(
             f"</aelfrice-search>"
         )
 
-    # #1639: the host inlines at most 10,000 characters of a hook's
+    # #1639 / #2041: the host inlines at most 10,000 characters of a hook's
     # `additionalContext`, and user locks bypass this lane's token budget,
-    # so a store of many locks wrote 55,108. Cut whole lines from the tail
-    # -- retrieval orders L0 first, so L1 goes before any lock -- and name
-    # every lock that does not fit rather than dropping it silently.
+    # so a store of many locks wrote 55,108. Shed L1 lines first (tail-first),
+    # then drop locks farthest from `query` (ties tail-first), and name every
+    # lock that does not fit rather than dropping it silently.
     kept = list(lines)
     kept_ids = list(line_ids)
     omitted: list[str] = []
     context = assemble(kept, omitted)
-    popped: list[tuple[str, str, bool]] = []
-    while kept and len(context) > HOOK_PAYLOAD_CHAR_LIMIT:
-        line = kept.pop()
-        bid, is_lock = kept_ids.pop()
-        popped.append((line, bid, is_lock))
-        if is_lock:
-            omitted.insert(0, bid)
-        context = assemble(kept, omitted)
-    # The tail pop reserved room for a line naming every lock it cut; a cut
-    # lock may fit in what a shorter line leaves. Take locks back in render
-    # order, each only if the block still fits -- never an L1 line, which
-    # the ruling sheds before any lock. One pass is enough: a lock taken
-    # back adds its own line, which is longer than the id it takes off the
-    # naming line, so no take-back makes room for another.
-    back: set[str] = set()
-    for _line, bid, is_lock in reversed(popped):
-        if not is_lock:
-            continue
-        trial_back = back | {bid}
-        trial = assemble(
-            [*kept, *(ln for ln, b, _k in reversed(popped) if b in trial_back)],
-            [b for b in omitted if b not in trial_back],
+    if len(context) > HOOK_PAYLOAD_CHAR_LIMIT and lines:
+        l1_drop = [i for i in range(len(lines) - 1, -1, -1) if not line_ids[i][1]]
+        l0_indices = [i for i in range(len(lines)) if line_ids[i][1]]
+        lock_pairs = [(line_ids[i][0], line_contents[i]) for i in l0_indices]
+        scores = score_lock_relevance(query, lock_pairs)
+        # Lowest relevance first, ties broken tail-first (-i).
+        l0_drop = sorted(
+            l0_indices,
+            key=lambda i: (scores.get(line_ids[i][0], 0.0), -i),
         )
-        if len(trial) <= HOOK_PAYLOAD_CHAR_LIMIT:
-            back, context = trial_back, trial
-    for ln, b, _k in reversed(popped):
-        if b in back:
-            kept.append(ln)
-            kept_ids.append((b, True))
+        drop_order = [*l1_drop, *l0_drop]
+        dropped_idx: set[int] = set()
+        dropped_locks: list[int] = []
+        for idx in drop_order:
+            if len(context) <= HOOK_PAYLOAD_CHAR_LIMIT:
+                break
+            dropped_idx.add(idx)
+            if line_ids[idx][1]:
+                dropped_locks.append(idx)
+            kept = [lines[i] for i in range(len(lines)) if i not in dropped_idx]
+            omitted = [
+                line_ids[i][0]
+                for i in range(len(lines))
+                if i in dropped_idx and line_ids[i][1]
+            ]
+            context = assemble(kept, omitted)
+        # Take cut locks back in priority order (highest relevance first,
+        # ties in render order), each only if the block still fits. Never
+        # take back an L1 line.
+        for idx in reversed(dropped_locks):
+            trial_dropped = dropped_idx - {idx}
+            trial_kept = [
+                lines[i] for i in range(len(lines)) if i not in trial_dropped
+            ]
+            trial_omitted = [
+                line_ids[i][0]
+                for i in range(len(lines))
+                if i in trial_dropped and line_ids[i][1]
+            ]
+            trial = assemble(trial_kept, trial_omitted)
+            if len(trial) <= HOOK_PAYLOAD_CHAR_LIMIT:
+                dropped_idx, context = trial_dropped, trial
+        kept_ids = [
+            line_ids[i] for i in range(len(lines)) if i not in dropped_idx
+        ]
     return context, [bid for bid, _ in kept_ids]
 
 
@@ -1536,6 +1562,92 @@ def _do_search(
         )
 
 
+def _check_action_lock_violation(
+    payload: dict[str, object],
+    stderr: IO[str],
+    *,
+    host: str = DEFAULT_HOST,
+) -> int:
+    """Exit 2 when a PreToolUse tool call breaks an active user lock (#2041).
+
+    Pure-stdlib pre-check runs first so read-only / search calls return 0
+    without importing `db_paths` / `store` / `user_locks` or opening the DB.
+    Fail-open (returns 0) on missing store, unsupported tool input, or
+    import/database errors. Never imports `aelfrice.session_ring`.
+    """
+    tool_name = payload.get("tool_name")
+    tool_input = payload.get("tool_input")
+    if not isinstance(tool_name, str) or not isinstance(tool_input, dict):
+        return 0
+    ti = cast(dict[str, object], tool_input)
+    shell_name = SHELL_TOOL_NAME_BY_HOST[host]
+    if not is_actionable_tool_call(
+        tool_name=tool_name, tool_input=ti, shell_tool_name=shell_name,
+    ):
+        return 0
+    try:
+        from aelfrice.db_paths import db_path  # noqa: PLC0415
+        from aelfrice.store import MemoryStore  # noqa: PLC0415
+        from aelfrice.user_locks import (  # noqa: PLC0415
+            merge_lock_sets,
+            read_user_locks,
+        )
+    except ImportError:
+        return 0
+    try:
+        p = db_path()
+    except Exception:
+        return 0
+    repo_locks: list[Belief] = []
+    if str(p) != ":memory:" and p.exists():
+        try:
+            store = MemoryStore(str(p), read_only=True)
+            try:
+                repo_locks = store.list_locked_beliefs()
+            finally:
+                store.close()
+        except Exception as exc:
+            stderr.write(
+                f"aelfrice: repo lock read failed (checking user locks): {exc}\n"
+            )
+    try:
+        user_locks = (
+            read_user_locks(str(p), stderr=stderr)
+            if str(p) != ":memory:"
+            else []
+        )
+    except Exception:
+        user_locks = []
+    if not repo_locks and not user_locks:
+        return 0
+    now_iso = datetime.now(timezone.utc).isoformat()
+    active_repo = [
+        b for b in repo_locks
+        if b.lock_expires_at is None or b.lock_expires_at > now_iso
+    ]
+    active_user = [
+        b for b in user_locks
+        if b.lock_expires_at is None or b.lock_expires_at > now_iso
+    ]
+    active_locked = merge_lock_sets(active_repo, active_user)
+    if not active_locked:
+        return 0
+    hit = check_lock_violation(
+        [(b.id, b.content) for b in active_locked],
+        tool_name=tool_name,
+        tool_input=ti,
+        shell_tool_name=shell_name,
+    )
+    if hit is None:
+        return 0
+    bid, content = hit
+    stderr.write(
+        f"aelfrice: blocked {tool_name} call; breaks user lock {bid}: "
+        f"{content}\n"
+    )
+    return 2
+
+
 def main(
     *,
     stdin: IO[str] | None = None,
@@ -1543,7 +1655,7 @@ def main(
     stderr: IO[str] | None = None,
     host: str = DEFAULT_HOST,
 ) -> int:
-    """Hook entry point. Always returns 0 (non-blocking contract).
+    """Hook entry point. Returns 2 if a tool call breaks a lock, else 0.
 
     `host` selects the tool names the payload is read with (#1812). The
     console script passes none, so every installed hook reads the default.
@@ -1556,6 +1668,9 @@ def main(
         payload = _read_payload(sin, serr)
         if payload is None:
             return 0
+        rc = _check_action_lock_violation(payload, serr, host=host)
+        if rc != 0:
+            return rc
         _do_search(payload, sout, stderr=serr, host=host)
     except Exception:  # non-blocking: surface but never raise
         traceback.print_exc(file=serr)

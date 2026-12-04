@@ -143,33 +143,9 @@ The instruction tier is safe because it is **user-authored by
 construction**. Explicit user acts set the locks: `aelf lock`,
 the `/aelf:lock` slash form, and an `aelf review` verdict. `aelf promote`
 moves the *origin*, never the `lock_level`. Nothing ingested, inferred,
-or synthesized reaches that tier on its own.
-
-There is one exception. This document states it, because that property
-is exactly the property worth protecting. The setting
-`AELF_AUTOLOCK_CORRECTIONS=1` makes the Stop hook lock part of the
-lock-candidates of this session without asking. That population is wider
-than the name of the flag suggests. `hook._belief_is_correction_class`
-admits any belief whose `origin` is `agent_inferred` or `agent_remembered`,
-not only the beliefs whose type is `type=correction`. The hook
-also rewrites the `origin` to `user_stated`. Under that opt-in setting, a
-belief that the agent inferred can enter the instruction tier. Nobody
-asserted that belief.
-
-The flag is off by default: the path that ships prompts you instead of
-locking. That property holds for every default install, and this setting is
-the only one that suspends it.
-
-Audit `_belief_is_correction_class`, **not** `_belief_is_lock_candidate`.
-The two predicates separated in #1315. Candidacy is deliberately the wider
-predicate. It admits every directive belief in the session, and that is
-3,003 beliefs on this repository's own store. Everything that candidacy
-admits beyond the correction class is *proposed only*, and aelfrice never
-writes those proposals. The filter that maintains that separation is at the
-`_autolock_candidates` call site in `hook.stop()`. A document that named
-candidacy here would report those 3,003 beliefs as auto-lockable. That is a
-false alarm, and a false alarm in that direction causes a reviewer to revert
-a correct filter.
+or synthesized reaches that tier on its own, and nothing locks a belief
+automatically (even when `AELF_AUTOLOCK_CORRECTIONS=1` is set). The Stop
+hook only proposes candidate `aelf lock` commands for the user to run.
 
 The hook layer can't do two things, by design. It can't enforce that the
 model verifies named session artifacts before it acts. It can't guarantee

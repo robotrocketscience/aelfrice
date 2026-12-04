@@ -940,7 +940,6 @@ def test_memories_that_stop_helping_fade_and_locked_rules_never_do(tmp_path: Pat
 
 
 @spec("IB-27")
-@unmet(issue=2041, reason="locks overflow by age, no before-action hook blocks, auto-lock ships")
 @pytest.mark.timeout(300)
 def test_lock_overflow_keeps_the_closest_rules_a_hook_can_block_and_nothing_autolocks(
     tmp_path: Path,
@@ -964,7 +963,7 @@ def test_lock_overflow_keeps_the_closest_rules_a_hook_can_block_and_nothing_auto
         "tool_name": "Bash",
         "tool_input": {"command": "sed -i 's/amount/total/' db/billing_ledger_schema.sql"},
     }))
-    blocked = action.returncode == 2 or '"deny"' in action.stdout or '"block"' in action.stdout
+    blocked = action.returncode == 2
     auto = _store(tmp_path, "autolock")
     auto["AELF_AUTOLOCK_CORRECTIONS"] = "1"
     correction = "No, that's wrong: we use uv for every install, never pip."

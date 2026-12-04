@@ -64,6 +64,7 @@ from aelfrice.hook_payload import (
     HOOK_PAYLOAD_CHAR_LIMIT,
     lock_overflow_line,
     payload_prompt_id,
+    rank_locks_by_relevance,
 )
 # #1631: the escapers moved to the leaf `hook_payload`, so the search hook
 # and `provenance_render` can share them without importing this module.
@@ -1090,8 +1091,9 @@ def _choose_locks_for_room(
     wrapper: int, frame: int, room_chars: int, *,
     frame_before_line: int | None = None,
     manifest_ids: frozenset[str] = frozenset(), manifest_wrapper: int = 0,
+    priority_order: Sequence[str] | None = None,
 ) -> tuple[str, ...]:
-    """The locks the payload room cannot hold, in render order (#1639).
+    """The locks the payload room cannot hold, in render order (#1639, #2041).
 
     `frame` is what the block costs with every droppable element shed and
     no lock rendered: what stays whatever is cut. `frame_before_line` is
@@ -1105,11 +1107,12 @@ def _choose_locks_for_room(
     it.
 
     When every lock fits beside the frame, none is cut and no line is
-    owed. Otherwise each lock, in render order, stays if it fits what is
-    left beside the line at its longest, and is cut whole if it does not;
-    the first recap lock kept also pays for the recap around it. Then
-    each cut lock that fits beside the line the cut would leave is taken
-    back, until none does, so no cut lock could have stayed.
+    owed. Otherwise each lock, in `priority_order` (defaulting to render
+    order), stays if it fits what is left beside the line at its longest,
+    and is cut whole if it does not; the first recap lock kept also pays
+    for the recap around it. Then each cut lock that fits beside the line
+    the cut would leave is taken back, until none does, so no cut lock
+    could have stayed.
 
     Deciding this before anything is shed is the point: the droppable
     lanes are then trimmed to what the kept locks leave, so no hit is ever
@@ -1123,6 +1126,8 @@ def _choose_locks_for_room(
              + (manifest_wrapper if manifest_ids else 0))
     if total <= room_chars:
         return ()
+
+    order = list(priority_order) if priority_order is not None else list(groups)
 
     def wrappers_due(bid: str, kept_ids: Iterable[str]) -> int:
         kept = set(kept_ids)
@@ -1139,7 +1144,7 @@ def _choose_locks_for_room(
         used = base + line_chars
         kept_so_far: list[str] = []
         cut: list[str] = []
-        for bid in groups:
+        for bid in order:
             extra = wrappers_due(bid, kept_so_far)
             if used + cost[bid] + extra <= room_chars:
                 used += cost[bid] + extra
@@ -1154,7 +1159,7 @@ def _choose_locks_for_room(
     cut, kept = pick(longest)
     # That price reserved room for a line at least as long as the one the
     # choice names, and a cut lock may fit in the difference. Take back,
-    # in render order, each cut lock that fits beside the line it leaves,
+    # in priority order, each cut lock that fits beside the line it leaves,
     # until none does. A lock pays for a wrapper too when it is the first
     # lock kept inside it.
     changed = True
@@ -1169,7 +1174,8 @@ def _choose_locks_for_room(
                     else frame - base)
             if kept + cost[bid] + extra + line <= room_chars:
                 cut, kept, changed = rest, kept + cost[bid] + extra, True
-    return tuple(cut)
+    cut_set = set(cut)
+    return tuple(b for b in groups if b in cut_set)
 
 
 def _splice_out(body: str, spans: list[tuple[int, int]]) -> str:
@@ -1527,9 +1533,25 @@ def enforce_block_ceiling(
     )
 
 
+_XML_TAG_RE: Final[re.Pattern[str]] = re.compile(r"<[^>]+>")
+
+_LOCK_RANK_CTX: ContextVar[tuple[str | None, Mapping[str, str] | None]] = (
+    ContextVar("_LOCK_RANK_CTX", default=(None, None))
+)
+
+
+def _extract_lock_text_from_body(
+    body: str, spans: Sequence[tuple[int, int]],
+) -> str:
+    """Plain text rendered for a lock across its spans in *body*."""
+    return " ".join(_XML_TAG_RE.sub(" ", body[lo:hi]) for lo, hi in spans)
+
+
 def _write_memory_block(
     body: str, *, stdout: IO[str], stderr: IO[str],
     room_chars: int = HOOK_PAYLOAD_CHAR_LIMIT,
+    prompt: str | None = None,
+    lock_contents: Mapping[str, str] | None = None,
 ) -> BlockCeilingOutcome:
     """Trim `body` to the ceiling, note what happened, and write it.
 
@@ -1661,20 +1683,37 @@ def _write_memory_block(
             _without_empty_recap(
                 _splice_out(body, spans_of(list(groups))), body), 1,
         ).body, 0)[0]) if groups else ""
+        order = list(groups)
+        ctx_prompt, ctx_contents = _LOCK_RANK_CTX.get()
+        eff_prompt = prompt if prompt is not None else ctx_prompt
+        eff_contents = lock_contents if lock_contents is not None else ctx_contents
+        if eff_prompt and len(order) > 1:
+            lock_pairs = [
+                (
+                    bid,
+                    eff_contents[bid]
+                    if eff_contents is not None and bid in eff_contents
+                    else _extract_lock_text_from_body(body, groups[bid]),
+                )
+                for bid in order
+            ]
+            priority = rank_locks_by_relevance(lock_pairs, eff_prompt)
+        else:
+            priority = order
         cut = _choose_locks_for_room(
             groups, recap_ids, wrapper, len(frame_body), room,
             frame_before_line=len(frame_body.rstrip("\n")),
             manifest_ids=manifest_ids, manifest_wrapper=manifest_wrapper,
+            priority_order=priority,
         )
         # The choice rests on a model of the block's size. Measure what it
         # renders instead of trusting it: while the block is over the room,
-        # cut the last lock kept; then take back, one render at a time, each
-        # cut lock the leftover room could hold. The first loop bounds the
-        # block whatever the model missed, and the second keeps a lock the
-        # model priced out. Both run only near the edge: a fire renders once
-        # when the model is right, and a take-back renders only a lock whose
-        # growth, wrappers included, could fit.
-        order = list(groups)
+        # cut the lowest-priority lock kept; then take back, one render at a
+        # time, each cut lock the leftover room could hold. The first loop
+        # bounds the block whatever the model missed, and the second keeps a
+        # lock the model priced out. Both run only near the edge: a fire
+        # renders once when the model is right, and a take-back renders only
+        # a lock whose growth, wrappers included, could fit.
         cut_list = [b for b in order if b in set(cut)]
 
         def attempt(ids: list[str]) -> tuple[str, BlockCeilingOutcome, int]:
@@ -1682,7 +1721,7 @@ def _write_memory_block(
 
         trimmed, step, frame_shed = attempt(cut_list)
         while len(trimmed) > room and len(cut_list) < len(order):
-            last_kept = [b for b in order if b not in cut_list][-1]
+            last_kept = [b for b in priority if b not in cut_list][-1]
             cut_list = [b for b in order if b in {*cut_list, last_kept}]
             trimmed, step, frame_shed = attempt(cut_list)
         # Taking a lock back adds its renders; it frees what its leaving
@@ -1700,9 +1739,11 @@ def _write_memory_block(
 
         sheddable = _freeable_chars(step.body)
         failed: dict[tuple[bool, bool], int] = {}
-        for bid in list(cut_list):
+        cut_set = set(cut_list)
+        for bid in [b for b in priority if b in cut_set]:
             cost = sum(hi - lo for lo, hi in groups[bid])
-            rest = [b for b in cut_list if b != bid]
+            rest_set = cut_set - {bid}
+            rest = [b for b in order if b in rest_set]
             line_saved = len(lock_overflow_line(cut_list)) - (
                 len(lock_overflow_line(rest)) if rest else 0)
             key = wrappers_of(bid)
@@ -1717,7 +1758,9 @@ def _write_memory_block(
                 continue
             t_text, t_step, t_shed = attempt(rest)
             if len(t_text) <= room:
-                cut_list, trimmed, step, frame_shed = rest, t_text, t_step, t_shed
+                cut_list, cut_set, trimmed, step, frame_shed = (
+                    rest, rest_set, t_text, t_step, t_shed
+                )
                 sheddable = _freeable_chars(step.body)
                 failed.clear()
             else:
@@ -3846,9 +3889,16 @@ def user_prompt_submit(
             # measured the overrun without acting on it. The write goes
             # through `_write_memory_block` rather than `sout` directly so
             # this branch cannot drift away from its two siblings.
-            outcome = _write_memory_block(
-                body, stdout=sout, stderr=serr, room_chars=envelope_room,
-            )
+            lock_contents = {
+                h.id: h.content for h in hits if h.lock_level == LOCK_USER
+            }
+            ctx_tok = _LOCK_RANK_CTX.set((prompt, lock_contents))
+            try:
+                outcome = _write_memory_block(
+                    body, stdout=sout, stderr=serr, room_chars=envelope_room,
+                )
+            finally:
+                _LOCK_RANK_CTX.reset(ctx_tok)
             # Load-bearing, and the only consumer is `rendered_block=`
             # below: without it the audit row stores the PRE-trim block
             # and derives `tokens` from it, which is the over-report
@@ -4186,9 +4236,13 @@ def user_prompt_submit(
                 # triggered lock fired on the prompt; `rendered_block` is
                 # the description of it the log holds. The test that reds:
                 # test_gate_skip_audit_row_records_the_block_it_emitted
-                outcome = _write_memory_block(
-                    body, stdout=sout, stderr=serr, room_chars=envelope_room,
-                )
+                ctx_tok = _LOCK_RANK_CTX.set((prompt, None))
+                try:
+                    outcome = _write_memory_block(
+                        body, stdout=sout, stderr=serr, room_chars=envelope_room,
+                    )
+                finally:
+                    _LOCK_RANK_CTX.reset(ctx_tok)
                 body = outcome.body
                 if gate_triggered:
                     dropped_ids = set(outcome.dropped_ids) | set(
@@ -7698,12 +7752,6 @@ def _format_baseline_hits(
 # Stop hook — session-end correction-lock prompt (#582)
 # ---------------------------------------------------------------------------
 
-AUTOLOCK_ENV_VAR: Final[str] = "AELF_AUTOLOCK_CORRECTIONS"
-"""When set to a truthy value (1/true/yes/on, case-insensitive), the Stop
-hook auto-locks every session-scoped correction candidate it finds and
-logs each lock to stderr instead of printing the prompt. Default off:
-locking is meaning-bearing and should not happen silently."""
-
 STOP_PROMPT_OPEN_TAG: Final[str] = "<aelfrice-session-end>"
 STOP_PROMPT_CLOSE_TAG: Final[str] = "</aelfrice-session-end>"
 
@@ -7735,13 +7783,6 @@ _STOP_PROMPT_AGENT_ORIGINS: Final[frozenset[str]] = frozenset({
     ORIGIN_AGENT_INFERRED,
     ORIGIN_AGENT_REMEMBERED,
 })
-
-
-def _autolock_enabled(env: dict[str, str] | None = None) -> bool:
-    """Return True when the AELF_AUTOLOCK_CORRECTIONS env var is truthy."""
-    src = env if env is not None else os.environ
-    val = src.get(AUTOLOCK_ENV_VAR, "").strip().lower()
-    return val in {"1", "true", "yes", "on"}
 
 
 def _belief_is_lock_candidate(b: "Belief", session_id: str) -> bool:
@@ -7781,11 +7822,7 @@ def _belief_is_lock_candidate(b: "Belief", session_id: str) -> bool:
     # #1315: a directive is a candidate whatever its type or origin. The
     # prompt proposes; nothing is written until the user runs the
     # command, so a false positive here costs a declined suggestion
-    # rather than a wrong expiring lock — which is why this does not need
-    # the H1 precision bar the detector fails (P=0.665). That argument
-    # only holds while no path writes these unprompted, which is what the
-    # `_belief_is_correction_class` filter at the `_autolock_candidates`
-    # call site enforces.
+    # rather than a wrong expiring lock.
     from aelfrice.derivation import decision_text  # noqa: PLC0415
     from aelfrice.directive_detector import detect_directive  # noqa: PLC0415
 
@@ -7793,12 +7830,7 @@ def _belief_is_lock_candidate(b: "Belief", session_id: str) -> bool:
 
 
 def _belief_is_correction_class(b: "Belief") -> bool:
-    """Correction-class by type or origin — the pre-#1315 population.
-
-    Split out because it is the population `AELF_AUTOLOCK_CORRECTIONS` is
-    allowed to write without asking. The #1315 arm is deliberately not
-    part of it.
-    """
+    """Correction-class by type or origin (the pre-#1315 population)."""
     return b.type == BELIEF_CORRECTION or b.origin in _STOP_PROMPT_AGENT_ORIGINS
 
 
@@ -7942,20 +7974,6 @@ def _format_stop_prompt(candidates: list["Belief"]) -> str:
         f"Found {total} {noun} in this session that {verb} locked.",
         "Run the suggested commands to make them survive into the next session.",
     ]
-    # Offer autolock only when something in this list would actually be
-    # auto-locked. `AELF_AUTOLOCK_CORRECTIONS` does not cover the #1315
-    # arm, so on a list of windowed directives the old unconditional
-    # advice pointed the user at a flag that leaves the list untouched.
-    # Scoped to the whole candidate set, not the shown slice: the flag
-    # auto-locks every correction-class candidate, including ones the cap
-    # withheld, so a caveat computed over `shown` would understate it.
-    covered = [b for b in candidates if _belief_is_correction_class(b)]
-    if covered:
-        caveat = "" if len(covered) == total else "; it does not cover the rest"
-        lines.append(
-            "Corrections can be locked automatically instead by setting "
-            f"AELF_AUTOLOCK_CORRECTIONS=1{caveat}."
-        )
     from aelfrice.derivation import decision_text  # noqa: PLC0415
 
     lines.append("")
@@ -8009,48 +8027,6 @@ def _shell_quote(s: str) -> str:
     """Single-quote `s` for safe paste into a shell. Escapes embedded single
     quotes by closing/escaping/reopening, matching POSIX shell semantics."""
     return "'" + s.replace("'", "'\\''") + "'"
-
-
-def _autolock_candidates(
-    store: "MemoryStore", candidates: list["Belief"], stderr: IO[str]
-) -> int:
-    """Upgrade every candidate's lock_level to LOCK_USER in place. Returns
-    the count actually locked. Mirrors the re-lock-upgrade path from
-    `_cmd_lock` (cli.py) without going through the derivation worker —
-    these beliefs already exist; only the lock fields change.
-
-    Locks exactly what it is handed. Deciding *which* candidates may be
-    written without confirmation is the caller's job — see the
-    `_belief_is_correction_class` filter in `stop()`.
-    """
-    now = _utc_now_iso()
-    locked = 0
-    for b in candidates:
-        try:
-            b.lock_level = LOCK_USER
-            b.locked_at = now
-            b.origin = ORIGIN_USER_STATED
-            # #1314: a belief whose time-boxed lock already expired keeps
-            # its past `lock_expires_at` as the audit trace of why it is
-            # unlocked, so re-locking without clearing it hands the
-            # open-time sweep a due row and the next open flips this
-            # straight back to unlocked — after this loop has already
-            # printed "auto-locked". Autolock carries no window, so the
-            # lock it grants is permanent, matching `aelf lock` with no
-            # `--for`.
-            b.lock_expires_at = None
-            store.update_belief(b)
-            locked += 1
-            print(
-                f"aelfrice: auto-locked {b.id} ({b.type}, origin→user_stated)",
-                file=stderr,
-            )
-        except Exception as exc:
-            print(
-                f"aelfrice: auto-lock failed for {b.id}: {exc}",
-                file=stderr,
-            )
-    return locked
 
 
 def _utc_now_iso() -> str:
@@ -8493,13 +8469,9 @@ def stop(
     (#1315) created in this session that aren't yet user-locked, and
     emits a stderr listing with pre-filled `aelf lock` commands.
 
-    `AELF_AUTOLOCK_CORRECTIONS=1` writes the **correction-class subset**
-    unasked; the rest still fall through to the listing. It is not an
-    auto-lock of everything the hook proposes, and since #1315 the two
-    populations differ by 3,003 beliefs on this repo's own store — see
-    the `_belief_is_correction_class` filter at the
-    `_autolock_candidates` call site below, which is what keeps a
-    proposal from becoming a write.
+    Nothing locks a belief automatically (#2041): even when
+    `AELF_AUTOLOCK_CORRECTIONS=1` is set, the hook emits the `aelf lock`
+    proposal listing and writes no lock.
 
     Hook contract: never block, never raise. Empty / malformed payload,
     missing session_id, no candidates, store errors — all return 0
@@ -8551,44 +8523,16 @@ def stop(
             try:
                 candidates = _collect_lock_candidates(store, session_id)
                 if candidates:
-                    if _autolock_enabled(env):
-                        # Autolock writes without asking, so it stays on
-                        # the correction-class population it is named for.
-                        # The #1315 arm admits a directive on a detector
-                        # measured at P=0.665, and the argument for
-                        # retiring that precision bar is that a false
-                        # positive costs a declined suggestion. Letting
-                        # this path write them would make that false —
-                        # and worse than the case the bar guarded, since
-                        # autolock grants a *permanent* lock and drops
-                        # the very window that identified the belief.
-                        _autolock_candidates(
-                            store,
-                            [c for c in candidates if _belief_is_correction_class(c)],
-                            serr,
-                        )
-                        # Excluding them from the writer must not discard
-                        # them. The prompt is a #1315 proposal's only
-                        # surface, so what autolock may not write falls
-                        # through to it — otherwise this flag is an
-                        # off-switch for the feature rather than an
-                        # automation of its locking step, and the block
-                        # advertising the flag is advertising its own
-                        # suppression.
-                        candidates = [
-                            c for c in candidates if not _belief_is_correction_class(c)
-                        ]
-                    if candidates:
-                        block = _format_stop_prompt(candidates)
-                        if block:
-                            # stderr, because this listing is for the
-                            # user. Stop does accept additionalContext,
-                            # but that continues the conversation and
-                            # costs the user a turn (#1651). The hook
-                            # spends that turn on the #1638 core-gate
-                            # batch below, at most once per ingest
-                            # flush, and not on this listing.
-                            serr.write(block)
+                    block = _format_stop_prompt(candidates)
+                    if block:
+                        # stderr, because this listing is for the
+                        # user. Stop does accept additionalContext,
+                        # but that continues the conversation and
+                        # costs the user a turn (#1651). The hook
+                        # spends that turn on the #1638 core-gate
+                        # batch below, at most once per ingest
+                        # flush, and not on this listing.
+                        serr.write(block)
                 # #1638: the session-end core-gate batch. Its own guard,
                 # so a failure here costs only the batch, never the lock
                 # listing above or the cadence checkpoint below.

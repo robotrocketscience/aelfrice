@@ -74,14 +74,6 @@ def test_framing_header_is_two_tier_not_blanket_data() -> None:
     assert header.index("standing instructions") < header.index("non-locked")
 
 
-def test_autolock_is_off_by_default() -> None:
-    """The property the prose leans on for every default install."""
-    assert hook._autolock_enabled({}) is False  # noqa: SLF001
-    assert hook._autolock_enabled(  # noqa: SLF001
-        {hook.AUTOLOCK_ENV_VAR: "1"}
-    ) is True
-
-
 def test_autolock_candidate_set_includes_agent_origin_beliefs() -> None:
     """Fact 2, first half. The flag is named for corrections, but the
     predicate also admits anything the agent inferred or remembered —
@@ -115,17 +107,12 @@ def test_autolock_candidate_set_includes_agent_origin_beliefs() -> None:
     assert hook._belief_is_correction_class(inferred)  # noqa: SLF001
 
 
-def test_autolock_promotes_an_inferred_belief_into_the_locked_tier(
+def test_autolock_env_does_not_promote_inferred_belief(
     tmp_path, monkeypatch,
 ) -> None:
-    """Fact 2, second half — end to end through the Stop hook.
-
-    With the opt-in set, a belief the agent inferred and nobody asserted
-    ends the session at `lock_level=user` with `origin` rewritten to
-    `user_stated`, and therefore inside the header's instruction tier.
-    Asserted rather than reasoned about, because this is the one setting
-    that suspends the "user-authored by construction" property and a
-    reader of the paragraph should be able to see it demonstrated.
+    """Nothing locks a belief automatically (#2041): even with
+    `AELF_AUTOLOCK_CORRECTIONS=1`, an agent-inferred belief stays
+    unlocked with its original origin.
     """
     db = tmp_path / "memory.db"
     monkeypatch.setenv("AELFRICE_DB", str(db))
@@ -137,7 +124,7 @@ def test_autolock_promotes_an_inferred_belief_into_the_locked_tier(
     rc = hook.stop(
         stdin=io.StringIO(json.dumps({"session_id": "sess-1"})),
         stderr=io.StringIO(),
-        env={hook.AUTOLOCK_ENV_VAR: "1", "AELFRICE_DB": str(db)},
+        env={"AELF_AUTOLOCK_CORRECTIONS": "1", "AELFRICE_DB": str(db)},
     )
     assert rc == 0
 
@@ -145,8 +132,8 @@ def test_autolock_promotes_an_inferred_belief_into_the_locked_tier(
     try:
         b = after.get_belief("a1")
         assert b is not None
-        assert b.lock_level == LOCK_USER
-        assert b.origin == ORIGIN_USER_STATED
+        assert b.lock_level == LOCK_NONE
+        assert b.origin == "agent_inferred"
     finally:
         after.close()
 
@@ -159,7 +146,7 @@ def test_default_stop_hook_prompts_instead_of_locking(
     Stop hook."""
     db = tmp_path / "memory.db"
     monkeypatch.setenv("AELFRICE_DB", str(db))
-    monkeypatch.delenv(hook.AUTOLOCK_ENV_VAR, raising=False)
+    monkeypatch.delenv("AELF_AUTOLOCK_CORRECTIONS", raising=False)
 
     store = MemoryStore(str(db))
     store.insert_belief(_mk("a1", origin="agent_inferred"))

@@ -346,14 +346,15 @@ def test_a079_recent_work(ps: PlantedStore) -> None:
 
 def test_a081_autolock(ps: PlantedStore, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("AELF_AUTOLOCK_CORRECTIONS", "1")
-    ps.lock(LOCK)  # a CLI lock: must not be counted
+    ps.lock(LOCK)  # a CLI lock: only user lock allowed
     ps.belief("Use uv run for every python command instead of pip.", type="correction",
               session_id="s1")
     ps.belief("Planted agent memory about the granary schedule.", session_id="s1")
     stop(ps, "s1")
     r = run(ps, "A081")
-    assert_fired(r, 2)
-    assert r.detail["type_correction"] == 1
+    assert r.status == "untraceable"
+    locked_count = ps.open().count_locked()
+    assert locked_count == 1
 
 
 def test_a082_joins_telemetry_to_audit_rows(ps: PlantedStore) -> None:
