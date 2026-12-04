@@ -983,7 +983,6 @@ def test_lock_overflow_keeps_the_closest_rules_a_hook_can_block_and_nothing_auto
 
 
 @spec("IB-28")
-@unmet(issue=2042, reason="retrieval doesn't try an unseen memory after confidence moves")
 @pytest.mark.timeout(180)
 def test_unseen_memories_are_tried_only_after_confidence_moves(tmp_path: Path) -> None:
     env = _store(tmp_path)

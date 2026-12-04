@@ -1285,20 +1285,21 @@ def _env_exploration_override() -> bool | None:
 
 
 def is_exploration_enabled(
-    kwarg: bool | None = None, *, start: Path | None = None
+    kwarg: bool | None = None,
+    *,
+    start: Path | None = None,
+    store: object | None = None,
 ) -> bool:
-    """Resolve the #1279 exploration-slot flag (#1176 proposal 5).
+    """Resolve the #1279 exploration-slot flag (#1176 proposal 5, #2042).
 
     Precedence: `AELFRICE_EXPLORATION` env var -> explicit kwarg ->
-    `[retrieval] exploration_enabled` in `.aelfrice.toml` -> default
+    `[retrieval] exploration_enabled` in `.aelfrice.toml` ->
+    `store.has_confidence_moved()` when a store is supplied -> default
     **False**.
 
-    Default-OFF because the slot changes what is injected into a live
-    conversation. Its purpose is not ranking: 84.1% of the store has never
-    been injected and therefore can never earn evidence, and the slot is the
-    intervention that breaks that loop. Flipping the default is a separate
-    operator call, gated on coverage growth measured from
-    `exploration_events`, not on a relevance score.
+    Unseen memories are tried automatically once confidence has moved on
+    evidence, and remain off while confidence is unchanged unless the
+    operator explicitly opts in.
     """
     env = _env_exploration_override()
     if env is not None:
@@ -1308,6 +1309,10 @@ def is_exploration_enabled(
     toml_value = _read_toml_flag_for(EXPLORATION_FLAG, start)
     if toml_value is not None:
         return toml_value
+    if store is not None:
+        has_moved = getattr(store, "has_confidence_moved", None)
+        if callable(has_moved):
+            return bool(has_moved())
     return False
 
 
