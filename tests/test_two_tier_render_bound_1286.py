@@ -15,6 +15,8 @@ render, which is the failure a count-only test would pass through.
 
 from __future__ import annotations
 
+import pytest
+
 from benchmarks.two_tier_render_bound import BELIEF_RE, rewrite_block
 from aelfrice.hook import _split_belief_lines
 from aelfrice.models import (
@@ -79,7 +81,12 @@ def test_content_survives_the_escape_round_trip() -> None:
     assert "&lt;tag&gt;" in rendered
 
 
-def test_a_long_non_locked_belief_is_headlined() -> None:
+def test_a_long_non_locked_belief_is_headlined(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Disable IB-24 kind-compression so _render emits the full multi-sentence
+    # element for two_tier_render_bound.rewrite_block to headline.
+    monkeypatch.setenv("AELFRICE_HOOK_KIND_COMPRESSION", "0")
     block = _render([_mk(f"{i:016x}", LONG) for i in range(8)])
     out, counts = rewrite_block(block)
     # Ranks 0-4 are exempt by rank; 5, 6, 7 are long enough to headline.

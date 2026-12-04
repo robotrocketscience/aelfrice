@@ -1929,8 +1929,12 @@ def _hermetic_environment(tmp: Path) -> Iterator[None]:
     os.environ["GIT_DIR"] = str(tmp / _NO_SUCH_REPOSITORY)
     os.environ["GIT_CEILING_DIRECTORIES"] = str(tmp.parent)
     try:
+        # #2038: these #1526/#1547/#1552 derived figures measure the pre-#2038
+        # verbatim hook renderer while `use_type_aware_compression` stays on.
+        os.environ["AELFRICE_HOOK_KIND_COMPRESSION"] = "0"
         yield
     finally:
+        os.environ.pop("AELFRICE_HOOK_KIND_COMPRESSION", None)
         for name in _GIT_LOCATION_VARS:
             os.environ.pop(name, None)
         os.environ.update(saved)

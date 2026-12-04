@@ -618,7 +618,8 @@ def test_a099_session_start_locked(ps: PlantedStore) -> None:
 
 
 def test_a103_render_cap(ps: PlantedStore) -> None:
-    ps.belief("Kumquat parser flush detail. " + "manifest " * 250)
+    # Single-sentence >1,200 chars so IB-24 doesn't shorten it before the render cap fires.
+    ps.belief("Kumquat parser flush detail, " + "manifest " * 250)
     ups(ps, "kumquat parser flush detail")
     r = run(ps, "A103")
     assert_fired(r, 1)

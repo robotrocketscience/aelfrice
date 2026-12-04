@@ -69,8 +69,6 @@ tests.test_spec_intended_design::test_status_shows_each_feature_state_and_its_fi
 tests.test_spec_intended_design::test_pr_bodies_and_changelog_entries_state_the_fixed_lines
 # #2037: known failure, IB-22
 tests.test_spec_intended_design::test_session_start_carries_locked_rules_then_the_most_trusted_memories
-# #2038: known failure, IB-24
-tests.test_spec_intended_design::test_the_pack_keeps_decisions_whole_and_shrinks_looser_kinds
 # #2039: known failure, IB-25
 tests.test_spec_intended_design::test_every_compaction_restores_locked_rules_then_core_beliefs
 # #2040: known failure, IB-26
