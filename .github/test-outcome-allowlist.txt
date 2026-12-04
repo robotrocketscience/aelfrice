@@ -73,8 +73,6 @@ tests.test_spec_intended_design::test_session_start_carries_locked_rules_then_th
 tests.test_spec_intended_design::test_the_pack_keeps_decisions_whole_and_shrinks_looser_kinds
 # #2039: known failure, IB-25
 tests.test_spec_intended_design::test_every_compaction_restores_locked_rules_then_core_beliefs
-# #2040: known failure, IB-26
-tests.test_spec_intended_design::test_memories_that_stop_helping_fade_and_locked_rules_never_do
 # #2041: known failure, IB-27
 tests.test_spec_intended_design::test_lock_overflow_keeps_the_closest_rules_a_hook_can_block_and_nothing_autolocks
 # #2042: known failure, IB-28

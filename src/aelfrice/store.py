@@ -6495,6 +6495,37 @@ class MemoryStore:
         )
         return {str(r[0]) for r in cur.fetchall()}
 
+    @staticmethod
+    def _positive_feedback_source_filter(
+        exclude_sources: Iterable[str],
+        exclude_prefixes: Iterable[str],
+    ) -> tuple[str, list[object]]:
+        """Build SQL predicates excluding non-evidence feedback sources."""
+        names = sorted(set(exclude_sources))
+        prefixes = sorted(set(exclude_prefixes))
+        if "" in prefixes:
+            raise ValueError("exclude_prefixes holds an empty prefix")
+        clauses = ""
+        params: list[object] = []
+        if names:
+            clauses += f" AND source NOT IN ({','.join('?' * len(names))})"
+            params.extend(names)
+        for prefix in prefixes:
+            # substr, not LIKE: LIKE folds ASCII case and reads `_` and
+            # `%` in the prefix as wildcards.
+            clauses += " AND substr(source, 1, ?) != ?"
+            params.extend((len(prefix), prefix))
+        return clauses, params
+
+    @staticmethod
+    def _parse_iso_utc(ts: str) -> datetime:
+        """Parse an ISO-8601 timestamp into an aware UTC datetime."""
+        normalized = ts[:-1] + "+00:00" if ts.endswith("Z") else ts
+        dt = datetime.fromisoformat(normalized)
+        if dt.tzinfo is None:
+            return dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+
     def list_beliefs_with_positive_feedback(
         self,
         *,
@@ -6513,25 +6544,182 @@ class MemoryStore:
         `--source` label, so #1782 names the sources to leave out rather
         than the ones to count.
         """
-        names = sorted(set(exclude_sources))
-        prefixes = sorted(set(exclude_prefixes))
-        if "" in prefixes:
-            raise ValueError("exclude_prefixes holds an empty prefix")
+        clauses, params = self._positive_feedback_source_filter(
+            exclude_sources, exclude_prefixes,
+        )
         sql = (
             "SELECT DISTINCT belief_id FROM feedback_history "
             "WHERE valence > 0"
+            f"{clauses}"
         )
-        params: list[object] = []
-        if names:
-            sql += f" AND source NOT IN ({','.join('?' * len(names))})"
-            params.extend(names)
-        for prefix in prefixes:
-            # substr, not LIKE: LIKE folds ASCII case and reads `_` and
-            # `%` in the prefix as wildcards.
-            sql += " AND substr(source, 1, ?) != ?"
-            params.extend((len(prefix), prefix))
         cur = self._conn.execute(sql, params)
         return {str(r[0]) for r in cur.fetchall()}
+
+    def list_session_injected_beliefs(self, session_id: str) -> list[Belief]:
+        """Distinct active, unlocked beliefs injected in `session_id`, sorted."""
+        cur = self._conn.execute(
+            """
+            SELECT b.*
+            FROM beliefs b
+            WHERE b.valid_to IS NULL
+              AND b.lock_level != ?
+              AND EXISTS (
+                  SELECT 1 FROM injection_events ie
+                  WHERE ie.session_id = ? AND ie.belief_id = b.id
+              )
+            ORDER BY b.id ASC
+            """,
+            (LOCK_USER, session_id),
+        )
+        return [_row_to_belief(r) for r in cur.fetchall()]
+
+    def session_fade_feedback_summary(
+        self,
+        session_id: str,
+        belief_ids: Sequence[str],
+        *,
+        exclude_use_sources: Iterable[str] = (),
+        exclude_use_prefixes: Iterable[str] = (),
+        fade_source: str,
+        revert_source: str,
+        fade_prefix: str,
+        revert_prefix: str,
+    ) -> dict[str, tuple[bool, float, bool, float]]:
+        """Summarize session feedback state for `belief_ids` in one scan.
+
+        Returns ``{belief_id: (helped, faded_amount, reverted, neg_amount)}``:
+        - ``helped``: True if positive direct-use feedback landed after the
+          session's `feedback_history.id` watermark (or `MIN(injected_at)`
+          fallback when no watermark row exists). Because `feedback_history`
+          carries no `session_id` column, the watermark separates sequential
+          sessions in the same UTC second; concurrent overlapping sessions
+          share the feedback log.
+        - ``faded_amount``: total ``abs(valence)`` on rows matching
+          ``fade_source``.
+        - ``reverted``: True if any row matches ``revert_source``.
+        - ``neg_amount``: total ``abs(valence)`` on negative non-fade rows
+          landing after the session watermark/cutoff.
+        """
+        if not belief_ids:
+            return {}
+        watermark: int | None = None
+        try:
+            wm = self._conn.execute(
+                "SELECT min_feedback_id FROM session_fade_watermarks "
+                "WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+            if wm is not None:
+                watermark = int(wm[0])
+        except sqlite3.OperationalError as exc:
+            if "no such table" not in str(exc).lower():
+                raise
+        cutoff: datetime | None = None
+        if watermark is None:
+            first_row = self._conn.execute(
+                "SELECT MIN(injected_at) FROM injection_events "
+                "WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+            if first_row is not None and first_row[0] is not None:
+                cutoff = self._parse_iso_utc(
+                    str(first_row[0]),
+                ).replace(microsecond=0)
+
+        excl_sources = frozenset(exclude_use_sources)
+        excl_prefixes = tuple(exclude_use_prefixes)
+        helped: dict[str, bool] = {}
+        faded_amount: dict[str, float] = {}
+        reverted: dict[str, bool] = {}
+        neg_amount: dict[str, float] = {}
+
+        ids_json = json.dumps(list(belief_ids))
+        rows = self._conn.execute(
+            """
+            SELECT id, belief_id, valence, source, created_at
+            FROM feedback_history
+            WHERE belief_id IN (SELECT je.value FROM json_each(?) je)
+            """,
+            (ids_json,),
+        ).fetchall()
+        for r in rows:
+            bid = str(r["belief_id"])
+            src = str(r["source"])
+            val = float(r["valence"])
+            if src == fade_source:
+                faded_amount[bid] = faded_amount.get(bid, 0.0) + abs(val)
+                continue
+            if src == revert_source:
+                reverted[bid] = True
+                continue
+            if watermark is not None:
+                in_session = int(r["id"]) > watermark
+            elif cutoff is not None:
+                try:
+                    in_session = self._parse_iso_utc(str(r["created_at"])) >= cutoff
+                except ValueError:
+                    in_session = False
+            else:
+                in_session = False
+            if not in_session:
+                continue
+            if val > 0.0:
+                if src not in excl_sources and not src.startswith(excl_prefixes):
+                    helped[bid] = True
+            elif val < 0.0:
+                if not (
+                    src.startswith(fade_prefix) or src.startswith(revert_prefix)
+                ):
+                    neg_amount[bid] = neg_amount.get(bid, 0.0) + abs(val)
+
+        return {
+            bid: (
+                helped.get(bid, False),
+                faded_amount.get(bid, 0.0),
+                reverted.get(bid, False),
+                neg_amount.get(bid, 0.0),
+            )
+            for bid in belief_ids
+        }
+
+    def revert_session_fade(
+        self,
+        belief_id: str,
+        delta_beta: float,
+        *,
+        min_beta: float = 0.5,
+        source: str,
+        now: str,
+    ) -> bool:
+        """Undo a tentative same-session fade when positive feedback arrives later."""
+        if delta_beta <= 0.0:
+            raise ValueError("delta_beta must be positive")
+        if not source:
+            raise ValueError("source must be a non-empty string")
+        with self.transaction(immediate=True):
+            row = self._conn.execute(
+                "SELECT beta, lock_level FROM beliefs WHERE id = ?",
+                (belief_id,),
+            ).fetchone()
+            if row is None or str(row["lock_level"]) == LOCK_USER:
+                return False
+            prior_beta = float(row["beta"])
+            new_beta = max(min_beta, prior_beta - delta_beta)
+            actual_reverted = prior_beta - new_beta
+            if actual_reverted <= 0.0:
+                return False
+            self._conn.execute(
+                "UPDATE beliefs SET beta = ? WHERE id = ? AND lock_level != ?",
+                (new_beta, belief_id, LOCK_USER),
+            )
+            self._bump_belief_version(belief_id)
+            self.insert_feedback_event(
+                belief_id=belief_id,
+                valence=actual_reverted,
+                source=source,
+                created_at=now,
+            )
+            return True
     # --- Deferred feedback queue (v1.6+, #191) ---------------------------
 
     def enqueue_deferred_feedback(
@@ -6607,6 +6795,22 @@ class MemoryStore:
     # byte-identical column values (same determinism property as
     # `meta_beliefs.encode_signal_weights`).
 
+    def _ensure_session_fade_watermarks_table(self) -> None:
+        """Lazily create `session_fade_watermarks` outside `_SCHEMA`.
+
+        Kept out of `_SCHEMA` so `MemoryStore.__init__` adds zero DDL
+        statements on store open (#2040 / store_open_cost).
+        """
+        self._conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS session_fade_watermarks (
+                session_id      TEXT PRIMARY KEY,
+                min_feedback_id INTEGER NOT NULL,
+                created_at      TEXT NOT NULL
+            )
+            """
+        )
+
     def record_injection_event(
         self,
         *,
@@ -6637,6 +6841,19 @@ class MemoryStore:
             raise ValueError("source must be a non-empty string")
         encoded_consumers = json.dumps(
             sorted(set(active_consumers)), separators=(",", ":"),
+        )
+        self._ensure_session_fade_watermarks_table()
+        self._conn.execute(
+            """
+            INSERT OR IGNORE INTO session_fade_watermarks
+                (session_id, min_feedback_id, created_at)
+            VALUES (
+                ?,
+                COALESCE((SELECT MAX(id) FROM feedback_history), 0),
+                ?
+            )
+            """,
+            (session_id, injected_at),
         )
         cur = self._conn.execute(
             """

@@ -30,6 +30,7 @@ from aelfrice.doctor import FEEDBACK_SOURCE_RETENTION_PROMOTION
 from aelfrice.feedback import (
     ENV_VALENCE_PROPAGATION,
     PROPAGATION_SOURCE_PREFIX,
+    SESSION_FADE_REVERT_SOURCE_PREFIX,
     apply_feedback,
 )
 from aelfrice.ingest import ingest_jsonl, turn_sha, user_turn_key
@@ -535,7 +536,10 @@ def test_automatic_sources_match_their_writers() -> None:
         sentiment_feedback.SENTIMENT_INFERRED_SOURCE,
         clamp_ghosts.CLAMP_SOURCE,
     }
-    assert AUTOMATIC_FEEDBACK_SOURCE_PREFIXES == (PROPAGATION_SOURCE_PREFIX,)
+    assert AUTOMATIC_FEEDBACK_SOURCE_PREFIXES == (
+        PROPAGATION_SOURCE_PREFIX,
+        SESSION_FADE_REVERT_SOURCE_PREFIX,
+    )
 
 
 # Every place under src/aelfrice that writes a feedback_history row, by
@@ -564,6 +568,9 @@ _FEEDBACK_WRITERS: dict[tuple[str, str], tuple[str, ...]] = {
     ("feedback.py", "apply_feedback"): (
         "the caller's source", "automatic: propagation:<source>",
     ),
+    ("feedback.py", "fade_unused_session_beliefs"): (
+        "automatic: session_fade:<session_id>",
+    ),
     ("hook_search.py", "record_retrieval"): ("automatic: hook",),
     ("promotion.py", "devalidate"): ("audit: promotion label, 0",),
     ("promotion.py", "promote"): ("audit: promotion label, 0",),
@@ -591,6 +598,9 @@ _FEEDBACK_WRITERS: dict[tuple[str, str], tuple[str, ...]] = {
         "audit: wonder_gc, prune_noise, scheduled_prompt or claude_memory"
         ":retire, 0",
         "audit: lock:retire, 0",
+    ),
+    ("store.py", "MemoryStore.revert_session_fade"): (
+        "automatic: session_fade_reverted:<session_id>",
     ),
     ("store.py", "MemoryStore.soft_delete_belief"): ("audit: lock:retire, 0",),
     ("store.py", "MemoryStore.sweep_expired_locks"): ("audit: lock:expire, 0",),

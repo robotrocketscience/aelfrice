@@ -96,6 +96,12 @@ MANIFEST: dict[str, tuple[str, str]] = {
         "the intended evidence path. `SET alpha = alpha + ?` evaluated by "
         "SQLite, so concurrent writers cannot lose each other's events",
     ),
+    "store.py::revert_session_fade::sql": (
+        MOVES,
+        "reverts a same-session tentative fade on beta (clamped at 0.5 and "
+        "skipping user-locked beliefs) when positive use feedback arrives "
+        "later in the same session, writing a signed reversing audit row",
+    ),
     "store.py::_maybe_consolidate_content_hash_duplicates::sql": (
         SUMS,
         "collapses a duplicate group onto the canonical row by SUMMING the "
