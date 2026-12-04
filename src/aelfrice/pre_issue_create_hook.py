@@ -47,8 +47,9 @@ import shlex
 import subprocess
 import sys
 from pathlib import Path
-from typing import Callable
+from typing import Callable, cast
 
+from aelfrice import feature_sites
 from aelfrice.stream_encoding import ensure_utf8_streams, read_payload_text
 
 # ---------------------------------------------------------------------------
@@ -362,6 +363,7 @@ def run_guard(
         return 0
     if os.environ.get("AELFRICE_NO_PRE_ISSUE_GUARD") == "1":
         return 0
+    feature_sites.ran("H08")
 
     # --- Gate on tool_name ---------------------------------------------------
     if stdin_json.get("tool_name") != "Bash":
@@ -435,6 +437,8 @@ def run_guard(
     top = above_threshold[:TOP_N_CANDIDATES]
     msg = _format_block_message(title, top)
     print(msg, file=_stderr)  # type: ignore[arg-type]
+    # Stage 0, H08 delivered: the block reaches the model on exit 2.
+    feature_sites.delivered("H08")
     return 2
 
 
@@ -455,7 +459,11 @@ def main() -> None:
         sys.exit(0)
     if not isinstance(payload, dict):
         sys.exit(0)
-    rc = run_guard(payload)
+    feature_sites.begin_payload_hook("K07", cast(dict[str, object], payload))
+    try:
+        rc = run_guard(payload)
+    finally:
+        feature_sites.finish()
     sys.exit(rc)
 
 

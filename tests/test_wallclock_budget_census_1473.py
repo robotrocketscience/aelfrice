@@ -82,6 +82,13 @@ KNOWN: frozenset[str] = frozenset(
         "tests/test_logger_paste_fields_1955.py::test_handler_is_fast_on_many_opener_spellings_and_closers",
         # Stubs every git call, so it times only the projector's own code (#1853).
         "tests/test_working_state.py::TestLatency::test_projector_own_time_with_git_stubbed",
+        # A stage 0 test that also runs in CI; it polls lsof against the clock
+        # while it holds the counters lock, and its floor of 20 checks that the
+        # lock wait is counted in counter_ms, not a speed budget.
+        "tests/stage0/test_s0_20_latency.py::test_s0_20_f_lock_hold_counts_in_counter_ms",
+        # A stage 0 test that also runs in CI; its floor of 20 checks that the
+        # store-list lock wait is counted in join_ms, not a speed budget.
+        "tests/stage0/test_s0_20b_lock_bound.py::test_s0_20_f_store_list_hold_counts_in_join_ms",
     }
 )
 

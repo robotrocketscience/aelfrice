@@ -67,7 +67,10 @@ _DESELECTED = (
 
 # The pytest command's test selection, in order. Every other token must be a
 # report flag, which changes what the log shows and not what runs.
-_SELECTION = ["tests/", "--ignore=tests/e2e", "--deselect", _DESELECTED]
+# `tests/stage0` runs in the parallel `stage0` job of `ci.yml`.
+_SELECTION = [
+    "tests/", "--ignore=tests/e2e", "--ignore=tests/stage0", "--deselect", _DESELECTED,
+]
 _REPORT_FLAGS = {"-q", "-rfEsxX", "--durations=25"}
 
 # The `derived-figures` gate command, verbatim. A path argument replaces the
@@ -684,3 +687,51 @@ def test_no_default_or_step_shell_wraps_a_run_line() -> None:
         if re.match(r"\s*(?:-\s+)?(?:defaults|shell):", line)
     ]
     assert found == [], found
+
+
+def test_stage0_job_mirrors_pytest_matrix_image_and_reporting() -> None:
+    """`stage0` runs `tests/stage0` on the same pinned image and matrix as
+    `pytest`, uploads its own JUnit report on failure, and cannot silently
+    pass on `continue-on-error`."""
+    keys = _job_keys("stage0")
+    assert "name" not in keys, keys
+    assert "continue-on-error" not in keys, keys
+    assert keys.get("runs-on") == "ubuntu-24.04", keys
+    assert keys.get("timeout-minutes") == "30", keys
+    strategy = [line.strip() for line in _block("strategy", 4, "stage0")]
+    key, values = _matrix("stage0")
+    assert (key, values) == _matrix(), (key, values)
+    assert strategy == [
+        "fail-fast: false",
+        "matrix:",
+        f"{key}: [{', '.join(repr(v) for v in values)}]",
+    ], strategy
+    assert {f"stage0 ({v})" for v in values} <= FLOOR_NAMES
+    found_coe = [
+        line.strip() for line in _job_lines("stage0") if "continue-on-error:" in line
+    ]
+    assert found_coe == [], found_coe
+    steps = _steps("stage0")
+    suite_steps = [
+        s for s in steps
+        if (_field(s, "run") or "").startswith("uv run pytest tests/stage0 ")
+    ]
+    assert len(suite_steps) == 1, f"expected one stage0 pytest step, got {len(suite_steps)}"
+    run = _field(suite_steps[0], "run") or ""
+    m = re.search(r"--junitxml=((?:\$\{\{[^}]*\}\}|\S)+)", run)
+    assert m, f"the stage0 step writes no JUnit report: {run!r}"
+    junit = m.group(1)
+    assert junit == f"stage0-junit-${{{{ matrix.{key} }}}}.xml", junit
+    tokens = run.replace(f"--junitxml={junit}", "").split()
+    for flag in ("tests/stage0", "-q", "-rfEsxX", "--durations=25"):
+        assert flag in tokens, tokens
+    uploads = [
+        s for s in steps if "actions/upload-artifact@" in (_field(s, "uses") or "")
+    ]
+    assert len(uploads) == 1
+    assert _field(uploads[0], "if") == "always()"
+    assert _field(uploads[0], "path") == junit
+    assert _field(uploads[0], "name") == (
+        f"stage0-junit-${{{{ matrix.{key} }}}}-${{{{ github.sha }}}}"
+    )
+    assert steps.index(uploads[0]) > steps.index(suite_steps[0])

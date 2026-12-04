@@ -42,6 +42,7 @@ from aelfrice.models import EDGE_TEMPORAL_NEXT, Edge
 if TYPE_CHECKING:
     from collections.abc import Iterable, Sequence
 
+    from aelfrice.feature_counters import CounterRun
     from aelfrice.models import Belief
     from aelfrice.store import MemoryStore
 
@@ -178,6 +179,26 @@ class SpineWriteReport:
     n_skipped_existing: int
 
 
+def _count_line(row: str, event: str) -> None:
+    """Write `row`'s `event` line when this process's counter run may.
+
+    Shared code never imports `aelfrice.feature_counters`: it reads the
+    module only when counter code has already loaded it, and the run's
+    `writes` check keeps the line to the stages and commands the design
+    names. At most one line per run for each row and event. Any error
+    from counter code is dropped, so counting never changes the caller.
+    """
+    fc = sys.modules.get("aelfrice.feature_counters")
+    if fc is None:
+        return
+    try:
+        run: CounterRun | None = fc.current_run()
+        if run is not None and run.writes(row):
+            run.record(row, event, once=True)
+    except Exception:  # noqa: BLE001 - counting never changes the caller
+        return
+
+
 def write_temporal_spine(
     store: "MemoryStore",
     *,
@@ -204,6 +225,8 @@ def write_temporal_spine(
     Stdlib-only: no LLM, no embedding. O(1) per belief (one indexed
     predecessor lookup + one edge insert).
     """
+    # W01 ran: ingest calls this only with the writer's switch on.
+    _count_line("W01", "ran")
     n_seen = 0
     n_written = 0
     n_no_session = 0
@@ -239,6 +262,8 @@ def write_temporal_spine(
         ))
         n_written += 1
 
+    if n_written:
+        _count_line("W01", "delivered")
     return SpineWriteReport(
         n_beliefs_seen=n_seen,
         n_edges_written=n_written,

@@ -27,3 +27,28 @@ from typing import Final
 
 ENV_SESSIONSTART_RECAP: Final[str] = "AELFRICE_SESSIONSTART_RECAP"
 """Set to '0' to suppress the SessionStart belief-write recap line."""
+
+# Stage 0: `aelf status` (`feature_status`) reads the four switches below to
+# fill its State column. Importing them from `hook` or `hook_agent_context`
+# closed `cli -> feature_status -> hook -> cli`, so they live here and those
+# modules still bind them.
+
+AUTOLOCK_ENV_VAR: Final[str] = "AELF_AUTOLOCK_CORRECTIONS"
+"""When set to a truthy value (1/true/yes/on, case-insensitive), the Stop
+hook auto-locks every session-scoped correction candidate it finds and
+logs each lock to stderr instead of printing the prompt. Default off:
+locking is meaning-bearing and should not happen silently."""
+
+CORE_GATE_SESSION_END_ENV: Final[str] = "AELFRICE_CORE_GATE_SESSION_END"
+"""Override for the session-end classifier batch, which is off by default
+(#1740). `0`/`false`/`no`/`off`
+turns it off and `1`/`true`/`yes`/`on` turns it on, overriding the TOML
+key in both directions; any other value falls through to the key."""
+
+ENV_WONDER_AUTOGC: Final[str] = "AELFRICE_WONDER_AUTOGC"
+"""Set to 0/false/no/off to stop the once-per-SessionStart wonder GC."""
+
+ENV_AGENT_CONTEXT: Final[str] = "AELFRICE_AGENT_CONTEXT"
+"""Kill switch for the subagent context hook: set to 0/false/no/off to
+disable injection entirely (byte-identical passthrough). Unset or any
+other value = enabled."""

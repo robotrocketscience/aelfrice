@@ -81,7 +81,7 @@ def _env_override(env: Mapping[str, str]) -> bool | None:
     return None
 
 
-def _read_toml(start: Path | None) -> bool | None:
+def _read_toml(start: Path | None, *, quiet: bool = False) -> bool | None:
     """`[ingest] capture_print_mode` from the nearest `.aelfrice.toml`.
 
     None on a missing file, section, or key, on an unreadable directory
@@ -89,14 +89,15 @@ def _read_toml(start: Path | None) -> bool | None:
     included), and on a non-bool value. Bytes that are not UTF-8 are
     replaced before parsing, so a stray byte in a comment does not hide
     the key. Never raises:
-    both callers run inside hooks.
+    both callers run inside hooks. `quiet` drops the stderr warnings.
     """
     serr: IO[str] = sys.stderr
     try:
         candidate = discover_config(start)
     except (OSError, ValueError) as exc:  # ValueError: a NUL in the path
-        print(f"aelfrice print_mode: cannot look for .aelfrice.toml: {exc}",
-              file=serr)
+        if not quiet:
+            print(f"aelfrice print_mode: cannot look for .aelfrice.toml: {exc}",
+                  file=serr)
         return None
     if candidate is None:
         return None
@@ -105,11 +106,12 @@ def _read_toml(start: Path | None) -> bool | None:
             candidate.read_bytes().decode("utf-8", errors="replace"),
         )
     except (OSError, tomllib.TOMLDecodeError, RecursionError) as exc:
-        print(
-            f"aelfrice print_mode: cannot read {CAPTURE_KEY} in "
-            f"{candidate}: {exc}",
-            file=serr,
-        )
+        if not quiet:
+            print(
+                f"aelfrice print_mode: cannot read {CAPTURE_KEY} in "
+                f"{candidate}: {exc}",
+                file=serr,
+            )
         return None
     section: Any = parsed.get(SECTION, {})
     if not isinstance(section, dict):
@@ -122,18 +124,20 @@ def is_print_mode_capture_enabled(
     *,
     start: Path | None = None,
     env: Mapping[str, str] | None = None,
+    quiet: bool = False,
 ) -> bool:
     """Whether headless sessions are captured. Default False.
 
     The environment variable wins over the TOML key. `env` defaults to
     `os.environ`; pass a mapping to keep a caller off the ambient
-    environment.
+    environment. `quiet` reads without printing a warning for a TOML
+    file that can't be found or read; that case still counts as off.
     """
     env_map = env if env is not None else os.environ
     override = _env_override(env_map)
     if override is not None:
         return override
-    toml_value = _read_toml(start)
+    toml_value = _read_toml(start, quiet=quiet)
     if toml_value is not None:
         return toml_value
     return False

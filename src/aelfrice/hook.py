@@ -93,6 +93,30 @@ from aelfrice.hook_audit import (
 from aelfrice.hook_audit import (
     user_prompt_submit_telemetry_path as user_prompt_submit_telemetry_path,
 )
+# The `[user_prompt_submit_hook]` config and the `[core_gate] session_end`
+# TOML names moved to `hook_audit` for the same reason: `aelf status` reads
+# them, and importing them from here closed `cli -> feature_status -> hook
+# -> cli`. Re-exported for the call sites below and existing callers.
+from aelfrice.hook_audit import (
+    CORE_GATE_CONFIG_SECTION as CORE_GATE_CONFIG_SECTION,
+)
+from aelfrice.hook_audit import (
+    CORE_GATE_SESSION_END_KEY as CORE_GATE_SESSION_END_KEY,
+)
+from aelfrice.hook_audit import (
+    DEFAULT_CONV_AWARE_ENABLED as DEFAULT_CONV_AWARE_ENABLED,
+)
+from aelfrice.hook_audit import (
+    DEFAULT_CONV_AWARE_WEIGHT as DEFAULT_CONV_AWARE_WEIGHT,
+)
+from aelfrice.hook_audit import (
+    DEFAULT_CONV_AWARE_WINDOW as DEFAULT_CONV_AWARE_WINDOW,
+)
+from aelfrice.hook_audit import MAX_CONV_AWARE_WEIGHT as MAX_CONV_AWARE_WEIGHT
+from aelfrice.hook_audit import UserPromptSubmitConfig as UserPromptSubmitConfig
+from aelfrice.hook_audit import (
+    load_user_prompt_submit_config as load_user_prompt_submit_config,
+)
 from aelfrice.stream_encoding import ensure_utf8_streams, read_payload_text
 
 try:
@@ -259,6 +283,16 @@ def _lazy(name: str) -> Any:
     )
 
 
+_ENV_NAMES_FROM_ENV_NAMES: Final[frozenset[str]] = frozenset({
+    "AUTOLOCK_ENV_VAR",
+    "CORE_GATE_SESSION_END_ENV",
+    "ENV_WONDER_AUTOGC",
+})
+"""Switch names this module used to define, now in `env_names` so
+`feature_status` reads them without importing this module (that import
+closed `cli -> feature_status -> hook -> cli`)."""
+
+
 def __getattr__(name: str) -> Any:
     """PEP 562 fallback for the deferred names (#1527).
 
@@ -266,12 +300,126 @@ def __getattr__(name: str) -> Any:
     `monkeypatch.setattr(hook, "search_for_prompt", ...)` -- which reads the
     old value before it writes -- would raise AttributeError on a module that
     has not resolved the name yet.
+
+    It also serves the switch names that moved to `env_names`
+    (`_ENV_NAMES_FROM_ENV_NAMES`), so `hook.AUTOLOCK_ENV_VAR` keeps working
+    without a module-scope import that would add a module to the
+    `import aelfrice.hook` count `test_hook_import_cost_1351` pins.
     """
     if name in _LAZY_RETRIEVAL_NAMES:
         return _lazy(name)
+    if name in _ENV_NAMES_FROM_ENV_NAMES:
+        from aelfrice import env_names  # noqa: PLC0415
+
+        return getattr(env_names, name)
     raise AttributeError(
         f"module {__name__!r} has no attribute {name!r}"
     )
+
+
+# ---------------------------------------------------------------------------
+# Feature counters (stage 0)
+# ---------------------------------------------------------------------------
+#
+# The four console scripts this module serves (K01, K03, K04, K09) begin a
+# counter run in their `main_*` entry point, so a test that calls
+# `user_prompt_submit()` or `stop()` in process writes no counter line.
+# `aelfrice.feature_counters` is imported only there, after the start time
+# is read. Every site below goes through `_count`, which loads nothing
+# unless that module is already loaded, so `import aelfrice.hook` and an
+# in-process fire keep their module counts (#1351, #1527).
+
+_FEATURE_COUNTERS_MODULE: Final[str] = "aelfrice.feature_counters"
+
+
+def _counters_begin(stage: str) -> None:
+    """Begin this hook process's counter run. Fail-soft.
+
+    The counter module resolves the store, so the lookup is timed as
+    counter code; the clock starts before its first import.
+    """
+    try:
+        from aelfrice import feature_sites  # noqa: PLC0415
+    except Exception:
+        return
+    feature_sites.begin_hook(stage, started=time.perf_counter())
+
+
+_feature_sites_mod: Any = None
+"""`aelfrice.feature_sites`, cached once a counter run exists."""
+
+
+def _fsites() -> Any:
+    """`aelfrice.feature_sites`, or None when this process runs no counters."""
+    global _feature_sites_mod
+    if _feature_sites_mod is None:
+        if _FEATURE_COUNTERS_MODULE not in sys.modules:
+            return None
+        try:
+            from aelfrice import feature_sites  # noqa: PLC0415
+        except Exception:
+            return None
+        _feature_sites_mod = feature_sites
+    return _feature_sites_mod
+
+
+def _count(row: str, event: str = "ran", *, once: bool = False) -> None:
+    """Write one counters-log line for `row` when the run may. Fail-soft."""
+    fs = _fsites()
+    if fs is not None:
+        fs.record(row, event, once=once)
+
+
+def _count_step(row: str) -> None:
+    """A step row's ran line, at most one per run."""
+    _count(row, "ran", once=True)
+
+
+def _tags_collecting() -> bool:
+    """True while this K01 run collects step tags (C01 on)."""
+    fs = _fsites()
+    return fs is not None and fs.collecting()
+
+
+def _count_check(row: str) -> bool:
+    """True when this run may write `row`'s lines."""
+    fs = _fsites()
+    return fs is not None and fs.record_check(row)
+
+
+def _block_step(row: str) -> None:
+    """Record that step `row` changed the prompt hook's block."""
+    fs = _fsites()
+    if fs is not None:
+        fs.block_step(row)
+
+
+def _tag_step(row: str, beliefs: Iterable[Any]) -> None:
+    """Tag beliefs that step `row` added or moved."""
+    fs = _fsites()
+    if fs is not None:
+        fs.tag(row, beliefs)
+
+
+def _counters_join() -> None:
+    """Join the store list after a read-write store open."""
+    fs = _fsites()
+    if fs is not None:
+        fs.join_store()
+
+
+def _counters_flush() -> None:
+    """Write buffered lines now, before a helper starts."""
+    fs = _fsites()
+    if fs is not None:
+        fs.flush()
+
+
+def _counters_finish() -> None:
+    """Flush the run's lines and write its timing line."""
+    fs = _fsites()
+    if fs is not None:
+        fs.finish()
 
 
 DEFAULT_HOOK_TOKEN_BUDGET: Final[int] = 1500
@@ -1959,160 +2107,8 @@ _CWD_KEY: Final[str] = "cwd"
 _SOURCE_KEY: Final[str] = "source"
 _SESSION_SOURCE_COMPACT: Final[str] = "compact"
 
-# ---------------------------------------------------------------------------
-# Per-hook configuration (#218 AC6)
-# ---------------------------------------------------------------------------
-
-_UPS_SECTION: Final[str] = "user_prompt_submit_hook"
-_COLLAPSE_KEY: Final[str] = "collapse_duplicate_hashes"
-_PROMPT_SHAPE_GATE_KEY: Final[str] = "prompt_shape_gate_enabled"
-# #909: conversation-aware retrieval. The live per-prompt UPS retrieval
-# BM25s the literal prompt only; when the topic vocabulary lives in the
-# dialog history (paraphrase / pronoun / numeric reference) and not in
-# the current prompt, the load-bearing thread scores ~0 lexically and is
-# never surfaced. Folding a SMALL window of recent turns into the query
-# restores it. Deliberately NOT the rebuilder's `turn_window_n` (default
-# 50): a large window re-buries the thread on topic-drift (empirically
-# verified). Small window + prompt-weighting keeps the current prompt
-# dominant and avoids dragging in stale topics.
-_CONV_AWARE_KEY: Final[str] = "conversation_aware_query_enabled"
-_CONV_AWARE_WINDOW_KEY: Final[str] = "conversation_aware_turn_window"
-_CONV_AWARE_WEIGHT_KEY: Final[str] = "conversation_aware_prompt_weight"
-# Default ON: this is the fix for #909, opt-out via config. Window kept
-# small; weight repeats the current prompt's tokens to keep its BM25
-# term-frequency contribution dominant over the appended turn text.
-DEFAULT_CONV_AWARE_ENABLED: Final[bool] = True
-DEFAULT_CONV_AWARE_WINDOW: Final[int] = 4
-DEFAULT_CONV_AWARE_WEIGHT: Final[int] = 3
-# Upper bound on the prompt weight. `_build_conversation_aware_query()`
-# materializes `[prompt] * weight`, so an unbounded value (e.g. a typo
-# like 100000) would balloon the FTS query on the UPS hot path and
-# violate the hook's non-blocking contract. Out-of-range values fall
-# back to the default, mirroring the < 1 floor handling.
-MAX_CONV_AWARE_WEIGHT: Final[int] = 8
-
-
-@dataclass(frozen=True)
-class UserPromptSubmitConfig:
-    """Configuration for the UserPromptSubmit hook.
-
-    Loaded from `.aelfrice.toml [user_prompt_submit_hook]` by
-    `load_user_prompt_submit_config()`. All fields default to OFF/safe
-    so missing config degrades gracefully.
-    """
-
-    collapse_duplicate_hashes: bool = False
-    prompt_shape_gate_enabled: bool = True
-    conversation_aware_query_enabled: bool = DEFAULT_CONV_AWARE_ENABLED
-    conversation_aware_turn_window: int = DEFAULT_CONV_AWARE_WINDOW
-    conversation_aware_prompt_weight: int = DEFAULT_CONV_AWARE_WEIGHT
-
-
-def load_user_prompt_submit_config(
-    start: Path | None = None,
-    *,
-    stderr: IO[str] | None = None,
-) -> UserPromptSubmitConfig:
-    """Walk up from `start` looking for `.aelfrice.toml`.
-
-    Returns the resolved `[user_prompt_submit_hook]` config. Missing
-    file / missing section / malformed TOML / wrong-typed values all
-    degrade to defaults with a stderr trace; never raises.
-    """
-    serr: IO[str] = stderr if stderr is not None else sys.stderr
-    # Shared discovery (#1304): inside a `config_discovery_scope`
-    # N readers cost one walk instead of N. Semantics unchanged —
-    # the loop this replaces already stopped at the first
-    # `.aelfrice.toml` it found and never continued past it.
-    candidate = discover_config(start)
-    if candidate is not None:
-        try:
-            raw = candidate.read_bytes()
-        except OSError as exc:
-            print(
-                f"aelfrice hook: cannot read {candidate}: {exc}",
-                file=serr,
-            )
-            return UserPromptSubmitConfig()
-        try:
-            parsed: dict[str, Any] = tomllib.loads(
-                raw.decode("utf-8", errors="replace"),
-            )
-        except tomllib.TOMLDecodeError as exc:
-            print(
-                f"aelfrice hook: malformed TOML in {candidate}: {exc}",
-                file=serr,
-            )
-            return UserPromptSubmitConfig()
-        section_obj: Any = parsed.get(_UPS_SECTION, {})
-        if not isinstance(section_obj, dict):
-            return UserPromptSubmitConfig()
-        section = cast(dict[str, Any], section_obj)
-        collapse_obj: Any = section.get(_COLLAPSE_KEY, False)
-        if not isinstance(collapse_obj, bool):
-            print(
-                f"aelfrice hook: ignoring [{_UPS_SECTION}] "
-                f"{_COLLAPSE_KEY} in {candidate} (expected bool)",
-                file=serr,
-            )
-            collapse_obj = False
-        gate_obj: Any = section.get(_PROMPT_SHAPE_GATE_KEY, True)
-        if not isinstance(gate_obj, bool):
-            print(
-                f"aelfrice hook: ignoring [{_UPS_SECTION}] "
-                f"{_PROMPT_SHAPE_GATE_KEY} in {candidate} (expected bool)",
-                file=serr,
-            )
-            gate_obj = True
-        conv_obj: Any = section.get(
-            _CONV_AWARE_KEY, DEFAULT_CONV_AWARE_ENABLED,
-        )
-        if not isinstance(conv_obj, bool):
-            print(
-                f"aelfrice hook: ignoring [{_UPS_SECTION}] "
-                f"{_CONV_AWARE_KEY} in {candidate} (expected bool)",
-                file=serr,
-            )
-            conv_obj = DEFAULT_CONV_AWARE_ENABLED
-        window_obj: Any = section.get(
-            _CONV_AWARE_WINDOW_KEY, DEFAULT_CONV_AWARE_WINDOW,
-        )
-        # bool is a subclass of int — reject it explicitly so a
-        # stray `true` doesn't silently become window=1.
-        if not isinstance(window_obj, int) or isinstance(
-            window_obj, bool,
-        ) or window_obj < 0:
-            print(
-                f"aelfrice hook: ignoring [{_UPS_SECTION}] "
-                f"{_CONV_AWARE_WINDOW_KEY} in {candidate} "
-                f"(expected non-negative int)",
-                file=serr,
-            )
-            window_obj = DEFAULT_CONV_AWARE_WINDOW
-        weight_obj: Any = section.get(
-            _CONV_AWARE_WEIGHT_KEY, DEFAULT_CONV_AWARE_WEIGHT,
-        )
-        if (
-            not isinstance(weight_obj, int)
-            or isinstance(weight_obj, bool)
-            or weight_obj < 1
-            or weight_obj > MAX_CONV_AWARE_WEIGHT
-        ):
-            print(
-                f"aelfrice hook: ignoring [{_UPS_SECTION}] "
-                f"{_CONV_AWARE_WEIGHT_KEY} in {candidate} "
-                f"(expected int in [1, {MAX_CONV_AWARE_WEIGHT}])",
-                file=serr,
-            )
-            weight_obj = DEFAULT_CONV_AWARE_WEIGHT
-        return UserPromptSubmitConfig(
-            collapse_duplicate_hashes=collapse_obj,
-            prompt_shape_gate_enabled=gate_obj,
-            conversation_aware_query_enabled=conv_obj,
-            conversation_aware_turn_window=window_obj,
-            conversation_aware_prompt_weight=weight_obj,
-        )
-    return UserPromptSubmitConfig()
+# The `[user_prompt_submit_hook]` config (#218 AC6) lives in `hook_audit`
+# and is bound at the top of this module.
 
 
 def _dedup_by_content_hash(hits: list[Belief]) -> list[Belief]:
@@ -2413,8 +2409,12 @@ def _write_hook_audit_record(
     source: str | None = None,
     config: HookAuditConfig | None = None,
     stderr: IO[str] | None = None,
-) -> None:
+) -> bool:
     """Build and append a hook-audit record. Fail-soft.
+
+    Returns True when the record reached the append (the audit is on and
+    the store is a file), so a caller can pair a counters-log line with
+    the row.
 
     No-op when audit is disabled by config. The record captures the
     full rendered block so a reviewer can see *exactly* what the hook
@@ -2456,14 +2456,14 @@ def _write_hook_audit_record(
     """
     cfg = config if config is not None else load_hook_audit_config(stderr=stderr)
     if not cfg.enabled:
-        return
+        return False
     try:
         p = db_path()
         if str(p) == ":memory:":
-            return
+            return False
         audit_path = _audit_path_for_db(p)
     except Exception:
-        return
+        return False
     record: dict[str, object] = {
         "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "hook": hook,
@@ -2477,6 +2477,8 @@ def _write_hook_audit_record(
         record["session_id"] = session_id
     if beliefs is not None:
         record["beliefs"] = [_serialize_belief_for_audit(b) for b in beliefs]
+    if hook == AUDIT_HOOK_USER_PROMPT_SUBMIT:
+        _add_step_fields(record)
     if latency_ms is not None:
         record["latency_ms"] = int(latency_ms)
     if prompt_shape_gate_skip is not None:
@@ -2498,6 +2500,30 @@ def _write_hook_audit_record(
     if source:
         record["source"] = source
     _append_audit(audit_path, record, cfg.max_bytes, stderr=stderr)
+    return True
+
+
+def _add_step_fields(record: dict[str, object]) -> None:
+    """Add the stage 0 step tags and block-level field to a prompt row.
+
+    Only while the run collects them (K01 with C01 on): each belief
+    record gains `steps`, the steps that added or moved it, and the row
+    gains `block_steps`, the steps that changed the block. Fail-soft.
+    """
+    fs = _fsites()
+    if fs is None or not fs.collecting():
+        return
+    try:
+        for rec in cast(list[dict[str, object]], record.get("beliefs") or []):
+            steps = fs.belief_steps(str(rec.get("id")))
+            if steps is not None:
+                rec[fs.BELIEF_STEPS_KEY] = steps
+        block = fs.block_steps()
+        if block is not None:
+            record[fs.BLOCK_STEPS_KEY] = block
+    except Exception:
+        # Fail-soft: step tags never alter prompt output or audit writes.
+        pass
 
 
 def _last_sidecar_outcome() -> str | None:
@@ -3189,7 +3215,16 @@ def user_prompt_submit(
         # binds `outcome` to a `BlockCeilingOutcome` further down, and a
         # second annotation on the same name is a type error rather than
         # a shadow.
+        # Stage 0: collect step tags and the block-level field for this
+        # fire's audit row, while the run writes K01's rows (C01 on).
+        _fs_begin = _fsites()
+        if _fs_begin is not None:
+            _fs_begin.begin_tags()
         command_outcome: CommandOutcome | None = None
+        # Stage 0: A02 (typed command) and A04 (session-start sub-block)
+        # are reached on every fire with a parsed prompt.
+        _count_step("A02")
+        _count_step("A04")
         try:
             command_outcome = execute_aelf_command(
                 prompt, session_id=session_id, stderr=serr
@@ -3198,6 +3233,8 @@ def user_prompt_submit(
             # Belt for the executor's own net. A command must never cost
             # this prompt its memory injection.
             command_outcome = None
+        if command_outcome is not None and command_outcome.took_effect:
+            _count("A02", "delivered", once=True)
         if command_outcome is not None:
             # #1622: record the outcome HERE, before anything else in the
             # turn can fail. The retrieval below can raise or be killed at
@@ -3302,6 +3339,7 @@ def user_prompt_submit(
             if str(p) != ":memory:":
                 p.parent.mkdir(parents=True, exist_ok=True)
                 ups_store = MemoryStore(str(p))
+                _counters_join()
         except Exception:
             ups_store = None
         # #578: detect first prompt of a new session and build the
@@ -3325,6 +3363,7 @@ def user_prompt_submit(
                 )
                 cadence_resume_block = _maybe_read_cadence_resume(serr)
                 if cadence_resume_block:
+                    _block_step("P14")
                     if session_start_block:
                         session_start_block = (
                             cadence_resume_block + "\n\n" + session_start_block
@@ -3396,6 +3435,7 @@ def user_prompt_submit(
                     room_chars=max(0, ck_room),
                 )
                 if ck_body:
+                    _block_step("P14")
                     cadence_checkpoint_block = (
                         f"<cadence-checkpoint>\n{ck_body}\n</cadence-checkpoint>"
                     )
@@ -3445,6 +3485,7 @@ def user_prompt_submit(
         # by the category rerank below. Drives the <category-focus> note.
         category_focus: list[str] = []
         if config.prompt_shape_gate_enabled:
+            _count_step("L12")
             gate_skip, gate_reason = _should_skip_bm25(prompt)
         retrieve_start = time.monotonic()
         # Bound on every path, not only the retrieving one (CodeQL 566).
@@ -3489,6 +3530,7 @@ def user_prompt_submit(
             # `prompt`, not this augmented query.
             retrieval_query = prompt
             if config.conversation_aware_query_enabled:
+                _count_step("L13")
                 try:
                     payload_for_turns: dict[str, object] = (
                         cast(dict[str, object], json.loads(raw))
@@ -3528,7 +3570,21 @@ def user_prompt_submit(
             # so a belief the ceiling is about to delete collects the row
             # anyway. The write moved to the emit boundary below, where
             # the emitted set is known; this call is the read alone.
+            # Stage 0: the belief tags in this fire's audit row come from
+            # the fire's main retrieval on; the session-start and cadence
+            # retrievals above don't tag the row's beliefs.
+            _fs = _fsites()
+            _l13_tagging = False
+            if _fs is not None and _fs.collecting():
+                _fs.reset_belief_tags()
+                _l13_tagging = retrieval_query != prompt
             hits = _retrieve(retrieval_query, budget, store=ups_store)
+            if _l13_tagging:
+                # The conversation-aware query replaced the prompt, so it
+                # chose every belief retrieval returned past the locks.
+                _tag_step("L13", [h for h in hits if not _is_user_locked(h)])
+            # A01's lock count runs on every fire the gate doesn't skip.
+            _count_step("A01")
             # #858 defect 3: drop hits whose stored project_context is
             # non-empty AND does not match the active in-process
             # context. '' on either side means "no filter": legacy
@@ -3541,7 +3597,11 @@ def user_prompt_submit(
             # #856: drop beliefs the user has scope-out'd this session
             # BEFORE telemetry / dedup / format so downstream counts
             # reflect what was actually injected.
+            _count_step("A03")
+            _n_before_exclusions = len(hits)
             hits = _filter_session_exclusions(hits, session_id)
+            if len(hits) < _n_before_exclusions:
+                _block_step("A03")
             # #1126: category rerank-on-trigger. When a category fires
             # (always-on, or a keyword phrase in the prompt), lift its
             # member beliefs to the TOP of the retrieval output and pull in
@@ -3607,7 +3667,11 @@ def user_prompt_submit(
             hits_pre_dedup = list(hits)
             # AC6: optional dedup before formatting.
             if config.collapse_duplicate_hashes:
+                _count_step("P13")
+                _n_before_dedup = len(hits)
                 hits = _dedup_by_content_hash(hits)
+                if len(hits) < _n_before_dedup:
+                    _count("P13", "delivered", once=True)
             # #2023: two beliefs whose text differs only past the cap
             # render as the same element, so drop by the rendered text.
             # An exact repeat stays with the option above.
@@ -3680,10 +3744,15 @@ def user_prompt_submit(
             # (see injection_ledger's module docstring).
             already_rendered: frozenset[str] = frozenset()
             if _turn_differential_enabled():
+                _count_step("P12")
                 from aelfrice.injection_ledger import (  # noqa: PLC0415
                     read_rendered,
                 )
                 already_rendered = read_rendered(session_id)
+                if already_rendered and _tags_collecting() and any(
+                    h.id in already_rendered for h in hits
+                ):
+                    _block_step("P12")
             # #578: inject session-start sub-block on first prompt.
             if session_start_block:
                 body = _format_hits_with_session_start(
@@ -4172,6 +4241,9 @@ def user_prompt_submit(
                 ups_store.close()
             except Exception:
                 pass
+        _fs_end = _fsites()
+        if _fs_end is not None:
+            _fs_end.end_tags()
     return 0
 
 
@@ -4205,12 +4277,14 @@ def _maybe_phantom_opportunity_block(
         config = load_phantom_generation_config(start=cwd)
         if not config.enabled:
             return ""
+        _count_step("P16")
         p = db_path()
         if str(p) == ":memory:":
             return ""
         from aelfrice.store import MemoryStore  # noqa: PLC0415
 
         store = MemoryStore(str(p))
+        _counters_join()
         try:
             opportunities = evaluate_opportunities(
                 prompt=prompt,
@@ -4224,9 +4298,12 @@ def _maybe_phantom_opportunity_block(
             )
         finally:
             store.close()
-        return format_opportunity_note(
+        note = format_opportunity_note(
             opportunities, auto_dispatch=config.auto_dispatch
         )
+        if note:
+            _block_step("P16")
+        return note
     except Exception as exc:  # fail-soft: never break the hook
         print(
             f"aelfrice: phantom trigger failed (non-fatal): {exc}",
@@ -4265,12 +4342,17 @@ def _maybe_phantom_promotion_block(
         config = load_phantom_promotion_config(start=cwd)
         if not config.enabled and not config.auto_promote:
             return ""
+        if config.enabled:
+            _count_step("P17")
+        if config.auto_promote:
+            _count_step("P18")
         p = db_path()
         if str(p) == ":memory:":
             return ""
         from aelfrice.store import MemoryStore  # noqa: PLC0415
 
         store = MemoryStore(str(p))
+        _counters_join()
         try:
             # #1650: promote first, so a phantom promoted now is no longer a
             # candidate for the note below. The notice counts against the
@@ -4296,8 +4378,13 @@ def _maybe_phantom_promotion_block(
             )
         finally:
             store.close()
+        promotion_note = format_promotion_note(opportunities)
+        if promotion_note:
+            _block_step("P17")
+        if notice:
+            _block_step("P18")
         return "\n".join(
-            part for part in (notice, format_promotion_note(opportunities)) if part
+            part for part in (notice, promotion_note) if part
         )
     except Exception as exc:  # fail-soft: never break the hook
         print(
@@ -4485,6 +4572,7 @@ def _substitute_exploration_slots(
             return hits
         if not is_exploration_enabled(start=cwd):
             return hits
+        _count_step("L09")
 
         from aelfrice.exploration import (  # noqa: PLC0415
             derive_seed,
@@ -4548,6 +4636,7 @@ def _substitute_exploration_slots(
 
         displaced_ids = {b.id for b in displaced}
         out = [b for b in hits if b.id not in displaced_ids] + drawn
+        _tag_step("L09", cast("list[Any]", drawn))
 
         try:
             store.record_exploration(
@@ -4886,6 +4975,7 @@ def _filter_by_project_context(hits: list[Belief]) -> list[Belief]:
     active = active_project_context()
     if not active:
         return hits
+    _count_step("L14")
     out: list[Belief] = []
     for b in hits:
         if b.scope != BELIEF_SCOPE_PROJECT:
@@ -4893,6 +4983,8 @@ def _filter_by_project_context(hits: list[Belief]) -> list[Belief]:
             continue
         if b.project_context == "" or b.project_context == active:
             out.append(b)
+    if len(out) < len(hits):
+        _block_step("L14")
     return out
 
 
@@ -5307,6 +5399,7 @@ def _split_belief_lines(
             is_provenance_render_enabled,
         )
         provenance_render = is_provenance_render_enabled()
+    _count_step("P09")
     hits = order_for_injection(hits, policy)
     belief_lines: list[str] = []
     manifest_lines: list[str] = []
@@ -5330,6 +5423,7 @@ def _split_belief_lines(
             continue
         belief_lines.append(_belief_element_line(h))
     if provenance_render:
+        _count_step("P10")
         belief_lines = _group_by_provenance(
             hits, belief_lines, already_rendered=already_rendered
         )
@@ -5558,7 +5652,9 @@ def _open_store() -> MemoryStore:
     p = db_path()
     if str(p) != ":memory:":
         p.parent.mkdir(parents=True, exist_ok=True)
-    return MemoryStore(str(p))
+    store = MemoryStore(str(p))
+    _counters_join()
+    return store
 
 
 @contextmanager
@@ -5579,6 +5675,7 @@ def _store_handle(store: MemoryStore | None) -> Iterator[MemoryStore | None]:
         yield None
         return
     fresh = MemoryStore(str(p))
+    _counters_join()
     try:
         yield fresh
     finally:
@@ -5826,6 +5923,7 @@ def apply_sentiment_feedback(
         toml_cfg = _load_aelfrice_toml(stderr=serr)
         if not sf.is_enabled(toml_cfg):
             return 0
+        _count_step("F01")
         signal = sf.detect_sentiment(prompt)
         if signal is None:
             return 0
@@ -5943,6 +6041,7 @@ def _apply_category_boost(
         toml_cfg = _load_aelfrice_toml(start=payload_cwd, stderr=stderr)
         if not catmod.is_enabled(toml_cfg):
             return hits, []
+        _count_step("P11")
         store = _open_store()
         try:
             fired = catmod.match_prompt(prompt, store.list_categories())
@@ -7093,6 +7192,7 @@ def session_start(
     recap_line: str | None = None
     recap_enabled = _recap_enabled()
     if recap_enabled:
+        _count("B07")
         try:
             from aelfrice.feed_log import (  # noqa: PLC0415
                 feed_path as _feed_path,
@@ -7206,7 +7306,7 @@ def session_start(
             _begin_injection_epoch(session_id, hits)
             # #280 mitigation 3: per-turn audit of the rendered block.
             # #321 additive fields: beliefs[], latency_ms, tokens.
-            _write_hook_audit_record(
+            _ss_row_written = _write_hook_audit_record(
                 hook=AUDIT_HOOK_SESSION_START,
                 prompt="",
                 rendered_block=body,
@@ -7219,6 +7319,10 @@ def session_start(
                 source=source,
                 stderr=serr,
             )
+            if _ss_row_written:
+                # Stage 0: H02's first-delivery line comes with every
+                # `session_start` row.
+                _count("H02", "first_delivery")
         # #1031: carry the context-rebuilder block on the post-compaction
         # SessionStart, the channel the harness honors (PreCompact cannot
         # inject `additionalContext`). Raw stdout here is added to context
@@ -7273,6 +7377,7 @@ def session_start(
         try:
             if recap_line:
                 print(recap_line, file=sout)
+                _count("B07", "delivered")
             _write_recap_last_ts(_utc_now_iso())
         except Exception:
             # never break SessionStart on recap-side errors
@@ -7402,11 +7507,7 @@ def _format_baseline_hits(hits: list[Belief]) -> str:
 # Stop hook — session-end correction-lock prompt (#582)
 # ---------------------------------------------------------------------------
 
-AUTOLOCK_ENV_VAR: Final[str] = "AELF_AUTOLOCK_CORRECTIONS"
-"""When set to a truthy value (1/true/yes/on, case-insensitive), the Stop
-hook auto-locks every session-scoped correction candidate it finds and
-logs each lock to stderr instead of printing the prompt. Default off:
-locking is meaning-bearing and should not happen silently."""
+# `AUTOLOCK_ENV_VAR` lives in `aelfrice.env_names` (see `__getattr__`).
 
 STOP_PROMPT_OPEN_TAG: Final[str] = "<aelfrice-session-end>"
 STOP_PROMPT_CLOSE_TAG: Final[str] = "</aelfrice-session-end>"
@@ -7444,6 +7545,8 @@ _STOP_PROMPT_AGENT_ORIGINS: Final[frozenset[str]] = frozenset({
 def _autolock_enabled(env: dict[str, str] | None = None) -> bool:
     """Return True when the AELF_AUTOLOCK_CORRECTIONS env var is truthy."""
     src = env if env is not None else os.environ
+    from aelfrice.env_names import AUTOLOCK_ENV_VAR  # noqa: PLC0415
+
     val = src.get(AUTOLOCK_ENV_VAR, "").strip().lower()
     return val in {"1", "true", "yes", "on"}
 
@@ -7767,16 +7870,8 @@ def _utc_now_iso() -> str:
 # Session-end core-gate continuation (#1638)
 # ---------------------------------------------------------------------------
 
-CORE_GATE_SESSION_END_ENV: Final[str] = "AELFRICE_CORE_GATE_SESSION_END"
-"""Override for the session-end classifier batch, which is off by default
-(#1740). `0`/`false`/`no`/`off`
-turns it off and `1`/`true`/`yes`/`on` turns it on, overriding the TOML
-key in both directions; any other value falls through to the key."""
-
-CORE_GATE_CONFIG_SECTION: Final[str] = "core_gate"
-CORE_GATE_SESSION_END_KEY: Final[str] = "session_end"
-"""`[core_gate] session_end` in `.aelfrice.toml`. Default `false` (#1740):
-the batch adds a turn to the user's conversation, so it is opt-in."""
+# `CORE_GATE_SESSION_END_ENV` lives in `aelfrice.env_names` (see `__getattr__`);
+# the `[core_gate] session_end` TOML names live in `hook_audit`.
 
 CORE_GATE_SESSION_END_N_MIN: Final[int] = 1
 """Fewest candidates that make the session-end batch fire.
@@ -7822,6 +7917,8 @@ batch row would be written for a prompt no model sees."""
 def _core_gate_session_end_env(env: dict[str, str] | None) -> bool | None:
     """The env-var override: True, False, or None when unset or unrecognised."""
     src = env if env is not None else os.environ
+    from aelfrice.env_names import CORE_GATE_SESSION_END_ENV  # noqa: PLC0415
+
     raw = src.get(CORE_GATE_SESSION_END_ENV)
     if raw is None:
         return None
@@ -8038,6 +8135,9 @@ def _core_gate_label_in_background(
             session_id=session_id,
             created_at=_utc_now_iso(),
         )
+    # Stage 0: K04 writes B02's ran line before the child starts.
+    _count("B02")
+    _counters_flush()
     if not background.spawn(batch_id, db_path=store.db_path, claude=claude):
         background.report_spawn_failure(store.db_path, batch_id, stderr)
     return batch_id
@@ -8138,6 +8238,7 @@ def _maybe_core_gate_session_end(
         return False
     if override is None and not _core_gate_session_end_toml_enabled(start, stderr):
         return False
+    _count("B03")
 
     from aelfrice.core_gate import current_classifier_version  # noqa: PLC0415
     from aelfrice.models import (  # noqa: PLC0415
@@ -8179,6 +8280,7 @@ def _maybe_core_gate_session_end(
         },
     }))
     stdout.write("\n")
+    _count("B03", "delivered")
     return True
 
 
@@ -8251,6 +8353,9 @@ def stop(
             store = _open_store()
         except Exception:
             store = None
+        # Stage 0: H03's delivered line counts a Stop fire that delivered
+        # anything, once: an auto-lock write or the core-gate continuation.
+        stop_delivered = False
         if store is not None:
             try:
                 candidates = _collect_lock_candidates(store, session_id)
@@ -8266,11 +8371,16 @@ def stop(
                         # and worse than the case the bar guarded, since
                         # autolock grants a *permanent* lock and drops
                         # the very window that identified the belief.
-                        _autolock_candidates(
+                        _count("B04")
+                        n_autolocked = _autolock_candidates(
                             store,
                             [c for c in candidates if _belief_is_correction_class(c)],
                             serr,
                         )
+                        for _ in range(n_autolocked):
+                            _count("B04", "delivered")
+                        if n_autolocked:
+                            stop_delivered = True
                         # Excluding them from the writer must not discard
                         # them. The prompt is a #1315 proposal's only
                         # surface, so what autolock may not write falls
@@ -8297,10 +8407,11 @@ def stop(
                 # so a failure here costs only the batch, never the lock
                 # listing above or the cadence checkpoint below.
                 try:
-                    _maybe_core_gate_session_end(
+                    if _maybe_core_gate_session_end(
                         store, cast(dict[str, Any], payload), session_id,
                         env=env, stdout=sout, stderr=serr,
-                    )
+                    ):
+                        stop_delivered = True
                 except Exception as exc:
                     print(
                         "aelfrice: core-gate session-end batch failed "
@@ -8309,6 +8420,8 @@ def stop(
                     )
             finally:
                 store.close()
+        if stop_delivered:
+            _count("H03", "delivered")
         # Cadence checkpoint (#749 P1) runs independently of the lock-
         # prompt path so an empty-candidates session still fires when
         # the configured policy says it should.
@@ -8764,6 +8877,7 @@ def _maybe_run_ups_cadence_checkpoint(
     )
     if not resolve_cadence_enabled(start=cwd):
         return None
+    _count_step("P14")
     policy = resolve_cadence_policy(start=cwd)
 
     if policy == POLICY_P1_EVERY_K_TURNS:
@@ -8982,6 +9096,7 @@ def _maybe_log_cadence_shadow_tick(
     try:
         if not resolve_cadence_shadow_mode_enabled(start=cwd):
             return
+        _count("P15")
 
         # Gather all policy inputs into one full config. Shadow predicates
         # are policy-agnostic, so a single cfg with every knob populated
@@ -9310,8 +9425,7 @@ def _recap_enabled(env: dict[str, str] | None = None) -> bool:
 # collect a locked belief. The sweep is a soft delete that `aelf restore`
 # undoes, and it reports itself in the feed log and on stderr.
 
-ENV_WONDER_AUTOGC: Final[str] = "AELFRICE_WONDER_AUTOGC"
-"""Set to 0/false/no/off to stop the once-per-SessionStart wonder GC."""
+# `ENV_WONDER_AUTOGC` lives in `aelfrice.env_names` (see `__getattr__`).
 
 ENV_WONDER_AUTOGC_TTL_DAYS: Final[str] = "AELFRICE_WONDER_AUTOGC_TTL_DAYS"
 """Override the auto-GC age threshold in days (default 14, min 1)."""
@@ -9328,6 +9442,8 @@ def _wonder_autogc_enabled(env: dict[str, str] | None = None) -> bool:
     the sweep, the same reading the repo's other default-on switches use.
     """
     src = env if env is not None else os.environ
+    from aelfrice.env_names import ENV_WONDER_AUTOGC  # noqa: PLC0415
+
     val = src.get(ENV_WONDER_AUTOGC, "").strip().lower()
     return val not in _ENV_FALSY
 
@@ -9361,6 +9477,7 @@ def _maybe_run_wonder_autogc(stderr: IO[str]) -> None:
     """
     if not _wonder_autogc_enabled():
         return
+    _count("B06")
     try:
         from aelfrice.wonder.lifecycle import wonder_gc
 
@@ -9382,6 +9499,10 @@ def _maybe_run_wonder_autogc(stderr: IO[str]) -> None:
                     ttl_days=ttl_days,
                     trigger="sessionstart_autogc",
                 )
+                # Stage 0: B06's first-delivery line comes with every
+                # `wonder.gc` row.
+                if _count_check("B06") and feed_log.is_enabled():
+                    _count("B06", "first_delivery")
             except Exception:
                 # Feed log is best-effort telemetry; a write failure must
                 # not suppress the operator-facing stderr notice below.
@@ -9477,25 +9598,45 @@ def build_session_start_recap_line(
 def main() -> int:
     """Entry point for `python -m aelfrice.hook`."""
     ensure_utf8_streams()
-    return user_prompt_submit()
+    _counters_begin("K01")
+    _count("H01")
+    try:
+        return user_prompt_submit()
+    finally:
+        _counters_finish()
 
 
 def main_pre_compact() -> int:
     """Entry point for the PreCompact hook console script."""
     ensure_utf8_streams()
-    return pre_compact()
+    _counters_begin("K09")
+    _count("H05")
+    try:
+        return pre_compact()
+    finally:
+        _counters_finish()
 
 
 def main_session_start() -> int:
     """Entry point for the SessionStart hook console script."""
     ensure_utf8_streams()
-    return session_start()
+    _counters_begin("K03")
+    _count("H02")
+    try:
+        return session_start()
+    finally:
+        _counters_finish()
 
 
 def main_stop() -> int:
     """Entry point for the Stop hook console script (#582)."""
     ensure_utf8_streams()
-    return stop()
+    _counters_begin("K04")
+    _count("H03")
+    try:
+        return stop()
+    finally:
+        _counters_finish()
 
 
 if __name__ == "__main__":

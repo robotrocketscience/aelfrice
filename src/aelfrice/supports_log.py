@@ -61,6 +61,7 @@ from aelfrice.models import (
 from aelfrice.store import MemoryStore
 
 if TYPE_CHECKING:
+    from aelfrice.feature_counters import CounterRun
     from aelfrice.reworded_restatement import RewordedMatch
 
 ENV_LOG_REWORDED_SUPPORT: Final[str] = "AELFRICE_LOG_REWORDED_SUPPORT"
@@ -257,6 +258,26 @@ def _log(store: MemoryStore, supporters: Iterable[tuple[str, str]]) -> int:
     return recorded
 
 
+def _count_line(row: str, event: str) -> None:
+    """Write `row`'s `event` line when this process's counter run may.
+
+    Shared code never imports `aelfrice.feature_counters`: it reads the
+    module only when counter code has already loaded it, and the run's
+    `writes` check keeps the line to the stages and commands the design
+    names. At most one line per run for each row and event. Any error
+    from counter code is dropped, so counting never changes the caller.
+    """
+    fc = sys.modules.get("aelfrice.feature_counters")
+    if fc is None:
+        return
+    try:
+        run: CounterRun | None = fc.current_run()
+        if run is not None and run.writes(row):
+            run.record(row, event, once=True)
+    except Exception:  # noqa: BLE001 - counting never changes the caller
+        return
+
+
 def log_reworded_support(
     store: MemoryStore, supporters: Iterable[tuple[str, str]],
 ) -> int:
@@ -271,6 +292,9 @@ def log_reworded_support(
     after printing one line to stderr. The rows of a pass that raised
     are rolled back with it unless the caller holds an open transaction.
     """
+    # W03 ran: ingest calls this only with the log's switch on. Its
+    # delivered count is read from `belief_support_evidence`.
+    _count_line("W03", "ran")
     if store.read_only:
         return 0
     try:

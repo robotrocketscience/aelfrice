@@ -797,6 +797,8 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as exc:
         _append_log(path, {"batch_id": batch_id, "outcome": OUTCOME_RUN_FAILED,
                            "error": type(exc).__name__})
+        if argv is None:
+            _counters_finished(path)
         return 1
     record: dict[str, object]
     try:
@@ -807,7 +809,29 @@ def main(argv: list[str] | None = None) -> int:
     finally:
         store.close()
     _append_log(path, record)
+    if argv is None:
+        # Stage 0: the detached child only, not an in-process call.
+        _counters_finished(path)
     return 0 if record.get("outcome") == OUTCOME_ACCEPTED else 1
+
+
+def _counters_finished(store_path: str) -> None:
+    """Write B02's `finished` line after the child's own log record.
+
+    A K11 helper run: B02 follows the Stop hook's setting (C04). The clock
+    starts before the counter module's first import, so the import counts
+    as counter time.
+    """
+    import time  # noqa: PLC0415
+
+    started = time.perf_counter()
+    from aelfrice import feature_sites  # noqa: PLC0415
+
+    feature_sites.helper_finished(
+        "HELPER_CORE_GATE", "B02",
+        None if store_path == ":memory:" else Path(store_path),
+        started=started,
+    )
 
 
 if __name__ == "__main__":

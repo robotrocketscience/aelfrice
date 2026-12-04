@@ -49,6 +49,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import IO, Callable, Final, cast
 
+from aelfrice import feature_sites
 from aelfrice.stream_encoding import ensure_utf8_streams, read_payload_text
 from aelfrice.hook_payload import payload_prompt_id
 
@@ -480,6 +481,13 @@ def _append_unless_duplicate(path: Path, line: dict[str, object]) -> None:
         )
         return
     _append_jsonl(path, line)
+    if _headless_captured:
+        # Stage 0, W04 delivered: this run recorded a headless turn.
+        feature_sites.delivered("W04", once=True)
+
+
+_headless_captured: bool = False
+"""Stage 0: True once this run's headless check let a headless turn through."""
 
 
 def _build_turn_line(
@@ -739,17 +747,30 @@ def _skip_headless(payload: dict[str, object]) -> bool:
     turn is skipped; only an exception -- an import error, say -- records it,
     so a broken install never costs the logger a turn.
     """
+    global _headless_captured
     try:
         from aelfrice.print_mode import (  # noqa: PLC0415
             is_headless_hook_env,
             is_print_mode_capture_enabled,
         )
 
-        if not is_headless_hook_env():
-            return False
         cwd = payload.get("cwd")
         start = Path(cwd) if isinstance(cwd, str) and cwd else None
-        return not is_print_mode_capture_enabled(start=start)
+        if not is_headless_hook_env():
+            # Stage 0, W04 ran: every run that reaches this check counts
+            # while the switch is on. An attended run reads the switch
+            # only for the counter, quietly, so its stderr is unchanged.
+            if feature_sites.record_check("W04"):
+                with feature_sites.counting():
+                    capture = is_print_mode_capture_enabled(start=start, quiet=True)
+                if capture:
+                    feature_sites.step_ran("W04")
+            return False
+        if not is_print_mode_capture_enabled(start=start):
+            return True
+        feature_sites.step_ran("W04")
+        _headless_captured = True
+        return False
     except Exception:
         return False
 
@@ -1055,10 +1076,19 @@ def _spawn_background_ingest(archive_file: Path) -> bool:
     on a successful spawn, so a failed launch is retried at the next
     Stop rather than being silently marked flushed (#1012 review).
     """
+    argv = ["aelf", "ingest-transcript", str(archive_file)]
+    if feature_sites.record_check("B01"):
+        # Stage 0: B01's ran line goes to disk before the helper starts,
+        # and the helper flag marks the run as a K11 helper run. The
+        # starting hook's setting governs the row, so the flag goes only
+        # to a helper this run may count.
+        feature_sites.ran("B01")
+        feature_sites.flush()
+        argv.append(feature_sites.HELPER_FLAG)
     try:
         with open(os.devnull, "w") as devnull:
             subprocess.Popen(  # noqa: S603 - args are package-internal
-                ["aelf", "ingest-transcript", str(archive_file)],
+                argv,
                 stdin=devnull, stdout=devnull, stderr=devnull,
                 start_new_session=True, close_fds=True,
             )
@@ -1181,6 +1211,7 @@ def _maybe_stop_flush(tdir: Path) -> bool:
     threshold = _stop_flush_threshold()
     if threshold <= 0:
         return False
+    feature_sites.step_ran("W05")
     src = tdir / TURNS_FILENAME
     counted = _count_turn_lines_and_identity(src)
     if counted is None:
@@ -1196,6 +1227,7 @@ def _maybe_stop_flush(tdir: Path) -> bool:
     # than silently marking these turns flushed and reopening the recall gap.
     if not _spawn_background_ingest(src):
         return False
+    feature_sites.delivered("W05")
     _write_flush_cursor(tdir, identity, now)
     return True
 
@@ -1222,6 +1254,9 @@ def main(
         payload = _read_payload(sin, serr)
         if payload is None:
             return 0
+        if stdin is None:
+            # Stage 0: the console script's run, not an in-process call.
+            _counters_begin(payload)
         event = payload.get("hook_event_name")
         if not isinstance(event, str):
             return 0
@@ -1235,7 +1270,28 @@ def main(
         handler(payload)
     except Exception:  # non-blocking: surface but never raise
         traceback.print_exc(file=serr)
+    finally:
+        feature_sites.finish()
     return 0
+
+
+def _counters_begin(payload: dict[str, object]) -> None:
+    """Begin K02's counter run and write H04's ran line. Fail-soft."""
+    if not feature_sites.begin_payload_hook("K02", payload):
+        return
+    if not feature_sites.record_check("H04"):
+        return
+    session_id = payload.get("session_id")
+    try:
+        with feature_sites.counting():
+            turn_log_dir = str(transcripts_dir().resolve())
+    except Exception:
+        return
+    feature_sites.ran(
+        "H04",
+        turn_log_dir=turn_log_dir,
+        session=session_id if isinstance(session_id, str) else None,
+    )
 
 
 if __name__ == "__main__":

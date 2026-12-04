@@ -63,8 +63,6 @@ tests.test_spec_intended_design::test_a_backfill_relabels_a_random_batch_and_nev
 tests.test_spec_intended_design::test_a_store_upgrade_works_on_a_copy_and_swaps_only_after_confirmation
 # #2033: known failure, IB-14
 tests.test_spec_intended_design::test_every_public_claim_links_to_a_test_that_passes
-# #2034: known failure, IB-15
-tests.test_spec_intended_design::test_status_shows_each_feature_state_and_its_fires_over_seven_days
 # #2035: known failure, IB-16
 tests.test_spec_intended_design::test_pr_bodies_and_changelog_entries_state_the_fixed_lines
 # #2037: known failure, IB-22
@@ -81,3 +79,77 @@ tests.test_spec_intended_design::test_lock_overflow_keeps_the_closest_rules_a_ho
 tests.test_spec_intended_design::test_unseen_memories_are_tried_only_after_confidence_moves
 # #2043: known failure, IB-29
 tests.test_spec_intended_design::test_a_lock_trigger_fires_on_its_prompt_words_and_prints_once
+
+# Stage 0 (#2034): runs main a1087964a's `aelf status` for the stderr to match, through AELF_S0_MAIN_BIN, which only the stage 0 harness sets.
+tests.stage0.test_s0_bad_lines::test_s0_01_malformed_config_status_stderr_matches_main
+
+# Stage 0 (#2034): runs main a1087964a's `aelf status` for the lines to match, through AELF_S0_MAIN_BIN, which only the stage 0 harness sets.
+tests.stage0.test_s0_bad_lines::test_s0_09_paths_outside_cells_print_as_main_does
+
+# Stage 0 (#2034): runs main a1087964a's `aelf status` for the rule line to match, through AELF_S0_MAIN_BIN, which only the stage 0 harness sets.
+tests.stage0.test_s0_bad_lines::test_s0_09_marker_rule_line_prints_as_main_does
+
+# Stage 0 (#2034): main a1087964a's prompt fires make the fixture's propagation rows, through AELF_S0_MAIN_BIN, which only the stage 0 harness sets.
+tests.stage0.test_s0_07_parts::test_s0_04_f05_prompt_path_with_strong_link_fixture
+
+# Stage 0 (#2034): main a1087964a's hooks write the store before the build runs, through AELF_S0_MAIN_BIN, which only the stage 0 harness sets.
+tests.stage0.test_s0_07b_runstate::test_s0_07b_c_store_used_before_the_build
+
+# Stage 0 (#2034): main a1087964a's hooks write the records before the cutoff, through AELF_S0_MAIN_BIN, which only the stage 0 harness sets.
+tests.stage0.test_s0_07b_runstate::test_s0_07b_e_cutoff_from_first_run
+
+# Stage 0 (#2034): main a1087964a's hooks write the records before the cutoff, through AELF_S0_MAIN_BIN, which only the stage 0 harness sets.
+tests.stage0.test_s0_07b_runstate::test_s0_07b_e_f02_f03_one_cutoff
+
+# Stage 0 (#2034): cases 1 to 8 count main a1087964a's git calls for the same fire, through AELF_S0_MAIN_BIN, which only the stage 0 harness sets. Case 17 runs in CI.
+tests.stage0.test_s0_14_paths::test_s0_14c_counters_line_beside_the_named_store[1]
+tests.stage0.test_s0_14_paths::test_s0_14c_counters_line_beside_the_named_store[2]
+tests.stage0.test_s0_14_paths::test_s0_14c_counters_line_beside_the_named_store[3]
+tests.stage0.test_s0_14_paths::test_s0_14c_counters_line_beside_the_named_store[4]
+tests.stage0.test_s0_14_paths::test_s0_14c_counters_line_beside_the_named_store[5]
+tests.stage0.test_s0_14_paths::test_s0_14c_counters_line_beside_the_named_store[6]
+tests.stage0.test_s0_14_paths::test_s0_14c_counters_line_beside_the_named_store[7]
+tests.stage0.test_s0_14_paths::test_s0_14c_counters_line_beside_the_named_store[8]
+
+# Stage 0 (#2034): counts main a1087964a's git calls for the same fire, through AELF_S0_MAIN_BIN, which only the stage 0 harness sets.
+tests.stage0.test_s0_14_paths::test_s0_14c_marker_errors_write_no_line[*]
+
+# Stage 0 (#2034): reads main a1087964a's import list for the same fire, through AELF_S0_MAIN_BIN, which only the stage 0 harness sets.
+tests.stage0.test_s0_20_latency::test_s0_20_import_part[*]
+
+# Stage 0 (#2034): compares the build's lock hold with main a1087964a's same fire, through AELF_S0_MAIN_BIN, which only the stage 0 harness sets.
+tests.stage0.test_s0_20b_lock_bound::test_s0_20_counters_lock_hold_is_bounded[*]
+
+# Stage 0 (#2034): compares the build's lock hold with main a1087964a's same fire, through AELF_S0_MAIN_BIN, which only the stage 0 harness sets.
+tests.stage0.test_s0_20b_lock_bound::test_s0_20_store_list_lock_hold_is_bounded[*]
+
+# Stage 0 (#2034): compares the logger's stderr with main a1087964a's, through AELF_S0_MAIN_BIN, which only the stage 0 harness sets.
+tests.stage0.test_s0_20b_lock_bound::test_s0_20_malformed_toml_leaves_logger_stderr_empty
+
+# Stage 0 (#2034): needs two writer processes, which only the stage 0 harness run gives (stage0_harness, skipped without AELF_S0_MAIN_BIN).
+tests.stage0.test_s0_17_21::test_s0_21_concurrent_part_reported_only
+
+# Stage 0 (#2034): needs the real store copies, which only the stage 0 harness run gives (stage0_harness, skipped without AELF_S0_MAIN_BIN).
+tests.stage0.test_s0_20_latency::test_s0_20_real_store_copy_parts[*]
+
+# Stage 0 (#2034): up to 1,400 hook fires in one test, left to the stage 0 harness run (stage0_harness, skipped without AELF_S0_MAIN_BIN).
+tests.stage0.test_s0_10_12_dates::test_s0_10_ring_drops_the_shifted_records
+
+# #2034: STAGE_REPORT.md row S0-03 rows_with_unnamed_switches, a setup that fails by design; strict xfail without AELF_S0_MAIN_BIN.
+tests.stage0.test_s0_03_states::test_s0_03_rows_with_unnamed_switches
+
+# #2034: STAGE_REPORT.md row S0-04 seeded_counts for L16, L17, L18, P03 (k4, k6), setups that fail by design; strict xfail without AELF_S0_MAIN_BIN.
+tests.stage0.test_s0_04_07_counts::test_s0_04_s0_07_seeded_counts[on_l16-k*]
+tests.stage0.test_s0_04_07_counts::test_s0_04_s0_07_seeded_counts[on_l17-k*]
+tests.stage0.test_s0_04_07_counts::test_s0_04_s0_07_seeded_counts[on_l18-k*]
+tests.stage0.test_s0_04_07_counts::test_s0_04_s0_07_seeded_counts[on_p03-k*]
+
+# #2034: STAGE_REPORT.md row S0-04 p01_delivered_from_switch_off_twin, a setup that fails by design; strict xfail without AELF_S0_MAIN_BIN.
+tests.stage0.test_s0_04_07_counts::test_s0_04_p01_delivered_from_switch_off_twin
+
+# #2034: STAGE_REPORT.md row S0-07 b04_auto_lock_corrections, a setup that fails by design; strict xfail without AELF_S0_MAIN_BIN.
+tests.stage0.test_s0_07_parts::test_s0_04_b04_auto_lock_corrections
+
+# #2034: STAGE_REPORT.md row S0-07 p18_auto_promote_counts_promotions, p18_dropped_notice_still_counts, setups that fail by design; strict xfail without AELF_S0_MAIN_BIN.
+tests.stage0.test_s0_07_parts::test_s0_04_p18_auto_promote_counts_promotions
+tests.stage0.test_s0_07_parts::test_s0_04_p18_dropped_notice_still_counts

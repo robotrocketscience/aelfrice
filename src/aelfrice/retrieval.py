@@ -93,6 +93,7 @@ from aelfrice.config_discovery import (
     config_discovery_scope,
     discover_config as _discover_config,
 )
+from aelfrice import feature_sites as _fsites
 from aelfrice.doc_linker import DocAnchor
 from aelfrice.entity_extractor import extract_entities
 from aelfrice.models import (
@@ -1181,6 +1182,7 @@ def _supersession_penalty(
         # and demotes nothing, and calling that a firing is the same
         # conflation as reading the resolver.
         _record_lane_fired("supersession_demoted")
+        _fsites.tag_ids("P05", (belief_id,))
     return penalty
 
 
@@ -2249,6 +2251,8 @@ def resolve_temporal_half_life_with_meta(
     operator intent. ``None`` ``store`` collapses to the static
     :func:`resolve_temporal_half_life` chain unchanged.
     """
+    global _half_life_meta_on
+    _half_life_meta_on = False
     env = _env_temporal_half_life()
     if env is not None:
         return env
@@ -2258,10 +2262,13 @@ def resolve_temporal_half_life_with_meta(
     if toml_value is not None and toml_value > 0.0:
         return float(toml_value)
     if store is not None and is_meta_belief_half_life_enabled():
+        _fsites.step_ran("L16")
         meta_value = store.read_meta_belief_value(
             META_HALF_LIFE_KEY, now_ts=now_ts,
         )
         if meta_value is not None:
+            # Stage 0: tag L16 only when the meta-belief set the value.
+            _half_life_meta_on = True
             return decode_meta_half_life(meta_value)
     return DEFAULT_TEMPORAL_HALF_LIFE_SECONDS
 
@@ -2322,6 +2329,7 @@ def resolve_bm25f_anchor_weight_with_meta(
     if explicit is not None:
         return int(explicit)
     if store is not None and is_meta_belief_bm25f_anchor_weight_enabled():
+        _fsites.step_ran("L17")
         meta_value = store.read_meta_belief_value(
             META_BM25F_ANCHOR_WEIGHT_KEY, now_ts=now_ts,
         )
@@ -2392,13 +2400,18 @@ def resolve_bfs_depth_budget_with_meta(
     ``explicit=bfs_max_depth if bfs_max_depth != BFS_DEFAULT_MAX_DEPTH
     else None`` so the default falls through to the meta-belief.
     """
+    global _bfs_meta_on
+    _bfs_meta_on = False
     if explicit is not None and explicit > 0:
         return int(explicit)
     if store is not None and is_meta_belief_bfs_depth_budget_enabled():
+        _fsites.step_ran("L18")
         meta_value = store.read_meta_belief_value(
             META_BFS_DEPTH_BUDGET_KEY, now_ts=now_ts,
         )
         if meta_value is not None:
+            # Stage 0: tag L18 only when the meta-belief set the depth.
+            _bfs_meta_on = True
             return decode_bfs_depth_budget(meta_value)
     return BFS_DEFAULT_MAX_DEPTH
 
@@ -3197,6 +3210,16 @@ def _reset_last_telemetry(tel: LaneTelemetry) -> None:
 # answer, which is the failure this field exists to catch.
 _LAST_HEAT_USED: bool = False
 
+# Stage 0 step tags. The meta-belief steps change a parameter rather than
+# pick a belief, so the beliefs their parameter governs carry the tag:
+# L16 (half-life) the beliefs a temporal sort reordered, L17 (anchor
+# weight) the L1 hits BM25F scored, L18 (BFS depth budget) the BFS
+# expansions. Set per retrieval call; read only while the prompt
+# hook collects tags.
+_l1_meta_steps: tuple[str, ...] = ()
+_bfs_meta_on: bool = False
+_half_life_meta_on: bool = False
+
 
 def _record_heat_used(used: bool) -> None:
     """Record whether the heat-kernel branch fired on this L1 pass."""
@@ -3272,12 +3295,16 @@ def _origin_tiebreak_decisions(
     `keyed` must already be sorted; adjacency is what makes a pair one
     the sort had to decide.
     """
-    return sum(
-        1
+    decided = [
+        (b_a, b_b)
         for (s_a, _, b_a), (s_b, _, b_b) in zip(keyed, keyed[1:], strict=False)
         if s_a == s_b
         and _origin_priority(b_a.origin) != _origin_priority(b_b.origin)
-    )
+    ]
+    if decided and _fsites.collecting():
+        # Stage 0: both beliefs of a pair the tie-break ordered moved.
+        _fsites.tag("P06", (b for pair in decided for b in pair))
+    return len(decided)
 
 
 def warn_placeholder_flags(start: Path | None = None) -> list[str]:
@@ -3452,12 +3479,14 @@ def _l25_hits(
         fan_effect=use_fan_effect,
     )
     if use_fan_effect:
+        _fsites.step_ran("L10")
         # #1366 leaf record, at the site that *consumes* the fan-weighted
         # ordering rather than where the flag resolves. An empty `hits`
         # means the lane produced no ordering for this call to consume,
         # and records nothing — which is the difference between the flag
         # being on and the lane doing work.
         _record_lane_fired("fan_effect_hits_consumed", len(hits))
+        _fsites.tag_ids("L10", (bid for bid, _overlap in hits))
     out: list[Belief] = []
     used = 0
     for bid, _overlap in hits:
@@ -3554,6 +3583,7 @@ def _entity_persist_penalty(
         # ordering is the lane-off ordering, so it is not a firing; the
         # lane fired on the beliefs it actually moved.
         _record_lane_fired("entity_persist_demoted")
+        _fsites.tag_ids("P04", (belief_id,))
     return penalty
 
 
@@ -3681,16 +3711,20 @@ def bm25f_cache_for_lane(store: MemoryStore, *, now_ts: int) -> BM25IndexCache:
     """
     anchor_weight = resolve_bm25f_anchor_weight_with_meta(store, now_ts=now_ts)
     if is_meta_belief_bm25f_anchor_weight_enabled():
+        _fsites.step_ran("L17")
         from aelfrice.bm25 import sidecar_anchor_weight  # noqa: PLC0415
 
         pinned = sidecar_anchor_weight(store)
         if pinned is not None:
             anchor_weight = pinned
+    per_field = resolve_bm25f_per_field()
+    if per_field:
+        _fsites.step_ran("L03")
     return _store_scoped_bm25f_cache(
         store,
         anchor_weight=anchor_weight,
         k3=resolve_bm25_k3(),
-        per_field=resolve_bm25f_per_field(),
+        per_field=per_field,
         b_anchor=resolve_bm25_b_anchor(),
     )
 
@@ -3857,7 +3891,11 @@ def _l1_hits(
     # answer — `_heat_by_id` still returns None when the eigenbasis
     # rows do not intersect the L1 hits, and then the ordering is the
     # heat-off ordering.
+    global _l1_meta_steps
     _record_heat_used(False)
+    _l1_meta_steps = ()
+    if heat_kernel_on:
+        _fsites.step_ran("L07")
     # #677 retrieval-time `#N` literal boost. When the prompt names
     # one or more `#NNN` tokens, bypass the byte-identical FTS5 and
     # BM25F short-circuits and go through the rerank loop so the
@@ -3903,6 +3941,8 @@ def _l1_hits(
         # break retrieval — mirrors the #756 latency-signal posture
         # in retrieve_v2.
         if is_meta_belief_bm25f_anchor_weight_enabled():
+            _fsites.step_ran("L17")
+            _l1_meta_steps = ("L17",)
             try:
                 locked_at_query = list(store.list_locked_beliefs())
                 if locked_at_query:
@@ -4014,11 +4054,13 @@ def _l1_hits(
                 # heat dominates γ (the branch above wins) records
                 # nothing — which is the truth about that call.
                 _record_lane_fired("gamma_rerank_scored")
+                _fsites.tag_ids("P07", (b.id,))
                 s = gamma_posterior_score(
                     -raw, b.alpha, b.beta, gamma_temperature,
                 )
             elif zeta_params is not None:
                 _record_lane_fired("zeta_rerank_scored")
+                _fsites.tag_ids("P08", (b.id,))
                 ζα, ζβ, ζscale = zeta_params
                 s = zeta_posterior_score(
                     -raw, ζα, ζβ, ζscale,
@@ -4122,11 +4164,13 @@ def _l1_hits(
         elif gamma_temperature is not None:
             # #1366 leaf record — see the BM25F arm above.
             _record_lane_fired("gamma_rerank_scored")
+            _fsites.tag_ids("P07", (b.id,))
             s = gamma_posterior_score(
                 bm25_raw, b.alpha, b.beta, gamma_temperature,
             )
         elif zeta_params is not None:
             _record_lane_fired("zeta_rerank_scored")
+            _fsites.tag_ids("P08", (b.id,))
             ζα, ζβ, ζscale = zeta_params
             s = zeta_posterior_score(
                 bm25_raw, ζα, ζβ, ζscale,
@@ -4420,7 +4464,11 @@ def retrieve_with_tiers(
     """
     from aelfrice.utterance_prior import resolve_utterance_prior_weight  # noqa: PLC0415
 
-    global _LAST_TELEMETRY
+    global _LAST_TELEMETRY, _bfs_meta_on
+    # Stage 0: L18's tag applies to this call only when `retrieve_v2`'s
+    # resolver just set it; read and clear it so a later direct call
+    # never sees a stale value.
+    bfs_meta_on, _bfs_meta_on = _bfs_meta_on, False
     # #1366: zero the leaf counters before any lane runs. They are
     # per-call, so a value carried in from the previous call would
     # attribute that call's work to this one.
@@ -4433,6 +4481,15 @@ def retrieve_with_tiers(
     enabled = is_entity_index_enabled(entity_index_enabled)
     bfs_on = is_bfs_enabled(bfs_enabled)
     bm25f_on = resolve_use_bm25f_anchors(use_bm25f_anchors)
+    # Stage 0 step ran lines (K01 only; `run.writes` drops them in any
+    # other process). Each is written where the step's own switch has
+    # been read as on.
+    if enabled:
+        _fsites.step_ran("L01")
+    if bfs_on:
+        _fsites.step_ran("L04")
+    if bm25f_on:
+        _fsites.step_ran("L02")
     weight = resolve_posterior_weight(posterior_weight)
     # #1045 wide-retrieval knobs — same resolution as `retrieve()`.
     l1_limit = resolve_l1_limit(l1_limit)
@@ -4448,11 +4505,15 @@ def retrieve_with_tiers(
     heat_on = is_heat_kernel_enabled(heat_kernel_enabled)
     # #796 γ rerank — same resolution as `retrieve()`.
     gamma_on = resolve_use_gamma_posterior_temperature()
+    if gamma_on:
+        _fsites.step_ran("P07")
     # `T` was meant to be learned from the relevance signal (#758), which
     # #1655 removed; it has always been the cold-start 1.0.
     gamma_t = 1.0 if gamma_on else None
     # #817 ζ rerank — same resolution as `retrieve()`.
     zeta_on = resolve_use_zeta_posterior_rerank()
+    if zeta_on:
+        _fsites.step_ran("P08")
     _assert_gamma_zeta_mutual_exclusion(gamma_on, zeta_on)
     zeta_params = (
         (ZETA_ALPHA_DEFAULT, ZETA_BETA_DEFAULT, ZETA_SCALE_DEFAULT)
@@ -4462,6 +4523,10 @@ def retrieve_with_tiers(
     # circuit BFS on broad prompts; L0 / L1 / L2.5-entity unaffected.
     from aelfrice.expansion_gate import should_run_expansion
     gate_decision = should_run_expansion(query)
+    if gate_decision.reason not in (
+        "env-no-gate", "toml-disabled", "env-force-expansion",
+    ):
+        _fsites.step_ran("L11")
     gate_skipped_bfs = bfs_on and not gate_decision.run_bfs
     bfs_on = bfs_on and gate_decision.run_bfs
     compress_on = resolve_use_type_aware_compression(
@@ -4473,6 +4538,18 @@ def retrieve_with_tiers(
     # #1176 proposal 2. Resolved next to `cluster_on` because it is the
     # alternative answer to the same question, and takes precedence.
     max_coverage_on = is_max_coverage_pack_enabled()
+    if compress_on:
+        _fsites.step_ran("P01")
+    if max_coverage_on:
+        _fsites.step_ran("P03")
+    elif cluster_on:
+        _fsites.step_ran("P02")
+    if use_entity_persist_demote:
+        _fsites.step_ran("P04")
+    if use_supersession_demote:
+        _fsites.step_ran("P05")
+    if use_origin_tiebreak:
+        _fsites.step_ran("P06")
     # #878: compose-reconciliation. The cluster pack reads the same
     # _cost closure the non-cluster L1 path uses; both arms account
     # in the same currency (raw token estimate or compressed
@@ -4534,6 +4611,7 @@ def retrieve_with_tiers(
         # `entity_persist_demoted`: record only when the work landed.
         if cb.strategy != STRATEGY_VERBATIM:
             _record_lane_fired("compression_renders")
+            _fsites.block_step("P01")
         return cb.rendered_tokens + _render_wrapper_tokens(b)
 
     # #1681: `user_locks` join L0 after the repository's locks, minus any
@@ -4597,6 +4675,7 @@ def retrieve_with_tiers(
         l25 = []
     l25_ids_list: list[str] = [b.id for b in l25]
     l25_ids: set[str] = set(l25_ids_list)
+    _fsites.tag("L01", l25)
 
     l1: list[Belief] = []
     # #1162. False when the L1 lane did not run at all, which is also
@@ -4647,6 +4726,7 @@ def retrieve_with_tiers(
         # the branch is not firing — a zero budget reaches it and packs
         # nothing.
         _record_lane_fired("max_coverage_packed", len(l1_packed))
+        _fsites.tag("P03", l1_packed)
         for b in l1_packed:
             out.append(b)
             used += _cost(b)
@@ -4674,6 +4754,7 @@ def retrieve_with_tiers(
         )
         # #1366 leaf record — see the max-coverage arm above.
         _record_lane_fired("cluster_packed", len(l1_packed))
+        _fsites.tag("P02", l1_packed)
         for b in l1_packed:
             out.append(b)
             used += _cost(b)
@@ -4695,10 +4776,17 @@ def retrieve_with_tiers(
     # seeds, or an empty index — it is a no-op and the output is byte-
     # identical to the pre-#981 path. The lane is deterministic (numpy FFT /
     # matvec over the seeded struct index; no random / betavariate).
+    if bm25f_on and l1_packed:
+        _fsites.tag("L02", l1_packed)
+        for _meta_row in _l1_meta_steps:
+            _fsites.tag(_meta_row, l1_packed)
     hrr_expand_ids_list: list[str] = []
     hrr_expanded: list[Belief] = []
+    _hrr_expand_on = is_hrr_expand_enabled(hrr_expand_enabled)
+    if _hrr_expand_on:
+        _fsites.step_ran("L06")
     if (
-        is_hrr_expand_enabled(hrr_expand_enabled)
+        _hrr_expand_on
         and query.strip()
         and hrr_struct_index_cache is not None
         and l1_packed
@@ -4719,6 +4807,7 @@ def retrieve_with_tiers(
             out.append(b)
             hrr_expanded.append(b)
             hrr_expand_ids_list.append(b.id)
+            _fsites.tag("L06", (b,))
             seen_pre.add(b.id)
             used += cost
 
@@ -4735,8 +4824,11 @@ def retrieve_with_tiers(
     # generic BFS off anyway).
     temporal_spine_ids_list: list[str] = []
     n_spine_candidates = 0
+    _spine_on = is_temporal_spine_enabled(temporal_spine_enabled)
+    if _spine_on:
+        _fsites.step_ran("L08")
     if (
-        is_temporal_spine_enabled(temporal_spine_enabled)
+        _spine_on
         and query.strip()
         and l1_packed
         and store.has_edge_type(EDGE_TEMPORAL_NEXT)
@@ -4771,6 +4863,7 @@ def retrieve_with_tiers(
                 break
             out.append(b)
             temporal_spine_ids_list.append(b.id)
+            _fsites.tag("L08", (b,))
             seen_spine.add(b.id)
             used += cost
 
@@ -4801,6 +4894,9 @@ def retrieve_with_tiers(
                     break
                 out.append(hop.belief)
                 bfs_chains.append(list(hop.path))
+                _fsites.tag("L04", (hop.belief,))
+                if bfs_meta_on:
+                    _fsites.tag("L18", (hop.belief,))
                 seen_ids.add(hop.belief.id)
                 used += cost
     _LAST_TELEMETRY = LaneTelemetry(
@@ -4988,6 +5084,7 @@ def retrieve_v2(
     # unknown-target, or flag OFF) so the textual lane handles the
     # call.
     if is_hrr_structural_enabled(use_hrr_structural):
+        _fsites.step_ran("L05")
         # #1366: zero the leaf counters here too. This branch runs before
         # `retrieve_with_tiers` does its own reset, and on a hit it
         # returns without ever reaching that reset.
@@ -5011,6 +5108,10 @@ def retrieve_v2(
                 locked=len(struct_result.locked_ids),
                 hrr_structural_hit=_lane_fired("hrr_structural_hit") > 0,
             ))
+            _fsites.tag(
+                "L05",
+                [b for b in struct_result.beliefs if b.lock_level != LOCK_USER],
+            )
             return struct_result
 
     effective_now_ts = now_ts if now_ts is not None else int(time.time())
@@ -5105,6 +5206,8 @@ def retrieve_v2(
         # Distinct from `now_ts`, which pins the meta-belief *resolver* clock
         # (half-life / BFS-depth resolvers). (#986)
         beliefs = _apply_temporal_decay(beliefs, half_life, now=now)
+        if _half_life_meta_on:
+            _fsites.tag("L16", beliefs)
         # #756 latency-signal update. Only fires when the meta-belief
         # feature flag is on; the env check matches the resolver above
         # so the read/write paths flip together. update_meta_belief is

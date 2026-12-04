@@ -22,9 +22,10 @@ import os
 import re
 import subprocess
 import sys
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Final, Mapping, Sequence, TypeGuard, cast
+from typing import TYPE_CHECKING, Any, Callable, Final, Mapping, Sequence, TypeGuard, cast
 
 from aelfrice.config_discovery import discover_config
 from aelfrice.doc_linker import ANCHOR_MANUAL, link_belief_to_document
@@ -223,6 +224,13 @@ from aelfrice.db_paths import (
     user_db_path,
 )
 from aelfrice.store import MemoryStore, ReadOnlyStoreUnavailable
+
+if TYPE_CHECKING:
+    # Types only. Counter code imports `aelfrice.feature_counters` where it
+    # writes a line, so a command that writes none never loads it.
+    from aelfrice.bfs_multihop import ScoredHop
+    from aelfrice.feature_counters import CounterRun
+    from aelfrice.federation import PeerDep
 
 # #1314: how far ahead `aelf doctor` warns about a closing lock window,
 # and how many it names before collapsing to a count. Seven days is the
@@ -718,8 +726,101 @@ def _open_store_for_report(cmd: str) -> MemoryStore:
         return MemoryStore(":memory:")
 
 
+def _counted_store_path(store: MemoryStore) -> Path | None:
+    """The store file a command's counter lines go beside, or None.
+
+    An in-memory store has no folder, so it gets no counter lines.
+    """
+    if store.db_path == ":memory:":
+        return None
+    return Path(store.db_path)
+
+
+class _PeerReadLines:
+    """L15's counters-log lines for one peer-reading command.
+
+    `aelf search`, `aelf reason`, `aelf graph`, and `aelf export-canvas`
+    write one `ran` line when the command queried a federation peer and
+    one `delivered` line when its output carried a peer belief, under the
+    C12 setting. A peer counts as queried when a peer read ran while at
+    least one peer in `knowledge_deps.json` was reachable. The `ran` line
+    is written when the store closes; the `delivered` line only after the
+    command's output has printed, so output that raises writes none.
+
+    `aelfrice.feature_counters` is imported only when a line is due, so a
+    command that reads no peer never loads it.
+    """
+
+    def __init__(self, command: str) -> None:
+        self.command = command
+        self.store_path: Path | None = None
+        self.queried = False
+        self.delivered = False
+        self._run: CounterRun | None = None
+        self._begun = False
+
+    def note_query(self, store: MemoryStore) -> None:
+        """Record a peer read. Call it while `store` is open."""
+        if self.queried:
+            return
+        try:
+            # Read only for counting, so an error here is dropped and the
+            # command behaves as it would with no counters. `peer_deps`
+            # is annotated as a bare `list`.
+            deps = cast("list[PeerDep]", store.peer_deps())  # pyright: ignore[reportUnknownMemberType]
+            if not any(dep.reachable for dep in deps):
+                return
+            self.queried = True
+            self.store_path = _counted_store_path(store)
+        except Exception:  # noqa: BLE001 - counting never changes the command
+            return
+
+    def write(self) -> None:
+        """Write the `ran` line, at most once. Call it when the store closes."""
+        self._record("ran")
+
+    def write_delivered(self, out: object) -> None:
+        """Write the `delivered` line, at most once, when the output carried
+        a peer belief. Call it after the output has printed to `out`.
+
+        Flushes `out` first; when the flush raises, as on a closed pipe,
+        the output never arrived, so no `delivered` line is written. The
+        error is left for the interpreter's own flush at exit, as on main.
+        """
+        if not self.delivered:
+            return
+        flush = getattr(out, "flush", None)
+        if flush is not None:
+            try:
+                flush()
+            except Exception:  # noqa: BLE001 - counting never changes the command
+                return
+        self._record("delivered")
+
+    def _record(self, event: str) -> None:
+        if not self.queried or self.store_path is None:
+            return
+        try:
+            if not self._begun:
+                # Begin at most once: a begin that failed, for example on
+                # the lock wait, isn't tried again for `delivered`.
+                self._begun = True
+                from aelfrice import feature_counters
+
+                self._run = feature_counters.begin_command_run(
+                    self.command, store_path=self.store_path,
+                )
+            if self._run is None:
+                return
+            self._run.record("L15", event, once=True)
+            self._run.flush()
+        except Exception:  # noqa: BLE001 - counting never changes the command
+            return
+
+
 def _cmd_search(args: argparse.Namespace, out: object) -> int:
     show_conflicts = os.environ.get("AELF_SHOW_CONFLICTS", "0") == "1"
+    peer_lines = _PeerReadLines("search")
     store = _open_store_for_report("search")
     try:
         hits = retrieve(store, args.query, token_budget=args.budget)
@@ -729,6 +830,9 @@ def _cmd_search(args: argparse.Namespace, out: object) -> int:
         # rejected by the API surface (ForeignBeliefError). Empty when
         # no knowledge_deps.json or no reachable peers.
         peer_hits = store.search_peer_beliefs(args.query, limit=args.budget)
+        peer_lines.note_query(store)
+        # Every peer hit is printed below, in the text and JSON forms.
+        peer_lines.delivered = bool(peer_hits)
         if not hits and not peer_hits:
             n_beliefs = store.count_beliefs()
         else:
@@ -760,6 +864,7 @@ def _cmd_search(args: argparse.Namespace, out: object) -> int:
             }
     finally:
         store.close()
+        peer_lines.write()
     if not hits and not peer_hits:
         if n_beliefs == 0:
             print(
@@ -803,6 +908,7 @@ def _cmd_search(args: argparse.Namespace, out: object) -> int:
                         row["slot_conflict_scope"] = "user"
             rows.append(row)
         print(_json.dumps(rows, indent=2), file=out)  # type: ignore[arg-type]
+        peer_lines.write_delivered(out)
         return 0
     from aelfrice.user_locks import is_user_scope_lock
 
@@ -824,6 +930,7 @@ def _cmd_search(args: argparse.Namespace, out: object) -> int:
             f"[scope:{peer_name}] {conflict_marker}{belief.id}: {belief.content}",
             file=out,  # type: ignore[arg-type]
         )
+    peer_lines.write_delivered(out)
     return 0
 
 
@@ -862,6 +969,15 @@ def _seeds_with_scopes(
     return seeds, scopes
 
 
+def _carries_peer_belief(
+    seed_scopes: dict[str, str | None], hops: Sequence[ScoredHop],
+) -> bool:
+    """Whether a walk's seeds or hops include a belief a peer owns."""
+    return any(v is not None for v in seed_scopes.values()) or any(
+        h.owning_scope is not None for h in hops
+    )
+
+
 def _cmd_reason(args: argparse.Namespace, out: object) -> int:
     """Surface a reasoning chain over the belief graph for a query.
 
@@ -873,6 +989,7 @@ def _cmd_reason(args: argparse.Namespace, out: object) -> int:
 
     Read-only: never writes to the store.
     """
+    peer_lines = _PeerReadLines("reason")
     store = _open_store()
     try:
         seeds: list = []
@@ -883,6 +1000,7 @@ def _cmd_reason(args: argparse.Namespace, out: object) -> int:
                 if b is None:
                     # Fall through to peer stores before giving up (#713).
                     owner = store.find_foreign_owner(sid)
+                    peer_lines.note_query(store)
                     if owner is not None:
                         b = store.get_belief_in_scope(sid, owner)
                     if b is None:
@@ -895,6 +1013,7 @@ def _cmd_reason(args: argparse.Namespace, out: object) -> int:
                 seeds.append(b)
         else:
             seeds, seed_scopes = _seeds_with_scopes(store, args.query, args.k)
+            peer_lines.note_query(store)
         if not seeds:
             print(
                 "aelf reason: no seeds (empty store, or query didn't "
@@ -919,8 +1038,11 @@ def _cmd_reason(args: argparse.Namespace, out: object) -> int:
         )
         paths = _reason_derive_paths(seeds, hops)
         verdict, impasses = _reason_classify(seeds, hops, store, paths=paths)
+        # Both output forms print every seed and hop with its scope.
+        peer_lines.delivered = _carries_peer_belief(seed_scopes, hops)
     finally:
         store.close()
+        peer_lines.write()
 
     if args.json:
         import json
@@ -985,6 +1107,7 @@ def _cmd_reason(args: argparse.Namespace, out: object) -> int:
             ],
         }
         print(json.dumps(payload, indent=2), file=out)  # type: ignore[arg-type]
+        peer_lines.write_delivered(out)
         return 0
 
     print(f"query: {args.query}", file=out)  # type: ignore[arg-type]
@@ -999,6 +1122,7 @@ def _cmd_reason(args: argparse.Namespace, out: object) -> int:
     if not hops:
         print("(no expansions — seeds have no outbound edges within budget)", file=out)  # type: ignore[arg-type]
         _emit_reason_footer(verdict, impasses, paths, out)
+        peer_lines.write_delivered(out)
         return 0
     print("chain:", file=out)  # type: ignore[arg-type]
     for h in hops:
@@ -1012,6 +1136,7 @@ def _cmd_reason(args: argparse.Namespace, out: object) -> int:
         if path_str:
             print(f"{indent}  via {path_str}", file=out)  # type: ignore[arg-type]
     _emit_reason_footer(verdict, impasses, paths, out)
+    peer_lines.write_delivered(out)
     return 0
 
 
@@ -1164,6 +1289,7 @@ def _cmd_export_canvas(args: argparse.Namespace, out: object) -> int:
     from aelfrice.canvas_export import export_canvas  # local import
     import json as _json
 
+    peer_lines = _PeerReadLines("export-canvas")
     store = _open_store()
     try:
         seeds: list = []
@@ -1173,6 +1299,7 @@ def _cmd_export_canvas(args: argparse.Namespace, out: object) -> int:
                 b = store.get_belief(sid)
                 if b is None:
                     owner = store.find_foreign_owner(sid)
+                    peer_lines.note_query(store)
                     if owner is not None:
                         b = store.get_belief_in_scope(sid, owner)
                     if b is None:
@@ -1185,6 +1312,7 @@ def _cmd_export_canvas(args: argparse.Namespace, out: object) -> int:
                 seeds.append(b)
         else:
             seeds, seed_scopes = _seeds_with_scopes(store, args.query, args.k)
+            peer_lines.note_query(store)
         if not seeds:
             print(
                 "aelf export-canvas: no seeds (empty store, or query "
@@ -1205,8 +1333,11 @@ def _cmd_export_canvas(args: argparse.Namespace, out: object) -> int:
             seed_scopes=scopes_arg,
         )
         payload = export_canvas(seeds, hops, store)
+        # The canvas holds a node for every seed and hop.
+        peer_lines.delivered = _carries_peer_belief(seed_scopes, hops)
     finally:
         store.close()
+        peer_lines.write()
 
     text = _json.dumps(payload, indent=2, sort_keys=False) + "\n"
     if args.out and args.out != "-":
@@ -1219,6 +1350,7 @@ def _cmd_export_canvas(args: argparse.Namespace, out: object) -> int:
         )
     else:
         print(text, end="", file=out)  # type: ignore[arg-type]
+    peer_lines.write_delivered(out)
     return 0
 
 
@@ -1245,6 +1377,7 @@ def _cmd_graph(args: argparse.Namespace, out: object) -> int:
     from aelfrice.models import EDGE_TYPES
     import json as _json
 
+    peer_lines = _PeerReadLines("graph")
     store = _open_store_for_report("graph")
     try:
         seeds: list = []
@@ -1254,6 +1387,7 @@ def _cmd_graph(args: argparse.Namespace, out: object) -> int:
                 b = store.get_belief(sid)
                 if b is None:
                     owner = store.find_foreign_owner(sid)
+                    peer_lines.note_query(store)
                     if owner is not None:
                         b = store.get_belief_in_scope(sid, owner)
                     if b is None:
@@ -1272,6 +1406,7 @@ def _cmd_graph(args: argparse.Namespace, out: object) -> int:
                 seed_scopes[b.id] = None
             else:
                 owner = store.find_foreign_owner(args.anchor)
+                peer_lines.note_query(store)
                 if owner is not None:
                     b = store.get_belief_in_scope(args.anchor, owner)
                     if b is not None:
@@ -1281,6 +1416,7 @@ def _cmd_graph(args: argparse.Namespace, out: object) -> int:
                     seeds, seed_scopes = _seeds_with_scopes(
                         store, args.anchor, k=1,
                     )
+                    peer_lines.note_query(store)
         if not seeds:
             print(
                 "aelf graph: no anchor (belief id not found, "
@@ -1333,8 +1469,11 @@ def _cmd_graph(args: argparse.Namespace, out: object) -> int:
                 preview_chars=preview_chars,
             )
             text = _json.dumps(payload, indent=2, sort_keys=False) + "\n"
+        # Both formats hold a node for every seed and hop.
+        peer_lines.delivered = _carries_peer_belief(seed_scopes, hops)
     finally:
         store.close()
+        peer_lines.write()
 
     if args.out and args.out != "-":
         from pathlib import Path as _Path
@@ -1356,6 +1495,7 @@ def _cmd_graph(args: argparse.Namespace, out: object) -> int:
         )
     else:
         print(text, end="", file=out)  # type: ignore[arg-type]
+    peer_lines.write_delivered(out)
     return 0
 
 
@@ -4794,6 +4934,23 @@ def _refuse_user_store_id(
     return True
 
 
+def _begin_confirm_counter_run(store: MemoryStore) -> CounterRun | None:
+    """Start `aelf confirm`'s counter run beside `store`, or return None.
+
+    The run governs F05's lines by C01. An in-memory store gets no run,
+    and an error from counter code gives no run.
+    """
+    store_path = _counted_store_path(store)
+    if store_path is None:
+        return None
+    try:
+        from aelfrice import feature_counters
+
+        return feature_counters.begin_command_run("confirm", store_path=store_path)
+    except Exception:  # noqa: BLE001 - counting never changes the command
+        return None
+
+
 def _cmd_confirm(args: argparse.Namespace, out: object) -> int:
     """Explicit user affirmation of a belief. Bumps Beta-Bernoulli alpha by 1.0.
 
@@ -4813,6 +4970,10 @@ def _cmd_confirm(args: argparse.Namespace, out: object) -> int:
     if _refuse_user_store_id("confirm", args.belief_id, store):
         store.close()
         return 1
+    # F05's ran and delivered lines: the propagation step in `feedback.py`
+    # writes them through `feature_counters.current_run()`, so the run
+    # starts before the feedback is applied.
+    counter_run = _begin_confirm_counter_run(store)
     try:
         # ForeignBeliefError subclasses ValueError, so one clause covers both
         # the unknown-belief and foreign-belief rejections.
@@ -4828,6 +4989,11 @@ def _cmd_confirm(args: argparse.Namespace, out: object) -> int:
         return 1
     finally:
         store.close()
+        if counter_run is not None:
+            try:
+                counter_run.flush()
+            except Exception:  # noqa: BLE001 - counting never changes the command
+                pass
 
     prior_alpha: float = result.prior_alpha
     new_alpha: float = result.new_alpha
@@ -5150,24 +5316,32 @@ def _cmd_feedback(args: argparse.Namespace, out: object) -> int:
 
 
 def _cmd_stats(args: argparse.Namespace, out: object) -> int:
-    _ = args
     from aelfrice import __version__ as _aelf_version  # noqa: PLC0415
+    from aelfrice.feature_status import printable_path, render_features
 
+    all_stores = bool(getattr(args, "all_stores", False))
     # #1834: resolve once, so the store and rule lines name the store
     # the counts and the HRR line come from.
     selection = resolve_store()
-    # #1796: which store this is, and the rule that chose it.
+    # #1796: which store this is, and the rule that chose it. As main
+    # prints them, except a character UTF-8 can't encode, so a path from an
+    # undecodable byte prints instead of crashing.
     header = (
         f"version:           {_aelf_version}",
-        f"store:             {selection.path}",
-        f"store rule:        {selection.describe()}",
+        f"store:             {printable_path(str(selection.path))}",
+        f"store rule:        {printable_path(selection.describe())}",
     )
     try:
         store = open_store_for_read(selection)
     except StoreNotFound as exc:
         # #2025: no counts, which would read as those of a store that is
-        # not there.
-        print("\n".join((*header, str(exc))), file=out)  # type: ignore[arg-type]
+        # not there. Nothing is opened or created. The default view ends
+        # here; the all-stores view goes on with the listed stores and the
+        # user store's line.
+        print("\n".join((*header, printable_path(str(exc)))), file=out)  # type: ignore[arg-type]
+        if all_stores:
+            missing_view: str = render_features(selection.path, all_stores=True)
+            print(missing_view, end="", file=out)  # type: ignore[arg-type]
         return 0
     try:
         n_beliefs = store.count_beliefs()
@@ -5194,6 +5368,8 @@ def _cmd_stats(args: argparse.Namespace, out: object) -> int:
         file=out,
     )
     print(_format_hrr_persist_status_line(selection.path), file=out)  # type: ignore[arg-type]
+    features: str = render_features(selection.path, all_stores=all_stores)
+    print(features, end="", file=out)  # type: ignore[arg-type]
     return 0
 
 
@@ -8117,6 +8293,30 @@ def _cmd_store(args: argparse.Namespace, out: object) -> int:
     return 1 if report.failed else 0
 
 
+def _begin_ingest_helper_run(store: MemoryStore) -> CounterRun | None:
+    """Start the ingest helper's K11 counter run beside `store`.
+
+    Only a run whose argv carries the hidden `--counters-helper` flag,
+    which the transcript logger passes, calls this, so a manual
+    `aelf ingest-transcript` writes no counter line. The timer starts
+    before the counter module's first import in this process. An
+    in-memory store gets no run, and an error from counter code gives no
+    run.
+    """
+    store_path = _counted_store_path(store)
+    if store_path is None:
+        return None
+    started = time.perf_counter()
+    try:
+        from aelfrice import feature_counters
+
+        return feature_counters.begin_helper_run(
+            feature_counters.HELPER_INGEST, started=started, store_path=store_path,
+        )
+    except Exception:  # noqa: BLE001 - counting never changes the command
+        return None
+
+
 def _cmd_ingest_transcript(args: argparse.Namespace, out: object) -> int:
     """Ingest one or many JSONL turn-logs into the active project's DB.
 
@@ -8150,10 +8350,21 @@ def _cmd_ingest_transcript(args: argparse.Namespace, out: object) -> int:
         print(f"ingest-transcript: {path} not found", file=sys.stderr)
         return 1
     store = _open_store()
+    helper_run = (
+        _begin_ingest_helper_run(store)
+        if getattr(args, "counters_helper", False) else None
+    )
     try:
         result = ingest_jsonl(store, path, source_label=args.source_label)
     finally:
         store.close()
+    if helper_run is not None:
+        # B01's finished line follows the ingest's own `ingest_log` record.
+        try:
+            helper_run.finished("B01")
+            helper_run.finish()
+        except Exception:  # noqa: BLE001 - counting never changes the command
+            pass
     print(
         f"ingest-transcript: {path.name} "
         f"lines={result.lines_read} "
@@ -11399,11 +11610,20 @@ def build_parser(*, show_advanced: bool = False) -> argparse.ArgumentParser:
         "status",
         help="summary of belief / lock / history counts",
     )
-    p_status.set_defaults(func=_cmd_stats)
-
     # Deprecated alias of `status`. Hidden from --help; deleted at v1.4.
+    # It takes the same arguments, so both names run the same command.
     p_stats = sub.add_parser("stats", help=argparse.SUPPRESS)
-    p_stats.set_defaults(func=_cmd_stats)
+    for p_view in (p_status, p_stats):
+        p_view.add_argument(
+            "--all-stores",
+            action="store_true",
+            default=False,
+            help=(
+                "show the feature table for every store in the store list, "
+                "then the user store's path and lock count"
+            ),
+        )
+        p_view.set_defaults(func=_cmd_stats)
 
     # Deprecated alias of `doctor graph`. Hidden from --help; deleted at v1.4.
     p_health = sub.add_parser("health", help=argparse.SUPPRESS)
@@ -11531,6 +11751,15 @@ def build_parser(*, show_advanced: bool = False) -> argparse.ArgumentParser:
     p_ingest_transcript.add_argument(
         "--source-label", default="transcript",
         help="source label written on every belief (default: 'transcript')",
+    )
+    # Hidden: `feature_counters.HELPER_FLAG`, which the transcript logger
+    # passes its ingest helper. Only a single-file run with it writes the
+    # helper's counter lines (B01 finished, W01 to W03) and timing line.
+    p_ingest_transcript.add_argument(
+        "--counters-helper",
+        action="store_true",
+        default=False,
+        help=argparse.SUPPRESS,
     )
     p_ingest_transcript.set_defaults(func=_cmd_ingest_transcript)
 
