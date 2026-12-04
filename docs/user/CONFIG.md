@@ -86,7 +86,7 @@ This document is the reference for power users. Reach for it when your project h
   Flipping the switch *in the middle of a session* has one more consequence. `is_session_first_prompt` runs before aelfrice resolves the switch, so a suppressed fire consumes the session's first-prompt slot. That is deliberate, because `aelf scope-out` resolves against the `session_id` key of the same file. Flipping back to on part-way through a session therefore does not restore the #578 session-start sub-block for that session; start a new session to get it.
 - `[core_gate]` (#1638) — how the core admission gate labels the session's new core candidates. `background` (default `true`, #1741) labels them in a detached run of your `claude` CLI on its smallest model, with nothing added to your conversation; set it to `false`, or export `AELFRICE_CORE_GATE_BACKGROUND=0`, to turn it off. `session_end` (default `false`, #1740) lets the Stop hook ask the agent to label the session's new core candidates once they're ingested, at most once per transcript ingest. Each batch adds a turn to your conversation. To turn the batch on, set it to `true` or export `AELFRICE_CORE_GATE_SESSION_END=1`. See [`[core_gate]`](#core_gate-1638) below.
 - `[store]` (#1796): the store for the folder that holds the file. `path` names a directory or `git:<name>`. Without it, every folder in a git repository shares the repository's store. See [`[store]`](#store-1796) below.
-- `[user_prompt_submit_hook]` (v3.0+) — the UPS hook's keys. `prompt_shape_gate_enabled` (default `true`) controls the short-circuits for a trivial prompt and for a system envelope, which run before BM25 retrieval (#674). `conversation_aware_query_enabled` (default `true`, v3.x #909) folds a small window of recent dialog turns into the BM25 query, so a follow-up that uses a paraphrase, a pronoun, or a numeric reference still surfaces the thread that carries the answer. Two keys tune this behavior: `conversation_aware_turn_window` (default `4`) and `conversation_aware_prompt_weight` (default `3`).
+- `[user_prompt_submit_hook]` (v3.0+) — the UPS hook's keys. `prompt_shape_gate_enabled` (default `true`) controls the short-circuits for a trivial prompt and for a system envelope, which run before BM25 retrieval (#674). `conversation_aware_query_enabled` (default `true`, v3.x #909) folds a small window of recent dialog turns into the BM25 query, so a follow-up that uses a paraphrase, a pronoun, or a numeric reference still surfaces the thread that carries the answer. Two keys tune this behavior: `conversation_aware_turn_window` (default `4`) and `conversation_aware_prompt_weight` (default `3`). `kind_compression` (default `true`, #2038) keeps decisions and preferences whole while shrinking looser kinds to their first sentence and belief ID so more memories fit within the hook's 1,500-token pack limit (`DEFAULT_HOOK_TOKEN_BUDGET`).
 
 This file doesn't affect locks, apart from `[store]` choosing the store they live in, and it doesn't configure the mathematics of the Bayesian update. It DOES configure hook behavior, through `[user_prompt_submit_hook]`, `[feedback]`, `[cadence]`, `[hook_audit]`, and `[core_gate]`.
 
@@ -479,6 +479,13 @@ conversation_aware_turn_window = 4
 # Prompt repeat count for BM25 term-frequency weighting (default 3,
 # minimum 1). Higher = the current prompt dominates the appended turns.
 conversation_aware_prompt_weight = 3
+# #2038. Default `true`. Keeps decisions (`requirement`), preferences
+# (`preference`), and user locks whole while shrinking looser kinds to
+# their first sentence plus belief ID so freed room fills with more
+# memories up to `DEFAULT_HOOK_TOKEN_BUDGET` (1,500 tokens; room past that
+# limit stays empty). Override via `AELFRICE_HOOK_KIND_COMPRESSION=0` or
+# set `false` here to restore verbatim rendering for all kinds.
+kind_compression = true
 ```
 
 aelfrice ignores unknown keys and unknown tables. The file is forward-compatible.

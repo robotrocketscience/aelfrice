@@ -170,7 +170,8 @@ def test_the_no_duplicate_case_is_byte_identical() -> None:
 
 
 def test_dedupe_shortens_the_envelope() -> None:
-    long_text = "a long document-shaped belief, repeated to matter. " * 60
+    # Single-sentence long belief (IB-24 shrinks multi-sentence factual notes).
+    long_text = "a long document-shaped belief, repeated to matter, " * 60
     hits = [_mk(_HEX_ID, long_text), _mk("ffffffffffffffff", long_text)]
     sub = _sub_block(_HEX_ID)
     deduped = _format_hits_with_session_start(hits, sub)
