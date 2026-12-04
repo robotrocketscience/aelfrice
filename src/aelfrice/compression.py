@@ -23,6 +23,11 @@ from dataclasses import dataclass
 from typing import Final
 
 from .models import (
+    BELIEF_CORRECTION,
+    BELIEF_FACTUAL,
+    BELIEF_PREFERENCE,
+    BELIEF_REQUIREMENT,
+    BELIEF_SPECULATIVE,
     RETENTION_FACT,
     RETENTION_SNAPSHOT,
     RETENTION_TRANSIENT,
@@ -34,10 +39,37 @@ STRATEGY_VERBATIM: Final[str] = "verbatim"
 STRATEGY_HEADLINE: Final[str] = "headline"
 STRATEGY_STUB: Final[str] = "stub"
 
+WHOLE_BELIEF_KINDS: Final[frozenset[str]] = frozenset({
+    BELIEF_REQUIREMENT,
+    BELIEF_PREFERENCE,
+})
+LOOSER_BELIEF_KINDS: Final[frozenset[str]] = frozenset({
+    BELIEF_FACTUAL,
+    BELIEF_CORRECTION,
+    BELIEF_SPECULATIVE,
+})
+
 MAX_HEADLINE_CHARS: Final[int] = 240
 
 _HEADLINE_ELLIPSIS: Final[str] = "…"
 _CODE_FENCE: Final[str] = "```"
+_ABBREVIATIONS: Final[frozenset[str]] = frozenset({
+    "al",
+    "approx",
+    "cf",
+    "dr",
+    "etc",
+    "fig",
+    "jr",
+    "mr",
+    "mrs",
+    "ms",
+    "no",
+    "prof",
+    "sr",
+    "st",
+    "vs",
+})
 
 # Mirrors `retrieval._CHARS_PER_TOKEN`. Duplicated to keep this module
 # free of a retrieval import (retrieval.py imports compression, not the
@@ -106,9 +138,42 @@ def _headline(content: str) -> str:
     return content[:cut].rstrip() + _HEADLINE_ELLIPSIS
 
 
-def _first_sentence_end_outside_fence(content: str) -> int | None:
-    """Return the index just past the first `. ` or `.\\n` that falls
-    outside a balanced ``` code fence, or None if none exists."""
+def _is_abbreviation_or_list_marker(content: str, dot_idx: int) -> bool:
+    """Return True if the period at `dot_idx` closes an abbreviation or list marker."""
+    start = dot_idx
+    while start > 0 and (content[start - 1].isalnum() or content[start - 1] == "."):
+        start -= 1
+    token = content[start:dot_idx]
+    if not token:
+        return True
+    if token.lower() in _ABBREVIATIONS:
+        return True
+    if "." in token and len(token) <= 6:
+        return True
+    # Single-letter personal initial before a capitalized name (e.g. "J. Smith").
+    if len(token) == 1 and token.isupper():
+        rest = content[dot_idx + 1 :].lstrip(" \t")
+        if rest and rest[0].isupper():
+            return True
+    # List numbering like "1. Run..." at line/string start (with optional indent,
+    # but not inline prose like "worker 1. Next...").
+    if token.isdigit():
+        line_start = content.rfind("\n", 0, start) + 1
+        if not content[line_start:start].strip(" \t"):
+            return True
+    return False
+
+
+def _find_sentence_end_outside_fence(
+    content: str,
+    *,
+    terminators: str = ".",
+    require_nonempty_tail: bool = False,
+    min_prefix_chars: int = 0,
+    skip_abbreviations: bool = False,
+) -> int | None:
+    """Return the index just past the first sentence boundary outside balanced
+    ``` code fences, or None if none exists."""
     in_fence = False
     i = 0
     n = len(content)
@@ -117,12 +182,28 @@ def _first_sentence_end_outside_fence(content: str) -> int | None:
             in_fence = not in_fence
             i += len(_CODE_FENCE)
             continue
-        if not in_fence and content[i] == ".":
+        if not in_fence and content[i] in terminators:
             nxt = content[i + 1] if i + 1 < n else ""
-            if nxt == " " or nxt == "\n":
+            has_ws = nxt.isspace() if require_nonempty_tail else (nxt == " " or nxt == "\n")
+            if has_ws:
+                if require_nonempty_tail and not content[i + 1:].strip():
+                    i += 1
+                    continue
+                if min_prefix_chars and len(content[: i + 1].strip()) < min_prefix_chars:
+                    i += 1
+                    continue
+                if skip_abbreviations and content[i] == "." and _is_abbreviation_or_list_marker(content, i):
+                    i += 1
+                    continue
                 return i + 1
         i += 1
     return None
+
+
+def _first_sentence_end_outside_fence(content: str) -> int | None:
+    """Return the index just past the first `. ` or `.\\n` that falls
+    outside a balanced ``` code fence, or None if none exists."""
+    return _find_sentence_end_outside_fence(content)
 
 
 def _stub(belief: Belief) -> str:
@@ -187,4 +268,64 @@ def compress_for_retrieval(belief: Belief, *, locked: bool) -> CompressedBelief:
         rendered=belief.content,
         rendered_tokens=source_cost,
         strategy=STRATEGY_VERBATIM,
+    )
+
+
+def _first_sentence(content: str) -> str:
+    """Return the leading sentence of `content` with ellipsis, or `content`
+    if it has only one sentence or is wholly a single code fence.
+    """
+    if _content_is_single_code_fence(content):
+        return content
+
+    sentence_end = _find_sentence_end_outside_fence(
+        content,
+        terminators=".!?",
+        require_nonempty_tail=True,
+        min_prefix_chars=10,
+        skip_abbreviations=True,
+    )
+    if sentence_end is None:
+        return content
+    return content[:sentence_end].rstrip() + _HEADLINE_ELLIPSIS
+
+
+def compress_by_kind(belief: Belief, *, locked: bool) -> CompressedBelief:
+    """Compress a belief by kind for the prompt hook pack (IB-24).
+
+    Decisions (`requirement`) and preferences (`preference`), along with
+    user-locked beliefs, render verbatim. Looser kinds shrink to their first
+    sentence plus a trailing ellipsis when they hold more than one sentence;
+    single-sentence text and single code fences render verbatim. Pure and
+    deterministic.
+
+    Invariant: `rendered_tokens <= _estimate_tokens(belief.content)`.
+    """
+    source_cost = _estimate_tokens(belief.content)
+    if (
+        locked
+        or belief.type in WHOLE_BELIEF_KINDS
+        or belief.type not in LOOSER_BELIEF_KINDS
+    ):
+        return CompressedBelief(
+            belief=belief,
+            rendered=belief.content,
+            rendered_tokens=source_cost,
+            strategy=STRATEGY_VERBATIM,
+        )
+
+    rendered = _first_sentence(belief.content)
+    cost = _estimate_tokens(rendered)
+    if rendered == belief.content or cost > source_cost:
+        return CompressedBelief(
+            belief=belief,
+            rendered=belief.content,
+            rendered_tokens=source_cost,
+            strategy=STRATEGY_VERBATIM,
+        )
+    return CompressedBelief(
+        belief=belief,
+        rendered=rendered,
+        rendered_tokens=cost,
+        strategy=STRATEGY_HEADLINE,
     )

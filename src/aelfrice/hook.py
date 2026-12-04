@@ -34,6 +34,7 @@ import time
 import tomllib
 import traceback
 from contextlib import contextmanager
+from contextvars import ContextVar, Token
 from dataclasses import dataclass
 from enum import Enum
 from datetime import datetime, timezone
@@ -727,11 +728,24 @@ def _cap_belief_content(content: str, *, locked: bool = False) -> str:
 def _rendered_content(h: Belief) -> str:
     """The content one `<belief>` element carries, before escaping.
 
-    `_cap_belief_content` with the user-lock exemption. The renderer, the
-    injected-size sum, and the rendered-text dedup (#2023) all read it, so
-    they can't disagree on what an element holds.
+    User locks, decisions (`requirement`), and preferences (`preference`)
+    keep their full text (with `_cap_belief_content` still bounding unlocked
+    rows). Unlocked looser kinds shrink to their first sentence when
+    kind-compression is enabled (IB-24). The renderer, the pack-cost
+    function, the injected-size sum, and the rendered-text dedup (#2023)
+    all read it, so they can't disagree on what an element holds.
     """
-    return _cap_belief_content(h.content, locked=_is_user_locked(h))
+    locked = _is_user_locked(h)
+    content = h.content
+    if (
+        not locked
+        and _hook_kind_compression_enabled()
+        and resolve_block_ceiling() != 0
+    ):
+        from aelfrice.compression import compress_by_kind  # noqa: PLC0415
+
+        content = compress_by_kind(h, locked=False).rendered
+    return _cap_belief_content(content, locked=locked)
 
 
 def resolve_block_ceiling(
@@ -1978,6 +1992,14 @@ _PROMPT_SHAPE_GATE_KEY: Final[str] = "prompt_shape_gate_enabled"
 _CONV_AWARE_KEY: Final[str] = "conversation_aware_query_enabled"
 _CONV_AWARE_WINDOW_KEY: Final[str] = "conversation_aware_turn_window"
 _CONV_AWARE_WEIGHT_KEY: Final[str] = "conversation_aware_prompt_weight"
+_KIND_COMPRESSION_KEY: Final[str] = "kind_compression"
+ENV_HOOK_KIND_COMPRESSION: Final[str] = "AELFRICE_HOOK_KIND_COMPRESSION"
+_ENV_HOOK_FALSE: Final[frozenset[str]] = frozenset({"0", "false", "no", "off"})
+_ENV_HOOK_TRUE: Final[frozenset[str]] = frozenset({"1", "true", "yes", "on"})
+_HOOK_KIND_COMPRESSION_OVERRIDE: ContextVar[bool | None] = ContextVar(
+    "aelfrice_hook_kind_compression_override",
+    default=None,
+)
 # Default ON: this is the fix for #909, opt-out via config. Window kept
 # small; weight repeats the current prompt's tokens to keep its BM25
 # term-frequency contribution dominant over the appended turn text.
@@ -2006,6 +2028,7 @@ class UserPromptSubmitConfig:
     conversation_aware_query_enabled: bool = DEFAULT_CONV_AWARE_ENABLED
     conversation_aware_turn_window: int = DEFAULT_CONV_AWARE_WINDOW
     conversation_aware_prompt_weight: int = DEFAULT_CONV_AWARE_WEIGHT
+    kind_compression: bool = True
 
 
 def load_user_prompt_submit_config(
@@ -2105,14 +2128,51 @@ def load_user_prompt_submit_config(
                 file=serr,
             )
             weight_obj = DEFAULT_CONV_AWARE_WEIGHT
+        kind_compression_obj: Any = section.get(_KIND_COMPRESSION_KEY, True)
+        if not isinstance(kind_compression_obj, bool):
+            print(
+                f"aelfrice hook: ignoring [{_UPS_SECTION}] "
+                f"{_KIND_COMPRESSION_KEY} in {candidate} (expected bool)",
+                file=serr,
+            )
+            kind_compression_obj = True
         return UserPromptSubmitConfig(
             collapse_duplicate_hashes=collapse_obj,
             prompt_shape_gate_enabled=gate_obj,
             conversation_aware_query_enabled=conv_obj,
             conversation_aware_turn_window=window_obj,
             conversation_aware_prompt_weight=weight_obj,
+            kind_compression=kind_compression_obj,
         )
     return UserPromptSubmitConfig()
+
+
+def _parse_hook_env_bool(name: str) -> bool | None:
+    raw = os.environ.get(name)
+    if raw is None:
+        return None
+    norm = raw.strip().lower()
+    if norm in _ENV_HOOK_FALSE:
+        return False
+    if norm in _ENV_HOOK_TRUE:
+        return True
+    return None
+
+
+def _hook_kind_compression_enabled(start: Path | None = None) -> bool:
+    """Whether the prompt hook shrinks unlocked looser kinds (IB-24).
+
+    Precedence: `AELFRICE_HOOK_KIND_COMPRESSION` env var, then the
+    per-turn override / `[user_prompt_submit_hook] kind_compression` in
+    `.aelfrice.toml`, defaulting to True.
+    """
+    env_kind = _parse_hook_env_bool(ENV_HOOK_KIND_COMPRESSION)
+    if env_kind is not None:
+        return env_kind
+    override = _HOOK_KIND_COMPRESSION_OVERRIDE.get()
+    if override is not None:
+        return override
+    return load_user_prompt_submit_config(start=start).kind_compression
 
 
 def _dedup_by_content_hash(hits: list[Belief]) -> list[Belief]:
@@ -2127,19 +2187,42 @@ def _dedup_by_content_hash(hits: list[Belief]) -> list[Belief]:
     return result
 
 
+def _dedup_text(h: Belief) -> str:
+    """Key for `_dedup_by_rendered_text`: capped stored text + render class (#2023).
+
+    Using the capped stored text rather than the kind-shrunk first sentence
+    keeps two distinct notes that happen to open with the same sentence
+    from collapsing onto one ID, while including the kind-render class
+    ensures a whole-rendered decision/preference and a shrunk looser note
+    that share their first `BELIEF_CONTENT_CHAR_CAP` chars do not collide.
+    """
+    locked = _is_user_locked(h)
+    capped = _cap_belief_content(h.content, locked=locked)
+    if (
+        not locked
+        and _hook_kind_compression_enabled()
+        and resolve_block_ceiling() != 0
+    ):
+        from aelfrice.compression import LOOSER_BELIEF_KINDS  # noqa: PLC0415
+
+        render_class = "looser" if h.type in LOOSER_BELIEF_KINDS else "whole"
+        return f"{capped}\0{render_class}"
+    return capped
+
+
 def _repeats_rendered_text(h: Belief, seen: dict[str, set[str]]) -> bool:
     """Whether `h` renders as a `seen` element whose stored text differs.
 
-    `seen` maps each rendered text to the stored contents that rendered as
+    `seen` maps each capped text to the stored contents that rendered as
     it. An exact repeat is left to `collapse_duplicate_hashes`.
     """
-    contents = seen.get(_rendered_content(h))
+    contents = seen.get(_dedup_text(h))
     return contents is not None and h.content not in contents
 
 
 def _add_rendered(seen: dict[str, set[str]], h: Belief) -> None:
     """Record `h` in `seen`, as `_repeats_rendered_text` reads it."""
-    seen.setdefault(_rendered_content(h), set()).add(h.content)
+    seen.setdefault(_dedup_text(h), set()).add(h.content)
 
 
 def _dedup_by_rendered_text(hits: list[Belief]) -> list[Belief]:
@@ -3135,6 +3218,7 @@ def user_prompt_submit(
     # (open failure or in-memory DB) lets every helper fall back to its
     # legacy self-open path, preserving per-helper fail-softness.
     ups_store: MemoryStore | None = None
+    kind_compression_token: Token[bool | None] | None = None
     try:
         # TTL-gated background update check, completely detached, never
         # blocks the hook. Statusline reads the cache it writes.
@@ -3425,6 +3509,9 @@ def user_prompt_submit(
         # <recent-work> builder above. Falls back to process cwd when the
         # payload carries no cwd (start=None → Path.cwd()).
         config = load_user_prompt_submit_config(start=payload_cwd, stderr=serr)
+        kind_compression_token = _HOOK_KIND_COMPRESSION_OVERRIDE.set(
+            config.kind_compression
+        )
         # #1359: user off-switch for the injected block. Resolved from the
         # payload's cwd for the same project-relative reason as `config`.
         # Read here rather than at each write site so both emit paths ask
@@ -4218,6 +4305,8 @@ def user_prompt_submit(
     except Exception:  # non-blocking: surface but do not fail
         traceback.print_exc(file=serr)
     finally:
+        if kind_compression_token is not None:
+            _HOOK_KIND_COMPRESSION_OVERRIDE.reset(kind_compression_token)
         if ups_store is not None:
             try:
                 ups_store.close()

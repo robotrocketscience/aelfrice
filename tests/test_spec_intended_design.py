@@ -852,7 +852,6 @@ def test_session_start_carries_locked_rules_then_the_most_trusted_memories(
 
 
 @spec("IB-24")
-@unmet(issue=2038, reason="the prompt hook pack doesn't shrink looser kinds")
 @pytest.mark.timeout(120)
 def test_the_pack_keeps_decisions_whole_and_shrinks_looser_kinds(tmp_path: Path) -> None:
     env = _store(tmp_path)
