@@ -319,34 +319,9 @@ def test_proposing_writes_nothing_to_the_store(store: MemoryStore) -> None:
 def test_autolock_does_not_write_a_windowed_directive(
     store: MemoryStore, tmp_path: Path
 ) -> None:
-    """The confirmation gate has to hold on the one path that writes
-    without asking.
-
-    `AELF_AUTOLOCK_CORRECTIONS=1` locks candidates unprompted, and it
-    grants a *permanent* lock — `_autolock_candidates` sets
-    `lock_expires_at = None` and rewrites origin to `user_stated`. With
-    the #1315 arm feeding it, a detector measured at P=0.665 mints
-    permanent ground truth on a false positive, with the stated window
-    discarded: strictly worse than the wrong-expiry case the precision
-    bar existed to prevent, and the direct contradiction of "nothing
-    reaches the store until they do".
-
-    Driven through `stop()` rather than `_autolock_candidates` directly,
-    because the defect was in which candidates reach that call — a
-    unit-level test of the helper cannot see it.
-
-    Falsifiable by dropping the `_belief_is_correction_class` filter at
-    the `stop()` call site: the directive is then locked and this fails
-    on `lock_level`. The correction alongside it is the control — it must
-    still be locked, so a filter that disables autolock outright fails
-    here too.
-
-    `bare` carries the decoupling: since candidacy no longer requires a
-    stated window, the population autolock has to withhold is now every
-    directive, not just windowed ones — 3,003 beliefs on this repo's
-    store rather than 0. A filter keyed on the window rather than on
-    correction-class would pass the `directive` assertions and launder
-    this one to `user_stated`.
+    """Nothing locks a belief automatically (#2041), even with
+    `AELF_AUTOLOCK_CORRECTIONS=1`: directives (windowed or bare) and
+    corrections all stay unlocked with their original origin.
     """
     directive = _belief(_DIRECTIVE)
     bare = _belief("Always use tabs in this repo.")
@@ -381,8 +356,8 @@ def test_autolock_does_not_write_a_windowed_directive(
 
         after_correction = reopened.get_belief(correction.id)
         assert after_correction is not None
-        assert after_correction.lock_level == LOCK_USER, (
-            "control: corrections must still auto-lock"
+        assert after_correction.lock_level == LOCK_NONE, (
+            "nothing locks a belief automatically (#2041)"
         )
     finally:
         reopened.close()
@@ -423,11 +398,10 @@ def test_autolock_still_proposes_what_it_may_not_write(
     )
     out = err.getvalue()
 
-    assert "--for 1w" in out, "autolock dropped the proposal instead of showing it"
+    assert "--for 1w" in out, "stop dropped the proposal instead of showing it"
     assert directive.content in out
-    assert correction.content not in out, (
-        "control: an auto-locked correction is written, so it must not "
-        "also be proposed"
+    assert correction.content in out, (
+        "correction is proposed rather than auto-locked (#2041)"
     )
 
 

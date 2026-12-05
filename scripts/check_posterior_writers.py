@@ -129,13 +129,6 @@ MANIFEST: dict[str, tuple[str, str]] = {
     ),
 
     # --- callers of update_belief: each carries alpha/beta along --------
-    "hook.py::_autolock_candidates::update_belief": (
-        MOVES,
-        "rewrites origin to user_stated and re-locks; the posterior rides "
-        "along on the whole-row write. NOT a default path: gated on "
-        "AELF_AUTOLOCK_CORRECTIONS, which ships off — the prompt-instead-"
-        "of-lock branch is what runs unless the user opts in",
-    ),
     "promotion.py::promote::update_belief": (
         MOVES,
         "promotion rewrites origin/lock and carries alpha/beta through",

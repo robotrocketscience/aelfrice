@@ -7,11 +7,9 @@ Verifies:
     matches.
   - `_format_stop_prompt` renders the stderr block with the
     `aelf lock` pre-fills and proper plural/empty handling.
-  - `_autolock_enabled` env-var parsing.
-  - `_autolock_candidates` mutates lock_level in place + writes back.
   - `stop()` end-to-end: empty / malformed / missing-session-id
     payloads return 0 and emit nothing; candidate payloads emit the
-    block on stderr; AUTOLOCK env var auto-locks instead of prompting.
+    block on stderr even when `AELF_AUTOLOCK_CORRECTIONS=1` is set (#2041).
 """
 from __future__ import annotations
 
@@ -22,11 +20,8 @@ from pathlib import Path
 import pytest
 
 from aelfrice.hook import (
-    AUTOLOCK_ENV_VAR,
     STOP_PROMPT_CLOSE_TAG,
     STOP_PROMPT_OPEN_TAG,
-    _autolock_candidates,
-    _autolock_enabled,
     _belief_is_lock_candidate,
     _collect_lock_candidates,
     _format_stop_prompt,
@@ -227,21 +222,14 @@ def test_format_pluralizes_correctly() -> None:
     assert "2 beliefs in this session that aren't locked" in many
 
 
-def test_format_offers_autolock_only_for_the_population_it_covers() -> None:
-    """`AELF_AUTOLOCK_CORRECTIONS` does not cover the #1315 arm.
-
-    Advertising it unconditionally pointed a user whose only candidate is
-    a windowed directive at a flag that leaves the list exactly as it is
-    — and, before the `stop()` fall-through fix, at one that suppressed
-    the list entirely.
+def test_format_never_offers_autolock() -> None:
+    """Nothing locks a belief automatically (#2041), so `_format_stop_prompt`
+    must not advertise `AELF_AUTOLOCK_CORRECTIONS` for any candidate class.
     """
     correction = _format_stop_prompt(
         [_mk("B1", "x", type_=BELIEF_CORRECTION)])
-    assert "AELF_AUTOLOCK_CORRECTIONS=1" in correction
+    assert "AELF_AUTOLOCK_CORRECTIONS" not in correction
 
-    # `_mk` defaults to a factual belief with a non-agent origin, which is
-    # exactly a #1315-only candidate: not correction-class by type or by
-    # origin, admitted solely because it states its own window.
     windowed = _format_stop_prompt(
         [_mk("B2", "Always use tabs. Remember this for the next week.")])
     assert "--for 1w" in windowed, "fixture must be a #1315 candidate"
@@ -255,50 +243,6 @@ def test_format_truncates_long_content() -> None:
     # Snippet capped at ~120 chars + ellipsis; full content still in
     # the lock command for the user to inspect.
     assert "..." in block
-
-
-# ---------------------------------------------------------------------------
-# _autolock_enabled env-var parsing
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize("v", ["1", "true", "True", "YES", "on"])
-def test_autolock_enabled_truthy(v: str) -> None:
-    assert _autolock_enabled({AUTOLOCK_ENV_VAR: v}) is True
-
-
-@pytest.mark.parametrize("v", ["", "0", "false", "no", "off", "maybe"])
-def test_autolock_disabled_falsy(v: str) -> None:
-    assert _autolock_enabled({AUTOLOCK_ENV_VAR: v}) is False
-
-
-def test_autolock_disabled_missing_env() -> None:
-    assert _autolock_enabled({}) is False
-
-
-# ---------------------------------------------------------------------------
-# _autolock_candidates
-# ---------------------------------------------------------------------------
-
-
-def test_autolock_candidates_mutates_in_place(tmp_path: Path) -> None:
-    db = tmp_path / "memory.db"
-    _seed(db, [
-        _mk("L1", "fix", type_=BELIEF_CORRECTION, session_id="sess-A"),
-    ])
-    s = MemoryStore(str(db))
-    try:
-        cands = _collect_lock_candidates(s, "sess-A")
-        n = _autolock_candidates(s, cands, io.StringIO())
-        assert n == 1
-        # Re-read to confirm the persisted state.
-        b = s.get_belief("L1")
-        assert b is not None
-        assert b.lock_level == LOCK_USER
-        assert b.origin == ORIGIN_USER_STATED
-        assert b.locked_at is not None
-    finally:
-        s.close()
 
 
 # ---------------------------------------------------------------------------
@@ -377,7 +321,7 @@ def test_stop_emits_lock_prompt_on_stderr(
         s.close()
 
 
-def test_stop_autolock_env_locks_and_suppresses_prompt(
+def test_stop_autolock_env_does_not_lock_and_still_prompts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     db = tmp_path / "memory.db"
@@ -387,17 +331,15 @@ def test_stop_autolock_env_locks_and_suppresses_prompt(
     serr = io.StringIO()
     rc = stop(stdin=io.StringIO(_payload("sess-A")),
               stdout=io.StringIO(), stderr=serr,
-              env={AUTOLOCK_ENV_VAR: "1"})
+              env={"AELF_AUTOLOCK_CORRECTIONS": "1"})
     assert rc == 0
     out = serr.getvalue()
-    # No lock-prompt block — autolock path emits a one-liner per locked belief
-    assert STOP_PROMPT_OPEN_TAG not in out
-    assert "auto-locked B1" in out
+    assert STOP_PROMPT_OPEN_TAG in out
+    assert "auto-locked" not in out
     s = MemoryStore(str(db))
     try:
         b = s.get_belief("B1")
         assert b is not None
-        assert b.lock_level == LOCK_USER
-        assert b.origin == ORIGIN_USER_STATED
+        assert b.lock_level == LOCK_NONE
     finally:
         s.close()

@@ -365,29 +365,6 @@ def a079(ctx: cc.Ctx) -> cc.Result:
     return cc.from_count(rows, {"rows_with_commits": commits, "rows_with_linked_issues": linked})
 
 
-def a081(ctx: cc.Ctx) -> cc.Result:
-    if not _need(ctx, "beliefs", "ingest_log", "feedback_history"):
-        return _no_table()
-    marks = ",".join("?" * len(LOCK_INGEST_KINDS))
-    n = ctx.count(
-        "SELECT COUNT(*) FROM beliefs b WHERE b.lock_level='user' AND b.origin='user_stated'"
-        " AND b.session_id IS NOT NULL AND b.session_id<>'' AND b.locked_at IS NOT NULL"
-        " AND b.locked_at<>b.created_at"
-        f" AND NOT EXISTS (SELECT 1 FROM ingest_log l WHERE l.source_kind IN ({marks})"
-        "   AND instr(l.derived_belief_ids, '\"' || b.id || '\"') > 0)"
-        " AND NOT EXISTS (SELECT 1 FROM feedback_history f WHERE f.belief_id=b.id AND f.source=?)",
-        (*LOCK_INGEST_KINDS, REVIEW_LOCK_SOURCE))
-    corr = ctx.count(
-        "SELECT COUNT(*) FROM beliefs b WHERE b.lock_level='user' AND b.origin='user_stated'"
-        " AND b.type='correction' AND b.session_id IS NOT NULL AND b.locked_at<>b.created_at"
-        f" AND NOT EXISTS (SELECT 1 FROM ingest_log l WHERE l.source_kind IN ({marks})"
-        "   AND instr(l.derived_belief_ids, '\"' || b.id || '\"') > 0)",
-        LOCK_INGEST_KINDS)
-    return cc.from_count(n, {"type_correction": corr},
-                         "inferred: session lock upgraded after birth with no lock ingest row; "
-                         "pre-ingest_log locks also match")
-
-
 def _telemetry_pre_trim(ctx: cc.Ctx) -> dict[str, list[tuple[str, int]]]:
     """timestamp -> [(query, hits before the trim)] from UPS telemetry rows."""
     tel: dict[str, list[tuple[str, int]]] = defaultdict(list)
@@ -1412,7 +1389,8 @@ PROBES: list[cc.Probe] = [
     _p("A078", "core token budget 1500", "sidecar", a078),
     _p("A079", "recent-work git sub-block", "sidecar", a079),
     _u("A080", "aelf tail viewer", "read-only viewer of hook_audit; writes nothing"),
-    _p("A081", "AELF_AUTOLOCK_CORRECTIONS", "store", a081),
+    _u("A081", "AELF_AUTOLOCK_CORRECTIONS",
+       "removed (#2041): nothing locks a belief automatically; env var is ignored"),
     _p("A082", "block token ceiling 6000", "sidecar", a082),
     _p("A083", "belief categories focus", "sidecar", a083),
     _p("A084", "BM25F sidecar warm child", "sidecar", a084),
