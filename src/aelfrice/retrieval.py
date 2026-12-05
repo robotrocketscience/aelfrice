@@ -58,10 +58,18 @@ import re
 import sys
 import time
 import tomllib
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import IO, TYPE_CHECKING, Any, Callable, Final, Sequence
+
+from aelfrice.lock_triggers import (
+    current_prompt_override,
+    dedup_rules_once,
+    lock_fires_on_action,
+    lock_fires_on_prompt,
+)
 
 from aelfrice.bfs_multihop import (
     DEFAULT_MAX_DEPTH as BFS_DEFAULT_MAX_DEPTH,
@@ -751,6 +759,42 @@ def seen_manifest_line(b: Belief) -> str:
 def is_reference_lock(b: Belief) -> bool:
     """True iff `b` is a user lock demoted to the bounded reference tier."""
     return b.lock_level == LOCK_USER and b.lock_tier == LOCK_TIER_REFERENCE
+
+
+def filter_active_locks(
+    all_locked: Sequence[Belief],
+    *,
+    query: str,
+    trigger_prompt: str | None = None,
+    action_payload: Mapping[str, object] | None = None,
+) -> list[Belief]:
+    """Filter ``all_locked`` to unconditional locks + matching triggered locks.
+
+    Unconditional locks (``lock_trigger is None``) always pass. Triggered
+    locks pass when ``trigger_prompt`` matches their prompt-word trigger
+    OR ``action_payload`` matches their action trigger. Results are
+    deduplicated so each rule prints at most once.
+    """
+    if trigger_prompt is not None:
+        effective_prompt = trigger_prompt
+    else:
+        override = current_prompt_override()
+        effective_prompt = override if override is not None else query
+
+    active: list[Belief] = []
+    for b in all_locked:
+        raw = getattr(b, "lock_trigger", None)
+        if not raw:
+            active.append(b)
+            continue
+        fired = False
+        if effective_prompt and lock_fires_on_prompt(raw, effective_prompt):
+            fired = True
+        if not fired and action_payload is not None and lock_fires_on_action(raw, action_payload):
+            fired = True
+        if fired:
+            active.append(b)
+    return dedup_rules_once(active)
 
 
 def lock_injection_tokens(b: Belief, *, manifest_reference_locks: bool) -> int:
@@ -2736,6 +2780,8 @@ def _route_structural_query(
     budget: int,
     manifest_reference_locks: bool = False,
     user_locks: Sequence[Belief] = (),
+    trigger_prompt: str | None = None,
+    action_payload: Mapping[str, object] | None = None,
 ) -> RetrievalResult | None:
     """Probe the HRR structural lane and pack results to budget.
 
@@ -2793,11 +2839,19 @@ def _route_structural_query(
     _record_lane_fired("hrr_structural_hit")
 
     # #1681: the same L0 set the textual lane packs, user locks included.
+    all_locked: list[Belief] = merge_lock_sets(
+        store.list_locked_beliefs(), user_locks,
+    )
+    locked_ids: set[str] = {b.id for b in all_locked}
     locked: list[Belief] = (
-        merge_lock_sets(store.list_locked_beliefs(), user_locks)
+        filter_active_locks(
+            all_locked,
+            query=query,
+            trigger_prompt=trigger_prompt,
+            action_payload=action_payload,
+        )
         if include_locked else []
     )
-    locked_ids: set[str] = {b.id for b in locked}
     locked_used: int = sum(
         lock_injection_tokens(
             b, manifest_reference_locks=manifest_reference_locks
@@ -4186,6 +4240,8 @@ def retrieve(
     manifest_reference_locks: bool = False,
     belief_cost_fn: Callable[[Belief], int] | None = None,
     user_locks: Sequence[Belief] | None = None,
+    trigger_prompt: str | None = None,
+    action_payload: Mapping[str, object] | None = None,
 ) -> list[Belief]:
     """Return L0 locked + L2.5 entity + L1 BM25 + L3 BFS expansions.
 
@@ -4321,6 +4377,8 @@ def retrieve(
         use_fan_effect=None,
         use_origin_tiebreak=False,
         use_hrr_expand=False,
+        trigger_prompt=trigger_prompt,
+        action_payload=action_payload,
     ).beliefs
     # v1.6.0 #191: enqueue one retrieval_exposure row per surfaced belief
     # for the deferred-feedback sweeper. Default-OFF since #1162; opt-in via
@@ -4388,6 +4446,8 @@ def retrieve_with_tiers(
     belief_cost_fn: Callable[[Belief], int] | None = None,
     now_ts: int | None = None,
     user_locks: Sequence[Belief] = (),
+    trigger_prompt: str | None = None,
+    action_payload: Mapping[str, object] | None = None,
 ) -> tuple[
     list[Belief], list[str], list[str], list[str], list[list[str]],
 ]:
@@ -4538,11 +4598,19 @@ def retrieve_with_tiers(
 
     # #1681: `user_locks` join L0 after the repository's locks, minus any
     # that near-duplicate one. Empty (the default) is the repository set.
-    locked: list[Belief] = merge_lock_sets(
+    all_locked: list[Belief] = merge_lock_sets(
         store.list_locked_beliefs(), user_locks,
     )
+    # Keep ALL locks (including non-firing triggered locks) in `locked_ids`
+    # so L2.5/L1/BFS never surface a triggered lock when its trigger missed.
+    locked_ids: set[str] = {b.id for b in all_locked}
+    locked: list[Belief] = filter_active_locks(
+        all_locked,
+        query=query,
+        trigger_prompt=trigger_prompt,
+        action_payload=action_payload,
+    )
     locked_ids_list: list[str] = [b.id for b in locked]
-    locked_ids: set[str] = set(locked_ids_list)
 
     # #1271: the legacy downgrade is for "nobody asked", not "the number
     # happens to be the default". Keying on the value silently turned an
@@ -4884,6 +4952,8 @@ def retrieve_v2(
     now_ts: int | None = None,
     now: datetime | None = None,
     user_locks: Sequence[Belief] = (),
+    trigger_prompt: str | None = None,
+    action_payload: Mapping[str, object] | None = None,
 ) -> RetrievalResult:
     """Lab-compatible retrieval wrapper for academic-suite adapters.
 
@@ -4999,6 +5069,8 @@ def retrieve_v2(
             budget=budget,
             manifest_reference_locks=manifest_reference_locks,
             user_locks=user_locks,
+            trigger_prompt=trigger_prompt,
+            action_payload=action_payload,
         )
         if struct_result is not None:
             # #1366: the structural lane took the whole call, so
@@ -5087,6 +5159,8 @@ def retrieve_v2(
         temporal_spine_depth=temporal_spine_depth,
         temporal_spine_node_budget=temporal_spine_node_budget,
         user_locks=user_locks,
+        trigger_prompt=trigger_prompt,
+        action_payload=action_payload,
     )
     retrieve_elapsed = time.perf_counter() - retrieve_start
     if include_locked:

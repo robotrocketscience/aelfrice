@@ -1194,6 +1194,127 @@ def _format_results_with_ids(
     return context, [bid for bid, _ in kept_ids]
 
 
+def _format_action_triggers(
+    tool_name: str,
+    beliefs: list[object],
+) -> str:
+    """Format action-triggered locks for PreToolUse ``additionalContext``."""
+    attrs = f'tool="{escape_attr(_cap_attr(tool_name))}"'
+    open_tag = f"<aelfrice-triggers {attrs}>\n"
+    close_tag = "\n</aelfrice-triggers>"
+    kept: list[str] = []
+    used = len(open_tag) + len(close_tag)
+    for b in beliefs:
+        bid = str(getattr(b, "id", "") or "")
+        content = str(getattr(b, "content", "") or "")
+        if not bid or not content:
+            continue
+        prefix = f'<belief id="{escape_attr(bid)}" lock="user">'
+        suffix = "</belief>"
+        escaped = escape_for_hook_block(content)
+        line = prefix + escaped + suffix
+        sep = 1 if kept else 0
+        if used + sep + len(line) > HOOK_PAYLOAD_CHAR_LIMIT:
+            if not kept:
+                # Truncate content inside the element so tags remain closed.
+                avail = max(
+                    0,
+                    HOOK_PAYLOAD_CHAR_LIMIT - used - len(prefix) - len(suffix) - 3,
+                )
+                clipped = escaped[:avail]
+                # Avoid splitting an HTML entity (&lt; / &gt;) at the cut.
+                amp = clipped.rfind("&")
+                if amp != -1 and ";" not in clipped[amp:]:
+                    clipped = clipped[:amp]
+                kept.append(f"{prefix}{clipped}...{suffix}")
+            break
+        kept.append(line)
+        used += sep + len(line)
+    if not kept:
+        return ""
+    return open_tag + "\n".join(kept) + close_tag
+
+
+def _emit_action_triggers_only(
+    payload: dict[str, object],
+    stdout: IO[str],
+    stderr: IO[str] | None = None,
+) -> None:
+    """Emit matching action-triggered locks on non-search PreToolUse calls.
+
+    Opens the repository and user stores read-only (no DDL, no migrations,
+    no write lock) and does not import ``session_ring`` or ``retrieval``
+    so non-search Bash calls keep their light import graph (#1522).
+    """
+    tool_obj = payload.get("tool_name")
+    if not isinstance(tool_obj, str) or not tool_obj.strip():
+        return
+    tool_name = tool_obj.strip()
+    try:
+        import sqlite3  # noqa: PLC0415
+
+        from aelfrice.db_paths import (  # noqa: PLC0415
+            check_database_header,
+            db_path,
+            store_file_present,
+        )
+        from aelfrice.lock_triggers import (  # noqa: PLC0415
+            LockTrigger,
+            dedup_rules_once,
+            lock_fires_on_action,
+        )
+        from aelfrice.store import (  # noqa: PLC0415
+            MemoryStore,
+            ReadOnlyStoreUnavailable,
+        )
+        from aelfrice.user_locks import (  # noqa: PLC0415
+            USER_STORE_BUSY_TIMEOUT_MS,
+            merge_lock_sets,
+            read_user_locks,
+        )
+    except ImportError:
+        return
+
+    p = db_path()
+    now_iso = datetime.now(timezone.utc).isoformat()
+    user_locks = read_user_locks(str(p), now=now_iso, stderr=stderr)
+    repo_locks = []
+    if str(p) != ":memory:" and store_file_present(p):
+        try:
+            check_database_header(p)
+            store = MemoryStore(
+                str(p),
+                project_context_default="",
+                read_only=True,
+                busy_timeout_ms=USER_STORE_BUSY_TIMEOUT_MS,
+            )
+            try:
+                repo_locks = [
+                    b
+                    for b in store.list_locked_beliefs()
+                    if b.lock_expires_at is None or b.lock_expires_at > now_iso
+                ]
+            finally:
+                store.close()
+        except (sqlite3.Error, OSError, ReadOnlyStoreUnavailable):
+            repo_locks = []
+    if not repo_locks and not user_locks:
+        return
+    all_locked = merge_lock_sets(repo_locks, user_locks)
+    matched = [
+        b
+        for b in all_locked
+        if LockTrigger.from_json(getattr(b, "lock_trigger", None)) is not None
+        and lock_fires_on_action(b.lock_trigger, payload)
+    ]
+    if not matched:
+        return
+    deduped = dedup_rules_once(matched)
+    context = _format_action_triggers(tool_name, list(deduped))
+    if context:
+        _emit(stdout, context)
+
+
 def _emit(stdout: IO[str], context: str) -> None:
     payload = {
         "hookSpecificOutput": {
@@ -1228,6 +1349,7 @@ def _do_search(
     if _is_search_tool_call(payload, host):
         query = _extract_query(payload)
         if query is None:
+            _emit_action_triggers_only(payload, stdout, stderr)
             return
     elif payload.get("tool_name") == SHELL_TOOL_NAME_BY_HOST[host]:
         # v1.5.0 #155 Bash matcher path. Per-turn fire cap applies
@@ -1251,13 +1373,16 @@ def _do_search(
         # fails if you do.
         bash_extracted = _extract_bash_query(payload, host)
         if bash_extracted is None:
+            _emit_action_triggers_only(payload, stdout, stderr)
             return
         if _bash_fire_cap_reached(session_id):
+            _emit_action_triggers_only(payload, stdout, stderr)
             return
         query, cmd_name, raw_cmd = bash_extracted
         bash_source = (cmd_name, raw_cmd)
         _record_bash_fire(session_id)
     else:
+        _emit_action_triggers_only(payload, stdout, stderr)
         return
 
     # Lazy imports: cold-start cost is paid only when we actually search.
@@ -1331,6 +1456,8 @@ def _do_search(
             # line. See `_belief_line_cost`.
             belief_cost_fn=_belief_line_cost,
             user_locks=user_locks,
+            trigger_prompt="",
+            action_payload=payload,
         )
     finally:
         store.close()
@@ -1361,6 +1488,10 @@ def _do_search(
     except Exception:
         # Dedup is best-effort; fall back to the v1.2.x emit shape.
         pass
+
+    from aelfrice.lock_triggers import dedup_rules_once  # noqa: PLC0415
+
+    beliefs = dedup_rules_once(beliefs)
 
     context, shown_ids = _format_results_with_ids(
         query, beliefs, locked_ids, bash_source=bash_source,

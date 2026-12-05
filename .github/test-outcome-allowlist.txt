@@ -79,5 +79,3 @@ tests.test_spec_intended_design::test_memories_that_stop_helping_fade_and_locked
 tests.test_spec_intended_design::test_lock_overflow_keeps_the_closest_rules_a_hook_can_block_and_nothing_autolocks
 # #2042: known failure, IB-28
 tests.test_spec_intended_design::test_unseen_memories_are_tried_only_after_confidence_moves
-# #2043: known failure, IB-29
-tests.test_spec_intended_design::test_a_lock_trigger_fires_on_its_prompt_words_and_prints_once

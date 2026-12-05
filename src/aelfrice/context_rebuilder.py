@@ -82,6 +82,7 @@ from aelfrice.models import LOCK_USER, Belief
 from aelfrice.query_understanding import transform_query
 from aelfrice.compression import compress_for_retrieval
 from aelfrice.retrieval import (
+    filter_active_locks,
     _lock_topic,
     is_reference_lock,
     resolve_use_type_aware_compression,
@@ -311,15 +312,21 @@ def rebuild_v14(
     # the same list to `retrieve()`, so both see one set.
     if user_locks is None:
         user_locks = read_user_locks(store.db_path)
-    locked: list[Belief] = merge_lock_sets(
+    all_locked: list[Belief] = merge_lock_sets(
         store.list_locked_beliefs(), user_locks,
     )
-    locked_ids: set[str] = {b.id for b in locked}
+    locked_ids: set[str] = {b.id for b in all_locked}
 
     sid = _latest_session_id(recent_turns)
 
     raw_query = _query_for_recent_turns(recent_turns)
     query = transform_query(raw_query, store, query_strategy)
+    locked: list[Belief] = filter_active_locks(
+        all_locked,
+        query=raw_query,
+        trigger_prompt=raw_query,
+        action_payload=None,
+    )
 
     # retrieve() returns L0 + L2.5 + L1 in that order. We already
     # have L0 from list_locked_beliefs(); we'll rebuild the
@@ -335,6 +342,7 @@ def rebuild_v14(
         # a lock is demoted to reference).
         manifest_reference_locks=True,
         user_locks=user_locks,
+        trigger_prompt=raw_query,
     )
     # Drop L0 from retrieved (we'll prepend our own copy).
     non_locked_hits: list[Belief] = [
@@ -592,8 +600,15 @@ def _retrieve_for_rebuild(
 
     L0 locked beliefs always come first and are never trimmed.
     """
-    locked: list[Belief] = store.list_locked_beliefs()
-    locked_ids: set[str] = {b.id for b in locked}
+    all_locked: list[Belief] = store.list_locked_beliefs()
+    locked_ids: set[str] = {b.id for b in all_locked}
+    raw_query = _query_for_recent_turns(recent_turns)
+    locked: list[Belief] = filter_active_locks(
+        all_locked,
+        query=raw_query,
+        trigger_prompt=raw_query,
+        action_payload=None,
+    )
 
     tokens = _query_tokens(recent_turns)
     l1: list[Belief] = []

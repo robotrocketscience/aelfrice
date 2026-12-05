@@ -141,6 +141,17 @@ def test_lock_expires_at_survives_so_a_timed_lock_stays_timed(
     assert row["lock_level"] == LOCK_USER
 
 
+def test_lock_trigger_survives_so_a_triggered_lock_keeps_its_trigger(
+    tmp_path: Path,
+) -> None:
+    trig = '{"actions":["Bash"],"keywords":["deploy"]}'
+    row = _migrate_one(tmp_path, _belief(
+        lock_level=LOCK_USER, locked_at="2026-01-02T00:00:00+00:00",
+        lock_trigger=trig,
+    ))
+    assert row["lock_trigger"] == trig
+
+
 def test_session_id_survives(tmp_path: Path) -> None:
     row = _migrate_one(tmp_path, _belief(session_id="sess-1911"))
     assert row["session_id"] == "sess-1911"
@@ -319,6 +330,7 @@ def _beliefs(draw: st.DrawFn) -> list[tuple[Belief, list[_CorroborationDraw]]]:
             # A past expiry is swept to unlocked when a store opens, so
             # only a future one, or none, round-trips unchanged.
             "lock_expires_at": draw(st.none() | _FUTURE_ISO),
+            "lock_trigger": draw(st.none() | st.just('{"actions":["Bash"],"keywords":["deploy"]}')),
         }
         assert set(kwargs) == {f.name for f in dataclasses.fields(Belief)}
         corroborations = draw(st.lists(_CORROBORATION, max_size=3))
