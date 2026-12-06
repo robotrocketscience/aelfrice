@@ -94,7 +94,10 @@ jobs:
           cache-dependency-glob: "uv.lock"
       - name: Install pipx
         if: matrix.install-method == 'pipx'
-        run: python -m pip install --user pipx
+        run: |
+          echo "PIPX_HOME=${RUNNER_TEMP}/pipx" >> "$GITHUB_ENV"
+          echo "PIPX_BIN_DIR=${RUNNER_TEMP}/pipx/bin" >> "$GITHUB_ENV"
+          python -m pip install --user pipx
       - name: Install via ${{ matrix.install-method }}
         run: ./tests/e2e/install-${{ matrix.install-method }}.sh
       - name: Locate installed aelf
