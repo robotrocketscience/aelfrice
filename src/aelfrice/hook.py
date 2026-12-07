@@ -684,6 +684,12 @@ need more still gets them named by the #1639 overflow line.
 _BELIEF_ELEMENT_RE: Final[re.Pattern[str]] = re.compile(
     r'<belief id="(?P<id>[^"]*)"(?P<attrs>[^>]*)>.*?</belief>\n?', re.DOTALL
 )
+_BUDGET_USED_ATTR_RE: Final[re.Pattern[str]] = re.compile(
+    r'(<retrieved-beliefs\b[^>]*\bbudget_used=")(\d+)(/\d+")'
+)
+_COMPACTION_SHOWN_LOCKS_CTX: ContextVar[frozenset[str] | None] = ContextVar(
+    "_COMPACTION_SHOWN_LOCKS_CTX", default=None,
+)
 """One rendered `<belief>` element, with its id and its attribute tail.
 
 `attrs` is matched so the dropper can read a lock marker off the element
@@ -7338,6 +7344,9 @@ def _rebuild_and_format(
     floor_session: float = 0.0,
     floor_l1: float = 0.0,
     query_strategy: str = DEFAULT_STRATEGY,
+    rendered_line_budget: bool = False,
+    bound_locks: bool = False,
+    exclude_lock_ids: Iterable[str] = (),
 ) -> str:
     """Open the store and run the v1.4 rebuild.
 
@@ -7358,6 +7367,14 @@ def _rebuild_and_format(
     log_path: Path | None = None
     if str(p) != ":memory:" and sid:
         log_path = _rebuild_log_dir_for_db(p) / f"{sid}.jsonl"
+    extra_kwargs: dict[str, object] = {}
+    if rendered_line_budget:
+        extra_kwargs["rendered_line_budget"] = True
+    if bound_locks:
+        extra_kwargs["bound_locks"] = True
+    excluded = tuple(exclude_lock_ids)
+    if excluded:
+        extra_kwargs["exclude_lock_ids"] = excluded
     try:
         return cast("str", _lazy("rebuild_v14")(
             recent,
@@ -7369,12 +7386,17 @@ def _rebuild_and_format(
             floor_session=floor_session,
             floor_l1=floor_l1,
             query_strategy=query_strategy,
+            **extra_kwargs,
         ))
     finally:
         store.close()
 
 
-def _build_rebuild_block_from_payload(payload: dict[str, object]) -> str:
+def _build_rebuild_block_from_payload(
+    payload: dict[str, object],
+    *,
+    exclude_lock_ids: Iterable[str] | None = None,
+) -> str:
     """Build the v1.4 rebuild block from a hook payload, or '' to skip.
 
     Shared by the SessionStart(source=="compact") injection (#1031).
@@ -7401,6 +7423,12 @@ def _build_rebuild_block_from_payload(payload: dict[str, object]) -> str:
     p = db_path()
     if str(p) != ":memory:" and not p.exists():
         return ""
+    ctx_excluded = _COMPACTION_SHOWN_LOCKS_CTX.get()
+    excluded: Iterable[str] = (
+        exclude_lock_ids
+        if exclude_lock_ids is not None
+        else (ctx_excluded if ctx_excluded is not None else ())
+    )
     return _rebuild_and_format(
         recent,
         config.token_budget,
@@ -7408,6 +7436,9 @@ def _build_rebuild_block_from_payload(payload: dict[str, object]) -> str:
         floor_session=config.floor_session,
         floor_l1=config.floor_l1,
         query_strategy=config.query_strategy,
+        rendered_line_budget=True,
+        bound_locks=True,
+        exclude_lock_ids=excluded,
     )
 
 
@@ -7619,11 +7650,17 @@ def session_start(
         # exactly as the baseline block above. Trigger-mode gating lives
         # in the helper.
         if source == _SESSION_SOURCE_COMPACT:
+            shown_lock_ids = frozenset(
+                h.id for h in hits if h.lock_level == LOCK_USER
+            )
+            ctx_token = _COMPACTION_SHOWN_LOCKS_CTX.set(shown_lock_ids)
             try:
                 rebuild_block = _build_rebuild_block_from_payload(payload)
             except Exception:  # non-blocking: surface but do not fail
                 rebuild_block = ""
                 traceback.print_exc(file=serr)
+            finally:
+                _COMPACTION_SHOWN_LOCKS_CTX.reset(ctx_token)
             if rebuild_block:
                 # #1639: the rebuild block shares the hook's output limit
                 # with the baseline written above, and gets what it left.
@@ -7631,6 +7668,7 @@ def session_start(
                 rebuild_block = _fit_to_room(
                     rebuild_block,
                     max(0, payload_room - len(body) - len(sep)),
+                    recompute_budget=True,
                 )
                 if rebuild_block:
                     if sep:
@@ -9027,7 +9065,25 @@ def _maybe_fire_cadence_checkpoint(
     # Unknown policy / POLICY_OFF — no-op.
 
 
-def _fit_to_room(body: str, room_chars: int) -> str:
+def _recompute_budget_used(body: str) -> str:
+    """Rewrite `<retrieved-beliefs budget_used="N/M">` from remaining `<belief>` lines (#2024)."""
+    m = _BUDGET_USED_ATTR_RE.search(body)
+    if m is None:
+        return body
+    used_chars = sum(
+        len(line) + 1
+        for line in body.splitlines()
+        if line.lstrip().startswith("<belief ")
+    )
+    return body[: m.start(2)] + str(used_chars) + body[m.end(2):]
+
+
+def _fit_to_room(
+    body: str,
+    room_chars: int,
+    *,
+    recompute_budget: bool = False,
+) -> str:
     """Cut a block body to `room_chars`, at element boundaries (#1639).
 
     Used for the UPS cadence checkpoint and for the post-compaction rebuild
@@ -9035,17 +9091,28 @@ def _fit_to_room(body: str, room_chars: int) -> str:
 
     The backstop for the rebuilder's pack loop, which is soft (#1546): it
     has reported `budget_used` over its own budget. Whole trailing
-    `<belief>` elements go first, so what remains is well-formed. A body
-    that still does not fit -- one with no elements, or a long preamble --
-    is cut at the last line that fits and says so, rather than being
-    emitted over the payload bound; that cut can leave a tag unclosed,
+    `<belief>` elements go first, so what remains is well-formed. When
+    `recompute_budget` is True (#2024), `<retrieved-beliefs budget_used="N/M">`
+    is recomputed from the `<belief>` lines (newlines included) that remain.
+    A body that still does not fit -- one with no elements, or a long
+    preamble -- is cut at the last line that fits and says so, rather than
+    being emitted over the payload bound; that cut can leave a tag unclosed,
     which the marker states. A room too small for the marker itself gets
     nothing: the result is never longer than `room_chars`.
     """
-    if len(body) <= room_chars:
+    if recompute_budget:
+        recomputed = _recompute_budget_used(body)
+        if len(recomputed) <= room_chars:
+            return recomputed
+    elif len(body) <= room_chars:
         return body
     for m in reversed(list(_BELIEF_ELEMENT_RE.finditer(body))):
         body = body[: m.start()] + body[m.end():]
+        candidate = _recompute_budget_used(body) if recompute_budget else body
+        if len(candidate) <= room_chars:
+            return candidate
+    if recompute_budget:
+        body = _recompute_budget_used(body)
         if len(body) <= room_chars:
             return body
     marker = "\n[block cut to fit the hook output limit]"

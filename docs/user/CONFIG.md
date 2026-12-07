@@ -30,7 +30,7 @@ This document is the reference for power users. Reach for it when your project h
   - `use_supersession_demote`, `supersession_treatment`, and `supersession_demote_factor` — the #1187 supersession lane. The lane demotes or excludes the beliefs that a `SUPERSEDES` edge retires. The defaults are off, `demote`, and 0.5, pending the three-arm bench.
 
   aelfrice also recognizes two placeholder flags: `use_signed_laplacian` and `use_posterior_ranking`. Setting either one emits a deprecation warning, and neither lane has shipped yet.
-- `[rebuilder]` (v1.4+) — the context rebuilder's keys: `turn_window_n` (default 50), `token_budget` (default 4000), `trigger_mode` (`manual`|`threshold`|`dynamic`, default `threshold`), `threshold_fraction` (default 0.6), and `query_strategy` (v1.7+, default `legacy-bm25`). `stack-r1-r3` was the `query_strategy` default from v3.0 until #1501. `[rebuild_floor]` (v1.7+) sets the token-budget floors for the session-scoped belief lane and the L1 belief lane, through the keys `[rebuild_floor] session` and `[rebuild_floor] l1`.
+- `[rebuilder]` (v1.4+) — the context rebuilder's keys: `turn_window_n` (default 50), `token_budget` (default 4000, in 4-character estimated tokens, i.e. 16,000 characters), `trigger_mode` (`manual`|`threshold`|`dynamic`, default `threshold`), `threshold_fraction` (default 0.6), and `query_strategy` (v1.7+, default `legacy-bm25`). `stack-r1-r3` was the `query_strategy` default from v3.0 until #1501. `[rebuild_floor]` (v1.7+) sets the token-budget floors for the session-scoped belief lane and the L1 belief lane, through the keys `[rebuild_floor] session` and `[rebuild_floor] l1`.
 - `[onboard.llm]` is no longer read. It gated the API-key onboard classifier, which is removed; a file that still has the table works, and the table does nothing.
 - `[cadence]`, `[implicit_feedback]`, and `[hook_audit]` — three more recognized tables. They hold the `Stop`-hook checkpoint cadence, the deferred feedback for retrieval exposure, and the per-turn hook audit log. The checkpoint cadence periodically fires the context rebuilder and is off by default. Their module docstrings document them (`src/aelfrice/cadence.py`, `src/aelfrice/deferred_feedback.py`, `src/aelfrice/hook.py`).
 - `[feedback]` (v3.0+) — the feedback-lane keys. `sentiment_from_prose` (default `true` since #1647) connects the sentiment-feedback detector to `UserPromptSubmit` (#606); with it on, praise raises confidence. `sentiment_negative` (default `false`) lets complaints lower it too.
@@ -350,6 +350,12 @@ max_candidate_pairs = 5000
 provenance_render = false
 
 [rebuilder]
+# v1.4+. Budget for `<retrieved-beliefs>` in estimated 4-character tokens
+# (default 4000 = 16000 characters). On post-compaction SessionStart,
+# bounds the full rendered `<belief>` lines (element wrapper, capped
+# content, and newline) after excluding locks already shown in
+# `<aelfrice-baseline>`.
+token_budget = 4000
 # v1.7+ / #291. Selects the query-rewriting stack used by the context
 # rebuilder. Default `"legacy-bm25"`: the raw query is passed through.
 # `"stack-r1-r3"` runs entity expansion + per-store IDF clipping via
@@ -1228,6 +1234,17 @@ did run.
 ## `[rebuilder]` and `[rebuild_floor]` (v1.7+)
 
 A malformed value in either section falls back to the field's default and writes an `aelfrice rebuilder: ignoring …` trace to stderr. A malformed value is one of the wrong type, out of range, or an unrecognized strategy string. The rebuild never raises on a bad configuration value.
+
+### `token_budget`
+
+Positive integer, default `4000` (v1.4+, updated #2024). Measured in estimated tokens of **4 characters each**, so the default `4000` corresponds to `16000` characters — the denominator `M` in `<retrieved-beliefs budget_used="N/M">`.
+
+On the post-compaction `SessionStart` (`source == "compact"`) rebuild path:
+- `token_budget` bounds the `<belief>` elements inside `<retrieved-beliefs>`, charging each belief at its full rendered `<belief>` line length (the XML element attributes, normalized content capped at 500/503 characters, closing tag, and trailing newline) rather than raw belief text alone.
+- Locks already emitted in `<aelfrice-baseline>` above the rebuild block are excluded from `<retrieved-beliefs>` so they are not repeated. When any remaining locks alone exceed `token_budget`, the rebuilder keeps locks in render order up to the budget and emits one overflow pointer line pointing to `aelf locked`.
+- The `<aelfrice-rebuild>` block also shares the hook's 9,500-character stdout limit (`HOOK_PAYLOAD_CHAR_LIMIT`) with `<aelfrice-baseline>`. After trailing `<belief>` elements are cut to fit the remaining room, `budget_used="N/M"` is recomputed so `N` equals the summed length (newlines included) of the `<belief>` lines that remain.
+
+On the `UserPromptSubmit` cadence-checkpoint and standalone `rebuild_v14()` paths, the legacy content-length pack currency remains in effect unless opted out.
 
 ### `query_strategy`
 

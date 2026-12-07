@@ -270,10 +270,16 @@ def test_tm2_threshold_mode_session_start_compact_emits_rebuild(
     rebuild block.
     """
     db = tmp_path / "memory.db"
-    _seed_db(db, [_mk(
-        "Lk", "user prefers uv",
-        lock_level=LOCK_USER, locked_at="2026-04-26T00:00:00Z",
-    )])
+    _seed_db(db, [
+        _mk(
+            "Lk", "user prefers uv",
+            lock_level=LOCK_USER, locked_at="2026-04-26T00:00:00Z",
+        ),
+        _mk(
+            "F1", "session note about repository setup",
+            session_id="s1",
+        ),
+    ])
     _set_db(monkeypatch, db)
     cwd = tmp_path / "repo"
     (cwd / ".git").mkdir(parents=True)
@@ -289,10 +295,12 @@ def test_tm2_threshold_mode_session_start_compact_emits_rebuild(
     rc = pre_compact(stdin=sin, stdout=sout, stderr=serr)
     assert rc == 0
     assert sout.getvalue() == ""
-    # SessionStart:compact emits the rebuild block with the hit.
+    # SessionStart:compact emits the rebuild block with the session/L1 hit
+    # without repeating the lock already shown in <aelfrice-baseline> (#2024).
     block = _start_compact_block(cwd)
     assert block is not None
-    assert 'id="Lk"' in block
+    assert 'id="F1"' in block
+    assert 'id="Lk"' not in block
 
 
 def test_tm2_threshold_mode_non_compact_session_start_no_rebuild(

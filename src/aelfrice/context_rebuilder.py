@@ -73,9 +73,10 @@ from __future__ import annotations
 import json
 import sys
 from pathlib import Path
-from collections.abc import Sequence
+from collections.abc import Callable, Collection, Sequence
 from typing import TYPE_CHECKING, Final, IO, cast
 
+from aelfrice.hook_payload import lock_overflow_line
 from aelfrice.stream_encoding import read_payload_text
 
 from aelfrice.models import LOCK_USER, Belief
@@ -255,6 +256,9 @@ def rebuild_v14(
     working_state: "WorkingState | None" = None,
     use_type_aware_compression: bool | None = None,
     user_locks: Sequence[Belief] | None = None,
+    rendered_line_budget: bool = False,
+    bound_locks: bool = False,
+    exclude_lock_ids: Collection[str] = (),
 ) -> str:
     """v1.4 rebuild: L0 + session-scoped + L2.5/L1 via `retrieve()`.
 
@@ -328,10 +332,25 @@ def rebuild_v14(
         action_payload=None,
     )
 
+    excluded_locks = frozenset(exclude_lock_ids)
+    candidate_locks: list[Belief] = (
+        [b for b in locked if b.id not in excluded_locks]
+        if excluded_locks
+        else locked
+    )
+
     # retrieve() returns L0 + L2.5 + L1 in that order. We already
     # have L0 from list_locked_beliefs(); we'll rebuild the
     # composite ourselves so we can interleave session-scoped
     # beliefs in the right slot.
+    def _belief_cost(b: Belief) -> int:
+        if b.id in excluded_locks:
+            return 0
+        return _rendered_belief_tokens(b, session_scoped=False)
+
+    belief_cost_fn: Callable[[Belief], int] | None = (
+        _belief_cost if rendered_line_budget else None
+    )
     retrieved: list[Belief] = retrieve(
         store,
         query,
@@ -343,6 +362,7 @@ def rebuild_v14(
         manifest_reference_locks=True,
         user_locks=user_locks,
         trigger_prompt=raw_query,
+        belief_cost_fn=belief_cost_fn,
     )
     # Drop L0 from retrieved (we'll prepend our own copy).
     non_locked_hits: list[Belief] = [
@@ -367,18 +387,23 @@ def rebuild_v14(
             bm25_raw,
         )
 
-    # Pack, accounting tokens. L0 always survives.
+    # Pack, accounting tokens. When `bound_locks` is enabled (#2024), locks
+    # keep render order up to `token_budget` and omitted ids are named in an
+    # overflow pointer line; otherwise L0 always survives.
     # Output-level content_hash dedup (#281): different belief_ids can
     # share a content_hash (re-ingest before #219, multi-source ingest,
     # or any future dedup gap). Without this, the rebuild block can
     # surface 10+ identical lines. Locked wins (it's prepended whole);
     # subsequent tiers skip any hash already packed.
-    used: int = sum(
-        _estimate_belief_tokens(b, compress_on=compress_on) for b in locked
-    )
-    out: list[Belief] = list(locked)
-    seen_hashes: set[str] = {b.content_hash for b in locked}
-    hash_to_packed_id: dict[str, str] = {b.content_hash: b.id for b in locked}
+    used: int = 0
+    out: list[Belief] = []
+    omitted_lock_ids: list[str] = []
+    seen_hashes: set[str] = {
+        b.content_hash for b in locked if b.id in excluded_locks
+    }
+    hash_to_packed_id: dict[str, str] = {
+        b.content_hash: b.id for b in locked if b.id in excluded_locks
+    }
 
     # #288 phase-1a: track per-candidate decision metadata so the
     # rebuild_log records every belief the rebuilder considered, not
@@ -387,10 +412,34 @@ def rebuild_v14(
     n_dropped_by_dedup = 0
     n_dropped_by_budget = 0
     n_dropped_by_floor = 0
-    budget_exceeded_session = False
-    budget_exceeded_non_locked = False
+    locks_overflowed = False
 
-    for b in locked:
+    for b in candidate_locks:
+        cost = _estimate_belief_tokens(
+            b,
+            compress_on=compress_on,
+            rendered_line=rendered_line_budget,
+            session_scoped=False,
+        )
+        if bound_locks and (locks_overflowed or used + cost > token_budget):
+            locks_overflowed = True
+            omitted_lock_ids.append(b.id)
+            n_dropped_by_budget += 1
+            log_candidates.append(
+                {
+                    "belief_id": b.id,
+                    "rank": len(log_candidates) + 1,
+                    "scores": _empty_scores(),
+                    "lock_level": _belief_lock_level_for_log(b),
+                    "decision": "dropped",
+                    "reason": "budget_exceeded",
+                }
+            )
+            continue
+        out.append(b)
+        used += cost
+        seen_hashes.add(b.content_hash)
+        hash_to_packed_id[b.content_hash] = b.id
         log_candidates.append(
             {
                 "belief_id": b.id,
@@ -401,6 +450,9 @@ def rebuild_v14(
                 "reason": None,
             }
         )
+
+    budget_exceeded_session = locks_overflowed
+    budget_exceeded_non_locked = locks_overflowed
 
     for b in session_hits:
         decision: str
@@ -423,7 +475,12 @@ def rebuild_v14(
             reason = "budget_exceeded"
             n_dropped_by_budget += 1
         else:
-            cost = _estimate_belief_tokens(b, compress_on=compress_on)
+            cost = _estimate_belief_tokens(
+                b,
+                compress_on=compress_on,
+                rendered_line=rendered_line_budget,
+                session_scoped=True,
+            )
             if used + cost > token_budget:
                 budget_exceeded_session = True
                 decision = "dropped"
@@ -473,7 +530,12 @@ def rebuild_v14(
             reason2 = "budget_exceeded"
             n_dropped_by_budget += 1
         else:
-            cost = _estimate_belief_tokens(b, compress_on=compress_on)
+            cost = _estimate_belief_tokens(
+                b,
+                compress_on=compress_on,
+                rendered_line=rendered_line_budget,
+                session_scoped=False,
+            )
             if used + cost > token_budget:
                 budget_exceeded_non_locked = True
                 decision2 = "dropped"
@@ -543,7 +605,12 @@ def rebuild_v14(
     # hits but working-state has content, still emit — the rebuild
     # block becomes "no beliefs to surface, here's where you were."
     has_working_state = working_state is not None and not working_state.is_empty()
-    if not out and not has_working_state:
+    if (
+        not out
+        and not omitted_lock_ids
+        and not (excluded_locks and recent_turns)
+        and not has_working_state
+    ):
         return ""
 
     return _format_block(
@@ -552,6 +619,7 @@ def rebuild_v14(
         session_ids,
         token_budget=token_budget,
         working_state=working_state,
+        omitted_lock_ids=omitted_lock_ids,
     )
 
 
@@ -762,11 +830,46 @@ def _bm25_lookup_for_query(
 # --- Format helpers --------------------------------------------------------
 
 
-def _estimate_belief_tokens(b: Belief, *, compress_on: bool = False) -> int:
+def _format_belief_line(b: Belief, *, session_scoped: bool) -> str:
+    """Render one `<belief>` element line for `_format_block` (#2024)."""
+    is_ref = is_reference_lock(b)
+    content = (
+        _lock_topic(b.content) if is_ref else _normalize_turn_text(b.content)
+    )
+    attrs: list[str] = [f'id="{_xml_attr_value(b.id)}"']
+    is_locked = b.lock_level == LOCK_USER
+    attrs.append(f'locked="{"true" if is_locked else "false"}"')
+    # #1681: the same provenance marker the hook renders.
+    if is_user_scope_lock(b):
+        attrs.append('scope="user"')
+    if not is_locked and session_scoped:
+        attrs.append('session_scoped="true"')
+    if is_ref:
+        attrs.append('tier="reference"')
+    return f'    <belief {" ".join(attrs)}>{_xml_escape(content)}</belief>'
+
+
+def _rendered_belief_tokens(b: Belief, *, session_scoped: bool = False) -> int:
+    """Token cost of one rendered `<belief>` line, newline included (#2024)."""
+    line = _format_belief_line(b, session_scoped=session_scoped)
+    return int((len(line) + 1 + _CHARS_PER_TOKEN - 1) // _CHARS_PER_TOKEN)
+
+
+def _estimate_belief_tokens(
+    b: Belief,
+    *,
+    compress_on: bool = False,
+    rendered_line: bool = False,
+    session_scoped: bool = False,
+) -> int:
     # Verbatim cost by default; compressed render cost when compress_on=True.
     # Mirrors retrieval._cost so rebuild_v14's pack accounting matches
     # retrieve()'s pack accounting under the same flag — closes #798.
     # Locks always render verbatim (compress_for_retrieval honors locked=True).
+    # When `rendered_line=True` (#2024), charge the full `<belief>` line
+    # including element attributes, capped content, and trailing newline.
+    if rendered_line:
+        return _rendered_belief_tokens(b, session_scoped=session_scoped)
     if not b.content:
         return 0
     # #1016-B: a reference-tier lock renders as its bounded topic (see
@@ -790,6 +893,7 @@ def _format_block(
     *,
     token_budget: int,
     working_state: "WorkingState | None" = None,
+    omitted_lock_ids: Sequence[str] = (),
 ) -> str:
     lines: list[str] = [OPEN_TAG]
     if recent_turns:
@@ -801,31 +905,14 @@ def _format_block(
         lines.append("  </recent-turns>")
     if working_state is not None and not working_state.is_empty():
         lines.extend(_format_working_state(working_state))
-    if hits:
+    if hits or omitted_lock_ids:
         # #1016-B: a reference-tier lock renders its bounded topic, not
         # full content (full text on demand via `aelf locked`), so it
         # cannot bloat the rebuild block. Frozen/other beliefs unchanged.
-        rendered: list[tuple[Belief, str, bool]] = [
-            (b, _lock_topic(b.content), True)
-            if is_reference_lock(b)
-            else (b, _normalize_turn_text(b.content), False)
+        belief_lines: list[str] = [
+            _format_belief_line(b, session_scoped=(b.id in session_ids))
             for b in hits
         ]
-        belief_lines: list[str] = []
-        for b, content, is_ref in rendered:
-            attrs: list[str] = [f'id="{_xml_attr_value(b.id)}"']
-            is_locked = b.lock_level == LOCK_USER
-            attrs.append(f'locked="{"true" if is_locked else "false"}"')
-            # #1681: the same provenance marker the hook renders.
-            if is_user_scope_lock(b):
-                attrs.append('scope="user"')
-            if not is_locked and b.id in session_ids:
-                attrs.append('session_scoped="true"')
-            if is_ref:
-                attrs.append('tier="reference"')
-            belief_lines.append(
-                f'    <belief {" ".join(attrs)}>{_xml_escape(content)}</belief>'
-            )
         # #1526: the numerator is what this section actually emits — the
         # rendered lines, each with the newline the join puts after it —
         # not the belief text inside them. It used to report the text
@@ -873,6 +960,9 @@ def _format_block(
             f'  <retrieved-beliefs budget_used="{used_chars}/{token_budget * 4}">'
         )
         lines.extend(belief_lines)
+        if omitted_lock_ids:
+            overflow = lock_overflow_line(list(omitted_lock_ids)).strip()
+            lines.append(f"    {overflow}")
         lines.append("  </retrieved-beliefs>")
     lines.append("  <continue/>")
     lines.append(CLOSE_TAG)

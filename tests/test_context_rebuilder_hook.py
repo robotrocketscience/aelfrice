@@ -221,18 +221,18 @@ def test_ac1_envelope_carries_locked_session_scoped_and_l1(
             "session_id": "s1",
         },
     ])
-    ctx = _rebuild_block(_start_compact(cwd=cwd))
+    full = _start_compact(cwd=cwd)
+    ctx = _rebuild_block(full)
     assert ctx is not None
-    # All three tiers surface in the rebuild block.
-    assert 'id="L1lock"' in ctx
+    # #2024: SessionStart emits L0 locks in <aelfrice-baseline> above the
+    # rebuild block, and <aelfrice-rebuild> does not repeat them.
+    assert 'id="L1lock"' in full
+    assert 'id="L1lock"' not in ctx
     assert 'id="S1sess"' in ctx
-    # Locked precedes session-scoped precedes L1 hit (the F1gen
-    # belief — surfaced via L1 BM25 on the recent-turn query).
-    locked_idx = ctx.index('id="L1lock"')
-    session_idx = ctx.index('id="S1sess"')
+    # Locked in baseline precedes session-scoped in rebuild.
+    locked_idx = full.index('id="L1lock"')
+    session_idx = full.index('id="S1sess"')
     assert locked_idx < session_idx
-    # Locked belief carries `locked="true"`.
-    assert 'id="L1lock" locked="true"' in ctx
     # Session-scoped belief carries `session_scoped="true"`.
     assert 'id="S1sess" locked="false" session_scoped="true"' in ctx
 

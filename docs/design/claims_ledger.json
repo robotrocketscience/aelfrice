@@ -829,6 +829,17 @@
         "old": "    return \"\".join(line + \"\\n\" for line in lines)",
         "new": "    return \"\""
       }
+    },
+    {
+      "id": "L23-2024-rebuild-budget-used",
+      "source": "CHANGELOG/unreleased/2024-rebuild-budget-used.md",
+      "claim": "On SessionStart with source == \"compact\", the context rebuilder packs each belief at its full rendered element line length instead of content length divided by four, bounds overflowing user locks in render order with a pointer line to aelf locked, omits locks already shown in the session-start baseline, and recomputes budget_used after _fit_to_room trims trailing elements.",
+      "test": "tests/test_rebuild_budget_used_2024.py::test_300_short_session_beliefs_post_compaction_budget_used_bounded_and_exact",
+      "mutant": {
+        "file": "src/aelfrice/context_rebuilder.py",
+        "old": "    if rendered_line:\n        return _rendered_belief_tokens(b, session_scoped=session_scoped)",
+        "new": "    if False:\n        return _rendered_belief_tokens(b, session_scoped=session_scoped)"
+      }
     }
   ],
   "non_claims": [
