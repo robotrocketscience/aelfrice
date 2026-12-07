@@ -54,10 +54,9 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
     from aelfrice.store import MemoryStore
 
 # Semantic edge kinds worth probing for vocabulary bridging. The predecessor
-# (``retrieval.py:335-345``) used SUPERSEDES / CONTRADICTS / SUPPORTS / CALLS
-# / CITES / TESTS / IMPLEMENTS. ``CALLS`` is not in the current
-# ``models.EDGE_TYPES`` schema, so the *live* set is the intersection with
-# EDGE_TYPES (computed at call time via :func:`hrr_expand_edge_types` so a
+# (``retrieval.py:335-345``) also named CALLS / TESTS / IMPLEMENTS, which are
+# not in ``models.EDGE_TYPES`` (#2051). The *live* set is the intersection
+# with EDGE_TYPES (computed at call time via :func:`hrr_expand_edge_types` so a
 # future CALLS edge type joins automatically). Co-occurrence / structural
 # edges (RELATES_TO, DERIVED_FROM, TEMPORAL_NEXT, RESOLVES) add noise without
 # vocabulary-gap signal and are deliberately excluded.
@@ -68,8 +67,6 @@ _HRR_EXPAND_KIND_NAMES: Final[frozenset[str]] = frozenset(
         "SUPPORTS",
         "CALLS",
         "CITES",
-        "TESTS",
-        "IMPLEMENTS",
     }
 )
 
@@ -87,7 +84,7 @@ DEFAULT_EXPAND_TOP_K: Final[int] = 5
 # ~1/sqrt(dim) (~0.044 at the default dim=512) per term. So true matches
 # cluster at ~1.0 and absent edges at ~noise; 0.5 sits squarely in the gap,
 # keeping every present edge while rejecting cleanup spuria. (Empirically a
-# spurious TESTS-typed hit on a no-TESTS-edge belief scores ~0.12-0.17 at
+# spurious semantic-typed hit on an unrelated belief scores ~0.12-0.17 at
 # dim=512 — well below 0.5; a false positive would need ~128 same-role
 # crosstalk terms to clear the floor.)
 DEFAULT_SIM_FLOOR: Final[float] = 0.5

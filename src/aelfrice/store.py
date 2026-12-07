@@ -324,6 +324,15 @@ class WriteLogAuthorityViolation(RuntimeError):
     """
 
 
+class CommitTripleRestoreConflictError(RuntimeError):
+    """Raised when restoring a commit-triple undo snapshot collides with a
+    differing row written after cleanup (#2051).
+
+    The transaction rolls back and the undo snapshot table is preserved so no
+    saved rows are discarded silently.
+    """
+
+
 class CoreGateAcceptRefused(ValueError):
     """`MemoryStore.accept_core_gate_batch` refused a batch (#1638).
 
@@ -10240,3 +10249,562 @@ class MemoryStore:
         )
         row = cur.fetchone()
         return _row_to_session(row) if row else None
+
+    # --- Commit-triple cleanup & byte-for-byte undo (#2051) ---------------
+
+    _COMMIT_TRIPLE_UNDO_TABLE: Final[str] = "commit_triple_cleanup_undo"
+    _BELIEF_CHILD_TABLES: Final[tuple[str, ...]] = (
+        "belief_versions",
+        "belief_entities",
+        "belief_corroborations",
+        "feedback_history",
+        "deferred_feedback_queue",
+        "belief_documents",
+        "injection_events",
+        "belief_touches",
+        "belief_categories",
+    )
+    _RESTORABLE_TABLES: Final[frozenset[str]] = frozenset({
+        "beliefs",
+        "beliefs_fts",
+        "edges",
+        "edge_versions",
+        "belief_support_evidence",
+        *_BELIEF_CHILD_TABLES,
+    })
+
+    def list_all_beliefs_including_retired(self) -> list[Belief]:
+        """All rows in ``beliefs`` (active and retired), ordered by id."""
+        cur = self._conn.execute("SELECT * FROM beliefs ORDER BY id ASC")
+        return [_row_to_belief(r) for r in cur.fetchall()]
+
+    def list_all_edges_including_onboard(self) -> list[Edge]:
+        """All rows in ``edges`` (including onboard-written), sorted."""
+        cur = self._conn.execute(
+            "SELECT * FROM edges ORDER BY src ASC, dst ASC, type ASC"
+        )
+        return [_row_to_edge(r) for r in cur.fetchall()]
+
+    def list_ingest_log_belief_sources(self) -> dict[str, set[str]]:
+        """Map each derived belief_id to the set of ingest_log source_kinds."""
+        out: dict[str, set[str]] = {}
+        cur = self._conn.execute(
+            """
+            SELECT je.value AS belief_id, il.source_kind AS source_kind
+            FROM ingest_log il, json_each(il.derived_belief_ids) je
+            WHERE il.derived_belief_ids IS NOT NULL
+              AND json_valid(il.derived_belief_ids)
+            """
+        )
+        for r in cur.fetchall():
+            out.setdefault(str(r["belief_id"]), set()).add(str(r["source_kind"]))
+        return out
+
+    def list_beliefs_corroborated_by(self, source_type: str) -> set[str]:
+        """Ids of beliefs with a corroboration row of ``source_type``."""
+        cur = self._conn.execute(
+            "SELECT DISTINCT belief_id FROM belief_corroborations "
+            "WHERE source_type = ?",
+            (source_type,),
+        )
+        return {str(r[0]) for r in cur.fetchall()}
+
+    def list_commit_ingest_session_ids(self) -> set[str]:
+        """Session ids created by commit-ingest."""
+        cur = self._conn.execute(
+            "SELECT id FROM sessions WHERE model = 'commit-ingest'"
+        )
+        return {str(r[0]) for r in cur.fetchall()}
+
+    def _has_commit_triple_undo_table(self) -> bool:
+        row = self._conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+            (self._COMMIT_TRIPLE_UNDO_TABLE,),
+        ).fetchone()
+        return row is not None
+
+    def _ensure_commit_triple_undo_table(self) -> None:
+        self._conn.execute(
+            f"""
+            CREATE TABLE IF NOT EXISTS {self._COMMIT_TRIPLE_UNDO_TABLE} (
+                id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                kind       TEXT NOT NULL,
+                table_name TEXT NOT NULL,
+                row_json   TEXT NOT NULL
+            )
+            """
+        )
+
+    @staticmethod
+    def _encode_sqlite_val(val: object) -> object:
+        if val is None:
+            return None
+        if isinstance(val, bool):
+            return ["i", int(val)]
+        if isinstance(val, int):
+            return ["i", val]
+        if isinstance(val, float):
+            return ["f", val.hex()]
+        if isinstance(val, bytes):
+            return ["b", val.hex()]
+        if isinstance(val, str):
+            return ["s", val]
+        return ["s", str(val)]
+
+    @staticmethod
+    def _decode_sqlite_val(tagged: object) -> object:
+        if tagged is None:
+            return None
+        if isinstance(tagged, list) and len(tagged) == 2:
+            tag, raw = tagged[0], tagged[1]
+            if tag == "i" and isinstance(raw, int):
+                return raw
+            if tag == "f" and isinstance(raw, str):
+                return float.fromhex(raw)
+            if tag == "b" and isinstance(raw, str):
+                return bytes.fromhex(raw)
+            if tag == "s" and isinstance(raw, str):
+                return raw
+        raise ValueError(f"invalid encoded sqlite value: {tagged!r}")
+
+    def _snapshot_cursor_rows(
+        self,
+        kind: str,
+        table_name: str,
+        cur: sqlite3.Cursor,
+    ) -> int:
+        rows = cur.fetchall()
+        if not rows:
+            return 0
+        cols = [str(d[0]) for d in (cur.description or ())]
+        entries: list[tuple[str, str, str]] = []
+        for r in rows:
+            vals = [self._encode_sqlite_val(r[c]) for c in cols]
+            payload = json.dumps(
+                {"cols": cols, "vals": vals},
+                separators=(",", ":"),
+            )
+            entries.append((kind, table_name, payload))
+        self._conn.executemany(
+            f"INSERT INTO {self._COMMIT_TRIPLE_UNDO_TABLE} "
+            "(kind, table_name, row_json) VALUES (?, ?, ?)",
+            entries,
+        )
+        return len(entries)
+
+    def commit_triple_undo_counts(self) -> tuple[int, int]:
+        """Return ``(edges_count, beliefs_count)`` in the undo snapshot."""
+        if not self._has_commit_triple_undo_table():
+            return (0, 0)
+        row = self._conn.execute(
+            f"SELECT "
+            f"COALESCE(SUM(CASE WHEN kind = 'edge' THEN 1 ELSE 0 END), 0), "
+            f"COALESCE(SUM(CASE WHEN kind = 'belief' THEN 1 ELSE 0 END), 0) "
+            f"FROM {self._COMMIT_TRIPLE_UNDO_TABLE}"
+        ).fetchone()
+        if row is None:
+            return (0, 0)
+        return (int(row[0]), int(row[1]))
+
+    def backup_and_delete_commit_triple_rows(
+        self,
+        edge_keys: Sequence[tuple[str, str, str]],
+        belief_ids: Sequence[str],
+    ) -> tuple[int, int]:
+        """Snapshot and delete the named edges and stub beliefs (#2051).
+
+        All deleted rows (including cascade/index/version/audit rows and
+        purged ``ingest_log`` payloads) are backed up in
+        ``commit_triple_cleanup_undo`` for byte-for-byte restoration until
+        explicit purge.
+        """
+        unique_bids = sorted(set(belief_ids))
+        edge_set: set[tuple[str, str, str]] = set(edge_keys)
+        if not edge_set and not unique_bids:
+            return (0, 0)
+
+        with self.transaction(immediate=True):
+            self._ensure_commit_triple_undo_table()
+
+            # Expand edge_set with any remaining edges incident to beliefs
+            # being deleted so no dangling edge survives.
+            for bid in unique_bids:
+                cur = self._conn.execute(
+                    "SELECT src, dst, type FROM edges WHERE src = ? OR dst = ?",
+                    (bid, bid),
+                )
+                for r in cur.fetchall():
+                    edge_set.add((str(r["src"]), str(r["dst"]), str(r["type"])))
+            sorted_edges = sorted(edge_set)
+
+            # Capture pre-purge ingest_log rows that reference deleted beliefs.
+            pre_purge_logs: dict[str, tuple[str, str | None]] = {}
+            for bid in unique_bids:
+                cur = self._conn.execute(
+                    "SELECT id, raw_text, raw_meta FROM ingest_log "
+                    "WHERE raw_text != '' AND derived_belief_ids IS NOT NULL "
+                    "AND instr(derived_belief_ids, ?) > 0",
+                    (bid,),
+                )
+                for r in cur.fetchall():
+                    lid = str(r["id"])
+                    if lid not in pre_purge_logs:
+                        rm = r["raw_meta"]
+                        pre_purge_logs[lid] = (
+                            str(r["raw_text"]),
+                            str(rm) if rm is not None else None,
+                        )
+
+            # Snapshot beliefs and all belief-child tables BEFORE deleting.
+            deleted_beliefs = 0
+            for bid in unique_bids:
+                deleted_beliefs += self._snapshot_cursor_rows(
+                    "belief",
+                    "beliefs",
+                    self._conn.execute(
+                        "SELECT * FROM beliefs WHERE id = ?", (bid,)
+                    ),
+                )
+                self._snapshot_cursor_rows(
+                    "child",
+                    "beliefs_fts",
+                    self._conn.execute(
+                        "SELECT id, content FROM beliefs_fts WHERE id = ?",
+                        (bid,),
+                    ),
+                )
+                for tbl in self._BELIEF_CHILD_TABLES:
+                    self._snapshot_cursor_rows(
+                        "child",
+                        tbl,
+                        self._conn.execute(
+                            f"SELECT * FROM {tbl} WHERE belief_id = ?", (bid,)
+                        ),
+                    )
+            # Deduplicated snapshot of belief_support_evidence touching any
+            # deleted belief (a pair of deleted stubs must not snapshot twice).
+            if unique_bids:
+                bid_set = set(unique_bids)
+                seen_support_evidence: set[tuple[object, ...]] = set()
+                for bid in unique_bids:
+                    cur = self._conn.execute(
+                        "SELECT * FROM belief_support_evidence "
+                        "WHERE supporter_id = ? OR target_id = ?",
+                        (bid, bid),
+                    )
+                    cols = [str(d[0]) for d in (cur.description or ())]
+                    for r in cur.fetchall():
+                        key = (
+                            r["supporter_id"],
+                            r["target_id"],
+                            r["kind"],
+                            r["target_sentence_index"],
+                        )
+                        if key in seen_support_evidence:
+                            continue
+                        if str(r["supporter_id"]) in bid_set or str(r["target_id"]) in bid_set:
+                            seen_support_evidence.add(key)
+                            vals = [self._encode_sqlite_val(r[c]) for c in cols]
+                            payload = json.dumps(
+                                {"cols": cols, "vals": vals},
+                                separators=(",", ":"),
+                            )
+                            self._conn.execute(
+                                f"INSERT INTO {self._COMMIT_TRIPLE_UNDO_TABLE} "
+                                "(kind, table_name, row_json) VALUES (?, ?, ?)",
+                                ("child", "belief_support_evidence", payload),
+                            )
+
+            # Snapshot edges and edge_versions BEFORE deleting.
+            deleted_edges = 0
+            for src, dst, etype in sorted_edges:
+                deleted_edges += self._snapshot_cursor_rows(
+                    "edge",
+                    "edges",
+                    self._conn.execute(
+                        "SELECT * FROM edges WHERE src = ? AND dst = ? AND type = ?",
+                        (src, dst, etype),
+                    ),
+                )
+                self._snapshot_cursor_rows(
+                    "child",
+                    "edge_versions",
+                    self._conn.execute(
+                        "SELECT * FROM edge_versions "
+                        "WHERE src = ? AND dst = ? AND type = ?",
+                        (src, dst, etype),
+                    ),
+                )
+
+            # Delete edges and edge_versions.
+            for src, dst, etype in sorted_edges:
+                self._conn.execute(
+                    "DELETE FROM edges WHERE src = ? AND dst = ? AND type = ?",
+                    (src, dst, etype),
+                )
+                self._conn.execute(
+                    "DELETE FROM edge_versions "
+                    "WHERE src = ? AND dst = ? AND type = ?",
+                    (src, dst, etype),
+                )
+
+            # Delete beliefs and all child/index rows, then purge ingest_log.
+            for bid in unique_bids:
+                self._conn.execute(
+                    "DELETE FROM beliefs_fts WHERE id = ?", (bid,)
+                )
+                self._conn.execute(
+                    "DELETE FROM belief_support_evidence "
+                    "WHERE supporter_id = ? OR target_id = ?",
+                    (bid, bid),
+                )
+                for tbl in self._BELIEF_CHILD_TABLES:
+                    self._conn.execute(
+                        f"DELETE FROM {tbl} WHERE belief_id = ?", (bid,)
+                    )
+                self._conn.execute("DELETE FROM beliefs WHERE id = ?", (bid,))
+                self._purge_ingest_text(bid)
+
+            # Record pre-purge ingest_log values for any row that got cleared.
+            if pre_purge_logs:
+                for lid in sorted(pre_purge_logs):
+                    row_now = self._conn.execute(
+                        "SELECT raw_text FROM ingest_log WHERE id = ?", (lid,)
+                    ).fetchone()
+                    if row_now is not None and str(row_now["raw_text"]) == "":
+                        old_text, old_meta = pre_purge_logs[lid]
+                        payload = json.dumps(
+                            {
+                                "id": lid,
+                                "raw_text": old_text,
+                                "raw_meta": old_meta,
+                            },
+                            separators=(",", ":"),
+                        )
+                        self._conn.execute(
+                            f"INSERT INTO {self._COMMIT_TRIPLE_UNDO_TABLE} "
+                            "(kind, table_name, row_json) VALUES (?, ?, ?)",
+                            ("ingest_log_restore", "ingest_log", payload),
+                        )
+
+            self._commit_mutation()
+        return (deleted_edges, deleted_beliefs)
+
+    def restore_commit_triple_cleanup(self) -> tuple[int, int]:
+        """Restore every row deleted by commit-triple cleanup byte-for-byte."""
+        if not self._has_commit_triple_undo_table():
+            return (0, 0)
+
+        with self.transaction(immediate=True):
+            rows = self._conn.execute(
+                f"SELECT id, kind, table_name, row_json "
+                f"FROM {self._COMMIT_TRIPLE_UNDO_TABLE} ORDER BY id ASC"
+            ).fetchall()
+            if not rows:
+                self._conn.execute(
+                    f"DROP TABLE IF EXISTS {self._COMMIT_TRIPLE_UNDO_TABLE}"
+                )
+                self._commit()
+                return (0, 0)
+
+            belief_rows: list[tuple[str, str]] = []
+            fts_rows: list[tuple[str, str]] = []
+            edge_rows: list[tuple[str, str]] = []
+            child_rows: list[tuple[str, str]] = []
+            log_restores: list[str] = []
+
+            for r in rows:
+                kind = str(r["kind"])
+                tbl = str(r["table_name"])
+                raw_json = str(r["row_json"])
+                if kind == "belief":
+                    belief_rows.append((tbl, raw_json))
+                elif kind == "edge":
+                    edge_rows.append((tbl, raw_json))
+                elif kind == "child":
+                    if tbl == "beliefs_fts":
+                        fts_rows.append((tbl, raw_json))
+                    else:
+                        child_rows.append((tbl, raw_json))
+                elif kind == "ingest_log_restore":
+                    log_restores.append(raw_json)
+
+            def _check_existing(
+                tbl: str,
+                pk_cols: tuple[str, ...],
+                payload_str: str,
+            ) -> tuple[bool, str | None]:
+                if tbl not in self._RESTORABLE_TABLES:
+                    raise ValueError(f"unexpected undo table: {tbl!r}")
+                payload = json.loads(payload_str)
+                cols = [str(c) for c in payload["cols"]]
+                saved_vals = list(payload["vals"])
+                by_col = dict(zip(cols, saved_vals, strict=True))
+                pk_vals = [self._decode_sqlite_val(by_col[k]) for k in pk_cols]
+                where_sql = " AND ".join(f"{k} = ?" for k in pk_cols)
+                cols_sql = ", ".join(cols)
+                existing = self._conn.execute(
+                    f"SELECT {cols_sql} FROM {tbl} WHERE {where_sql}",
+                    pk_vals,
+                ).fetchone()
+                if existing is None:
+                    return (False, None)
+                live_vals = [self._encode_sqlite_val(existing[c]) for c in cols]
+                if live_vals != saved_vals:
+                    key_desc = ", ".join(
+                        f"{k}={self._decode_sqlite_val(by_col[k])!r}"
+                        for k in pk_cols
+                    )
+                    return (True, f"{tbl}({key_desc})")
+                return (True, None)
+
+            conflicts: list[str] = []
+            identical_belief_ids: set[str] = set()
+            identical_edge_keys: set[tuple[str, str, str]] = set()
+            for tbl, raw_json in belief_rows:
+                exists, conflict = _check_existing(tbl, ("id",), raw_json)
+                if conflict is not None:
+                    conflicts.append(conflict)
+                elif exists:
+                    payload = json.loads(raw_json)
+                    by_col = dict(
+                        zip(
+                            (str(c) for c in payload["cols"]),
+                            payload["vals"],
+                            strict=True,
+                        )
+                    )
+                    identical_belief_ids.add(
+                        str(self._decode_sqlite_val(by_col["id"]))
+                    )
+            for tbl, raw_json in edge_rows:
+                exists, conflict = _check_existing(
+                    tbl, ("src", "dst", "type"), raw_json,
+                )
+                if conflict is not None:
+                    conflicts.append(conflict)
+                elif exists:
+                    payload = json.loads(raw_json)
+                    by_col = dict(
+                        zip(
+                            (str(c) for c in payload["cols"]),
+                            payload["vals"],
+                            strict=True,
+                        )
+                    )
+                    identical_edge_keys.add((
+                        str(self._decode_sqlite_val(by_col["src"])),
+                        str(self._decode_sqlite_val(by_col["dst"])),
+                        str(self._decode_sqlite_val(by_col["type"])),
+                    ))
+            if conflicts:
+                joined = ", ".join(conflicts)
+                raise CommitTripleRestoreConflictError(
+                    "restore aborted because live store rows collide with saved "
+                    f"snapshot rows ({joined}); undo snapshot preserved"
+                )
+
+            def _insert_saved(tbl: str, payload_str: str) -> int:
+                if tbl not in self._RESTORABLE_TABLES:
+                    raise ValueError(f"unexpected undo table: {tbl!r}")
+                payload = json.loads(payload_str)
+                cols = [str(c) for c in payload["cols"]]
+                vals = [self._decode_sqlite_val(v) for v in payload["vals"]]
+                cols_sql = ", ".join(cols)
+                marks = ", ".join("?" * len(cols))
+                cur = self._conn.execute(
+                    f"INSERT OR IGNORE INTO {tbl} ({cols_sql}) VALUES ({marks})",
+                    vals,
+                )
+                return int(cur.rowcount > 0)
+
+            restored_beliefs = 0
+            restored_belief_ids: set[str] = set()
+            for tbl, raw_json in belief_rows:
+                payload = json.loads(raw_json)
+                by_col = dict(
+                    zip(
+                        (str(c) for c in payload["cols"]),
+                        payload["vals"],
+                        strict=True,
+                    )
+                )
+                bid = str(self._decode_sqlite_val(by_col["id"]))
+                if bid in identical_belief_ids:
+                    continue
+                if _insert_saved(tbl, raw_json) > 0:
+                    restored_beliefs += 1
+                    restored_belief_ids.add(bid)
+            for _tbl, raw_json in fts_rows:
+                payload = json.loads(raw_json)
+                cols = [str(c) for c in payload["cols"]]
+                vals = [self._decode_sqlite_val(v) for v in payload["vals"]]
+                by_col = dict(zip(cols, vals, strict=True))
+                if str(by_col["id"]) not in restored_belief_ids:
+                    continue
+                self._conn.execute(
+                    "DELETE FROM beliefs_fts WHERE id = ?", (by_col["id"],)
+                )
+                self._conn.execute(
+                    "INSERT INTO beliefs_fts (id, content) VALUES (?, ?)",
+                    (by_col["id"], by_col["content"]),
+                )
+            restored_edges = 0
+            for tbl, raw_json in edge_rows:
+                payload = json.loads(raw_json)
+                by_col = dict(
+                    zip(
+                        (str(c) for c in payload["cols"]),
+                        payload["vals"],
+                        strict=True,
+                    )
+                )
+                ekey = (
+                    str(self._decode_sqlite_val(by_col["src"])),
+                    str(self._decode_sqlite_val(by_col["dst"])),
+                    str(self._decode_sqlite_val(by_col["type"])),
+                )
+                if ekey in identical_edge_keys:
+                    continue
+                restored_edges += _insert_saved(tbl, raw_json)
+            for tbl, raw_json in child_rows:
+                payload = json.loads(raw_json)
+                by_col = dict(
+                    zip(
+                        (str(c) for c in payload["cols"]),
+                        payload["vals"],
+                        strict=True,
+                    )
+                )
+                if (
+                    "belief_id" in by_col
+                    and str(self._decode_sqlite_val(by_col["belief_id"]))
+                    in identical_belief_ids
+                ):
+                    continue
+                _insert_saved(tbl, raw_json)
+            for raw_json in reversed(log_restores):
+                rec = json.loads(raw_json)
+                self._conn.execute(
+                    "UPDATE ingest_log SET raw_text = ?, raw_meta = ? "
+                    "WHERE id = ?",
+                    (rec["raw_text"], rec["raw_meta"], rec["id"]),
+                )
+
+            self._conn.execute(
+                f"DROP TABLE IF EXISTS {self._COMMIT_TRIPLE_UNDO_TABLE}"
+            )
+            self._commit_mutation()
+        return (restored_edges, restored_beliefs)
+
+    def purge_commit_triple_undo(self) -> tuple[int, int]:
+        """Drop the undo snapshot permanently so cleanup can no longer be undone."""
+        if not self._has_commit_triple_undo_table():
+            return (0, 0)
+        with self.transaction(immediate=True):
+            edges_n, beliefs_n = self.commit_triple_undo_counts()
+            self._conn.execute(
+                f"DROP TABLE IF EXISTS {self._COMMIT_TRIPLE_UNDO_TABLE}"
+            )
+            self._commit()
+        return (edges_n, beliefs_n)

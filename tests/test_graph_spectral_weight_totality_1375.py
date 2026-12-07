@@ -25,20 +25,16 @@ from aelfrice.graph_spectral import (
     missing_laplacian_weights,
 )
 from aelfrice.models import (
-    EDGE_IMPLEMENTS,
     EDGE_POTENTIALLY_STALE,
     EDGE_RESOLVES,
     EDGE_TEMPORAL_NEXT,
-    EDGE_TESTS,
     EDGE_TYPES,
 )
 
-# The four types that #149 predates. Named explicitly so that a future
+# The post-#149 types kept at 0.0. Named explicitly so that a future
 # decision to give any of them a non-zero weight has to edit a test that
 # says what the old value meant, rather than silently pass.
 DELIBERATE_ZEROS: tuple[str, ...] = (
-    EDGE_IMPLEMENTS,
-    EDGE_TESTS,
     EDGE_TEMPORAL_NEXT,
     EDGE_RESOLVES,
 )

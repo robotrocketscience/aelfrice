@@ -6,8 +6,8 @@ ULID)`` — shipped in #1336. This module is the other half (#1355).
 
 **Why it exists.** The edges that are *not* ``TEMPORAL_NEXT`` and not
 ``DERIVED_FROM`` (2.8% of the table: ``CONTRADICTS``, ``SUPERSEDES``,
-``RELATES_TO``, ``TESTS``, ``CITES``, ``SUPPORTS``, ``IMPLEMENTS``,
-``RESOLVES``, ``POTENTIALLY_STALE``) are a function of the belief set
+``RELATES_TO``, ``CITES``, ``SUPPORTS``, ``RESOLVES``,
+``POTENTIALLY_STALE``) are a function of the belief set
 **and** of detector thresholds. "Edges are recomputable" is therefore only
 true if those thresholds are pinned and versioned. Before this module they
 were bare module constants that could drift silently: the tests that
@@ -106,7 +106,7 @@ from typing import Any, Final, cast
 # Bump when any pinned value below changes, and append the new content
 # digest to DIGEST_HISTORY at the bottom of this module. The guard in
 # tests/test_detector_thresholds_manifest_1355.py fails until you do.
-DETECTOR_THRESHOLDS_VERSION: Final[int] = 10
+DETECTOR_THRESHOLDS_VERSION: Final[int] = 11
 
 # --- Kinds -------------------------------------------------------------
 
@@ -461,8 +461,7 @@ THRESHOLDS: Final[tuple[PinnedThreshold, ...]] = (
         size=25,
         edge_types=(
             "SUPPORTS", "CITES", "CONTRADICTS", "SUPERSEDES",
-            "RELATES_TO", "DERIVED_FROM", "IMPLEMENTS", "TESTS",
-            "TEMPORAL_NEXT",
+            "RELATES_TO", "DERIVED_FROM", "TEMPORAL_NEXT",
         ),
         overridable=OVERRIDE_NONE,
         gates=(
@@ -481,7 +480,7 @@ THRESHOLDS: Final[tuple[PinnedThreshold, ...]] = (
         kind=KIND_CAP,
         value="80",
         size=None,
-        edge_types=("SUPPORTS", "CITES", "RELATES_TO", "TESTS"),
+        edge_types=("SUPPORTS", "CITES", "RELATES_TO"),
         overridable=OVERRIDE_NONE,
         gates=(
             "Target width of each triple's anchor text. No edge stores it "
@@ -760,7 +759,7 @@ THRESHOLDS: Final[tuple[PinnedThreshold, ...]] = (
         kind=KIND_CAP,
         value="1000",
         size=None,
-        edge_types=("SUPPORTS", "CITES", "RELATES_TO", "TESTS"),
+        edge_types=("SUPPORTS", "CITES", "RELATES_TO"),
         overridable=OVERRIDE_NONE,
         gates=(
             "`Edge.__post_init__` truncates `anchor_text` to this length "
@@ -879,6 +878,11 @@ DIGEST_HISTORY: Final[dict[int, str]] = {
     # `PYTHONHASHSEED`. It matches the same text as before, and it writes no
     # edge, so no store's edges change.
     10: "db6ae297607496f4a7f460a6e02bba98b131afb4b33fa1b2043b0cf33fab0e20",
+    # 11 (#2051): IMPLEMENTS and TESTS left `models.EDGE_TYPES`. `_PATTERNS`,
+    # `ANCHOR_CONTEXT_TARGET`, and `ANCHOR_TEXT_MAX_LEN` drop them from their
+    # `edge_types` metadata while keeping the `_PATTERNS` regexes and
+    # `expansion_gate._EDGE_TYPE_RE` unchanged.
+    11: "8d35db4b9590e33b2dc4ef0ad67cdd4c0394da409b7240db43d20cb1030f641e",
 }
 
 # The digest the current version must produce. Derived, never hand-edited.

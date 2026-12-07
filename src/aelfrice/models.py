@@ -1,6 +1,6 @@
 """Domain dataclasses for aelfrice.
 
-Load-bearing fields only. 5 belief types, 10 edge types, 2 lock levels. No
+Load-bearing fields only. 5 belief types, 8 edge types, 2 lock levels. No
 multi-source tagging, no rigor tier, no bitemporal event_time — those are
 deferred to a later release.
 """
@@ -46,9 +46,7 @@ EDGE_CONTRADICTS: Final[str] = "CONTRADICTS"
 EDGE_SUPERSEDES: Final[str] = "SUPERSEDES"
 EDGE_RELATES_TO: Final[str] = "RELATES_TO"
 EDGE_DERIVED_FROM: Final[str] = "DERIVED_FROM"
-EDGE_IMPLEMENTS: Final[str] = "IMPLEMENTS"
 EDGE_TEMPORAL_NEXT: Final[str] = "TEMPORAL_NEXT"
-EDGE_TESTS: Final[str] = "TESTS"
 # v2.1 #548 wonder lifecycle. RESOLVES marks that `src` resolves (answers
 # or supersedes) `dst`. A phantom with any RESOLVES edge (incoming or
 # outgoing) is excluded from GC — the edge signals human-observable intent
@@ -76,25 +74,11 @@ EDGE_POTENTIALLY_STALE: Final[str] = "POTENTIALLY_STALE"
 # DERIVED_FROM mirrors CITES (0.5): both indicate B's content depends on A,
 # distinct because DERIVED_FROM carries stronger contextual coupling
 # (sibling becomes stale if A is superseded).
-# IMPLEMENTS (0.65): provenance-flavored — source is an implementation,
-# target is the spec/claim being implemented. Above DERIVED_FROM (0.5)
-# in this table: an implementation's confidence is coupled to its spec
-# more tightly than generic derivation couples sibling content — the
-# implementation becomes stale the moment its spec is superseded.
-# (The retrieval-tier BFS_EDGE_WEIGHTS table orders these two the other
-# way, 0.70/0.65 — that family tunes hop relevance, not valence, and
-# the numbers are deliberately independent; see
-# docs/design/bfs_multihop.md.)
 # TEMPORAL_NEXT (0.2): chronological-adjacency edge — source is the temporal
 # successor of target. Pure structural signal with no evidential or
 # argumentative content, so valence is positive-but-small. Placed below
 # RELATES_TO (0.3) because temporal ordering carries even less
 # content-correlation than the catch-all relational edge.
-# TESTS (0.55): evidential edge — source is a test belief, target is the
-# spec/claim under test. Well below SUPPORTS (1.0) because a test
-# asserts coverage of a claim rather than directly arguing for it;
-# just above CITES / DERIVED_FROM (0.5) because passing coverage is
-# slightly stronger evidence than mere reference.
 # RESOLVES (0.0): resolution marker. No propagation valence because
 # resolution intent (a contradiction winner over its loser, #1658) doesn't
 # carry evidential weight in the Bayesian update chain.
@@ -105,9 +89,7 @@ EDGE_VALENCE: Final[dict[str, float]] = {
     EDGE_SUPERSEDES: 0.0,
     EDGE_RELATES_TO: 0.3,
     EDGE_DERIVED_FROM: 0.5,
-    EDGE_IMPLEMENTS: 0.65,
     EDGE_TEMPORAL_NEXT: 0.2,
-    EDGE_TESTS: 0.55,
     EDGE_RESOLVES: 0.0,
 }
 

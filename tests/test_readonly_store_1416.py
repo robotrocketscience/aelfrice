@@ -329,6 +329,11 @@ def test_only_the_sanctioned_commands_take_the_read_only_path() -> None:
       dry-run passes without `--accept-labels`), reading `beliefs` and
       `belief_corroborations` without writing; `--accept-labels` routes
       through `_open_store()` instead.
+    * `_cmd_doctor_clean_commit_triples`, `_cmd_doctor_restore_commit_triples`,
+      and `_cmd_doctor_purge_commit_triples` (#2051) route dry-run previews
+      (`not apply`) through `_open_store_for_report("doctor")` so previews
+      neither create a missing store nor migrate an existing one; `--apply`
+      routes through `_open_store()`.
 
     The audit is asserted, not just asserted-to: `test_observational_
     commands_report_instead_of_tracebacking` drives all four against a
@@ -360,6 +365,9 @@ def test_only_the_sanctioned_commands_take_the_read_only_path() -> None:
         "_cmd_search", "_cmd_stats", "_cmd_locked", "_cmd_speculative",
         "_cmd_show", "_cmd_graph", "_cmd_stale", "_cmd_introspect",
         "_cmd_core", "_cmd_backfill",
+        "_cmd_doctor_clean_commit_triples",
+        "_cmd_doctor_restore_commit_triples",
+        "_cmd_doctor_purge_commit_triples",
     }, "amend the #1416 ruling before routing another command"
     # The adjacent writers, named so a future edit that lands one line
     # off is caught here rather than in a user's store.

@@ -307,7 +307,7 @@ def _lock_id(text: str) -> str:
     return h[:_BELIEF_ID_HEX_LEN]
 
 
-def _triple_belief_id(phrase: str) -> str:
+def triple_belief_id(phrase: str) -> str:
     """Deterministic id for a noun-phrase belief from a `git` ingest row.
 
     The commit hook wrote those rows until it stopped writing. Keyed on
@@ -321,16 +321,22 @@ def _triple_belief_id(phrase: str) -> str:
     return h[:_BELIEF_ID_HEX_LEN]
 
 
+_triple_belief_id = triple_belief_id
+
+
 def _content_hash(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def _triple_content_hash(phrase: str) -> str:
+def triple_content_hash(phrase: str) -> str:
     """Content hash for a belief from a `git` ingest row (normalised +
-    lower). Pairs with `_triple_belief_id`.
+    lower). Pairs with `triple_belief_id`.
     """
     normalized = " ".join(phrase.split()).lower()
     return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+
+
+_triple_content_hash = triple_content_hash
 
 
 # ---------------------------------------------------------------------------

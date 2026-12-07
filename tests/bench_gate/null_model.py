@@ -163,11 +163,6 @@ GATE_DECLARATIONS: dict[str, GateDeclaration] = {
         corpus_module="derived_from_edge",
         null_model="the ablated arm (DERIVED_FROM edge weight zeroed)",
     ),
-    "test_bfs_multihop_implements": GateDeclaration(
-        family=Family.ABLATION,
-        corpus_module="implements_edge",
-        null_model="the ablated arm (IMPLEMENTS edge weight zeroed)",
-    ),
     "test_bfs_multihop_relates_to": GateDeclaration(
         family=Family.ABLATION,
         corpus_module="bfs_relates_to",
@@ -177,11 +172,6 @@ GATE_DECLARATIONS: dict[str, GateDeclaration] = {
         family=Family.ABLATION,
         corpus_module="temporal_next_edge",
         null_model="the ablated arm (TEMPORAL_NEXT edge weight zeroed)",
-    ),
-    "test_bfs_multihop_tests": GateDeclaration(
-        family=Family.ABLATION,
-        corpus_module="tests_edge",
-        null_model="the ablated arm (TESTS edge weight zeroed)",
     ),
     "test_reason": GateDeclaration(
         family=Family.ABLATION,

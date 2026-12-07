@@ -39,13 +39,11 @@ from aelfrice.models import (
     EDGE_CITES,
     EDGE_CONTRADICTS,
     EDGE_DERIVED_FROM,
-    EDGE_IMPLEMENTS,
     EDGE_RELATES_TO,
     EDGE_RESOLVES,
     EDGE_SUPERSEDES,
     EDGE_SUPPORTS,
     EDGE_TEMPORAL_NEXT,
-    EDGE_TESTS,
     EDGE_TYPES,
 )
 from aelfrice.store import MemoryStore
@@ -75,12 +73,6 @@ EDGE_LAPLACIAN_WEIGHTS: Final[dict[str, float]] = {
     # every eigenpair and therefore every heat-kernel authority score,
     # so it is a benchmarked change, not a typo fix.
     #
-    # IMPLEMENTS / TESTS: provenance and evidential edges the #149 spec
-    # predates. Both are plausible +1.0 members; neither has been run
-    # through an authority-scoring gate, and shipping them at a guessed
-    # weight would move the ranking on the strength of a guess.
-    EDGE_IMPLEMENTS: 0.0,
-    EDGE_TESTS: 0.0,
     # TEMPORAL_NEXT: ~88% of all edges on a live store. Chronological
     # adjacency carries no evidential or argumentative content, and at
     # that density a non-zero weight would make the top eigenvectors a

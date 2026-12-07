@@ -9154,6 +9154,9 @@ def _cmd_doctor(args: argparse.Namespace, out: object) -> int:
             ("--retire-relay-rows", "retire_relay_rows"),
             ("--restore-relay-rows", "restore_relay_rows"),
             ("--retire-mirror-versions", "retire_mirror_versions"),
+            ("--clean-commit-triples", "clean_commit_triples"),
+            ("--restore-commit-triples", "restore_commit_triples"),
+            ("--purge-commit-triples", "purge_commit_triples"),
         )
         if getattr(args, dest, False)
     ]
@@ -9174,6 +9177,12 @@ def _cmd_doctor(args: argparse.Namespace, out: object) -> int:
         return _cmd_doctor_relay_rows(args, out, restore=True)
     if getattr(args, "retire_mirror_versions", False):
         return _cmd_doctor_retire_mirror_versions(args, out)
+    if getattr(args, "clean_commit_triples", False):
+        return _cmd_doctor_clean_commit_triples(args, out)
+    if getattr(args, "restore_commit_triples", False):
+        return _cmd_doctor_restore_commit_triples(args, out)
+    if getattr(args, "purge_commit_triples", False):
+        return _cmd_doctor_purge_commit_triples(args, out)
     if getattr(args, "gc_orphan_feedback", False):
         return _cmd_doctor_gc_orphan_feedback(args, out)
     if getattr(args, "gc_filesystem_corroboration", False):
@@ -9871,6 +9880,120 @@ def _cmd_doctor_relay_rows(
     finally:
         store.close()
     print(text, file=out)  # type: ignore[arg-type]
+    return 0
+
+
+def _cmd_doctor_clean_commit_triples(
+    args: argparse.Namespace, out: object,
+) -> int:
+    """Delete commit-triple edges and unprotected stub beliefs (#2051)."""
+    from typing import IO, cast  # noqa: PLC0415
+
+    from aelfrice.commit_triple_cleanup import clean_commit_triples  # noqa: PLC0415
+
+    apply = bool(getattr(args, "apply", False))
+    store = _open_store() if apply else _open_store_for_report("doctor")
+    try:
+        report = clean_commit_triples(
+            store, dry_run=not apply, out=cast("IO[str]", out),
+        )
+    finally:
+        store.close()
+    if apply:
+        if report.deleted_edges or report.deleted_stubs:
+            print(
+                f"deleted {report.deleted_edges} edge(s) and "
+                f"{report.deleted_stubs} stub belief(s) "
+                "(--restore-commit-triples --apply undoes; "
+                "--purge-commit-triples --apply drops undo).",
+                file=out,  # type: ignore[arg-type]
+            )
+        else:
+            print("nothing to do.", file=out)  # type: ignore[arg-type]
+    else:
+        if report.edges_to_delete or report.stubs_to_delete:
+            print(
+                "dry-run; re-run with --apply to delete these rows.",
+                file=out,  # type: ignore[arg-type]
+            )
+        else:
+            print("nothing to do.", file=out)  # type: ignore[arg-type]
+    return 0
+
+
+def _cmd_doctor_restore_commit_triples(
+    args: argparse.Namespace, out: object,
+) -> int:
+    """Undo commit-triple cleanup byte-for-byte (#2051)."""
+    from typing import IO, cast  # noqa: PLC0415
+
+    from aelfrice.commit_triple_cleanup import restore_commit_triples  # noqa: PLC0415
+    from aelfrice.store import CommitTripleRestoreConflictError  # noqa: PLC0415
+
+    apply = bool(getattr(args, "apply", False))
+    store = _open_store() if apply else _open_store_for_report("doctor")
+    try:
+        report = restore_commit_triples(
+            store, dry_run=not apply, out=cast("IO[str]", out),
+        )
+    except CommitTripleRestoreConflictError as exc:
+        print(f"error: {exc}", file=out)  # type: ignore[arg-type]
+        return 1
+    finally:
+        store.close()
+    if apply:
+        if report.restored_edges or report.restored_beliefs:
+            print(
+                f"restored {report.restored_edges} edge(s) and "
+                f"{report.restored_beliefs} stub belief(s).",
+                file=out,  # type: ignore[arg-type]
+            )
+        else:
+            print("nothing to restore.", file=out)  # type: ignore[arg-type]
+    else:
+        if report.undo_edges or report.undo_beliefs:
+            print(
+                "dry-run; re-run with --apply to restore these rows.",
+                file=out,  # type: ignore[arg-type]
+            )
+        else:
+            print("nothing to restore.", file=out)  # type: ignore[arg-type]
+    return 0
+
+
+def _cmd_doctor_purge_commit_triples(
+    args: argparse.Namespace, out: object,
+) -> int:
+    """Permanently purge the commit-triple cleanup undo snapshot (#2051)."""
+    from typing import IO, cast  # noqa: PLC0415
+
+    from aelfrice.commit_triple_cleanup import purge_commit_triples  # noqa: PLC0415
+
+    apply = bool(getattr(args, "apply", False))
+    store = _open_store() if apply else _open_store_for_report("doctor")
+    try:
+        report = purge_commit_triples(
+            store, dry_run=not apply, out=cast("IO[str]", out),
+        )
+    finally:
+        store.close()
+    if apply:
+        if report.purged_edges or report.purged_beliefs:
+            print(
+                f"purged undo snapshot ({report.purged_edges} edge(s), "
+                f"{report.purged_beliefs} stub belief(s)).",
+                file=out,  # type: ignore[arg-type]
+            )
+        else:
+            print("nothing to purge.", file=out)  # type: ignore[arg-type]
+    else:
+        if report.undo_edges or report.undo_beliefs:
+            print(
+                "dry-run; re-run with --apply to purge the undo snapshot.",
+                file=out,  # type: ignore[arg-type]
+            )
+        else:
+            print("nothing to purge.", file=out)  # type: ignore[arg-type]
     return 0
 
 
@@ -11268,9 +11391,7 @@ def build_parser(*, show_advanced: bool = False) -> argparse.ArgumentParser:
             "  CITES             royalblue\n"
             "  RELATES_TO        gray50\n"
             "  DERIVED_FROM      purple\n"
-            "  IMPLEMENTS        teal\n"
             "  TEMPORAL_NEXT     darkorange\n"
-            "  TESTS             goldenrod\n"
             "  SUPERSEDES        black\n"
             "  RESOLVES          darkviolet\n"
             "  POTENTIALLY_STALE gray70\n"
@@ -11311,7 +11432,7 @@ def build_parser(*, show_advanced: bool = False) -> argparse.ArgumentParser:
         "--edge-types", default=None, dest="edge_types",
         help=(
             "comma-separated edge-type filter (e.g. "
-            "CITES,RELATES_TO,IMPLEMENTS); applied at the display "
+            "CITES,RELATES_TO,SUPPORTS); applied at the display "
             "layer — edges of other types are dropped, surfaced nodes "
             "remain visible"
         ),
@@ -12688,6 +12809,40 @@ def build_parser(*, show_advanced: bool = False) -> argparse.ArgumentParser:
         ),
     )
     p_doctor.add_argument(
+        "--clean-commit-triples",
+        dest="clean_commit_triples",
+        action="store_true",
+        default=False,
+        help=(
+            "delete every stored edge that commit-triple ingest wrote and "
+            "every stub belief that only commit-triple ingest made, keeping "
+            "locked or corroborated stubs (issue #2051). Prints each count "
+            "before writing and saves an undo snapshot until "
+            "--purge-commit-triples --apply. Default is dry-run."
+        ),
+    )
+    p_doctor.add_argument(
+        "--restore-commit-triples",
+        dest="restore_commit_triples",
+        action="store_true",
+        default=False,
+        help=(
+            "restore every row deleted by --clean-commit-triples --apply "
+            "byte-for-byte from the undo snapshot (issue #2051). Default is "
+            "dry-run."
+        ),
+    )
+    p_doctor.add_argument(
+        "--purge-commit-triples",
+        dest="purge_commit_triples",
+        action="store_true",
+        default=False,
+        help=(
+            "permanently drop the --clean-commit-triples undo snapshot "
+            "(issue #2051). Default is dry-run."
+        ),
+    )
+    p_doctor.add_argument(
         "--apply",
         dest="apply",
         action="store_true",
@@ -12696,7 +12851,8 @@ def build_parser(*, show_advanced: bool = False) -> argparse.ArgumentParser:
             "with --gc-orphan-feedback, --gc-filesystem-corroboration, "
             "--repair-utc-created-at, --retire-scheduled-prompts, "
             "--retire-relay-rows, --restore-relay-rows, "
-            "--retire-mirror-versions, "
+            "--retire-mirror-versions, --clean-commit-triples, "
+            "--restore-commit-triples, --purge-commit-triples, "
             "--prune-noise, or --prune-dormant: "
             "actually make the change "
             "(default: dry-run)."

@@ -53,7 +53,7 @@ SIDECAR_OUTCOMES = ("fresh", "incremental", "full_rebuild")  # sidecar_outcome
 ORDER_POLICIES = ("lane", "score_desc", "locks_last")       # retrieval.ORDER_POLICIES
 EDGE_TYPES = frozenset({                       # models.EDGE_TYPES
     "SUPPORTS", "CITES", "CONTRADICTS", "SUPERSEDES", "RELATES_TO",
-    "DERIVED_FROM", "IMPLEMENTS", "TEMPORAL_NEXT", "TESTS", "RESOLVES",
+    "DERIVED_FROM", "TEMPORAL_NEXT", "RESOLVES",
 })
 ENTITY_KINDS = ("file_path", "url", "error_code", "version", "branch",
                 "identifier", "noun_phrase")   # entity_extractor.KIND_*
@@ -81,7 +81,7 @@ LOCK_USER = "user"                             # models.LOCK_USER
 TEMPORAL_NEXT = "TEMPORAL_NEXT"
 POTENTIALLY_STALE = "POTENTIALLY_STALE"
 # Edge kinds hrr_expand.expand_seeds probes (hrr_expand.hrr_expand_edge_types).
-HRR_EXPAND_KINDS = ("CITES", "CONTRADICTS", "IMPLEMENTS", "SUPERSEDES", "SUPPORTS", "TESTS")
+HRR_EXPAND_KINDS = ("CITES", "CONTRADICTS", "SUPERSEDES", "SUPPORTS")
 
 # Ship dates from the changelog, for features whose trace only exists after.
 STRUCT_LANE_SHIP = "2026-05-09"   # 2.1.0: structural lane default on (#154)

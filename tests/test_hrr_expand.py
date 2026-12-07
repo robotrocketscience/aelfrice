@@ -130,10 +130,11 @@ def test_edge_types_intersect_live_schema() -> None:
     # Every probed kind is a real edge type.
     assert probed <= EDGE_TYPES
     # The semantic kinds present in the current schema are probed.
-    for kind in ("SUPERSEDES", "CONTRADICTS", "SUPPORTS", "CITES", "TESTS", "IMPLEMENTS"):
+    for kind in ("SUPERSEDES", "CONTRADICTS", "SUPPORTS", "CITES"):
         assert kind in probed
-    # CALLS is not in the current schema, so it is not probed.
-    assert "CALLS" not in probed
+    # CALLS, TESTS, and IMPLEMENTS are not in the current schema, so not probed.
+    for retired in ("CALLS", "TESTS", "IMPLEMENTS"):
+        assert retired not in probed
     # Co-occurrence / structural kinds are excluded.
     assert "RELATES_TO" not in probed
     # Deterministic (sorted) iteration order.
@@ -235,10 +236,12 @@ def test_expand_seeds_returns_strongest_first() -> None:
 
 def test_expand_seeds_sorts_across_seeds() -> None:
     """Killed by: dropping the merge sort, so neighbours come out in the
-    order the seeds found them. b4 finds b5 (~0.992) before b2 finds b1
-    (~1.077) and b3 (~1.001), so insertion order puts the weakest first."""
+    order the seeds found them. With seed=17, b4 finds b5 (~0.947) before b2
+    finds b1 (~0.987) and b3 (~0.956), so insertion order puts the weakest
+    first."""
     store = _toy_store()
-    idx = _built_index(store)
+    idx = HRRStructIndex(dim=512, seed=17)
+    idx.build(store, seed=17)
     got = [b.id for b in hx.expand_seeds(store, idx, ["b4", "b2"])]
     assert got == ["b1", "b3", "b5"]
     assert [b.id for b in hx.expand_seeds(store, idx, ["b4", "b2"], top_k=1)] == ["b1"]
@@ -247,16 +250,16 @@ def test_expand_seeds_sorts_across_seeds() -> None:
 def _ordering_store() -> MemoryStore:
     """sa -CONTRADICTS-> hub; sb -SUPPORTS-> hub; sb -CITES-> tgt.
 
-    Two filler beliefs come first because the similarities depend on each
+    Four filler beliefs come first because the similarities depend on each
     belief's position in the index. With them, sb's probe appends tgt
     (CITES) before the stronger hub (SUPPORTS), and tgt's similarity falls
     between hub's two, so append order and a keep-weakest merge both give
     a different order from the correct one; with the seeds in both
-    orders, so do keep-first and keep-last merges. Only 2 fillers give
-    this ordering, which `test_ordering_fixture_discriminates` guards.
+    orders, so do keep-first and keep-last merges. `test_ordering_fixture_discriminates`
+    guards this ordering.
     """
     s = MemoryStore(":memory:")
-    for k in range(2):
+    for k in range(4):
         s.insert_belief(_mk(f"f{k}", f"filler {k}"))
     for bid in ("hub", "sa", "sb", "tgt"):
         s.insert_belief(_mk(bid, f"{bid} content"))

@@ -884,6 +884,39 @@
         "old": "        print(format_report(report), file=out)  # type: ignore[arg-type]\n        _print_doctor_store_check(out)\n        if report.broken:\n            exit_code = 1",
         "new": "        print(format_report(report), file=out)  # type: ignore[arg-type]\n        _print_doctor_store_check(out)\n        if report.broken or (report.supersession is not None and report.supersession.cycle_beliefs > 0):\n            exit_code = 1"
       }
+    },
+    {
+      "id": "L23-2051-remove-implements-tests-schema",
+      "source": "CHANGELOG/unreleased/2051-remove-implements-tests.md",
+      "claim": "Removed EDGE_IMPLEMENTS and EDGE_TESTS from models.EDGE_VALENCE and models.EDGE_TYPES, dropped their rows from bfs_multihop, graph_spectral, graph_export, hrr_expand, and aelf graph --help, and bumped detector_thresholds to version 11. triple_extractor keeps its phrase patterns under module-local labels so rebuild_log builds the same queries, expansion_gate keeps its frozen prompt-matching list unchanged (#2018), and readers (aelf health, aelf graph, aelf search, and Obsidian export) continue to handle legacy IMPLEMENTS and TESTS edges without raising.",
+      "test": "tests/test_remove_implements_tests_2051.py::test_ac2_triple_extractor_and_rebuild_log_preserve_phrases",
+      "mutant": {
+        "file": "src/aelfrice/triple_extractor.py",
+        "old": "    # Implementation-spec phrases kept for `rebuild_log` query enrichment\n    # under the module-local `_RELATION_IMPLEMENTS` label (#2051):\n    # \"implements\" / \"is an implementation of\" / \"realizes\" / \"fulfills\"\n    # match when the subject satisfies or concretizes the object spec.\n    _build_pattern(\"implements\", _RELATION_IMPLEMENTS),\n    _build_pattern(\"is an implementation of\", _RELATION_IMPLEMENTS),\n    _build_pattern(\"realizes\", _RELATION_IMPLEMENTS),\n    _build_pattern(\"fulfills\", _RELATION_IMPLEMENTS),",
+        "new": "    # removed IMPLEMENTS group"
+      }
+    },
+    {
+      "id": "L24-2051-commit-triple-cleanup",
+      "source": "CHANGELOG/unreleased/2051-remove-implements-tests.md",
+      "claim": "Added aelf doctor --clean-commit-triples (with --restore-commit-triples for byte-for-byte undo until --purge-commit-triples --apply) to delete commit-triple edges across all nine relation types and unprotected commit-triple stub beliefs while keeping locked or externally corroborated stubs and printing counts before writing.",
+      "test": "tests/test_remove_implements_tests_2051.py::test_ac1_cleanup_deletes_triple_rows_keeps_protected_prints_before_write_and_undoes",
+      "mutant": {
+        "file": "src/aelfrice/commit_triple_cleanup.py",
+        "old": "        if b.lock_level == LOCK_USER:\n            kept_locked.append(b.id)\n            continue",
+        "new": "        if False:\n            kept_locked.append(b.id)\n            continue"
+      }
+    },
+    {
+      "id": "L25-2051-hook-path-unchanged",
+      "source": "CHANGELOG/unreleased/2051-remove-implements-tests.md",
+      "claim": "Reached from the hook path: no (expansion_gate keeps its frozen marker list on the retrieval hook path, and aelf-commit-ingest stores nothing).",
+      "test": "tests/test_remove_implements_tests_2051.py::test_ac4_expansion_gate_keeps_implements_and_tests",
+      "mutant": {
+        "file": "src/aelfrice/expansion_gate.py",
+        "old": "    \"CONTRADICTS\",\n    \"IMPLEMENTS\",\n    \"RELATES_TO\",\n    \"SUPERSEDES\",\n    \"RESOLVES\",\n    \"SUPPORTS\",\n    \"CITES\",\n    \"TESTS\",",
+        "new": "    \"CONTRADICTS\",\n    \"RELATES_TO\",\n    \"SUPERSEDES\",\n    \"RESOLVES\",\n    \"SUPPORTS\",\n    \"CITES\","
+      }
     }
   ],
   "non_claims": [

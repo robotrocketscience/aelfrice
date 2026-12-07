@@ -1,0 +1,8 @@
+### Changed
+
+- **Remove `IMPLEMENTS` and `TESTS` edge types and add undoable cleanup for commit-triple rows ([#2051](https://github.com/robotrocketscience/aelfrice/issues/2051)).** Removed `EDGE_IMPLEMENTS` and `EDGE_TESTS` from `models.EDGE_VALENCE` and `models.EDGE_TYPES`, dropped their rows from `bfs_multihop`, `graph_spectral`, `graph_export`, `hrr_expand`, and `aelf graph --help`, and bumped `detector_thresholds` to version 11. `triple_extractor` keeps its phrase patterns under module-local labels so `rebuild_log` builds the same queries, `expansion_gate` keeps its frozen prompt-matching list unchanged (#2018), and readers (`aelf health`, `aelf graph`, `aelf search`, and Obsidian export) continue to handle legacy `IMPLEMENTS` and `TESTS` edges without raising. Added `aelf doctor --clean-commit-triples` (with `--restore-commit-triples` for byte-for-byte undo until `--purge-commit-triples --apply`) to delete commit-triple edges across all nine relation types and unprotected commit-triple stub beliefs while keeping locked or externally corroborated stubs and printing counts before writing.
+
+  - On by default: yes (schema removal is active; historical row cleanup is opt-in via `aelf doctor --clean-commit-triples --apply`).
+  - Reached from the hook path: no (`expansion_gate` keeps its frozen marker list on the retrieval hook path, and `aelf-commit-ingest` stores nothing).
+  - Measured on: synthetic stores and regression fixtures in `tests/test_remove_implements_tests_2051.py` covering all nine triple edge types, protected stubs, legacy readers, and byte-for-byte undo/purge.
+  - Precision: not a labeling feature.

@@ -27,13 +27,18 @@ from aelfrice.models import (
     EDGE_CITES,
     EDGE_CONTRADICTS,
     EDGE_DERIVED_FROM,
-    EDGE_IMPLEMENTS,
     EDGE_RELATES_TO,
     EDGE_SUPERSEDES,
     EDGE_SUPPORTS,
     EDGE_TEMPORAL_NEXT,
-    EDGE_TESTS,
 )
+
+# Module-local relation labels for phrase groups whose edge types left
+# `models.EDGE_TYPES` (#2051). `rebuild_log` still calls `extract_triples`
+# to enrich its query with subject/object phrases, so the phrase patterns
+# stay with these local labels.
+_RELATION_IMPLEMENTS: Final[str] = "IMPLEMENTS"
+_RELATION_TESTS: Final[str] = "TESTS"
 
 ANCHOR_CONTEXT_TARGET: Final[int] = 80
 """Soft target for anchor_text length — match span plus a little
@@ -47,7 +52,8 @@ class Triple:
     """One extracted (subject, relation, object) tuple.
 
     `subject` and `object` are short noun phrases drawn from the
-    source prose. `relation` is one of `EDGE_TYPES`. `anchor_text`
+    source prose. `relation` is an `EDGE_TYPES` name or a module-local
+    label (`_RELATION_IMPLEMENTS`, `_RELATION_TESTS`). `anchor_text`
     is the citing prose's literal phrasing for the relationship —
     typically the matched substring of `text` plus a little context.
     """
@@ -115,13 +121,14 @@ _PATTERNS: Final[tuple[_RelationPattern, ...]] = (
     _build_pattern("is derived from", EDGE_DERIVED_FROM),
     _build_pattern("is based on", EDGE_DERIVED_FROM),
     _build_pattern("extends", EDGE_DERIVED_FROM),
-    # IMPLEMENTS: source = implementation, target = spec/claim being implemented.
-    # "implements" / "is an implementation of" / "realizes" / "fulfills" all
-    # express that the subject satisfies or concretizes the object spec.
-    _build_pattern("implements", EDGE_IMPLEMENTS),
-    _build_pattern("is an implementation of", EDGE_IMPLEMENTS),
-    _build_pattern("realizes", EDGE_IMPLEMENTS),
-    _build_pattern("fulfills", EDGE_IMPLEMENTS),
+    # Implementation-spec phrases kept for `rebuild_log` query enrichment
+    # under the module-local `_RELATION_IMPLEMENTS` label (#2051):
+    # "implements" / "is an implementation of" / "realizes" / "fulfills"
+    # match when the subject satisfies or concretizes the object spec.
+    _build_pattern("implements", _RELATION_IMPLEMENTS),
+    _build_pattern("is an implementation of", _RELATION_IMPLEMENTS),
+    _build_pattern("realizes", _RELATION_IMPLEMENTS),
+    _build_pattern("fulfills", _RELATION_IMPLEMENTS),
     # TEMPORAL_NEXT: source = temporal successor, target = temporal predecessor.
     # "follows" / "comes after" / "is after" / "succeeds" all express
     # that the subject belief occurred or applies chronologically after
@@ -132,13 +139,14 @@ _PATTERNS: Final[tuple[_RelationPattern, ...]] = (
     _build_pattern("comes after", EDGE_TEMPORAL_NEXT),
     _build_pattern("is after", EDGE_TEMPORAL_NEXT),
     _build_pattern("succeeds", EDGE_TEMPORAL_NEXT),
-    # TESTS: source = test belief, target = spec/claim under test.
-    # "tests" / "is a test for" / "is test of" / "covers" all express
-    # the same evidential relationship — the subject exercises the object.
-    _build_pattern("tests", EDGE_TESTS),
-    _build_pattern("is a test for", EDGE_TESTS),
-    _build_pattern("is test of", EDGE_TESTS),
-    _build_pattern("covers", EDGE_TESTS),
+    # Test-coverage phrases kept for `rebuild_log` query enrichment
+    # under the module-local `_RELATION_TESTS` label (#2051):
+    # "tests" / "is a test for" / "is test of" / "covers" match when
+    # the subject exercises the object.
+    _build_pattern("tests", _RELATION_TESTS),
+    _build_pattern("is a test for", _RELATION_TESTS),
+    _build_pattern("is test of", _RELATION_TESTS),
+    _build_pattern("covers", _RELATION_TESTS),
 )
 
 

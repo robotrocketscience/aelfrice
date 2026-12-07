@@ -22,7 +22,7 @@ from aelfrice.models import (
     BELIEF_FACTUAL,
     EDGE_CITES,
     EDGE_RELATES_TO,
-    EDGE_TESTS,
+    EDGE_SUPPORTS,
     LOCK_NONE,
     LOCK_USER,
     ORIGIN_UNKNOWN,
@@ -136,7 +136,7 @@ def test_frontmatter_groups_edges_by_type():
         Edge(src="src", dst="dst-cites", type=EDGE_CITES, weight=1.0),
         Edge(src="src", dst="dst-rel-1", type=EDGE_RELATES_TO, weight=1.0),
         Edge(src="src", dst="dst-rel-2", type=EDGE_RELATES_TO, weight=1.0),
-        Edge(src="src", dst="dst-tests", type=EDGE_TESTS, weight=1.0),
+        Edge(src="src", dst="dst-supports", type=EDGE_SUPPORTS, weight=1.0),
     ]
     fm = render_yaml_frontmatter(b, edges)
     # cites: single entry
@@ -144,8 +144,8 @@ def test_frontmatter_groups_edges_by_type():
     # relates_to: two entries, sorted
     assert 'relates_to:\n  - "[[dst-rel-1' in fm
     assert '  - "[[dst-rel-2' in fm
-    # tests: single entry
-    assert 'tests:\n  - "[[dst-tests' in fm
+    # supports: single entry
+    assert 'supports:\n  - "[[dst-supports' in fm
 
 
 def test_frontmatter_emits_provenance_fields():
