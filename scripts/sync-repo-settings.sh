@@ -44,7 +44,7 @@ if [ "$REPO" != "robotrocketscience/aelfrice" ] && [ -z "${RULESET_ID:-}" ]; the
 fi
 RULESET_ID="${RULESET_ID:-15575532}"
 DESIRED_REQUIRED_CHECKS=(
-  secrets-scan pattern-scan history-scan "pytest (3.12)" "pytest (3.13)" "stage0 (3.12)" "stage0 (3.13)" test-outcomes
+  secrets-scan pattern-scan history-scan "pytest (3.12)" "pytest (3.13)" "stage0 (3.12)" "stage0 (3.13)" "claims-ledger" test-outcomes
 )
 # ----------------------------------------------------------------------------
 

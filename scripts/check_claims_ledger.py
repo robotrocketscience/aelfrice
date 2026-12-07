@@ -45,7 +45,10 @@ _VERB = re.compile(
     r"lists|streams|marks|raises|shares|tracks|enforces|validates|prevents|"
     r"drops|clears|produces|applies|sorts|triggers|promotes|confirms|scopes|"
     r"persists|prunes|repairs|surfaces|scans|merges|expands|resolves|detects|"
-    r"migrates|archives|copies|swaps|displays)\b",
+    r"migrates|archives|copies|swaps|displays|guarantees|ensures|preserves|"
+    r"maintains|avoids|denies|refuses|allows|permits|rejects|protects|excludes|"
+    r"includes|computes|rebuilds|recounts|bounds|omits|matches|replays|imports|"
+    r"exports|purges|recovers)\b",
     re.IGNORECASE,
 )
 
@@ -402,11 +405,13 @@ def _verify_mutants(root: Path, ledger: dict, only_ids: set[str] | None) -> list
     errors: list[str] = []
     claims = ledger.get("claims", [])
     active_claims = [
-        c for c in claims if not _is_retired_unreleased(root, str(c.get("source", "")))
+        c for c in claims if c.get("retired") is not True
     ]
     selected = [c for c in active_claims if not only_ids or c.get("id") in only_ids]
     if only_ids and not selected:
         return [f"no claims matched --only {sorted(only_ids)}"]
+    if not selected:
+        return []
 
     ignore = shutil.ignore_patterns(
         ".git",

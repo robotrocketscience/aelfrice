@@ -917,6 +917,28 @@
         "old": "    \"CONTRADICTS\",\n    \"IMPLEMENTS\",\n    \"RELATES_TO\",\n    \"SUPERSEDES\",\n    \"RESOLVES\",\n    \"SUPPORTS\",\n    \"CITES\",\n    \"TESTS\",",
         "new": "    \"CONTRADICTS\",\n    \"RELATES_TO\",\n    \"SUPERSEDES\",\n    \"RESOLVES\",\n    \"SUPPORTS\",\n    \"CITES\","
       }
+    },
+    {
+      "id": "L26-w2-deleted-unreleased-mutants",
+      "source": "CHANGELOG/unreleased/w2-claims-ledger-hardening.md",
+      "claim": "Updated scripts/check_claims_ledger.py so the checker runs mutants for deleted CHANGELOG/unreleased/*.md claims under --verify-mutants unless retired is true.",
+      "test": "tests/test_claims_ledger_2033.py::test_checker_verify_mutants_executes_deleted_unreleased_fragment_claims",
+      "mutant": {
+        "file": "scripts/check_claims_ledger.py",
+        "old": "    active_claims = [\n        c for c in claims if c.get(\"retired\") is not True\n    ]",
+        "new": "    active_claims = [\n        c for c in claims if not _is_retired_unreleased(root, str(c.get(\"source\", \"\")))\n    ]"
+      }
+    },
+    {
+      "id": "L27-w2-promise-verbs",
+      "source": "CHANGELOG/unreleased/w2-claims-ledger-hardening.md",
+      "claim": "The checker also adds 24 behavioral promise verbs (guarantees, ensures, preserves, maintains, avoids, denies, refuses, allows, permits, rejects, protects, excludes, includes, computes, rebuilds, recounts, bounds, omits, matches, replays, imports, exports, purges, recovers) to _VERB so it extracts uncovered promise claims.",
+      "test": "tests/test_claims_ledger_2033.py::test_checker_extracts_promise_verbs_and_rejects_uncovered_sentence",
+      "mutant": {
+        "file": "scripts/check_claims_ledger.py",
+        "old": "    r\"migrates|archives|copies|swaps|displays|guarantees|ensures|preserves|\"",
+        "new": "    r\"migrates|archives|copies|swaps|displays|\""
+      }
     }
   ],
   "non_claims": [

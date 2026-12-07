@@ -45,6 +45,7 @@ _DESIRED = [
     "secrets-scan", "pattern-scan", "history-scan",
     "pytest (3.12)", "pytest (3.13)",
     "stage0 (3.12)", "stage0 (3.13)",
+    "claims-ledger",
     "test-outcomes",
 ]
 
@@ -230,6 +231,7 @@ def test_dry_run_on_the_recorded_ruleset_shows_stage0_additions(tmp_path: Path) 
         "    pytest (3.13)",
         "  + stage0 (3.12)",
         "  + stage0 (3.13)",
+        "  + claims-ledger",
         "    test-outcomes",
         "API calls --apply makes for the required checks, before any other write:",
         f"  gh api {_RULESET}",
@@ -257,6 +259,7 @@ def test_dry_run_prints_the_diff_and_the_exact_calls(tmp_path: Path) -> None:
         "  + pytest (3.13)",
         "    stage0 (3.12)",
         "    stage0 (3.13)",
+        "    claims-ledger",
         "    test-outcomes",
         "  - retired-check",
         "API calls --apply makes for the required checks, before any other write:",

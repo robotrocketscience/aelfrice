@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import importlib.util
 import io
 import json
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -322,3 +324,51 @@ def test_feature_status_header_and_all_stores_render(
     assert "features: last 7 days to " in out
     assert f"== {db} ==" in out
     assert "user store:" in out
+
+
+def _load_checker() -> Any:
+    spec = importlib.util.spec_from_file_location("_check_claims_ledger", _SCRIPT)
+    assert spec is not None and spec.loader is not None
+    mod: Any = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_checker_verify_mutants_executes_deleted_unreleased_fragment_claims(tmp_path: Path) -> None:
+    repo = tmp_path / "deleted_unreleased_mutant"
+    _write_mini_repo(repo)
+    ledger_path = repo / "docs" / "design" / "claims_ledger.json"
+    ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
+    ledger["claims"].append({
+        "id": "mini-deleted-unreleased",
+        "source": "CHANGELOG/unreleased/9002-deleted.md",
+        "claim": "aelfrice guarantees deleted unreleased claims stay mutant verified.",
+        "test": "tests/test_feature.py::test_doubled",
+        "mutant": {
+            "file": "src/feature.py",
+            "old": "return n * 2",
+            "new": "return n + n",
+        },
+    })
+    ledger_path.write_text(json.dumps(ledger, indent=2), encoding="utf-8")
+
+    proc = _run("--root", str(repo), "--verify-mutants")
+    assert proc.returncode == 1
+    assert "mini-deleted-unreleased: SURVIVED mutant" in proc.stderr
+
+
+def test_checker_extracts_promise_verbs_and_rejects_uncovered_sentence(tmp_path: Path) -> None:
+    checker = _load_checker()
+    sentence = "aelfrice guarantees instant recovery from a corrupted store."
+    assert checker.extract_public_claims(sentence) == [sentence]
+
+    repo = tmp_path / "uncovered_promise_verb"
+    _write_mini_repo(repo)
+    (repo / "README.md").write_text(
+        "aelfrice stores sentences cleanly in SQLite.\n\n" + sentence + "\n",
+        encoding="utf-8",
+    )
+    proc = _run("--root", str(repo))
+    assert proc.returncode == 1
+    assert "uncovered claim" in proc.stderr
+    assert sentence in proc.stderr
