@@ -840,6 +840,50 @@
         "old": "    if rendered_line:\n        return _rendered_belief_tokens(b, session_scoped=session_scoped)",
         "new": "    if False:\n        return _rendered_belief_tokens(b, session_scoped=session_scoped)"
       }
+    },
+    {
+      "id": "L23-2050-is-current-lock",
+      "source": "CHANGELOG/unreleased/2050-supersedes-current.md",
+      "claim": "A belief is current when it is live (valid_to unset) and no other live belief reaches it by a SUPERSEDES path of length one or more; a locked belief counts as reached only by a live locked belief, and a path from a belief back to itself does not supersede it.",
+      "test": "tests/test_supersedes_current_2050.py::test_is_current_locked_belief_only_reached_by_live_locked_belief",
+      "mutant": {
+        "file": "src/aelfrice/store.py",
+        "old": "                if src_live and (not is_locked or src_locked):\n                    return False",
+        "new": "                if src_live:\n                    return False"
+      }
+    },
+    {
+      "id": "L24-2050-resolve-by-lock",
+      "source": "CHANGELOG/unreleased/2050-supersedes-current.md",
+      "claim": "The aelf resolve command breaks same-class ties by lock before recency (_by_lock), prints refused: A B (reason) and exits 0 without writing edges or audit rows when a loser is locked or a cycle would close, and skips multi-hop SUPERSEDES paths in both finders.",
+      "test": "tests/test_supersedes_current_2050.py::test_same_class_tie_broken_by_lock_before_recency",
+      "mutant": {
+        "file": "src/aelfrice/contradiction.py",
+        "old": "    # Same class — break by lock before recency.\n    a_locked = a.lock_level == LOCK_USER\n    b_locked = b.lock_level == LOCK_USER\n    if a_locked != b_locked:\n        winner, loser = (a, b) if a_locked else (b, a)\n        return (\n            winner, loser,\n            f\"{CLASS_NAMES[a_cls]}_beats_\"\n            f\"{CLASS_NAMES[a_cls]}_by_lock\",\n        )",
+        "new": "    pass"
+      }
+    },
+    {
+      "id": "L25-2050-insert-edge-cycle",
+      "source": "CHANGELOG/unreleased/2050-supersedes-current.md",
+      "claim": "In addition, aelfrice refuses SUPERSEDES edges that close a cycle in insert_edge and returns False.",
+      "test": "tests/test_supersedes_current_2050.py::test_insert_edge_refuses_supersedes_cycle",
+      "mutant": {
+        "file": "src/aelfrice/store.py",
+        "old": "            if (\n                e.type == EDGE_SUPERSEDES\n                and e.writer != EDGE_WRITER_ONBOARD\n                and self.supersedes_reaches(e.dst, e.src)\n            ):\n                return False",
+        "new": "            pass"
+      }
+    },
+    {
+      "id": "L26-2050-doctor-supersession-exit",
+      "source": "CHANGELOG/unreleased/2050-supersedes-current.md",
+      "claim": "Finally, aelf doctor prints a supersession section with cycle, multi-superseded-by-current, and unlocked-reaches-locked counts without changing its exit code.",
+      "test": "tests/test_supersedes_current_2050.py::test_doctor_cli_prints_cycle_count_and_keeps_exit_code",
+      "mutant": {
+        "file": "src/aelfrice/cli.py",
+        "old": "        print(format_report(report), file=out)  # type: ignore[arg-type]\n        _print_doctor_store_check(out)\n        if report.broken:\n            exit_code = 1",
+        "new": "        print(format_report(report), file=out)  # type: ignore[arg-type]\n        _print_doctor_store_check(out)\n        if report.broken or (report.supersession is not None and report.supersession.cycle_beliefs > 0):\n            exit_code = 1"
+      }
     }
   ],
   "non_claims": [

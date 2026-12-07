@@ -25,7 +25,6 @@ from dataclasses import dataclass, field
 
 from aelfrice.models import (
     EDGE_CONTRADICTS,
-    EDGE_SUPERSEDES,
     ORIGIN_AGENT_INFERRED,
     ORIGIN_AGENT_REMEMBERED,
     Belief,
@@ -173,7 +172,7 @@ def _unresolved_contradicts(
     store: MemoryStore, candidate_ids: list[str]
 ) -> list[tuple[str, str]]:
     """``CONTRADICTS`` pairs within the candidate set with no
-    ``SUPERSEDES`` edge between the same endpoints (either direction).
+    ``SUPERSEDES`` path between the endpoints (either direction).
 
     Result is sorted by ``(min(a, b), max(a, b))`` for determinism.
     """
@@ -183,18 +182,16 @@ def _unresolved_contradicts(
     edges = store.edges_for_beliefs(candidate_ids)
 
     contradicts: set[tuple[str, str]] = set()
-    supersedes: set[tuple[str, str]] = set()
     for e in edges:
         if e.src not in candidate_set or e.dst not in candidate_set:
             continue
-        pair = (min(e.src, e.dst), max(e.src, e.dst))
         if e.type == EDGE_CONTRADICTS:
-            contradicts.add(pair)
-        elif e.type == EDGE_SUPERSEDES:
-            supersedes.add(pair)
+            contradicts.add((min(e.src, e.dst), max(e.src, e.dst)))
 
-    unresolved = sorted(contradicts - supersedes)
-    return unresolved
+    return [
+        (a, b) for a, b in sorted(contradicts)
+        if not (store.supersedes_reaches(a, b) or store.supersedes_reaches(b, a))
+    ]
 
 
 def analyze_gaps(

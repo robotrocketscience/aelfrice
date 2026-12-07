@@ -18,6 +18,7 @@ import os
 import re
 import secrets
 import sqlite3
+from collections import deque
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import (
@@ -26,6 +27,7 @@ from typing import (
     Final,
     Iterable,
     Iterator,
+    Mapping,
     Sequence,
     TypeVar,
     cast,
@@ -132,6 +134,160 @@ from aelfrice.ulid import ulid
 # token; an identifier with letters is a durable symbol. Used by
 # `entity_persistence_scores`.
 _BARE_NUMBER_RE: Final[re.Pattern[str]] = re.compile(r"^#?\d+$")
+
+
+def _is_belief_current_graph(
+    belief_id: str,
+    get_state: Callable[[str], tuple[bool, bool] | None],
+    get_predecessors: Callable[[str], Iterable[str]],
+) -> bool:
+    """Return True iff `belief_id` is live and not superseded by another live belief.
+
+    `get_state(id)` returns `(is_live, is_locked)` or `None` when absent.
+    `get_predecessors(id)` yields `src` ids of active `SUPERSEDES` edges
+    pointing at `id`. A path from `belief_id` back to itself does not
+    count, and a locked belief counts as reached only by a live locked
+    belief.
+    """
+    state = get_state(belief_id)
+    if state is None:
+        return False
+    is_live, is_locked = state
+    if not is_live:
+        return False
+
+    visited: set[str] = {belief_id}
+    queue: deque[str] = deque([belief_id])
+    while queue:
+        cur = queue.popleft()
+        for src in get_predecessors(cur):
+            if src in visited:
+                continue
+            visited.add(src)
+            src_state = get_state(src)
+            if src_state is not None:
+                src_live, src_locked = src_state
+                if src_live and (not is_locked or src_locked):
+                    return False
+            queue.append(src)
+    return True
+
+
+def _supersedes_cycle_nodes(
+    supersedes_edges: Sequence[tuple[str, str]],
+) -> set[str]:
+    """Return every vertex on a directed cycle of length >= 1."""
+    adj: dict[str, list[str]] = {}
+    rev: dict[str, list[str]] = {}
+    vertices: set[str] = set()
+    cycle_nodes: set[str] = set()
+    for src, dst in supersedes_edges:
+        vertices.add(src)
+        vertices.add(dst)
+        adj.setdefault(src, []).append(dst)
+        rev.setdefault(dst, []).append(src)
+        if src == dst:
+            cycle_nodes.add(src)
+
+    visited: set[str] = set()
+    order: list[str] = []
+    for start in sorted(vertices):
+        if start in visited:
+            continue
+        stack: list[tuple[str, bool]] = [(start, False)]
+        while stack:
+            node, expanded = stack.pop()
+            if expanded:
+                order.append(node)
+                continue
+            if node in visited:
+                continue
+            visited.add(node)
+            stack.append((node, True))
+            for nxt in adj.get(node, ()):
+                if nxt not in visited:
+                    stack.append((nxt, False))
+
+    visited_rev: set[str] = set()
+    for start in reversed(order):
+        if start in visited_rev:
+            continue
+        scc: list[str] = []
+        stack2 = [start]
+        visited_rev.add(start)
+        while stack2:
+            node = stack2.pop()
+            scc.append(node)
+            for prev in rev.get(node, ()):
+                if prev not in visited_rev:
+                    visited_rev.add(prev)
+                    stack2.append(prev)
+        if len(scc) >= 2:
+            cycle_nodes.update(scc)
+    return cycle_nodes
+
+
+def analyze_supersession_graph(
+    belief_states: Mapping[str, tuple[bool, bool]],
+    supersedes_edges: Sequence[tuple[str, str]],
+) -> tuple[int, int, int]:
+    """Compute doctor's three supersession counts (#2050).
+
+    `belief_states` maps `belief_id -> (is_live, is_locked)`.
+    Returns `(cycle_beliefs, multi_superseded_beliefs, locked_reached_by_unlocked)`.
+    """
+    adj: dict[str, list[str]] = {}
+    rev: dict[str, list[str]] = {}
+    for src, dst in supersedes_edges:
+        adj.setdefault(src, []).append(dst)
+        rev.setdefault(dst, []).append(src)
+
+    cycle_nodes = _supersedes_cycle_nodes(supersedes_edges)
+    cycle_beliefs = len(cycle_nodes & set(belief_states))
+
+    current_ids = {
+        bid
+        for bid in belief_states
+        if _is_belief_current_graph(
+            bid, belief_states.get, lambda nid: rev.get(nid, ()),
+        )
+    }
+
+    direct_current_superseding: dict[str, set[str]] = {}
+    for src, dst in supersedes_edges:
+        if src != dst and src in current_ids:
+            direct_current_superseding.setdefault(dst, set()).add(src)
+    multi_superseded_beliefs = sum(
+        1
+        for dst, srcs in direct_current_superseding.items()
+        if dst in belief_states and len(srcs) >= 2
+    )
+
+    reached_from_unlocked: set[str] = set()
+    queue: deque[str] = deque()
+    for bid, (is_live, is_locked) in belief_states.items():
+        if is_live and not is_locked:
+            for nxt in adj.get(bid, ()):
+                if nxt not in reached_from_unlocked:
+                    reached_from_unlocked.add(nxt)
+                    queue.append(nxt)
+    while queue:
+        cur = queue.popleft()
+        for nxt in adj.get(cur, ()):
+            if nxt not in reached_from_unlocked:
+                reached_from_unlocked.add(nxt)
+                queue.append(nxt)
+    locked_reached_by_unlocked = sum(
+        1
+        for bid in reached_from_unlocked
+        if belief_states.get(bid) == (True, True)
+    )
+
+    return (
+        cycle_beliefs,
+        multi_superseded_beliefs,
+        locked_reached_by_unlocked,
+    )
 
 # #1946: the `raw_meta` keys of an `ingest_log` row whose text a hard
 # delete cleared. `delete_belief` empties `raw_text` and replaces
@@ -8554,23 +8710,33 @@ class MemoryStore:
             return False
         self.assert_local_ownership(e.src)
         self.assert_local_ownership(e.dst)
-        if e.writer is None:
-            self._conn.execute(
-                "DELETE FROM edges WHERE src = ? AND dst = ? AND type = ? AND writer = ?",
-                (e.src, e.dst, e.type, EDGE_WRITER_ONBOARD),
+        # Take IMMEDIATE before the reverse-path check so two concurrent
+        # standalone SUPERSEDES inserts cannot both pass reachability and
+        # commit a mutual cycle (#2050).
+        with self.transaction(immediate=True):
+            if (
+                e.type == EDGE_SUPERSEDES
+                and e.writer != EDGE_WRITER_ONBOARD
+                and self.supersedes_reaches(e.dst, e.src)
+            ):
+                return False
+            if e.writer is None:
+                self._conn.execute(
+                    "DELETE FROM edges WHERE src = ? AND dst = ? AND type = ? AND writer = ?",
+                    (e.src, e.dst, e.type, EDGE_WRITER_ONBOARD),
+                )
+            # An onboard edge never displaces a row already there, whoever
+            # wrote it, so it is skipped rather than raised.
+            cur = self._conn.execute(
+                ("INSERT INTO edges" if e.writer is None else "INSERT OR IGNORE INTO edges")
+                + " (src, dst, type, weight, anchor_text, writer) VALUES (?, ?, ?, ?, ?, ?)",
+                (e.src, e.dst, e.type, e.weight, e.anchor_text, e.writer),
             )
-        # An onboard edge never displaces a row already there, whoever
-        # wrote it, so it is skipped rather than raised.
-        cur = self._conn.execute(
-            ("INSERT INTO edges" if e.writer is None else "INSERT OR IGNORE INTO edges")
-            + " (src, dst, type, weight, anchor_text, writer) VALUES (?, ?, ?, ?, ?, ?)",
-            (e.src, e.dst, e.type, e.weight, e.anchor_text, e.writer),
-        )
-        if cur.rowcount == 0:
-            return False
-        self._bump_edge_version(e.src, e.dst, e.type)
-        self._commit_mutation()
-        return True
+            if cur.rowcount == 0:
+                return False
+            self._bump_edge_version(e.src, e.dst, e.type)
+            self._commit_mutation()
+            return True
 
     def get_edge(self, src: str, dst: str, type_: str) -> Edge | None:
         """The edge in use for `(src, dst, type_)`; onboarding's is skipped."""
@@ -8888,7 +9054,65 @@ class MemoryStore:
             """,
             (json.dumps(sorted(set(belief_ids))), EDGE_SUPERSEDES),
         )
-        return {row["dst"] for row in cur.fetchall()}
+        raw_dsts = {str(row["dst"]) for row in cur.fetchall()}
+        return {bid for bid in raw_dsts if not self.is_current(bid)}
+
+    def _supersedes_targets(self, src: str) -> list[str]:
+        rows = self._conn.execute(
+            f"SELECT dst FROM edges WHERE src = ? AND type = ? AND {_EDGE_IN_USE}",
+            (src, EDGE_SUPERSEDES),
+        ).fetchall()
+        return [str(r["dst"]) for r in rows]
+
+    def _supersedes_sources(self, dst: str) -> list[str]:
+        rows = self._conn.execute(
+            f"SELECT src FROM edges WHERE dst = ? AND type = ? AND {_EDGE_IN_USE}",
+            (dst, EDGE_SUPERSEDES),
+        ).fetchall()
+        return [str(r["src"]) for r in rows]
+
+    def supersedes_reaches(self, src: str, dst: str) -> bool:
+        """Return True iff a `SUPERSEDES` path of length >= 1 goes from `src` to `dst`."""
+        visited: set[str] = set()
+        queue: deque[str] = deque()
+        for nxt in self._supersedes_targets(src):
+            if nxt == dst:
+                return True
+            if nxt not in visited:
+                visited.add(nxt)
+                queue.append(nxt)
+        while queue:
+            cur = queue.popleft()
+            for nxt in self._supersedes_targets(cur):
+                if nxt == dst:
+                    return True
+                if nxt not in visited:
+                    visited.add(nxt)
+                    queue.append(nxt)
+        return False
+
+    def is_current(self, belief: str | Belief) -> bool:
+        """Return True iff `belief` is live and no other live belief supersedes it (#2050).
+
+        A belief `b` is current when `b` is live (`valid_to IS NULL`) and no
+        other live belief reaches `b` by a `SUPERSEDES` path of length >= 1.
+        A path from `b` back to itself does not count as superseding `b`. A
+        locked `b` counts as reached only by a live locked belief.
+        """
+        belief_id = belief.id if isinstance(belief, Belief) else belief
+
+        def _state(bid: str) -> tuple[bool, bool] | None:
+            row = self._conn.execute(
+                "SELECT valid_to, lock_level FROM beliefs WHERE id = ?",
+                (bid,),
+            ).fetchone()
+            if row is None:
+                return None
+            return (row["valid_to"] is None, str(row["lock_level"]) == LOCK_USER)
+
+        return _is_belief_current_graph(
+            belief_id, _state, self._supersedes_sources,
+        )
 
     def entity_persistence_scores(
         self, belief_ids: list[str]

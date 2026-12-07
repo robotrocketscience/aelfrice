@@ -5665,11 +5665,17 @@ def _cmd_resolve(args: argparse.Namespace, out: object) -> int:
     finally:
         store.close()
     for r in results:
-        print(
-            f"resolved: {r.winner_id} supersedes {r.loser_id} "
-            f"({r.rule_fired})",
-            file=out,  # type: ignore[arg-type]
-        )
+        if r.refused_reason is not None:
+            print(
+                f"refused: {r.winner_id} {r.loser_id} ({r.refused_reason})",
+                file=out,  # type: ignore[arg-type]
+            )
+        else:
+            print(
+                f"resolved: {r.winner_id} supersedes {r.loser_id} "
+                f"({r.rule_fired})",
+                file=out,  # type: ignore[arg-type]
+            )
     skipped = len(unresolved) - len(results)
     if skipped > 0:
         print(

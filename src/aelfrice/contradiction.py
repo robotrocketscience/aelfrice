@@ -59,8 +59,9 @@ synthetic stores.
 The class comes from the lock and the origin, never from the belief
 type: a `correction` whose origin is `unknown` is `document_recent`.
 
-When two beliefs have the same precedence class, **more recent
-`created_at` wins**. When created_at also matches (rare; collision
+When two beliefs have the same precedence class, **a user lock wins over
+an unlocked belief** (`by_lock`). If both or neither are locked, **more
+recent `created_at` wins**. When created_at also matches (rare; collision
 implies identical-second insertion), **higher `id` wins** as a
 deterministic tie-breaker.
 
@@ -184,14 +185,25 @@ class ResolutionResult:
     `resolves_created` is the same report for the RESOLVES edge
     (#1658), which the function writes beside the SUPERSEDES one.
 
-    `audit_event_id` is the rowid of the feedback_history row.
+    `audit_event_id` is the rowid of the feedback_history row, or None
+    when the pair was refused (no edges or audit row written).
+
+    `refused_reason` is None when resolved, or a short reason string
+    when refused (e.g. locked loser vs unlocked winner, or would close
+    a SUPERSEDES cycle).
     """
     winner_id: str
     loser_id: str
     rule_fired: str
     supersedes_created: bool
-    audit_event_id: int
+    audit_event_id: int | None
     resolves_created: bool
+    refused_reason: str | None = None
+
+
+def is_current(store: MemoryStore, belief: str | Belief) -> bool:
+    """Return True iff `belief` is live and not superseded by another live belief."""
+    return store.is_current(belief)
 
 
 def precedence_class(belief: Belief) -> int:
@@ -241,9 +253,10 @@ def _utc_now_iso() -> str:
 def _pick_winner(a: Belief, b: Belief) -> tuple[Belief, Belief, str]:
     """Return (winner, loser, rule_fired_suffix).
 
-    Class wins first; if tied, more recent `created_at` wins; if also
-    tied, higher `id` wins (deterministic). The rule_fired string
-    encodes which axis decided.
+    Class wins first; if tied, a locked belief beats an unlocked belief;
+    if still tied, more recent `created_at` wins; if also tied, higher
+    `id` wins (deterministic). The rule_fired string encodes which axis
+    decided.
     """
     a_cls = precedence_class(a)
     b_cls = precedence_class(b)
@@ -258,7 +271,18 @@ def _pick_winner(a: Belief, b: Belief) -> tuple[Belief, Belief, str]:
             f"{CLASS_NAMES[b_cls]}_beats_{CLASS_NAMES[a_cls]}",
         )
 
-    # Same class — break by recency.
+    # Same class — break by lock before recency.
+    a_locked = a.lock_level == LOCK_USER
+    b_locked = b.lock_level == LOCK_USER
+    if a_locked != b_locked:
+        winner, loser = (a, b) if a_locked else (b, a)
+        return (
+            winner, loser,
+            f"{CLASS_NAMES[a_cls]}_beats_"
+            f"{CLASS_NAMES[a_cls]}_by_lock",
+        )
+
+    # Same class, same lock state — break by recency.
     if a.created_at != b.created_at:
         if a.created_at > b.created_at:
             return (
@@ -308,24 +332,43 @@ def resolve_contradiction(
     RESOLVES edge but still writes a fresh audit row (so re-resolves
     leave a visible trace).
     """
-    a = store.get_belief(a_id)
-    if a is None:
-        raise ValueError(f"belief not found: {a_id}")
-    b = store.get_belief(b_id)
-    if b is None:
-        raise ValueError(f"belief not found: {b_id}")
-
-    winner, loser, rule = _pick_winner(a, b)
-
     timestamp = now if now is not None else _utc_now_iso()
-    # #1658: both edges and the audit row land in one transaction, so a
-    # failure or crash between the writes leaves none of them. A pair
-    # left with SUPERSEDES but no RESOLVES would stay that way, because
-    # `find_unresolved_contradictions` skips any pair with SUPERSEDES.
-    # IMMEDIATE takes the write lock before the existence checks, so a
-    # concurrent resolve of the same pair waits instead of racing the
-    # check-then-insert into an IntegrityError.
+    # #1658 / #2050: take the IMMEDIATE write lock before reading beliefs,
+    # picking the winner, or checking locks/cycles so a concurrent lock or
+    # edge insert cannot invalidate the decision before the writes land.
     with store.transaction(immediate=True):
+        a = store.get_belief(a_id)
+        if a is None:
+            raise ValueError(f"belief not found: {a_id}")
+        b = store.get_belief(b_id)
+        if b is None:
+            raise ValueError(f"belief not found: {b_id}")
+
+        winner, loser, rule = _pick_winner(a, b)
+
+        if loser.lock_level == LOCK_USER and winner.lock_level != LOCK_USER:
+            return ResolutionResult(
+                winner_id=winner.id,
+                loser_id=loser.id,
+                rule_fired=rule,
+                supersedes_created=False,
+                audit_event_id=None,
+                resolves_created=False,
+                refused_reason="loser is locked",
+            )
+
+        if winner.id != loser.id and store.supersedes_reaches(
+            loser.id, winner.id,
+        ):
+            return ResolutionResult(
+                winner_id=winner.id,
+                loser_id=loser.id,
+                rule_fired=rule,
+                supersedes_created=False,
+                audit_event_id=None,
+                resolves_created=False,
+                refused_reason="would close cycle",
+            )
         existing = store.get_edge(
             winner.id, loser.id, EDGE_SUPERSEDES,
         )
@@ -409,10 +452,7 @@ def find_unresolved_contradictions(
             pairs.add((b, a))
     out: list[tuple[str, str]] = []
     for a, b in sorted(pairs):
-        if (
-            store.get_edge(a, b, EDGE_SUPERSEDES) is not None
-            or store.get_edge(b, a, EDGE_SUPERSEDES) is not None
-        ):
+        if store.supersedes_reaches(a, b) or store.supersedes_reaches(b, a):
             continue
         out.append((a, b))
     return out

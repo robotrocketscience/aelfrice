@@ -386,6 +386,69 @@ def diagnose_dangling_edges(store_path: str) -> DanglingEdgeStats | None:
 
 
 @dataclass(frozen=True)
+class SupersessionStats:
+    """Supersession graph diagnostics (#2050).
+
+    `cycle_beliefs`: beliefs on a stored `SUPERSEDES` cycle.
+    `multi_superseded_beliefs`: beliefs that two or more current beliefs
+    supersede directly.
+    `locked_reached_by_unlocked`: locked beliefs that a live unlocked
+    belief reaches by a `SUPERSEDES` path.
+    """
+
+    cycle_beliefs: int
+    multi_superseded_beliefs: int
+    locked_reached_by_unlocked: int
+
+
+def diagnose_supersession(store_path: str) -> SupersessionStats | None:
+    """Return supersession graph counts for `store_path`, or None (#2050).
+
+    Read-only, via a plain sqlite connection so opening a store never
+    runs migrations. Fail-soft on missing files, `:memory:`, or sqlite
+    errors.
+    """
+    if store_path == ":memory:" or not Path(store_path).exists():
+        return None
+    from aelfrice.models import EDGE_SUPERSEDES, LOCK_USER  # noqa: PLC0415
+    from aelfrice.store import (  # noqa: PLC0415
+        _EDGE_IN_USE,
+        analyze_supersession_graph,
+        read_only_uri,
+    )
+
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = sqlite3.connect(read_only_uri(store_path), uri=True)
+        belief_rows = conn.execute(
+            "SELECT id, lock_level, valid_to FROM beliefs"
+        ).fetchall()
+        edge_rows = conn.execute(
+            f"SELECT src, dst FROM edges WHERE type = ? AND {_EDGE_IN_USE}",
+            (EDGE_SUPERSEDES,),
+        ).fetchall()
+    except sqlite3.Error:
+        return None
+    finally:
+        if conn is not None:
+            conn.close()
+
+    belief_states = {
+        str(bid): (valid_to is None, str(lock_level) == LOCK_USER)
+        for bid, lock_level, valid_to in belief_rows
+    }
+    supersedes_edges = [(str(src), str(dst)) for src, dst in edge_rows]
+    cycles, multi, locked_unlocked = analyze_supersession_graph(
+        belief_states, supersedes_edges,
+    )
+    return SupersessionStats(
+        cycle_beliefs=cycles,
+        multi_superseded_beliefs=multi,
+        locked_reached_by_unlocked=locked_unlocked,
+    )
+
+
+@dataclass(frozen=True)
 class IngestRuleSetStats:
     """How many `ingest_log` rows carry the current rule-set digest (#1658).
 
@@ -722,6 +785,10 @@ class DoctorReport:
     # check endpoint existence, so nothing else reports these. None when
     # no store path was supplied or the store could not be read.
     dangling_edges: DanglingEdgeStats | None = None
+    # #2050: supersession graph anomalies (cycles, direct multi-supersession,
+    # locked beliefs reached by live unlocked beliefs). Informational: never
+    # changes exit code.
+    supersession: SupersessionStats | None = None
     # #1658: ingest_log rows by rule-set digest. None when no store path
     # was supplied or the store could not be read.
     ingest_rule_set: IngestRuleSetStats | None = None
@@ -932,6 +999,8 @@ def diagnose(
         )
         # #1375: dangling-edge count, same read-only handle policy.
         report.dangling_edges = diagnose_dangling_edges(store_path)
+        # #2050: supersession graph counts, same read-only handle policy.
+        report.supersession = diagnose_supersession(store_path)
         # #1658: rule-set digest coverage, same read-only handle policy.
         report.ingest_rule_set = diagnose_ingest_rule_set(store_path)
         # #1650: logged reworded support, read-only, shown when the log is on.
@@ -1891,6 +1960,8 @@ def format_report(report: DoctorReport) -> str:
         _format_failed_migrations_section(report, lines)
         # #1375: store-derived, independent of settings.json.
         _format_dangling_edges_section(report, lines)
+        # #2050: store-derived, independent of settings.json.
+        _format_supersession_section(report, lines)
         # #1658: store-derived, independent of settings.json.
         _format_ingest_rule_set_section(report, lines)
         # #1650: store-derived, independent of settings.json.
@@ -1970,6 +2041,7 @@ def format_report(report: DoctorReport) -> str:
     _format_legacy_schema_section(report, lines)
     _format_failed_migrations_section(report, lines)
     _format_dangling_edges_section(report, lines)
+    _format_supersession_section(report, lines)
     _format_ingest_rule_set_section(report, lines)
     _format_reworded_support_section(report, lines)
     _format_hrr_section(report, lines)
@@ -2700,6 +2772,30 @@ def _format_dangling_edges_section(
         "also inflate every edge count. Report-only: repairing them "
         "needs an `edges` table rebuild, which is out of scope here "
         "(#1161)."
+    )
+
+
+def _format_supersession_section(
+    report: DoctorReport, lines: list[str],
+) -> None:
+    """Append the supersession block to `lines` (#2050).
+
+    Informational, never a failure: never changes `aelf doctor`'s exit
+    code. Rendered whenever the store could be read, including at zero.
+    """
+    st = report.supersession
+    if st is None:
+        return
+    lines.append("")
+    lines.append("supersession:")
+    lines.append(f"  beliefs on a stored SUPERSEDES cycle: {st.cycle_beliefs}")
+    lines.append(
+        "  beliefs superseded directly by two or more current beliefs: "
+        f"{st.multi_superseded_beliefs}"
+    )
+    lines.append(
+        "  locked beliefs reached by a live unlocked belief: "
+        f"{st.locked_reached_by_unlocked}"
     )
 
 
