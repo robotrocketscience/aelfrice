@@ -112,8 +112,13 @@ def scen_prompt(c: s.Case, k: int) -> tuple[ex.Expect, set[str]]:
     ]
     e.set("F01", ran=len(rows), delivered=len(pos))
     e.set("F05", ran=got["f05_ran"], delivered=got["f05_dl"])
+    e.set(
+        "L09",
+        ran=sum(1 for r in rows[7:] if not ex.gate_skipped(r)),
+        delivered=int(s.db_query(c.db, "select count(*) from exploration_events")[0][0]),
+    )
     s.setup_ok(len(s.delivering(rows)) < len(prompts), "H01 delivered below ran")
-    return e, {"H01", "F01", "F05", *DEFAULT_ON_K01}
+    return e, {"H01", "F01", "F05", "L09", *DEFAULT_ON_K01}
 
 
 OFF_STEP_ROWS = [
@@ -205,7 +210,17 @@ def scen_step_on(rid: str) -> Callable[[s.Case, int], tuple[ex.Expect, set[str]]
             e.loose[rid] = "delivered source format not given outside src/"
         else:
             ex.step_expect(e, c.store_dir, rid)
-        return e, {rid, *ALWAYS_COUNTING}
+        fired = {rid, *ALWAYS_COUNTING}
+        if rid == "F04":
+            e.set(
+                "L09",
+                ran=sum(1 for r in rows[1:] if not ex.gate_skipped(r)),
+                delivered=int(
+                    s.db_query(c.db, "select count(*) from exploration_events")[0][0]
+                ),
+            )
+            fired.add("L09")
+        return e, fired
 
     return run_it
 

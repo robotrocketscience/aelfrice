@@ -332,6 +332,13 @@ def _deleting_sweep(c: s.Case) -> None:
         "select count(*) from beliefs where origin = 'speculative' and valid_to is null",
     )[0][0]
     s.setup_ok(spec >= 1, "at least one speculative belief before the sweep")
+    for (bid,) in s.db_query(
+        c.db,
+        "select id from beliefs where valid_to is null"
+        " and origin != 'speculative' and (alpha + beta) >= 4.0",
+    ):
+        r = c.aelf("retire", str(bid))
+        s.setup_ok(r.returncode == 0, f"aelf retire: {r.stderr[-200:]}")
     r = c.fire(
         "aelf-session-start-hook",
         "SessionStart",
@@ -457,6 +464,8 @@ def test_s0_07_first_delivery_trim_case(run: s.RunFolder, rid: str) -> None:
         ):
             r = c.aelf("unlock", str(bid))
             s.setup_ok(r.returncode == 0, f"aelf unlock: {r.stderr[-200:]}")
+            r = c.aelf("retire", str(bid))
+            s.setup_ok(r.returncode == 0, f"aelf retire: {r.stderr[-200:]}")
         c.expected_locks.clear()
     else:
         c.fire(
