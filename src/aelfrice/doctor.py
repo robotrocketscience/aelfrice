@@ -2119,10 +2119,10 @@ def _default_on_hook_basenames() -> tuple[str, ...]:
     ships, with no second list to remember. Opted-out hooks are excluded
     so a deliberate `--no-*` choice does not read as breakage.
 
-    Returns basenames in manifest order, deduplicated: `search_tool` and
-    `search_tool_bash` are distinct manifest rows that install the same
-    program under different matchers, so basename presence cannot
-    distinguish them. That granularity limit is why this reports
+    Returns basenames in manifest order, deduplicated: `search_tool`,
+    `search_tool_bash`, and `lock_guard_edit` are distinct manifest rows that
+    install the same program under different matchers, so basename presence
+    cannot distinguish them. That granularity limit is why this reports
     "installed at all" rather than "installed for every matcher";
     `_find_duplicate_hook_entries` is the matcher-aware half.
 

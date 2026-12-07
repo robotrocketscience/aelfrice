@@ -227,6 +227,8 @@ _CLAUDE_SETUP_LINES = [
     "(command='aelf-search-tool-hook')",
     f"installed search-tool-bash PreToolUse:Bash hook in {_SETTINGS_FILE} "
     "(command='aelf-search-tool-hook')",
+    f"installed lock-guard-edit PreToolUse:Write|Edit|MultiEdit|NotebookEdit "
+    f"hook in {_SETTINGS_FILE} (command='aelf-search-tool-hook')",
     f"installed pre-issue-guard PreToolUse:Bash hook in {_SETTINGS_FILE} "
     "(command='aelf-pre-issue-hook')",
     f"installed claude-memory-mirror PostToolUse hook in {_SETTINGS_FILE} "
@@ -265,6 +267,10 @@ _CLAUDE_SETTINGS = {
             {
                 "hooks": [_handler("aelf-search-tool-hook", 15)],
                 "matcher": "Bash",
+            },
+            {
+                "hooks": [_handler("aelf-search-tool-hook", 15)],
+                "matcher": "Write|Edit|MultiEdit|NotebookEdit",
             },
             {
                 "hooks": [_handler("aelf-pre-issue-hook", 15)],
@@ -322,7 +328,7 @@ def test_claude_doctor_hooks_reports_the_pinned_scan(sandbox: Sandbox) -> None:
     assert lines[:3] == [
         f"scanned user: {_SETTINGS_FILE}",
         "",
-        "summary: 13 ok, 0 broken, 0 skipped",
+        "summary: 14 ok, 0 broken, 0 skipped",
     ]
 
 
@@ -337,8 +343,9 @@ _CLAUDE_UNSETUP_LINES = [
     f"removed statusline from {_SETTINGS_FILE}",
     "no commit-ingest hook to remove",
     f"removed 1 claude-memory-mirror entry from {_SETTINGS_FILE}",
-    f"removed 2 search-tool entries from {_SETTINGS_FILE}",
-    f"no search-tool-bash hook in {_SETTINGS_FILE}",
+    f"removed 1 search-tool entry from {_SETTINGS_FILE}",
+    f"removed 1 search-tool-bash entry from {_SETTINGS_FILE}",
+    f"removed 1 lock-guard-edit entry from {_SETTINGS_FILE}",
     f"removed 1 pre-issue-guard entry from {_SETTINGS_FILE}",
     f"removed 1 agent-context entry from {_SETTINGS_FILE}",
     "<slash commands>",

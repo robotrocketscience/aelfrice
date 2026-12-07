@@ -163,6 +163,7 @@ from aelfrice.setup import (
     install_claude_memory_mirror_hook,
     git_hook_command_line,
     install_commit_ingest_git_hook,
+    install_lock_guard_edit_hook,
     install_pre_compact_hook,
     install_pre_issue_guard_hook,
     install_search_tool_bash_hook,
@@ -173,11 +174,13 @@ from aelfrice.setup import (
     install_stop_hook,
     install_transcript_ingest_hooks,
     install_user_prompt_submit_hook,
+    LOCK_GUARD_EDIT_SCRIPT_NAME,
     PRE_ISSUE_GUARD_SCRIPT_NAME,
     resolve_agent_context_command,
     resolve_claude_memory_mirror_command,
     resolve_commit_ingest_command,
     resolve_hook_command,
+    resolve_lock_guard_edit_command,
     resolve_pre_compact_hook_command,
     resolve_pre_issue_guard_command,
     resolve_search_tool_bash_command,
@@ -197,6 +200,7 @@ from aelfrice.setup import (
     uninstall_claude_memory_mirror_hook,
     uninstall_commit_ingest_git_hook,
     uninstall_commit_ingest_hook,
+    uninstall_lock_guard_edit_hook,
     uninstall_pre_compact_hook,
     uninstall_pre_issue_guard_hook,
     uninstall_search_tool_bash_hook,
@@ -6558,6 +6562,24 @@ def _cmd_setup_claude(args: argparse.Namespace, out: object) -> int:
                     f"{stb_result.path} (command={stb_command!r})",
                     file=out,  # type: ignore[arg-type]
                 )
+        if getattr(args, "lock_guard_edit", True):
+            lge_command = resolve_lock_guard_edit_command(scope)
+            lge_result = install_lock_guard_edit_hook(
+                path, command=lge_command, timeout=_timeout_for("lock_guard_edit"),
+            )
+            if lge_result.already_present:
+                print(
+                    f"lock-guard-edit hook already installed in {lge_result.path} "
+                    f"(command={lge_command!r})",
+                    file=out,  # type: ignore[arg-type]
+                )
+            else:
+                print(
+                    f"installed lock-guard-edit "
+                    f"PreToolUse:Write|Edit|MultiEdit|NotebookEdit hook in "
+                    f"{lge_result.path} (command={lge_command!r})",
+                    file=out,  # type: ignore[arg-type]
+                )
         if getattr(args, "pre_issue_guard", True):
             pig_command = resolve_pre_issue_guard_command(scope)
             pig_result = install_pre_issue_guard_hook(
@@ -6659,6 +6681,7 @@ _SETUP_FLAG_TO_HOOK_NAME: Final[dict[str, str]] = {
     "stop_hook": "stop_lock_prompt",
     "search_tool": "search_tool",
     "search_tool_bash": "search_tool_bash",
+    "lock_guard_edit": "lock_guard_edit",
     "pre_issue_guard": "pre_issue_guard",
     "agent_context": "agent_context",
 }
@@ -7319,6 +7342,21 @@ def _cmd_unsetup_claude(args: argparse.Namespace, out: object) -> int:
                 print(
                     f"removed {stb_result.removed} search-tool-bash entr"
                     f"{'y' if stb_result.removed == 1 else 'ies'} from {stb_result.path}",
+                    file=out,  # type: ignore[arg-type]
+                )
+        if getattr(args, "lock_guard_edit", True):
+            lge_result = uninstall_lock_guard_edit_hook(
+                path, command_basename=LOCK_GUARD_EDIT_SCRIPT_NAME,
+            )
+            if lge_result.removed == 0:
+                print(
+                    f"no lock-guard-edit hook in {lge_result.path}",
+                    file=out,  # type: ignore[arg-type]
+                )
+            else:
+                print(
+                    f"removed {lge_result.removed} lock-guard-edit entr"
+                    f"{'y' if lge_result.removed == 1 else 'ies'} from {lge_result.path}",
                     file=out,  # type: ignore[arg-type]
                 )
         if getattr(args, "pre_issue_guard", True):
@@ -13447,6 +13485,16 @@ def build_parser(*, show_advanced: bool = False) -> argparse.ArgumentParser:
         ),
     )
     p_setup.add_argument(
+        "--lock-guard-edit", dest="lock_guard_edit",
+        action=argparse.BooleanOptionalAction, default=True,
+        help=(
+            "wire the PreToolUse:Write|Edit|MultiEdit|NotebookEdit lock guard "
+            "so file-edit calls targeting a prohibitive user lock are blocked "
+            "before execution (#2041). Default: ON. Pass --no-lock-guard-edit "
+            "to skip."
+        ),
+    )
+    p_setup.add_argument(
         "--pre-issue-guard", dest="pre_issue_guard",
         action=argparse.BooleanOptionalAction, default=True,
         help=(
@@ -13641,6 +13689,15 @@ def build_parser(*, show_advanced: bool = False) -> argparse.ArgumentParser:
         help=(
             "remove the PreToolUse:Bash search-tool-bash hook entry. "
             "Default: ON. Pass --no-search-tool-bash to leave it in place."
+        ),
+    )
+    p_unsetup.add_argument(
+        "--lock-guard-edit", dest="lock_guard_edit",
+        action=argparse.BooleanOptionalAction, default=True,
+        help=(
+            "remove the PreToolUse:Write|Edit|MultiEdit|NotebookEdit "
+            "lock-guard-edit hook entry. Default: ON. Pass "
+            "--no-lock-guard-edit to leave it in place."
         ),
     )
     p_unsetup.add_argument(

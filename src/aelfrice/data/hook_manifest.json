@@ -65,6 +65,15 @@
       "description": "PreToolUse:Bash memory-first check on grep/rg/find/fd/ack shell commands (#738)."
     },
     {
+      "name": "lock_guard_edit",
+      "basename": "aelf-search-tool-hook",
+      "installer": "lock_guard_edit",
+      "default_on": true,
+      "since": "5.5.0",
+      "timeout": 15,
+      "description": "PreToolUse:Write|Edit|MultiEdit|NotebookEdit prohibitive user-lock guard before file edits (#2041)."
+    },
+    {
       "name": "pre_issue_guard",
       "basename": "aelf-pre-issue-hook",
       "installer": "pre_issue_guard",

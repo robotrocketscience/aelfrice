@@ -85,6 +85,9 @@ def test_migration_runs_before_hook_install(
         cli_mod, "install_search_tool_bash_hook", lambda *a, **k: _Result(),
     )
     monkeypatch.setattr(
+        cli_mod, "install_lock_guard_edit_hook", lambda *a, **k: _Result(),
+    )
+    monkeypatch.setattr(
         cli_mod, "install_slash_commands", lambda *a, **k: ([], []),
     )
     monkeypatch.setattr(

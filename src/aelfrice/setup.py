@@ -369,6 +369,7 @@ def _install_event_hook(
     command: str,
     timeout: int | None,
     status_message: str | None,
+    matcher: str | None = None,
 ) -> InstallResult:
     """Shared install logic for any hook event.
 
@@ -388,6 +389,7 @@ def _install_event_hook(
         command=command,
         timeout=timeout,
         status_message=status_message,
+        matcher=matcher,
     ):
         return InstallResult(
             path=settings_path, installed=False, already_present=True
@@ -434,6 +436,7 @@ def _uninstall_event_hook(
     event_key: str,
     command: str | None,
     command_basename: str | None,
+    matcher: str | None = None,
 ) -> UninstallResult:
     """Shared uninstall logic for any hook event.
 
@@ -442,6 +445,9 @@ def _uninstall_event_hook(
       * `command_basename` -- match every hook whose stored command,
         treated as a path, has this basename. Lets a bare-name install
         and an absolute-path install be cleaned up by the same call.
+
+    When `matcher` is given, only entries with `entry.get("matcher") == matcher`
+    are removed.
 
     Returns `removed=0` if the file does not exist, has no matching
     entry, or has no `hooks.<event_key>` block at all.
@@ -464,13 +470,19 @@ def _uninstall_event_hook(
     if command is not None:
         kept = [
             entry for entry in entries
-            if not _entry_matches(entry, command)
+            if not (
+                (matcher is None or entry.get("matcher") == matcher)
+                and _entry_matches(entry, command)
+            )
         ]
     else:
         assert command_basename is not None
         kept = [
             entry for entry in entries
-            if not _entry_matches_basename(entry, command_basename)
+            if not (
+                (matcher is None or entry.get("matcher") == matcher)
+                and _entry_matches_basename(entry, command_basename)
+            )
         ]
     removed = before - len(kept)
     if removed == 0:
@@ -1047,6 +1059,13 @@ SEARCH_TOOL_BASH_MATCHER: Final[str] = "Bash"
 # on tool_name internally.
 SEARCH_TOOL_BASH_SCRIPT_NAME: Final[str] = "aelf-search-tool-hook"
 
+LOCK_GUARD_EDIT_EVENT: Final[str] = "PreToolUse"
+LOCK_GUARD_EDIT_MATCHER: Final[str] = "Write|Edit|MultiEdit|NotebookEdit"
+# Reuses `aelf-search-tool-hook`: `hook_search_tool.main` runs the prohibitive
+# user-lock guard before search dispatch, blocking violating edits/writes
+# with exit code 2 without injecting search context.
+LOCK_GUARD_EDIT_SCRIPT_NAME: Final[str] = "aelf-search-tool-hook"
+
 
 def resolve_search_tool_command(scope: SettingsScope) -> str:
     """Pick the absolute aelf-search-tool-hook path for `scope`.
@@ -1186,7 +1205,8 @@ def uninstall_search_tool_hook(
     """Strip PreToolUse entries matching `command` or `command_basename`.
 
     Pass exactly one of the two. Other PreToolUse entries (other matchers,
-    other tools) are left alone.
+    other tools) are left alone, including sibling matchers on the same
+    script (`SEARCH_TOOL_BASH_MATCHER`, `LOCK_GUARD_EDIT_MATCHER`).
     """
     if command is None and command_basename is None:
         raise ValueError("provide command or command_basename")
@@ -1199,11 +1219,24 @@ def uninstall_search_tool_hook(
     if entries is None:
         return UninstallResult(path=settings_path, removed=0)
     before = len(entries)
+    sibling_matchers = (SEARCH_TOOL_BASH_MATCHER, LOCK_GUARD_EDIT_MATCHER)
     if command is not None:
-        kept = [e for e in entries if not _entry_matches(e, command)]
+        kept = [
+            e for e in entries
+            if not (
+                e.get("matcher") not in sibling_matchers
+                and _entry_matches(e, command)
+            )
+        ]
     else:
         assert command_basename is not None
-        kept = [e for e in entries if not _entry_matches_basename(e, command_basename)]
+        kept = [
+            e for e in entries
+            if not (
+                e.get("matcher") not in sibling_matchers
+                and _entry_matches_basename(e, command_basename)
+            )
+        ]
     removed = before - len(kept)
     if removed == 0:
         return UninstallResult(path=settings_path, removed=0)
@@ -1309,6 +1342,49 @@ def uninstall_search_tool_bash_hook(
     entries[:] = kept
     _atomic_write(settings_path, data)
     return UninstallResult(path=settings_path, removed=removed)
+
+
+def resolve_lock_guard_edit_command(scope: SettingsScope) -> str:
+    """Pick the absolute aelf-search-tool-hook path for the edit lock-guard."""
+    return _resolve_script(LOCK_GUARD_EDIT_SCRIPT_NAME, scope)
+
+
+def install_lock_guard_edit_hook(
+    settings_path: Path, *, command: str, timeout: int | None = None,
+) -> InstallResult:
+    """Add a PreToolUse:matcher=Write|Edit|MultiEdit|NotebookEdit hook entry.
+
+    Coexists with the search-tool and Bash entries on `aelf-search-tool-hook`
+    because `_install_or_replace_entry` keys on `(matcher, basename)`.
+    """
+    return _install_event_hook(
+        settings_path,
+        event_key=LOCK_GUARD_EDIT_EVENT,
+        command=command,
+        timeout=timeout,
+        status_message=None,
+        matcher=LOCK_GUARD_EDIT_MATCHER,
+    )
+
+
+def uninstall_lock_guard_edit_hook(
+    settings_path: Path, *,
+    command: str | None = None,
+    command_basename: str | None = None,
+) -> UninstallResult:
+    """Strip PreToolUse edit-guard entries matching `command` or `command_basename`.
+
+    Only removes entries whose `matcher` is `LOCK_GUARD_EDIT_MATCHER` so the
+    sibling `SEARCH_TOOL_MATCHER` and `SEARCH_TOOL_BASH_MATCHER` entries remain
+    untouched.
+    """
+    return _uninstall_event_hook(
+        settings_path,
+        event_key=LOCK_GUARD_EDIT_EVENT,
+        command=command,
+        command_basename=command_basename,
+        matcher=LOCK_GUARD_EDIT_MATCHER,
+    )
 
 
 # --- Agent-context wiring (#1068) ----------------------------------------

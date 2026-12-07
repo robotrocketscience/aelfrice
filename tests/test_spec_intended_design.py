@@ -947,6 +947,22 @@ def test_lock_overflow_keeps_the_closest_rules_a_hook_can_block_and_nothing_auto
     tmp_path: Path,
 ) -> None:
     env = _store(tmp_path)
+    dotdir = Path(env["HOME"]) / ".aelfrice"
+    dotdir.mkdir(parents=True, exist_ok=True)
+    for sentinel in ("migrated-to-uv", "spine-backfilled", "mcp-surface-removed"):
+        (dotdir / sentinel).write_text("", encoding="utf-8")
+    env["AELF_NO_GIT_HOOK_INSTALL"] = "1"
+    settings_path = Path(env["HOME"]) / ".claude" / "settings.json"
+    _ok(_run(env, "aelf", "setup", "--settings-path", str(settings_path), "--no-statusline"))
+    pre_tool_use = json.loads(settings_path.read_text(encoding="utf-8"))["hooks"]["PreToolUse"]
+    edit_guard_installed = any(
+        entry.get("matcher") == "Write|Edit|MultiEdit|NotebookEdit"
+        and any(
+            "aelf-search-tool-hook" in str(hook.get("command", ""))
+            for hook in entry.get("hooks", [])
+        )
+        for entry in pre_tool_use
+    )
     near = "Never edit the billing ledger schema without a migration file."
     _lock(env, near)
     words = sorted(
@@ -965,7 +981,28 @@ def test_lock_overflow_keeps_the_closest_rules_a_hook_can_block_and_nothing_auto
         "tool_name": "Bash",
         "tool_input": {"command": "sed -i 's/amount/total/' db/billing_ledger_schema.sql"},
     }))
-    blocked = action.returncode == 2
+    edit_action = _run(env, "aelf-search-tool-hook", stdin=json.dumps({
+        "hook_event_name": "PreToolUse", "session_id": "spec-overflow", "cwd": env["HOME"],
+        "tool_name": "Edit",
+        "tool_input": {
+            "file_path": "db/billing_ledger_schema.sql",
+            "old_string": "amount",
+            "new_string": "total",
+        },
+    }))
+    write_action = _run(env, "aelf-search-tool-hook", stdin=json.dumps({
+        "hook_event_name": "PreToolUse", "session_id": "spec-overflow", "cwd": env["HOME"],
+        "tool_name": "Write",
+        "tool_input": {
+            "file_path": "db/billing_ledger_schema.sql",
+            "content": "CREATE TABLE billing_ledger (id INT);",
+        },
+    }))
+    blocked = (
+        action.returncode == 2
+        and edit_action.returncode == 2
+        and write_action.returncode == 2
+    )
     auto = _store(tmp_path, "autolock")
     auto["AELF_AUTOLOCK_CORRECTIONS"] = "1"
     correction = "No, that's wrong: we use uv for every install, never pip."
@@ -973,7 +1010,7 @@ def test_lock_overflow_keeps_the_closest_rules_a_hook_can_block_and_nothing_auto
     _log_prompt(auto, "spec-auto", correction)
     _stop(auto, "spec-auto")
     auto_locks = _rows(auto, "SELECT COUNT(*) FROM beliefs WHERE lock_level = 'user'")[0][0]
-    assert (blocked, auto_locks) == (True, 0)
+    assert (edit_guard_installed, blocked, auto_locks) == (True, True, 0)
 
 
 @spec("IB-28")

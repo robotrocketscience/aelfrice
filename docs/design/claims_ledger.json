@@ -939,6 +939,28 @@
         "old": "    r\"migrates|archives|copies|swaps|displays|guarantees|ensures|preserves|\"",
         "new": "    r\"migrates|archives|copies|swaps|displays|\""
       }
+    },
+    {
+      "id": "L27-ib27-setup-lock-guard-edit",
+      "source": "CHANGELOG/unreleased/w2-ib27-edit-write-lock-guard.md",
+      "claim": "Wire the PreToolUse prohibitive user-lock guard for file-edit tools (Write|Edit|MultiEdit|NotebookEdit) (#2041). aelf setup installs a PreToolUse entry on LOCK_GUARD_EDIT_MATCHER (Write|Edit|MultiEdit|NotebookEdit) invoking aelf-search-tool-hook alongside SEARCH_TOOL_MATCHER and SEARCH_TOOL_BASH_MATCHER, while aelf unsetup and uninstall_lock_guard_edit_hook remove it cleanly without disturbing sibling matchers.",
+      "test": "tests/test_aelf_setup_lock_guard_edit.py::test_cli_setup_and_unsetup_lock_guard_edit",
+      "mutant": {
+        "file": "src/aelfrice/setup.py",
+        "old": "LOCK_GUARD_EDIT_MATCHER: Final[str] = \"Write|Edit|MultiEdit|NotebookEdit\"",
+        "new": "LOCK_GUARD_EDIT_MATCHER: Final[str] = \"\""
+      }
+    },
+    {
+      "id": "L28-ib27-hook-blocks-edit-write",
+      "source": "CHANGELOG/unreleased/w2-ib27-edit-write-lock-guard.md",
+      "claim": "When aelf-search-tool-hook (hook_search_tool.main) receives a PreToolUse call for Edit, Write, MultiEdit, or NotebookEdit targeting a file covered by an active prohibitive user lock, aelfrice runs hook_payload.check_lock_violation before search dispatch, prints the violated lock to stderr, and exits with code 2 without injecting search context.",
+      "test": "tests/test_aelf_setup_lock_guard_edit.py::test_hook_search_tool_main_blocks_edit_write_tools_and_skips_search_injection",
+      "mutant": {
+        "file": "src/aelfrice/hook_search_tool.py",
+        "old": "        rc = _check_action_lock_violation(payload, serr, host=host)\n        if rc != 0:\n            return rc",
+        "new": "        rc = 0\n        if rc != 0:\n            return rc"
+      }
     }
   ],
   "non_claims": [

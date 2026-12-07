@@ -55,6 +55,7 @@ from aelfrice.setup import (
     install_agent_context_hook,
     install_claude_memory_mirror_hook,
     install_commit_ingest_hook,
+    install_lock_guard_edit_hook,
     install_pre_issue_guard_hook,
     install_search_tool_bash_hook,
     install_search_tool_hook,
@@ -66,6 +67,7 @@ from aelfrice.setup import (
     resolve_claude_memory_mirror_command,
     resolve_commit_ingest_command,
     resolve_hook_command,
+    resolve_lock_guard_edit_command,
     resolve_pre_issue_guard_command,
     resolve_search_tool_bash_command,
     resolve_search_tool_command,
@@ -512,6 +514,10 @@ _DISPATCH: Final[dict[str, _DispatchEntry]] = {
     "search_tool_bash": (
         resolve_search_tool_bash_command,
         install_search_tool_bash_hook,
+    ),
+    "lock_guard_edit": (
+        resolve_lock_guard_edit_command,
+        install_lock_guard_edit_hook,
     ),
     "pre_issue_guard": (
         resolve_pre_issue_guard_command,
