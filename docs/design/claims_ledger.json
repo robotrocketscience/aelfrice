@@ -972,6 +972,17 @@
         "old": "    body = _rebuild_and_format(\n        recent,\n        token_budget,\n        rebuild_log_enabled=rebuilder_cfg.rebuild_log_enabled,\n        floor_session=rebuilder_cfg.floor_session,\n        floor_l1=rebuilder_cfg.floor_l1,\n        query_strategy=rebuilder_cfg.query_strategy,\n        rendered_line_budget=True,\n    )\n    if room_chars is not None:\n        body = _fit_to_room(body, max(0, room_chars), recompute_budget=True)",
         "new": "    body = _rebuild_and_format(\n        recent,\n        token_budget,\n        rebuild_log_enabled=rebuilder_cfg.rebuild_log_enabled,\n        floor_session=rebuilder_cfg.floor_session,\n        floor_l1=rebuilder_cfg.floor_l1,\n        query_strategy=rebuilder_cfg.query_strategy,\n        rendered_line_budget=False,\n    )\n    if room_chars is not None:\n        body = _fit_to_room(body, max(0, room_chars), recompute_budget=False)"
       }
+    },
+    {
+      "id": "L27-w2-onboard-transcript-pool",
+      "source": "CHANGELOG/unreleased/w2-onboard-transcript-pool.md",
+      "claim": "/aelf:onboard (--check and --emit-candidates) includes past session transcripts in the candidate pool. aelf onboard PATH --check and aelf onboard PATH --emit-candidates previously read only docs, git commits, and Python AST docstrings, reporting zero new candidates on a folder containing only .jsonl transcripts. scanner.extract_transcripts(root) now walks .jsonl transcripts read-only via _iter_transcript_files, ingest.iter_jsonl_user_turns, and sentence_partition.partition_sentences to emit transcript:RELPATH candidates with UTC timestamps and deduplicated sentences while skipping non-transcript JSONL, assistant turns, and excluded paths, and classification._scan_pool includes those candidates so --check, --emit-candidates, and --accept-classifications handle transcript-only folders without writing to the store during pre-scan.",
+      "test": "tests/test_onboard_transcript_pool.py::test_check_and_emit_candidates_include_transcript_only_folder_without_writing_db",
+      "mutant": {
+        "file": "src/aelfrice/classification.py",
+        "old": "        + extract_ast(repo_path, recency=recency)\n        + extract_transcripts(repo_path, recency=recency)",
+        "new": "        + extract_ast(repo_path, recency=recency)"
+      }
     }
   ],
   "non_claims": [

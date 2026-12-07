@@ -30,12 +30,13 @@ from aelfrice.classification_core import INGEST_CLASSIFIER_VERSION, rule_set_has
 from aelfrice.derivation_worker import run_worker
 from aelfrice.extraction import CODE_FENCE_RE
 from aelfrice.inedible import is_inedible
-from aelfrice.ingest import ingest_jsonl_with_counts
+from aelfrice.ingest import ingest_jsonl_with_counts, iter_jsonl_user_turns
 from aelfrice.models import (
     CORROBORATION_SOURCE_FILESYSTEM_INGEST,
     INGEST_SOURCE_FILESYSTEM,
 )
 from aelfrice.noise_filter import NoiseConfig, is_noise
+from aelfrice.sentence_partition import partition_sentences
 from aelfrice.store import MemoryStore
 
 # Optional routing path. `LLMRouter` is a Protocol the scanner depends
@@ -802,4 +803,71 @@ def extract_filesystem(
                     commit_date=commit_date,
                 )
             )
+    return candidates
+
+
+def _transcript_date_to_utc(raw_ts: str | None) -> str | None:
+    """Normalize a valid ISO-8601 transcript timestamp to UTC, or None."""
+    if not raw_ts:
+        return None
+    text = raw_ts.strip()
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return text
+    return parsed.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def extract_transcripts(
+    root: Path,
+    *,
+    recency: dict[str, str] | None = None,
+) -> list[SentenceCandidate]:
+    """Walk ``.jsonl`` transcript files under ``root`` and emit sentence candidates.
+
+    Strictly read-only (zero store writes). Uses ``_iter_transcript_files``
+    (honoring ``_SKIP_DIRS``, symlinks, and ``INEDIBLE`` exclusions) and the
+    JSONL transcript turn/sentence parser (``iter_jsonl_user_turns`` +
+    ``partition_sentences``). Assistant, harness, sidechain, meta, compaction,
+    print-mode, and non-transcript lines are skipped.
+
+    Source format: ``transcript:<relative_path>``.
+    """
+    rec = recency or {}
+    candidates: list[SentenceCandidate] = []
+    if not root.exists() or not root.is_dir():
+        return candidates
+
+    seen_texts: set[str] = set()
+    for path in _iter_transcript_files(root):
+        rel = path.relative_to(root).as_posix()
+        source = f"transcript:{rel}"
+        file_date = rec.get(rel)
+        try:
+            for turn in iter_jsonl_user_turns(
+                path,
+                inedible_root=root,
+                encoding_errors="replace",
+            ):
+                commit_date = _transcript_date_to_utc(turn.ts) or file_date
+                sentences, _ = partition_sentences(turn.speech, keep_spans=True)
+                for sentence in sentences:
+                    if len(sentence) > _MAX_PARAGRAPH_CHARS:
+                        continue
+                    if sentence in seen_texts:
+                        continue
+                    seen_texts.add(sentence)
+                    candidates.append(
+                        SentenceCandidate(
+                            text=sentence,
+                            source=source,
+                            commit_date=commit_date,
+                        )
+                    )
+        except (PermissionError, OSError):
+            continue
     return candidates

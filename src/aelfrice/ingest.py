@@ -19,6 +19,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -734,6 +735,116 @@ def ingest_jsonl(
     return result
 
 
+@dataclass(frozen=True)
+class JsonlUserTurn:
+    """One eligible user-side turn parsed from a transcript JSONL line."""
+
+    speech: str
+    role: str
+    session_id: str | None
+    ts: str | None
+
+
+def _parse_jsonl_user_turn(
+    raw: str,
+    *,
+    capture_print_mode: bool | None,
+) -> tuple[JsonlUserTurn | None, bool | None]:
+    """Parse one raw JSONL line for ingest or read-only transcript scanning.
+
+    Returns ``(turn, capture_print_mode)`` where ``turn`` is ``None`` when
+    the line is empty, malformed, non-transcript, headless print-mode
+    (when capture is off), harness/sidechain/compact-summary, assistant-role,
+    or holds no user speech.
+    """
+    from aelfrice.print_mode import (
+        is_print_mode_capture_enabled,
+        is_print_mode_record,
+    )
+
+    line = raw.strip()
+    if not line:
+        return None, capture_print_mode
+    try:
+        obj = json.loads(line)  # pyright: ignore[reportAny]
+    except json.JSONDecodeError:
+        return None, capture_print_mode
+    if not isinstance(obj, dict):
+        return None, capture_print_mode
+    obj_typed = cast(dict[str, object], obj)
+    # #1634: a record from a headless (print-mode) host session is
+    # a scripted prompt, not a user's; skipped unless capture is
+    # configured. Resolved once, on the first such record.
+    if is_print_mode_record(obj_typed):
+        if capture_print_mode is None:
+            capture_print_mode = is_print_mode_capture_enabled()
+        if not capture_print_mode:
+            return None, capture_print_mode
+    # #1649: host records that are not a person typing. A sidechain
+    # record is a sub-agent's prompt or reply, `isMeta` marks harness
+    # text (the transcript logger skips it too), and a compaction
+    # summary is the model's own digest of the session.
+    if (obj_typed.get("isSidechain") or obj_typed.get("isMeta")
+            or obj_typed.get("isCompactSummary")):
+        return None, capture_print_mode
+    normalized = _normalize_jsonl_turn(obj_typed)
+    if normalized is None:
+        # compaction markers, file-history snapshots, tool
+        # results, malformed -- not user/assistant text.
+        return None, capture_print_mode
+    role = normalized["role"]
+    text = normalized["text"]
+    # #785 §1 speaker-attribution gate: assistant-role rows are
+    # read for normalization (so the rebuilder's transcript view
+    # stays whole) but excluded from belief creation.
+    if role == "assistant" or not isinstance(role, str) or not isinstance(text, str):
+        return None, capture_print_mode
+    # #1649: keep only what the user wrote. See `_user_speech`.
+    speech = _user_speech(text)
+    if speech is None:
+        return None, capture_print_mode
+    return (
+        JsonlUserTurn(
+            speech=speech,
+            role=role,
+            session_id=normalized["session_id"],
+            ts=normalized["ts"],
+        ),
+        capture_print_mode,
+    )
+
+
+def iter_jsonl_user_turns(
+    jsonl_path: Path | str,
+    *,
+    inedible_root: Path | None = None,
+    encoding_errors: str = "replace",
+) -> Iterator[JsonlUserTurn]:
+    """Read-only iterator over eligible ``role == "user"`` turns in ``jsonl_path``.
+
+    Performs zero store writes. Applies the same line normalization,
+    inedible-path check, print-mode gate, harness/sidechain filter,
+    speaker gate, and user-speech stripping as ``ingest_jsonl_with_counts``,
+    additionally requiring ``turn.role == "user"``.
+    """
+    from aelfrice.inedible import is_inedible_path
+
+    path = Path(jsonl_path)
+    if not path.is_file():
+        return
+    if is_inedible_path(path, root=inedible_root):
+        return
+    capture_print_mode: bool | None = None
+    with path.open("r", encoding="utf-8", errors=encoding_errors) as f:
+        for raw in f:
+            parsed, capture_print_mode = _parse_jsonl_user_turn(
+                raw, capture_print_mode=capture_print_mode,
+            )
+            if parsed is None or parsed.role != "user":
+                continue
+            yield parsed
+
+
 def ingest_jsonl_with_counts(
     store: MemoryStore,
     jsonl_path: Path | str,
@@ -745,10 +856,6 @@ def ingest_jsonl_with_counts(
     """Ingest a JSONL transcript and also return per-sentence scan counts:
     `(result, beliefs_existing, beliefs_non_persisting, sentences_seen)`."""
     from aelfrice.inedible import is_inedible_path
-    from aelfrice.print_mode import (
-        is_print_mode_capture_enabled,
-        is_print_mode_record,
-    )
     from aelfrice.supports_log import (
         is_reworded_support_log_enabled,
         log_reworded_support,
@@ -779,67 +886,20 @@ def ingest_jsonl_with_counts(
     with path.open("r", encoding="utf-8", errors=encoding_errors) as f:
         for raw in f:
             lines_read += 1
-            line = raw.strip()
-            if not line:
+            parsed, capture_print_mode = _parse_jsonl_user_turn(
+                raw, capture_print_mode=capture_print_mode,
+            )
+            if parsed is None:
                 skipped += 1
                 continue
-            try:
-                obj = json.loads(line)  # pyright: ignore[reportAny]
-            except json.JSONDecodeError:
-                skipped += 1
-                continue
-            if not isinstance(obj, dict):
-                skipped += 1
-                continue
-            obj_typed = cast(dict[str, object], obj)
-            # #1634: a record from a headless (print-mode) host session is
-            # a scripted prompt, not a user's; skipped unless capture is
-            # configured. Resolved once, on the first such record.
-            if is_print_mode_record(obj_typed):
-                if capture_print_mode is None:
-                    capture_print_mode = is_print_mode_capture_enabled()
-                if not capture_print_mode:
-                    skipped += 1
-                    continue
-            # #1649: host records that are not a person typing. A sidechain
-            # record is a sub-agent's prompt or reply, `isMeta` marks harness
-            # text (the transcript logger skips it too), and a compaction
-            # summary is the model's own digest of the session.
-            if (obj_typed.get("isSidechain") or obj_typed.get("isMeta")
-                    or obj_typed.get("isCompactSummary")):
-                skipped += 1
-                continue
-            normalized = _normalize_jsonl_turn(obj_typed)
-            if normalized is None:
-                # compaction markers, file-history snapshots, tool
-                # results, malformed -- not user/assistant text.
-                skipped += 1
-                continue
-            role = normalized["role"]
-            text = normalized["text"]
-            sess_str = normalized["session_id"]
-            created_at = normalized["ts"]
-            # #785 §1 speaker-attribution gate: assistant-role rows are
-            # read for normalization (so the rebuilder's transcript view
-            # stays whole) but excluded from belief creation. The
-            # last_per_session pointer keeps tracking the prior USER
-            # belief, so DERIVED_FROM edges between consecutive user
-            # turns are built across any intervening assistant rows.
-            # Pre-existing assistant rows in the store are not
-            # back-purged here — see spec "Non-decisions" for the
-            # separate stratum-aware cleanup campaign.
-            if role == "assistant":
-                skipped += 1
-                continue
-            # #1649: keep only what the user wrote. See `_user_speech`.
-            speech = _user_speech(cast(str, text))
-            if speech is None:
-                skipped += 1
-                continue
+            role = parsed.role
+            speech = parsed.speech
+            sess_str = parsed.session_id
+            created_at = parsed.ts
             turn = _ingest_turn(
                 store=store, text=speech, source=source_label,
                 session_id=sess_str, created_at=created_at,
-                role=cast(str, role) if isinstance(role, str) else None,
+                role=role,
             )
             turns_ingested += 1
             new_count = len(turn.inserted)

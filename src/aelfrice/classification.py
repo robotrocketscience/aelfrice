@@ -400,7 +400,7 @@ def _scan_pool(
     force: bool,
     with_recency: bool,
 ) -> _Pool:
-    """Run the three extractors and sort every candidate into pending
+    """Run the scanner extractors and sort every candidate into pending
     (to type), stored (already a belief), or rejected (#801 ledger)."""
     # Lazy import: scanner imports classification at module-load (it
     # calls `classify_sentence`); importing scanner at top-level here
@@ -411,6 +411,7 @@ def _scan_pool(
         extract_ast,
         extract_filesystem,
         extract_git_log,
+        extract_transcripts,
     )
 
     # #1609: mirror scan_repo's git-recency wiring so doc/ast candidates
@@ -421,6 +422,7 @@ def _scan_pool(
         extract_filesystem(repo_path, recency=recency)
         + extract_git_log(repo_path)
         + extract_ast(repo_path, recency=recency)
+        + extract_transcripts(repo_path, recency=recency)
     )
     rejected_ids: set[str] = (
         set() if force else store.list_onboard_rejection_ids()
