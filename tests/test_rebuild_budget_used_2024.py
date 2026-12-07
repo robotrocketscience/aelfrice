@@ -20,7 +20,9 @@ from aelfrice.hook import (
     SESSION_START_CLOSE_TAG,
     SESSION_START_OPEN_TAG,
     _fit_to_room,  # pyright: ignore[reportPrivateUsage]
+    _run_cadence_rebuild,  # pyright: ignore[reportPrivateUsage]
     session_start,
+    user_prompt_submit,
 )
 from aelfrice.models import (
     BELIEF_FACTUAL,
@@ -501,3 +503,209 @@ def test_config_docs_describe_rebuilder_token_budget_unit_and_bounds() -> None:
     assert "16000" in config_md
     assert "4 characters" in config_md or "4-character" in config_md
     assert "aelf locked" in config_md
+    assert "cadence-checkpoint" in config_md
+    assert "rendered_line_budget=True" in config_md
+
+
+def _seed_short_session_beliefs(
+    db: Path,
+    count: int,
+    *,
+    alpha: float = 1.0,
+    session_id: str = "s1",
+) -> None:
+    store = MemoryStore(str(db))
+    try:
+        for i in range(count):
+            text = f"Harbor crane slot {i:03d} moved north yesterday."
+            h = hashlib.sha256(text.encode()).hexdigest()
+            store.insert_belief(
+                Belief(
+                    id=h[:16],
+                    content=text,
+                    content_hash=h,
+                    alpha=alpha,
+                    beta=1.0,
+                    type=BELIEF_FACTUAL,
+                    lock_level=LOCK_NONE,
+                    locked_at=None,
+                    created_at="2026-01-01T00:00:00+00:00",
+                    last_retrieved_at=None,
+                    session_id=session_id,
+                    origin=ORIGIN_AGENT_INFERRED,
+                    retention_class=RETENTION_FACT,
+                )
+            )
+    finally:
+        store.close()
+
+
+def _isolate_hook_env(
+    tmp_path: Path,
+    db: Path,
+    transcripts_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> Path:
+    cwd = tmp_path / "cwd"
+    cwd.mkdir(parents=True, exist_ok=True)
+    home = tmp_path / "home"
+    home.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("AELFRICE_DB", str(db))
+    monkeypatch.setenv("AELFRICE_USER_DB", str(home / "user.db"))
+    monkeypatch.setenv("AELFRICE_TRANSCRIPTS_DIR", str(transcripts_dir))
+    monkeypatch.setenv("AELF_NO_SIDECAR_WARM", "1")
+    monkeypatch.setenv("AELFRICE_WONDER_AUTOGC", "0")
+    for var in (
+        "AELFRICE_CADENCE_ENABLED",
+        "AELFRICE_CADENCE_POLICY",
+        "AELFRICE_CADENCE_K",
+        "AELFRICE_CADENCE_CTX_THRESHOLD",
+        "AELFRICE_CADENCE_CTX_BYTE_WINDOW",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    return cwd
+
+
+def test_cadence_checkpoint_stop_side_uses_rendered_line_budget(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Stop-side cadence rebuild packs at rendered-line currency."""
+    db = tmp_path / "memory.db"
+    _seed_short_session_beliefs(db, 300, alpha=9.0, session_id="s1")
+    transcripts_dir = tmp_path / "transcripts"
+    _write_turns_log(transcripts_dir, "s1")
+    cwd = _isolate_hook_env(tmp_path, db, transcripts_dir, monkeypatch)
+
+    body = _run_cadence_rebuild({"session_id": "s1", "cwd": str(cwd)}, cwd)
+    assert body is not None
+    numerator, denominator = _assert_budget_exact_and_bounded(body)
+    assert denominator == DEFAULT_REBUILDER_TOKEN_BUDGET * 4
+    assert numerator > 0
+
+    rebuild_log = tmp_path / "rebuild_logs" / "s1.jsonl"
+    assert rebuild_log.is_file()
+    rec = json.loads(rebuild_log.read_text(encoding="utf-8").splitlines()[-1])
+    assert rec["pack_summary"]["n_packed"] < 300
+    assert rec["pack_summary"]["n_dropped_by_budget"] > 0
+
+
+def test_run_cadence_rebuild_recomputes_budget_used_after_fit_to_room(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Bounded _run_cadence_rebuild trims trailing beliefs and updates budget_used."""
+    db = tmp_path / "memory.db"
+    _seed_short_session_beliefs(db, 30, alpha=1.0, session_id="s1")
+    transcripts_dir = tmp_path / "transcripts"
+    transcripts_dir.mkdir(parents=True, exist_ok=True)
+    turns = [
+        {
+            "role": "user",
+            "text": "turn 0: " + ("how does the ledger reconcile step write audit rows " * 4),
+            "session_id": "s1",
+            "ts": "2026-01-01T00:00:00+00:00",
+        },
+        {
+            "role": "assistant",
+            "text": "turn 1: " + ("each ledger reconcile step writes an audit row " * 4),
+            "session_id": "s1",
+            "ts": "2026-01-01T00:01:00+00:00",
+        },
+    ]
+    (transcripts_dir / "turns.jsonl").write_text(
+        "\n".join(json.dumps(t) for t in turns) + "\n",
+        encoding="utf-8",
+    )
+    cwd = _isolate_hook_env(tmp_path, db, transcripts_dir, monkeypatch)
+
+    body = _run_cadence_rebuild(
+        {"session_id": "s1", "cwd": str(cwd)},
+        cwd,
+        room_chars=1200,
+    )
+    assert body is not None
+    assert len(body) <= 1200
+    numerator, denominator = _assert_budget_exact_and_bounded(body)
+    assert denominator == 1200
+    assert numerator > 0
+
+    surviving = [ln for ln in body.splitlines() if ln.lstrip().startswith("<belief ")]
+    rebuild_log = tmp_path / "rebuild_logs" / "s1.jsonl"
+    rec = json.loads(rebuild_log.read_text(encoding="utf-8").splitlines()[-1])
+    assert 0 < len(surviving) < rec["pack_summary"]["n_packed"]
+
+
+def test_ups_cadence_checkpoint_uses_rendered_line_budget_and_recomputes_budget_used(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """UserPromptSubmit <cadence-checkpoint> uses rendered-line budget and recomputes budget_used after _fit_to_room."""
+    db = tmp_path / "memory.db"
+    # 80 * 12 content tokens = 960 <= room // 4 (~1364), so only rendered-line
+    # accounting (~80 * 32 = 2560 > 1364) drops beliefs during packing.
+    _seed_short_session_beliefs(db, 80, alpha=1.0, session_id="s1")
+
+    transcripts_dir = tmp_path / "transcripts"
+    transcripts_dir.mkdir(parents=True, exist_ok=True)
+    turns = [
+        {
+            "role": "user" if i % 2 == 0 else "assistant",
+            "text": f"turn {i}: " + ("how does the ledger reconcile step write audit rows " * 5),
+            "session_id": "s1",
+            "ts": f"2026-01-01T00:0{i}:00+00:00",
+        }
+        for i in range(6)
+    ]
+    (transcripts_dir / "turns.jsonl").write_text(
+        "\n".join(json.dumps(t) for t in turns) + "\n",
+        encoding="utf-8",
+    )
+    cwd = _isolate_hook_env(tmp_path, db, transcripts_dir, monkeypatch)
+    (cwd / ".aelfrice.toml").write_text(
+        '[cadence]\nenabled = true\npolicy = "p1_every_k_turns"\nk = 5\n',
+        encoding="utf-8",
+    )
+    (db.parent / "session_injected_ids.json").write_text(
+        json.dumps({
+            "session_id": "s1",
+            "ring": [],
+            "ring_max": 200,
+            "next_fire_idx": 5,
+            "evicted_total": 0,
+        }),
+        encoding="utf-8",
+    )
+
+    payload = json.dumps({
+        "hook_event_name": "UserPromptSubmit",
+        "session_id": "s1",
+        "transcript_path": "/dev/null",
+        "cwd": str(cwd),
+        "prompt": "how does the ledger reconcile step write audit rows",
+    })
+    sout, serr = io.StringIO(), io.StringIO()
+    rc = user_prompt_submit(stdin=io.StringIO(payload), stdout=sout, stderr=serr)
+    assert rc == 0
+    assert "Traceback" not in serr.getvalue(), serr.getvalue()
+    out = sout.getvalue()
+    assert len(out) <= HOOK_PAYLOAD_CHAR_LIMIT
+    assert "<cadence-checkpoint>" in out
+
+    ck_start = out.index("<cadence-checkpoint>")
+    ck_end = out.index("</cadence-checkpoint>") + len("</cadence-checkpoint>")
+    checkpoint = out[ck_start:ck_end]
+    rebuild_block = _extract_rebuild_block(checkpoint)
+    numerator, _denominator = _assert_budget_exact_and_bounded(rebuild_block)
+    assert numerator > 0
+
+    surviving = [
+        ln for ln in rebuild_block.splitlines() if ln.lstrip().startswith("<belief ")
+    ]
+    rebuild_log = tmp_path / "rebuild_logs" / "s1.jsonl"
+    assert rebuild_log.is_file()
+    rec = json.loads(rebuild_log.read_text(encoding="utf-8").splitlines()[-1])
+    assert rec["pack_summary"]["n_packed"] < 80
+    assert rec["pack_summary"]["n_dropped_by_budget"] > 0
+    assert 0 < len(surviving) < rec["pack_summary"]["n_packed"]

@@ -85,16 +85,16 @@ adding. It fires the `CADENCE_LOCKS` / `CADENCE_CORE` / `CADENCE_HITS`
 store below with every writer live and reports each writer's share, in
 estimated tokens:
 
-* the whole payload on stdout, 11926;
-  <!-- derived: scripts/measure_block_ceiling.py#cadence_fire_payload_tokens = 11926 -->
-* `<cadence-checkpoint>`, 5813, against the rebuilder's budget of 4000.
+* the whole payload on stdout, 10349;
+  <!-- derived: scripts/measure_block_ceiling.py#cadence_fire_payload_tokens = 10349 -->
+* `<cadence-checkpoint>`, 4236, against the rebuilder's budget of 4000.
   The second bound is **soft**, and this arm measures that rather than
   citing #1546 for it: on the same fire the lane's own `budget_used`
-  attribute reports 22106 characters packed against a budget of 16000,
-  which is N > M in the block the reader receives;
-  <!-- derived: scripts/measure_block_ceiling.py#cadence_fire_checkpoint_tokens = 5813 -->
+  attribute reports 15798 characters packed against a budget of 16000,
+  which stays near the limit after moving to rendered-line packing (#2024);
+  <!-- derived: scripts/measure_block_ceiling.py#cadence_fire_checkpoint_tokens = 4236 -->
   <!-- derived: scripts/measure_block_ceiling.py#cadence_fire_rebuilder_budget = 4000 -->
-  <!-- derived: scripts/measure_block_ceiling.py#cadence_fire_rebuild_budget_used_chars = 22106 -->
+  <!-- derived: scripts/measure_block_ceiling.py#cadence_fire_rebuild_budget_used_chars = 15798 -->
   <!-- derived: scripts/measure_block_ceiling.py#cadence_fire_rebuild_budget_chars = 16000 -->
 * the `<aelfrice-memory>` envelope as `_write_memory_block` wrote it,
   5898, inside its ceiling of 6000 after the trim;
@@ -131,13 +131,13 @@ untrimmed, the recap at the shipped ceiling, and the same prompt at the
 same ceiling with no recap. It is the producer #1564 was ruled on, so the
 two pairs below are its before and after.
 
-* the recap's own `<belief>` elements, 65 untrimmed against 0 after the
+* the recap's own `<belief>` elements, 60 untrimmed against 0 after the
   trim. Since #1564 the recap is a lane of its own ahead of `<core>` and
   sheds whole, wrapper included, rather than being trimmed to a fragment.
   Every lock this fixture seeds is frozen tier and `<locked>` renders it
   uncapped in the same envelope, so #1570's exemption — which keeps a lock
   only when the cut would be its last render — keeps nothing here;
-  <!-- derived: scripts/measure_block_ceiling.py#resume_recap_elements_untrimmed = 65 -->
+  <!-- derived: scripts/measure_block_ceiling.py#resume_recap_elements_untrimmed = 60 -->
   <!-- derived: scripts/measure_block_ceiling.py#resume_recap_elements_trimmed = 0 -->
 * prompt-matched beliefs reaching the model, 6 without the recap and 6
   with it, of 20 seeded. Both an element and a `seen` pointer count as

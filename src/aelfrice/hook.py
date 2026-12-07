@@ -547,12 +547,12 @@ never lost without the block saying so.
 would be false.** #1546 records that `<retrieved-beliefs
 budget_used="N/M">` can report `N > M` on the rebuild lane, and the
 measured fire below is an instance of it: that block's own
-`budget_used` attribute reports 22106 characters packed against a budget
-of 16000, and the block comes to 5813 estimated tokens against a budget
+`budget_used` attribute reports 15798 characters packed against a budget
+of 16000, and the block comes to 4236 estimated tokens against a budget
 of 4000.
-<!-- derived: scripts/measure_block_ceiling.py#cadence_fire_rebuild_budget_used_chars = 22106 -->
+<!-- derived: scripts/measure_block_ceiling.py#cadence_fire_rebuild_budget_used_chars = 15798 -->
 <!-- derived: scripts/measure_block_ceiling.py#cadence_fire_rebuild_budget_chars = 16000 -->
-<!-- derived: scripts/measure_block_ceiling.py#cadence_fire_checkpoint_tokens = 5813 -->
+<!-- derived: scripts/measure_block_ceiling.py#cadence_fire_checkpoint_tokens = 4236 -->
 <!-- derived: scripts/measure_block_ceiling.py#cadence_fire_rebuilder_budget = 4000 -->
 Two further writers carry no token bound of either kind:
 `_maybe_phantom_opportunity_block` (#980) and
@@ -598,10 +598,10 @@ did not hold on this path at all; exempting every recognised lock instead
 was measured to cost the prompt every one of its own hits, because
 `<locked>` renders those same locks uncapped a few lines below. Measured
 on a real P1 resume cache against a 40-lock / 20-core / 20-hit store — a
-store with no reference lock in it, so nothing is kept — 65 of the recap's
+store with no reference lock in it, so nothing is kept — 60 of the recap's
 `<belief>` elements survive untrimmed and 0 survive the ceiling: the recap
 sheds whole, wrapper included.
-<!-- derived: scripts/measure_block_ceiling.py#resume_recap_elements_untrimmed = 65 -->
+<!-- derived: scripts/measure_block_ceiling.py#resume_recap_elements_untrimmed = 60 -->
 <!-- derived: scripts/measure_block_ceiling.py#resume_recap_elements_trimmed = 0 -->
 
 **Where the drop order puts it is the point (#1564).** The recap used to
@@ -622,22 +622,22 @@ as a loss.
 <!-- derived: scripts/measure_block_ceiling.py#resume_hits_with_recap = 6 -->
 
 With the payload bound lifted, one fire with all four writers live puts
-11926 estimated tokens on stdout, of which this ceiling bounded 5898. That
+10349 estimated tokens on stdout, of which this ceiling bounded 5898. That
 fire carries no recap, and the arm asserts the absence rather than
 assuming it. Re-derive with `uv run python
 scripts/measure_block_ceiling.py --cadence`.
-<!-- derived: scripts/measure_block_ceiling.py#cadence_fire_payload_tokens = 11926 -->
+<!-- derived: scripts/measure_block_ceiling.py#cadence_fire_payload_tokens = 10349 -->
 <!-- derived: scripts/measure_block_ceiling.py#cadence_fire_memory_tokens = 5898 -->
 
-With the payload bound in force, the same fire writes 9383 characters
-where it wrote 47703, and a 300-lock store writes 9185 where it wrote
+With the payload bound in force, the same fire writes 9382 characters
+where it wrote 41395, and a 300-lock store writes 9185 where it wrote
 106565: 21 locks shown whole, and 279 cut and listed in the overflow
 line, 20 by id and the rest as a count.
 Re-derive with `uv run python scripts/measure_block_ceiling.py
 --payload`; `test_hook_inline_limit_1639.py` asserts the bound against
 captured stdout.
-<!-- derived: scripts/measure_block_ceiling.py#payload_cadence_chars_bounded = 9383 -->
-<!-- derived: scripts/measure_block_ceiling.py#payload_cadence_chars_lifted = 47703 -->
+<!-- derived: scripts/measure_block_ceiling.py#payload_cadence_chars_bounded = 9382 -->
+<!-- derived: scripts/measure_block_ceiling.py#payload_cadence_chars_lifted = 41395 -->
 <!-- derived: scripts/measure_block_ceiling.py#payload_locks_chars_bounded = 9185 -->
 <!-- derived: scripts/measure_block_ceiling.py#payload_locks_chars_lifted = 106565 -->
 <!-- derived: scripts/measure_block_ceiling.py#payload_locks_shown_bounded = 21 -->
@@ -684,12 +684,6 @@ need more still gets them named by the #1639 overflow line.
 _BELIEF_ELEMENT_RE: Final[re.Pattern[str]] = re.compile(
     r'<belief id="(?P<id>[^"]*)"(?P<attrs>[^>]*)>.*?</belief>\n?', re.DOTALL
 )
-_BUDGET_USED_ATTR_RE: Final[re.Pattern[str]] = re.compile(
-    r'(<retrieved-beliefs\b[^>]*\bbudget_used=")(\d+)(/\d+")'
-)
-_COMPACTION_SHOWN_LOCKS_CTX: ContextVar[frozenset[str] | None] = ContextVar(
-    "_COMPACTION_SHOWN_LOCKS_CTX", default=None,
-)
 """One rendered `<belief>` element, with its id and its attribute tail.
 
 `attrs` is matched so the dropper can read a lock marker off the element
@@ -701,6 +695,13 @@ attributes. A `<cadence-resume>` recap is the other renderer whose
 elements land in this envelope, and it writes `locked="true"`; see
 `_element_is_locked`.
 """
+
+_BUDGET_USED_ATTR_RE: Final[re.Pattern[str]] = re.compile(
+    r'(<retrieved-beliefs\b[^>]*\bbudget_used=")(\d+)(/\d+")'
+)
+_COMPACTION_SHOWN_LOCKS_CTX: ContextVar[frozenset[str] | None] = ContextVar(
+    "_COMPACTION_SHOWN_LOCKS_CTX", default=None,
+)
 
 _LOCKED_ATTR: Final[str] = 'lock="user"'
 """How this module renders a user lock, and one of two spellings read back.
@@ -9586,9 +9587,10 @@ def _run_cadence_rebuild(
         floor_session=rebuilder_cfg.floor_session,
         floor_l1=rebuilder_cfg.floor_l1,
         query_strategy=rebuilder_cfg.query_strategy,
+        rendered_line_budget=True,
     )
     if room_chars is not None:
-        body = _fit_to_room(body, max(0, room_chars))
+        body = _fit_to_room(body, max(0, room_chars), recompute_budget=True)
     return body
 
 

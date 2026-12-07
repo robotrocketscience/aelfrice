@@ -1239,12 +1239,12 @@ A malformed value in either section falls back to the field's default and writes
 
 Positive integer, default `4000` (v1.4+, updated #2024). Measured in estimated tokens of **4 characters each**, so the default `4000` corresponds to `16000` characters — the denominator `M` in `<retrieved-beliefs budget_used="N/M">`.
 
-On the post-compaction `SessionStart` (`source == "compact"`) rebuild path:
+On both the post-compaction `SessionStart` (`source == "compact"`) rebuild path and the cadence-checkpoint path (`UserPromptSubmit` `<cadence-checkpoint>` and Stop-side cache):
 - `token_budget` bounds the `<belief>` elements inside `<retrieved-beliefs>`, charging each belief at its full rendered `<belief>` line length (the XML element attributes, normalized content capped at 500/503 characters, closing tag, and trailing newline) rather than raw belief text alone.
-- Locks already emitted in `<aelfrice-baseline>` above the rebuild block are excluded from `<retrieved-beliefs>` so they are not repeated. When any remaining locks alone exceed `token_budget`, the rebuilder keeps locks in render order up to the budget and emits one overflow pointer line pointing to `aelf locked`.
-- The `<aelfrice-rebuild>` block also shares the hook's 9,500-character stdout limit (`HOOK_PAYLOAD_CHAR_LIMIT`) with `<aelfrice-baseline>`. After trailing `<belief>` elements are cut to fit the remaining room, `budget_used="N/M"` is recomputed so `N` equals the summed length (newlines included) of the `<belief>` lines that remain.
+- On `SessionStart` (`source == "compact"`), locks already emitted in `<aelfrice-baseline>` above the rebuild block are excluded from `<retrieved-beliefs>` so they are not repeated, and when any remaining locks alone exceed `token_budget`, the rebuilder keeps locks in render order up to the budget and emits one overflow pointer line pointing to `aelf locked`.
+- Both `<aelfrice-rebuild>` (post-compaction `SessionStart`) and `<cadence-checkpoint>` (`UserPromptSubmit`) share the hook's 9,500-character stdout limit (`HOOK_PAYLOAD_CHAR_LIMIT`) with `<aelfrice-baseline>` / `<aelfrice-memory>` (on `UserPromptSubmit`, `token_budget` is additionally capped to the remaining room divided by 4). After trailing `<belief>` elements are cut to fit the remaining room, `budget_used="N/M"` is recomputed so `N` equals the summed length (newlines included) of the `<belief>` lines that remain.
 
-On the `UserPromptSubmit` cadence-checkpoint and standalone `rebuild_v14()` paths, the legacy content-length pack currency remains in effect unless opted out.
+Standalone `rebuild_v14()` defaults to the legacy content-length pack currency unless `rendered_line_budget=True` is passed.
 
 ### `query_strategy`
 
