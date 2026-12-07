@@ -59,10 +59,10 @@ def _runner_labels() -> set[str]:
 
 
 _MACOS_WORKFLOW = "nightly-canary.yml"
-_MACOS_JOB = "suite-macos"
+_MACOS_JOBS = ("suite-macos", "stage0-macos")
 _MACOS_LABEL = "macos-15"
-# Names in that workflow that hold the word and are no runner: the job and its leg.
-_MACOS_NAMES = re.compile(r"suite-macos|macos-3\.13")
+# Names in that workflow that hold the word and are no runner: the jobs and their legs.
+_MACOS_NAMES = re.compile(r"suite-macos|stage0-macos|stage0-macos-3\.13|macos-3\.13")
 
 
 def _workflow_files() -> list[Path]:
@@ -105,7 +105,7 @@ def _triggers(text: str) -> set[str]:
 
 
 def test_macos_runs_only_in_the_nightly() -> None:
-    """The ruling of 2026-11-04: one workflow, one job, one label, no pull request.
+    """The ruling of 2026-11-04: one workflow (`nightly-canary.yml`), one label, no pull request.
 
     If this goes red, a macOS runner moved or spread, and `docs/user/INSTALL.md`
     plus `docs/user/LIMITATIONS.md § Compatibility` must be corrected in the same
@@ -120,7 +120,9 @@ def test_macos_runs_only_in_the_nightly() -> None:
     }
     assert {name: lines for name, lines in elsewhere.items() if lines} == {}
     nightly = (WORKFLOWS / _MACOS_WORKFLOW).read_text(encoding="utf-8")
-    assert _macos_mentions(nightly) == [(_MACOS_JOB, f"runs-on: {_MACOS_LABEL}")]
+    assert _macos_mentions(nightly) == [
+        (job, f"runs-on: {_MACOS_LABEL}") for job in _MACOS_JOBS
+    ]
     assert _triggers(nightly) == {"schedule", "workflow_dispatch"}
 
 

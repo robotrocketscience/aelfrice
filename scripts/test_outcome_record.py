@@ -8,13 +8,14 @@ The `test-outcomes` job in `ci.yml` runs the three subcommands in order.
 
 Usage:
     test_outcome_record.py record --junit LEG=PATH [--junit LEG=PATH ...]
-        [--sha SHA] --out RECORD.json [--dry-run]
+        [--stage0-junit LEG=PATH ...] [--sha SHA] --out RECORD.json [--dry-run]
     test_outcome_record.py baseline --repo OWNER/NAME --base-sha SHA
         [--head-sha SHA] [--workflow ci.yml] [--legs 3.12,3.13] [--max-commits 30]
         --out RECORD.json [--dry-run]
     test_outcome_record.py diff --current RECORD.json --baseline RECORD.json
-        --full-suite VALUE --pytest-result VALUE [--allowlist FILE] [--summary FILE]
-        [--block] [--dry-run]
+        --full-suite VALUE --pytest-result VALUE
+        [--stage0-ran VALUE --stage0-result VALUE]
+        [--allowlist FILE] [--summary FILE] [--block] [--dry-run]
 
 `--dry-run` writes no file and calls no API. `record` prints each leg's
 counts, `baseline` prints the first request of its walk, and `diff` prints
@@ -258,8 +259,8 @@ def test_id(testcase: ElementTree.Element) -> str:
     return f"{testcase.get('classname') or ''}::{testcase.get('name') or ''}"
 
 
-def parse_junit(text: str) -> dict[str, str]:
-    """Test id to outcome for one JUnit report.
+def parse_junits(texts: Iterable[str]) -> dict[str, str]:
+    """Test id to outcome across one or more JUnit reports.
 
     pytest writes a test whose call failed and whose teardown then raised
     as two `<testcase>` entries with one id, the first holding `<failure>`
@@ -267,11 +268,17 @@ def parse_junit(text: str) -> dict[str, str]:
     classified together, so the precedence in `classify_testcase` holds
     across entries.
     """
-    root = ElementTree.fromstring(text)
     merged: dict[str, ElementTree.Element] = {}
-    for testcase in root.iter("testcase"):
-        merged.setdefault(test_id(testcase), ElementTree.Element("testcase")).extend(list(testcase))
+    for text in texts:
+        root = ElementTree.fromstring(text)
+        for testcase in root.iter("testcase"):
+            merged.setdefault(test_id(testcase), ElementTree.Element("testcase")).extend(list(testcase))
     return {tid: classify_testcase(entry) for tid, entry in merged.items()}
+
+
+def parse_junit(text: str) -> dict[str, str]:
+    """Test id to outcome for one JUnit report."""
+    return parse_junits((text,))
 
 
 def count_outcomes(outcomes: dict[str, str]) -> dict[str, int]:
@@ -282,15 +289,21 @@ def count_outcomes(outcomes: dict[str, str]) -> dict[str, int]:
     return counts
 
 
-def build_record(legs: dict[str, str | None], sha: str | None) -> dict[str, Any]:
-    """The record for one run: leg name to the JUnit text, or None for a leg
+def build_record(
+    legs: dict[str, str | list[str] | tuple[str, ...] | None], sha: str | None,
+) -> dict[str, Any]:
+    """The record for one run: leg name to JUnit text(s), or None for a leg
     that produced no report (the suite did not run on that leg)."""
     record: dict[str, Any] = {"format": RECORD_FORMAT, "sha": sha, "legs": {}}
     for leg, text in sorted(legs.items()):
         if text is None:
             record["legs"][leg] = None
             continue
-        outcomes = parse_junit(text)
+        texts = [text] if isinstance(text, str) else list(text)
+        if not texts:
+            record["legs"][leg] = None
+            continue
+        outcomes = parse_junits(texts)
         record["legs"][leg] = {
             "tests": dict(sorted(outcomes.items())),
             "counts": count_outcomes(outcomes),
@@ -449,19 +462,41 @@ def has_violations(diffs: Iterable[LegDiff]) -> bool:
     return any(d.violations for d in diffs)
 
 
-def missing_report_error(current: dict[str, Any]) -> str | None:
+def missing_report_error(
+    current: dict[str, Any],
+    *,
+    require_main: bool = True,
+    require_stage0: bool = False,
+) -> str | None:
     """What is wrong with a record from a run that was meant to report on
     every leg, or None when nothing is."""
     legs: dict[str, Any] = current.get("legs") or {}
     if not legs:
         return "this run's record holds no leg"
-    missing = sorted(leg for leg, record in legs.items() if record is None)
-    if not missing:
-        return None
-    return (
-        f"no JUnit report reached this job for leg {', '.join(missing)}, and the pytest job's "
-        "full_suite output and result do not mark this run as docs-only"
-    )
+    reports = current.get("reports") or {}
+    main_reports = reports.get("main")
+    if require_main:
+        if isinstance(main_reports, dict):
+            missing_main = sorted(leg for leg in legs if not main_reports.get(leg))
+        else:
+            missing_main = sorted(leg for leg, record in legs.items() if record is None)
+        if missing_main:
+            return (
+                f"no JUnit report reached this job for leg {', '.join(missing_main)}, and the pytest job's "
+                "full_suite output and result do not mark this run as docs-only"
+            )
+    if require_stage0:
+        stage0_reports = reports.get("stage0")
+        if isinstance(stage0_reports, dict):
+            missing_stage0 = sorted(leg for leg in legs if not stage0_reports.get(leg))
+        else:
+            missing_stage0 = sorted(legs)
+        if missing_stage0:
+            return (
+                f"no stage0 JUnit report reached this job for leg {', '.join(missing_stage0)}, and the stage0 job's "
+                "stage0_ran output and result do not mark stage0 as skipped by path filter"
+            )
+    return None
 
 
 def _describe(t: Transition) -> str:
@@ -599,12 +634,21 @@ class BaselineRef:
     sha: str
     run_id: int
     artifacts: dict[str, int]
+    stage0_artifacts: dict[str, int] = field(default_factory=dict)
 
 
 def artifact_leg(name: str, legs: Iterable[str]) -> str | None:
     """The leg an artifact name `junit-<leg>-<sha>` belongs to, or None."""
     for leg in legs:
         if name.startswith(f"junit-{leg}-"):
+            return leg
+    return None
+
+
+def stage0_artifact_leg(name: str, legs: Iterable[str]) -> str | None:
+    """The leg an artifact name `stage0-junit-<leg>-<sha>` belongs to, or None."""
+    for leg in legs:
+        if name.startswith(f"stage0-junit-{leg}-"):
             return leg
     return None
 
@@ -622,14 +666,20 @@ def choose_baseline(
     for sha in commits:
         for run in runs_for(sha):
             found: dict[str, int] = {}
+            stage0_found: dict[str, int] = {}
             for artifact in artifacts_for(int(run["id"])):
                 if artifact.get("expired"):
                     continue
-                leg = artifact_leg(str(artifact.get("name", "")), leg_list)
+                name = str(artifact.get("name", ""))
+                leg = artifact_leg(name, leg_list)
                 if leg is not None and leg not in found:
                     found[leg] = int(artifact["id"])
+                    continue
+                stage0_leg = stage0_artifact_leg(name, leg_list)
+                if stage0_leg is not None and stage0_leg not in stage0_found:
+                    stage0_found[stage0_leg] = int(artifact["id"])
             if found:
-                return BaselineRef(sha=sha, run_id=int(run["id"]), artifacts=found)
+                return BaselineRef(sha=sha, run_id=int(run["id"]), artifacts=found, stage0_artifacts=stage0_found)
     return None
 
 
@@ -728,15 +778,19 @@ def fetch_baseline(
             f"{len(commits)} commits of main below {base_sha[:12]} "
             "(artifacts expire after 30 days)"
         )
-    texts: dict[str, str | None] = {leg: None for leg in legs}
-    for leg, artifact_id in ref.artifacts.items():
-        data = api.bytes(f"/repos/{repo}/actions/artifacts/{artifact_id}/zip")
-        try:
-            texts[leg] = junit_from_zip(data)
-        except (zipfile.BadZipFile, ValueError) as exc:
-            return lookup_error_marker(
-                f"artifact {artifact_id} of run {ref.run_id} could not be read: {exc}"
-            )
+    texts_by_leg: dict[str, list[str]] = {}
+    for artifact_map in (ref.artifacts, ref.stage0_artifacts):
+        for leg, artifact_id in artifact_map.items():
+            data = api.bytes(f"/repos/{repo}/actions/artifacts/{artifact_id}/zip")
+            try:
+                texts_by_leg.setdefault(leg, []).append(junit_from_zip(data))
+            except (zipfile.BadZipFile, ValueError) as exc:
+                return lookup_error_marker(
+                    f"artifact {artifact_id} of run {ref.run_id} could not be read: {exc}"
+                )
+    texts: dict[str, str | list[str] | tuple[str, ...] | None] = {
+        leg: (texts_by_leg[leg] if leg in texts_by_leg else None) for leg in legs
+    }
     try:
         record = build_record(texts, ref.sha)
     except ElementTree.ParseError as exc:
@@ -763,14 +817,31 @@ def _parse_leg_arg(value: str) -> tuple[str, Path]:
 
 
 def cmd_record(args: argparse.Namespace) -> int:
-    legs: dict[str, str | None] = {}
+    main_texts: dict[str, str | None] = {}
     for leg, path in args.junit:
         if path.is_file():
-            legs[leg] = path.read_text(encoding="utf-8")
+            main_texts[leg] = path.read_text(encoding="utf-8")
         else:
             print(f"::notice::no JUnit report for leg {leg} at {path}", file=sys.stderr)
-            legs[leg] = None
-    record = build_record(legs, args.sha)
+            main_texts[leg] = None
+    stage0_texts: dict[str, str | None] = {}
+    for leg, path in args.stage0_junit:
+        if path.is_file():
+            stage0_texts[leg] = path.read_text(encoding="utf-8")
+        else:
+            print(f"::notice::no stage0 JUnit report for leg {leg} at {path}", file=sys.stderr)
+            stage0_texts[leg] = None
+    all_legs = sorted(set(main_texts) | set(stage0_texts))
+    combined: dict[str, str | list[str] | tuple[str, ...] | None] = {}
+    for leg in all_legs:
+        parts = [t for t in (main_texts.get(leg), stage0_texts.get(leg)) if t is not None]
+        combined[leg] = parts if parts else None
+    record = build_record(combined, args.sha)
+    if args.stage0_junit:
+        record["reports"] = {
+            "main": {leg: main_texts.get(leg) is not None for leg in all_legs},
+            "stage0": {leg: stage0_texts.get(leg) is not None for leg in all_legs},
+        }
     if args.dry_run:
         print(f"dry run: would write {args.out}")
         for leg, data in record["legs"].items():
@@ -816,7 +887,18 @@ def cmd_baseline(args: argparse.Namespace) -> int:
 def cmd_diff(args: argparse.Namespace) -> int:
     current = _read_json(args.current)
     reports_optional = args.full_suite == "false" and args.pytest_result == "success"
-    report_error = None if reports_optional else missing_report_error(current)
+    if (args.stage0_ran is None) != (args.stage0_result is None):
+        raise ValueError("--stage0-ran and --stage0-result go together")
+    stage0_optional = (
+        True
+        if args.stage0_ran is None
+        else (args.stage0_ran == "false" and args.stage0_result == "success")
+    )
+    report_error = missing_report_error(
+        current,
+        require_main=not reports_optional,
+        require_stage0=not stage0_optional,
+    )
     baseline: dict[str, Any] | None = None
     baseline_notice: str | None = None
     lookup_error: str | None = None
@@ -832,7 +914,8 @@ def cmd_diff(args: argparse.Namespace) -> int:
             baseline_notice = str(data.get("notice") or "no baseline record")
         else:
             lookup_error = str(data.get("notice") or f"baseline file {args.baseline} holds no record")
-    if lookup_error is not None and reports_optional and not any((current.get("legs") or {}).values()):
+    all_optional = reports_optional and stage0_optional
+    if lookup_error is not None and all_optional and not any((current.get("legs") or {}).values()):
         # A docs-only run: no report, so the failed lookup cost no comparison.
         baseline_notice, lookup_error = lookup_error, None
     allowlist = parse_allowlist(args.allowlist.read_text(encoding="utf-8")) if args.allowlist else []
@@ -861,6 +944,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("record", parents=[common], help="build a record from JUnit reports")
     p.add_argument("--junit", action="append", required=True, type=_parse_leg_arg, metavar="LEG=PATH")
+    p.add_argument("--stage0-junit", action="append", default=[], type=_parse_leg_arg, metavar="LEG=PATH")
     p.add_argument("--sha", default=None)
     p.add_argument("--out", required=True, type=Path)
     p.set_defaults(func=cmd_record)
@@ -885,6 +969,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--pytest-result", required=True,
         help="the pytest job's result; a leg may lack a report only with `--full-suite false` and `success` here",
+    )
+    p.add_argument(
+        "--stage0-ran", default=None,
+        help="the stage0 job's stage0_ran output",
+    )
+    p.add_argument(
+        "--stage0-result", default=None,
+        help="the stage0 job's result; a stage0 report may be absent only with `--stage0-ran false` and `success` here",
     )
     p.add_argument("--allowlist", default=None, type=Path)
     p.add_argument("--summary", default=None, type=Path)

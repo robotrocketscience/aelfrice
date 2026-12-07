@@ -110,10 +110,10 @@ def _ci_suite_tokens() -> list[str]:
 
 
 def test_the_jobs_and_their_needs_are_only_the_ones_that_exist() -> None:
-    assert set(_jobs(_text())) == {"suite", "suite-macos", "triage", "publish", "report"}
-    assert _key("triage", "needs") == "[suite, suite-macos]"
-    assert _key("publish", "needs") == "[suite, suite-macos, triage]"
-    assert _key("report", "needs") == "[suite-macos, publish]"
+    assert set(_jobs(_text())) == {"suite", "suite-macos", "stage0", "stage0-macos", "triage", "publish", "report"}
+    assert _key("triage", "needs") == "[suite, suite-macos, stage0, stage0-macos]"
+    assert _key("publish", "needs") == "[suite, suite-macos, stage0, stage0-macos, triage]"
+    assert _key("report", "needs") == "[suite-macos, stage0-macos, publish]"
 
 
 def test_the_suite_runs_the_canary_legs_and_one_report_only_leg_on_the_pinned_image() -> None:
@@ -129,6 +129,38 @@ def test_the_macos_leg_is_report_only_on_its_pinned_image() -> None:
     assert _key("suite-macos", "runs-on") == "macos-15"
     assert _key("suite-macos", "continue-on-error") == "true"
     assert not [line for line in _job("suite-macos") if "matrix" in line or "strategy:" in line]
+    assert _key("stage0-macos", "runs-on") == "macos-15"
+    assert _key("stage0-macos", "continue-on-error") == "true"
+    assert not [line for line in _job("stage0-macos") if "matrix" in line or "strategy:" in line]
+
+
+def test_the_stage0_jobs_run_tests_stage0_as_report_only_legs() -> None:
+    assert _stage0_matrix_rows() == [("3.14", "false")]
+    assert _key("stage0", "name") == "stage0 (${{ matrix.leg }})"
+    assert _key("stage0", "continue-on-error") == "${{ !matrix.canary }}"
+    assert _key("stage0", "runs-on") == _ci_key("runs-on")
+    for job in ("stage0", "stage0-macos"):
+        suite_step = _step(job, "Run the suite")
+        assert "uv run pytest tests/stage0 -q -rfEsxX --durations=25 --junitxml=bundle/junit.xml || rc=$?" in suite_step
+        lsof_step = _step(job, "Install lsof for the stage 0 tests")
+        assert "command -v lsof" in lsof_step
+
+
+def _as_the_stage0_macos_leg(line: str) -> str:
+    return (
+        line.replace("python-version: ${{ matrix.leg }}", "python-version: '3.13'")
+        .replace("name: nightly-stage0-${{ matrix.leg }}-", "name: nightly-stage0-macos-3.13-")
+    )
+
+
+def test_the_stage0_macos_steps_are_the_stage0_steps_but_for_the_python_the_artifact_and_one_cap() -> None:
+    ubuntu_steps, macos_steps = _steps(_job("stage0")), _steps(_job("stage0-macos"))
+    assert len(ubuntu_steps) == len(macos_steps)
+    capped = _step("stage0-macos", "Run the suite")
+    for ours, theirs in zip(ubuntu_steps, macos_steps, strict=True):
+        if theirs == capped:
+            ours = ours.replace("timeout-minutes: 40", "timeout-minutes: 45")
+        assert _as_the_stage0_macos_leg(ours) == theirs
 
 
 def _as_the_macos_leg(line: str) -> str:
@@ -176,7 +208,7 @@ def _cap(step: str) -> int | None:
     return None
 
 
-@pytest.mark.parametrize("job", ["suite", "suite-macos", "triage", "publish", "report"])
+@pytest.mark.parametrize("job", ["suite", "suite-macos", "stage0", "stage0-macos", "triage", "publish", "report"])
 def test_every_step_has_a_cap_and_the_caps_fit_under_the_job(job: str) -> None:
     """A job past its cap ends `cancelled`, and so does the run, which hides whether
     the night was red, and the job's bundle is lost. The jobs after it still run, as
@@ -189,10 +221,14 @@ def test_every_step_has_a_cap_and_the_caps_fit_under_the_job(job: str) -> None:
     assert total < int(_key(job, "timeout-minutes")), total
 
 
-def _matrix_rows() -> list[tuple[str, str]]:
-    """(leg, canary) of each row under the suite's `matrix: include:`."""
-    text = "\n".join(_job("suite"))
+def _matrix_rows(job: str = "suite") -> list[tuple[str, str]]:
+    """(leg, canary) of each row under the job's `matrix: include:`."""
+    text = "\n".join(_job(job))
     return re.findall(r"- leg: '([\d.]+)'\n\s+canary: (\w+)", text)
+
+
+def _stage0_matrix_rows() -> list[tuple[str, str]]:
+    return _matrix_rows("stage0")
 
 
 def test_only_main_reaches_each_job() -> None:
@@ -200,6 +236,8 @@ def test_only_main_reaches_each_job() -> None:
     without the ref test a dispatch from a branch publishes an empty record."""
     assert _key("suite", "if") == "github.ref == 'refs/heads/main'"
     assert _key("suite-macos", "if") == _key("suite", "if")
+    assert _key("stage0", "if") == _key("suite", "if")
+    assert _key("stage0-macos", "if") == _key("suite", "if")
     assert _key("triage", "if") == _MAIN_ONLY
     assert _key("publish", "if") == _MAIN_ONLY
     assert _key("report", "if") == _MAIN_ONLY
@@ -335,6 +373,7 @@ def test_the_record_gets_a_stable_date_and_the_canary_legs() -> None:
     assert '--created-at "$created_at"' in step
     assert "--canary-legs 3.12,3.13" in step
     assert "--leg 3.12=bundles:canary --leg 3.13=bundles:canary --leg 3.14=bundles:extra --leg macos-3.13=bundles:extra" in step
+    assert "--leg stage0-3.14=bundles:extra --leg stage0-macos-3.13=bundles:extra" in step
 
 
 def test_the_first_night_makes_the_folder_regressions_requires() -> None:
@@ -440,6 +479,10 @@ def _key_is(step: str, key: str, value: str) -> bool:
         ("suite", "Rerun the failed tests once", 5),
         ("suite-macos", "Run the suite", 40),
         ("suite-macos", "Rerun the failed tests once", 5),
+        ("stage0", "Run the suite", 40),
+        ("stage0", "Rerun the failed tests once", 5),
+        ("stage0-macos", "Run the suite", 45),
+        ("stage0-macos", "Rerun the failed tests once", 5),
         ("triage", "Bisect what the last green commit still passes", 21),
     ],
 )
@@ -538,7 +581,7 @@ def test_report_holds_only_the_permissions_it_uses() -> None:
 def test_no_other_job_and_not_the_workflow_can_write_issues() -> None:
     """The jobs that run repository tests must not get this token."""
     assert "issues" not in (_permissions_block(_text().splitlines(), 0) or "")
-    for job in ("suite", "triage", "publish"):
+    for job in ("suite", "suite-macos", "stage0", "stage0-macos", "triage", "publish"):
         assert "issues:" not in (_permissions_block(_job(job), 4) or ""), job
 
 
@@ -628,7 +671,7 @@ def test_an_incomplete_night_fails_publish_and_report_still_opens_canary_broken(
     assert done.returncode == 1
 
     # `needs` holds `publish` under `!cancelled()`: a failed `publish` doesn't skip `report`.
-    assert _key("report", "needs") == "[suite-macos, publish]"
+    assert _key("report", "needs") == "[suite-macos, stage0-macos, publish]"
     assert _key("report", "if") == _MAIN_ONLY
     triage = json.loads((night / "triage.json").read_text(encoding="utf-8"))
     facts = {**nc.night_facts(record), "run_id": 9, "run_url": "https://github.com/o/r/actions/runs/9", "repo": "o/r"}
@@ -650,7 +693,13 @@ def _workflow_flags() -> tuple[list[str], str, str]:
 def test_the_workflow_gives_each_matrix_leg_a_role_and_only_canary_legs_count() -> None:
     legs, on_record, on_regressions = _workflow_flags()
     rows = _matrix_rows()
-    assert legs == [*(f"{leg}=bundles:{'canary' if canary == 'true' else 'extra'}" for leg, canary in rows), "macos-3.13=bundles:extra"]
+    stage0_rows = _stage0_matrix_rows()
+    assert legs == [
+        *(f"{leg}=bundles:{'canary' if canary == 'true' else 'extra'}" for leg, canary in rows),
+        "macos-3.13=bundles:extra",
+        *(f"stage0-{leg}=bundles:{'canary' if canary == 'true' else 'extra'}" for leg, canary in stage0_rows),
+        "stage0-macos-3.13=bundles:extra",
+    ]
     canary = ",".join(leg for leg, flag in rows if flag == "true")
     assert on_record == canary
     assert on_regressions == canary
@@ -676,7 +725,14 @@ class _Nights:
         self.run_id = 100
 
     def night(
-        self, date: str, *, on_313: str | None = "passed", on_314: str | None = "passed", on_macos: str | None = "passed",
+        self,
+        date: str,
+        *,
+        on_313: str | None = "passed",
+        on_314: str | None = "passed",
+        on_macos: str | None = "passed",
+        on_stage0_314: str | None = "passed",
+        on_stage0_macos: str | None = "passed",
     ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], str]:
         """One night; a leg given None uploaded nothing, and one given `_CUT_SHORT` uploaded
         what a job killed before its verdict holds. The record, the triage,
@@ -687,7 +743,13 @@ class _Nights:
         bundles = self.root / f"bundles-{self.run_id}"
         test = "tests.test_a::test_one"
         _leg_bundle(bundles / f"nightly-3.12-{sha}-a1", {test: "passed"})
-        for leg, outcome in (("3.13", on_313), ("3.14", on_314), ("macos-3.13", on_macos)):
+        for leg, outcome in (
+            ("3.13", on_313),
+            ("3.14", on_314),
+            ("macos-3.13", on_macos),
+            ("stage0-3.14", on_stage0_314),
+            ("stage0-macos-3.13", on_stage0_macos),
+        ):
             directory = bundles / f"nightly-{leg}-{sha}-a1"
             if outcome == _CUT_SHORT:
                 directory.mkdir(parents=True)
@@ -724,8 +786,21 @@ class _Nights:
         ("3.14", "on_314", None),
         ("macos-3.13", "on_macos", "failed"),
         ("macos-3.13", "on_macos", None),
+        ("stage0-3.14", "on_stage0_314", "failed"),
+        ("stage0-3.14", "on_stage0_314", None),
+        ("stage0-macos-3.13", "on_stage0_macos", "failed"),
+        ("stage0-macos-3.13", "on_stage0_macos", None),
     ],
-    ids=["3.14 red", "3.14 bundle missing", "macOS red", "macOS bundle missing"],
+    ids=[
+        "3.14 red",
+        "3.14 bundle missing",
+        "macOS red",
+        "macOS bundle missing",
+        "stage0-3.14 red",
+        "stage0-3.14 bundle missing",
+        "stage0-macOS red",
+        "stage0-macOS bundle missing",
+    ],
 )
 def test_a_report_only_leg_changes_nothing_about_the_night(tmp_path: Path, leg: str, flag: str, outcome: str | None) -> None:
     """With a baseline in place, so the leg's failure would be a candidate if it counted."""
@@ -752,7 +827,7 @@ def test_a_report_only_leg_changes_nothing_about_the_night(tmp_path: Path, leg: 
     assert green["canary"]["sha"] == sha
     assert green["legs"][leg]["sha"] == sha0
     assert {other: entry["sha"] for other, entry in green["legs"].items() if other != leg} == dict.fromkeys(
-        {"3.12", "3.13", "3.14", "macos-3.13"} - {leg}, sha,
+        {"3.12", "3.13", "3.14", "macos-3.13", "stage0-3.14", "stage0-macos-3.13"} - {leg}, sha,
     )
 
 
@@ -834,21 +909,21 @@ def _streak(branch: Path) -> dict[str, int]:
 def test_the_documented_command_reads_the_streak_from_the_index(tmp_path: Path) -> None:
     nights = _Nights(tmp_path)
     nights.night("2026-11-06")
-    assert _streak(nights.branch) == {"3.14": 1, "macos-3.13": 1}
+    assert _streak(nights.branch) == {"3.14": 1, "macos-3.13": 1, "stage0-3.14": 1, "stage0-macos-3.13": 1}
     nights.night("2026-11-07")
-    assert _streak(nights.branch) == {"3.14": 2, "macos-3.13": 2}
+    assert _streak(nights.branch) == {"3.14": 2, "macos-3.13": 2, "stage0-3.14": 2, "stage0-macos-3.13": 2}
     nights.night("2026-11-07")
-    assert _streak(nights.branch) == {"3.14": 2, "macos-3.13": 2}, "two runs on one date are one night"
+    assert _streak(nights.branch) == {"3.14": 2, "macos-3.13": 2, "stage0-3.14": 2, "stage0-macos-3.13": 2}, "two runs on one date are one night"
     nights.night("2026-11-08", on_314="failed")
-    assert _streak(nights.branch) == {"3.14": 0, "macos-3.13": 3}
+    assert _streak(nights.branch) == {"3.14": 0, "macos-3.13": 3, "stage0-3.14": 3, "stage0-macos-3.13": 3}
     nights.night("2026-11-09")
-    assert _streak(nights.branch) == {"3.14": 1, "macos-3.13": 4}
+    assert _streak(nights.branch) == {"3.14": 1, "macos-3.13": 4, "stage0-3.14": 4, "stage0-macos-3.13": 4}
     nights.night("2026-11-10", on_314=None)
-    assert _streak(nights.branch) == {"3.14": 0, "macos-3.13": 5}
+    assert _streak(nights.branch) == {"3.14": 0, "macos-3.13": 5, "stage0-3.14": 5, "stage0-macos-3.13": 5}
     nights.night("2026-11-11", on_macos="failed")
-    assert _streak(nights.branch) == {"3.14": 1, "macos-3.13": 0}
+    assert _streak(nights.branch) == {"3.14": 1, "macos-3.13": 0, "stage0-3.14": 6, "stage0-macos-3.13": 6}
     nights.night("2026-11-12", on_macos=None)
-    assert _streak(nights.branch) == {"3.14": 2, "macos-3.13": 0}
+    assert _streak(nights.branch) == {"3.14": 2, "macos-3.13": 0, "stage0-3.14": 7, "stage0-macos-3.13": 7}
     lines = [json.loads(line) for line in (nights.branch / "index.jsonl").read_text(encoding="utf-8").splitlines()]
     assert [line["status"]["3.14"] for line in lines] == ["green", "green", "green", "red", "green", "missing", "green", "green"]
     assert [line["status"]["macos-3.13"] for line in lines] == ["green", "green", "green", "green", "green", "green", "red", "missing"]
@@ -863,7 +938,7 @@ def test_the_streak_command_reads_every_report_only_leg_the_workflow_records(tmp
 
 def test_a_line_from_before_the_leg_breaks_no_streak_read(tmp_path: Path) -> None:
     (tmp_path / "index.jsonl").write_text(json.dumps({"date": "2026-11-06", "status": {"3.13": "green"}}) + "\n", encoding="utf-8")
-    assert _streak(tmp_path) == {"3.14": 0, "macos-3.13": 0}
+    assert _streak(tmp_path) == {"3.14": 0, "macos-3.13": 0, "stage0-3.14": 0, "stage0-macos-3.13": 0}
 
 
 def test_the_documents_describe_the_workflow() -> None:
@@ -871,7 +946,8 @@ def test_the_documents_describe_the_workflow() -> None:
     start = text.index("### The nightly canary")
     section = text[start : text.index("\n### ", start + 1)]
     for name in (
-        "`suite`", "`suite-macos`", "`macos-15`", "`macos-3.13`", "`triage`", "`publish`", "`report`", "`test-results`", "02:17",
+        "`suite`", "`suite-macos`", "`stage0`", "`stage0-macos`", "`macos-15`", "`macos-3.13`",
+        "`stage0-3.14`", "`stage0-macos-3.13`", "`triage`", "`publish`", "`report`", "`test-results`", "02:17",
         "`last-green.json`", "`index.jsonl`", "A report-only leg opens no issue", "never moves the `canary` entry",
         "`nightly-regression`", "`recovered at <sha7> (<run url>)`", "The `stale` workflow skips this label",
         "`<!-- nightly-canary-event v1 key=<key> -->`",

@@ -2020,7 +2020,7 @@ def test_the_job_exists_runs_after_pytest_and_also_on_a_dispatch() -> None:
     """Guarding it to `pull_request` would make a dispatch emit a `skipped`
     row under this name, which clears an earlier failure (#1436 AC5)."""
     keys = _job_keys("test-outcomes")
-    assert keys.get("needs") == "pytest"
+    assert keys.get("needs") == "[pytest, stage0]"
     assert keys.get("if") == "${{ !cancelled() }}"
     assert keys.get("runs-on") == "ubuntu-latest"
     assert keys.get("timeout-minutes") == "15"
@@ -2072,12 +2072,17 @@ def test_the_diff_learns_whether_the_suite_ran_from_the_pytest_job() -> None:
     assert '--full-suite "$FULL_SUITE"' in diff
     assert "JOB_RESULT: ${{ needs.pytest.result }}" in diff
     assert '--pytest-result "$JOB_RESULT"' in diff
-    lines = _job_lines("pytest")
-    output = [ln.strip().removeprefix("full_suite: ") for ln in lines if ln.strip().startswith("full_suite: ")]
-    assert len(output) == 1
-    junit = next(i for i, ln in enumerate(lines) if "--junitxml=" in ln)
-    condition = lines[junit - 1].strip().removeprefix("- if: ")
-    assert output[0] == "${{ " + condition + " }}"
+    assert "STAGE0_RAN: ${{ needs.stage0.outputs.stage0_ran }}" in diff
+    assert '--stage0-ran "$STAGE0_RAN"' in diff
+    assert "STAGE0_RESULT: ${{ needs.stage0.result }}" in diff
+    assert '--stage0-result "$STAGE0_RESULT"' in diff
+    for job, out_key in (("pytest", "full_suite"), ("stage0", "stage0_ran")):
+        lines = _job_lines(job)
+        output = [ln.strip().removeprefix(f"{out_key}: ") for ln in lines if ln.strip().startswith(f"{out_key}: ")]
+        assert len(output) == 1
+        junit = next(i for i, ln in enumerate(lines) if "--junitxml=" in ln)
+        condition = lines[junit - 1].strip().removeprefix("- if: ")
+        assert output[0] == "${{ " + condition + " }}"
 
 
 def test_the_steps_run_in_the_order_each_needs_the_last() -> None:
@@ -2085,6 +2090,7 @@ def test_the_steps_run_in_the_order_each_needs_the_last() -> None:
     report no leg, and a step after the diff would not run when it fails."""
     markers = [
         "actions/checkout@",
+        "actions/download-artifact@",
         "actions/download-artifact@",
         "test_outcome_record.py record",
         "test_outcome_record.py baseline",
@@ -2104,6 +2110,7 @@ def test_the_diff_step_runs_only_the_diff() -> None:
         "python3 scripts/test_outcome_record.py diff \\",
         "--current current-record.json --baseline baseline-record.json \\",
         '--full-suite "$FULL_SUITE" --pytest-result "$JOB_RESULT" \\',
+        '--stage0-ran "$STAGE0_RAN" --stage0-result "$STAGE0_RESULT" \\',
         "--allowlist .github/test-outcome-allowlist.txt \\",
         '--summary "$GITHUB_STEP_SUMMARY" --block',
     ]
@@ -2114,7 +2121,7 @@ def test_only_the_steps_the_diff_outlives_tolerate_a_failure() -> None:
     for step in steps:
         tolerated = any(marker in step for marker in _TOLERATED_STEPS)
         assert ("\n        continue-on-error: true" in step) is tolerated, step
-    assert sum("continue-on-error" in step for step in steps) == len(_TOLERATED_STEPS)
+    assert sum("continue-on-error" in step for step in steps) == len(_TOLERATED_STEPS) + 1
 
 
 def test_the_records_upload_before_the_diff_can_fail() -> None:
@@ -2147,14 +2154,17 @@ def test_the_job_reads_other_runs_artifacts_with_a_read_token() -> None:
 
 def test_the_job_downloads_this_runs_reports_by_the_merge_sha_pattern() -> None:
     steps = [s for s in _steps("test-outcomes") if "actions/download-artifact@" in s]
-    assert len(steps) == 1
-    assert _DOWNLOAD_PIN.fullmatch(_uses(steps[0])), steps[0]
+    assert len(steps) == 2
+    for step in steps:
+        assert _DOWNLOAD_PIN.fullmatch(_uses(step)), step
+        assert "merge-multiple: true" in step
     assert "pattern: junit-*-${{ github.sha }}" in steps[0]
-    assert "merge-multiple: true" in steps[0]
+    assert "pattern: stage0-junit-*-${{ github.sha }}" in steps[1]
     record_steps = [s for s in _steps("test-outcomes") if "test_outcome_record.py record" in s]
     assert len(record_steps) == 1
     for leg in ("3.12", "3.13"):
         assert f"--junit {leg}=current/junit-{leg}.xml" in record_steps[0]
+        assert f"--stage0-junit {leg}=current/stage0-junit-{leg}.xml" in record_steps[0]
     assert "HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}" in record_steps[0]
     assert '--sha "$HEAD_SHA"' in record_steps[0]
 
@@ -2210,15 +2220,19 @@ def _block_lines(step: str, key: str) -> list[str]:
 
 def test_each_step_reads_the_files_the_step_before_it_wrote() -> None:
     """A broken handoff would fail the diff step on every pull request."""
-    download = _one_step("actions/download-artifact@")
+    downloads = [s for s in _steps("test-outcomes") if "actions/download-artifact@" in s]
+    assert len(downloads) == 2
     record = _one_step("test_outcome_record.py record")
     baseline = _one_step("test_outcome_record.py baseline")
     diff = _one_step("test_outcome_record.py diff")
     upload = _one_step("actions/upload-artifact@")
-    path = re.search(r"^ +path: (\S+)$", download, re.MULTILINE)
-    assert path, "without `path` the reports land in the workspace root"
+    for download in downloads:
+        path = re.search(r"^ +path: (\S+)$", download, re.MULTILINE)
+        assert path, "without `path` the reports land in the workspace root"
+        assert path.group(1) == "current"
     for leg in ("3.12", "3.13"):
-        assert f"--junit {leg}={path.group(1)}/junit-{leg}.xml" in record
+        assert f"--junit {leg}=current/junit-{leg}.xml" in record
+        assert f"--stage0-junit {leg}=current/stage0-junit-{leg}.xml" in record
     assert _flag(diff, "--current") == _flag(record, "--out")
     assert _flag(diff, "--baseline") == _flag(baseline, "--out")
     assert sorted(_block_lines(upload, "path")) == sorted([_flag(record, "--out"), _flag(baseline, "--out")])
@@ -2307,3 +2321,123 @@ def test_the_script_is_standard_library_only() -> None:
         elif isinstance(node, ast.ImportFrom) and node.module:
             names.add(node.module.split(".")[0])
     assert names <= set(sys.stdlib_module_names), names - set(sys.stdlib_module_names)
+
+
+def test_stage0_junit_merges_with_main_junit_and_fetches_into_baseline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    main_xml = _report(_case("tests.test_a", "test_main"))
+    stage0_xml = _report(_case("tests.stage0.test_s0", "test_stage0_ok"))
+    stage0_skip_xml = _report(_case("tests.stage0.test_s0", "test_stage0_ok", _SKIP_PLAIN))
+
+    api = _FakeApi(
+        ["base"],
+        {"base": [{"id": 7}]},
+        {
+            7: [
+                _artifact(70, "junit-3.12-m1"),
+                _artifact(71, "junit-3.13-m1"),
+                _artifact(72, "stage0-junit-3.12-m1"),
+                _artifact(73, "stage0-junit-3.13-m1"),
+            ]
+        },
+    )
+    record = tor.fetch_baseline(api, "o/r", "base", "ci.yml", ["3.12", "3.13"], 30)  # type: ignore[arg-type]
+    assert record["legs"]["3.12"]["tests"] == {"t::test_70": tor.PASSED, "t::test_72": tor.PASSED}
+    assert record["legs"]["3.13"]["tests"] == {"t::test_71": tor.PASSED, "t::test_73": tor.PASSED}
+
+    # Current run with main + stage0 combined via --stage0-junit
+    for leg in ("3.12", "3.13"):
+        (tmp_path / f"junit-{leg}.xml").write_text(main_xml, encoding="utf-8")
+        (tmp_path / f"stage0-junit-{leg}.xml").write_text(
+            stage0_skip_xml if leg == "3.13" else stage0_xml, encoding="utf-8",
+        )
+    current = tmp_path / "current.json"
+    assert tor.main([
+        "record",
+        "--junit", f"3.12={tmp_path / 'junit-3.12.xml'}",
+        "--junit", f"3.13={tmp_path / 'junit-3.13.xml'}",
+        "--stage0-junit", f"3.12={tmp_path / 'stage0-junit-3.12.xml'}",
+        "--stage0-junit", f"3.13={tmp_path / 'stage0-junit-3.13.xml'}",
+        "--sha", "head", "--out", str(current),
+    ]) == 0
+    rec = json.loads(current.read_text(encoding="utf-8"))
+    assert rec["legs"]["3.12"]["tests"] == {
+        "tests.stage0.test_s0::test_stage0_ok": tor.PASSED,
+        "tests.test_a::test_main": tor.PASSED,
+    }
+    assert rec["reports"] == {
+        "main": {"3.12": True, "3.13": True},
+        "stage0": {"3.12": True, "3.13": True},
+    }
+
+    baseline = tmp_path / "baseline.json"
+    base_tests = {
+        "tests.stage0.test_s0::test_stage0_ok": tor.PASSED,
+        "tests.test_a::test_main": tor.PASSED,
+    }
+    baseline.write_text(json.dumps(_record(**{"3.12": base_tests, "3.13": base_tests})), encoding="utf-8")
+    capsys.readouterr()
+    rc = tor.main([
+        "diff", "--current", str(current), "--baseline", str(baseline),
+        "--full-suite", "true", "--pytest-result", "success",
+        "--stage0-ran", "true", "--stage0-result", "success", "--block",
+    ])
+    assert rc == 1
+    assert "leg 3.13: tests.stage0.test_s0::test_stage0_ok passed -> skipped" in capsys.readouterr().out
+
+
+def test_stage0_skipped_by_path_filter_passes_while_lost_stage0_report_fails(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    main_xml = _report(_case("tests.test_a", "test_main"))
+    for leg in ("3.12", "3.13"):
+        (tmp_path / f"junit-{leg}.xml").write_text(main_xml, encoding="utf-8")
+    current = tmp_path / "current.json"
+    assert tor.main([
+        "record",
+        "--junit", f"3.12={tmp_path / 'junit-3.12.xml'}",
+        "--junit", f"3.13={tmp_path / 'junit-3.13.xml'}",
+        "--stage0-junit", f"3.12={tmp_path / 'missing-stage0-3.12.xml'}",
+        "--stage0-junit", f"3.13={tmp_path / 'missing-stage0-3.13.xml'}",
+        "--sha", "head", "--out", str(current),
+    ]) == 0
+    baseline = tmp_path / "baseline.json"
+    base_tests = {"tests.test_a::test_main": tor.PASSED, "tests.stage0.test_s0::test_s0": tor.PASSED}
+    baseline.write_text(json.dumps(_record(**{"3.12": base_tests, "3.13": base_tests})), encoding="utf-8")
+
+    # stage0 skipped by path filter -> passes cleanly
+    assert tor.main([
+        "diff", "--current", str(current), "--baseline", str(baseline),
+        "--full-suite", "true", "--pytest-result", "success",
+        "--stage0-ran", "false", "--stage0-result", "success", "--block",
+    ]) == 0
+
+    # stage0 meant to run (or failed/cancelled before filter) -> fails with rc 2
+    for stage0_ran, stage0_result in (("true", "success"), ("false", "failure"), ("", "cancelled")):
+        capsys.readouterr()
+        rc = tor.main([
+            "diff", "--current", str(current), "--baseline", str(baseline),
+            "--full-suite", "true", "--pytest-result", "success",
+            "--stage0-ran", stage0_ran, "--stage0-result", stage0_result, "--block",
+        ])
+        assert rc == 2
+        assert "::error::test outcomes: no stage0 JUnit report" in capsys.readouterr().out
+
+    # docs-only run (neither pytest nor stage0 ran) with failed baseline lookup -> warns and passes
+    docs_current = tmp_path / "docs-current.json"
+    assert tor.main([
+        "record",
+        "--junit", f"3.12={tmp_path / 'absent-3.12.xml'}",
+        "--junit", f"3.13={tmp_path / 'absent-3.13.xml'}",
+        "--stage0-junit", f"3.12={tmp_path / 'absent-s0-3.12.xml'}",
+        "--stage0-junit", f"3.13={tmp_path / 'absent-s0-3.13.xml'}",
+        "--sha", "head", "--out", str(docs_current),
+    ]) == 0
+    capsys.readouterr()
+    assert tor.main([
+        "diff", "--current", str(docs_current), "--baseline", str(_error_baseline(tmp_path, "error-marker")),
+        "--full-suite", "false", "--pytest-result", "success",
+        "--stage0-ran", "false", "--stage0-result", "success", "--block",
+    ]) == 0
+    assert "::warning::test outcomes: no baseline: " in capsys.readouterr().out

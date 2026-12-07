@@ -315,6 +315,11 @@ The workflow runs these jobs:
 - `suite-macos` runs the same steps on a second report-only leg, `macos-3.13`:
   Python 3.13 on `macos-15`. macOS runs only in this workflow, so no pull request
   runs it.
+- `stage0` runs the `tests/stage0` acceptance suite on a report-only leg,
+  `stage0-3.14` (Python 3.14 on `ubuntu-24.04`), installing `lsof` and rerunning
+  failures once.
+- `stage0-macos` runs the same `tests/stage0` steps on a report-only macOS leg,
+  `stage0-macos-3.13`: Python 3.13 on `macos-15`.
 - `triage` reruns the confirmed failures on the last green commit, under the
   Python of the leg that failed them. A test that also fails there is
   environment drift. For the other tests, `triage` bisects the pull requests
@@ -376,8 +381,9 @@ A night's verdict is `green` when both canary legs reported and no test is confi
 `incomplete` when a canary leg left no usable report, and `red` otherwise. A flaky test
 doesn't change the verdict.
 
-The 3.14 leg tracks a Python version that aelfrice doesn't support yet. The
-`macos-3.13` leg reports on macOS and isn't a supported-tier promise. Each leg has
+The `3.14` and `stage0-3.14` legs track a Python version that aelfrice doesn't
+support yet. The `macos-3.13` and `stage0-macos-3.13` legs report on macOS and
+aren't a supported-tier promise. Each leg has
 the `extra` role in the record, so a red, broken, or missing report-only leg
 doesn't change the verdict or fail the run. A report-only leg opens no issue, gets
 no drift check or bisect, and never moves the `canary` entry in `last-green.json`.
@@ -388,7 +394,7 @@ promotes it automatically. To read each leg's current streak, in nights, run thi
 ```bash
 git show origin/test-results:index.jsonl | python3 -c '
 import json, sys
-nights = {"3.14": set(), "macos-3.13": set()}
+nights = {"3.14": set(), "macos-3.13": set(), "stage0-3.14": set(), "stage0-macos-3.13": set()}
 for line in sys.stdin:
     run = json.loads(line)
     for leg in nights:
@@ -594,7 +600,7 @@ it verifies that the branch is a fast-forward on current `main` and that all
 commits are signed, waits for the gating checks to complete, and then makes an
 FF push to `main`. The concurrency of the workflow is 1, so no two merges race.
 
-"Gating" is wider than the six contexts that branch protection marks
+"Gating" is wider than the eight contexts that branch protection marks
 *required*. `scripts/merge_train_gate.py` blocks on any failing check-run
 that is not advisory. The script also has a presence floor: the set of checks
 that must have *reported at all*, not merely not-failed. That floor is the
@@ -704,9 +710,9 @@ The PR is then not mergeable. A push does not repair the PR either, because
 the push is exactly the event that GitHub does not deliver.
 
 `ci.yml` and `staging-gate.yml` accept `workflow_dispatch`. Between them
-these two workflows carry all six required contexts: `pytest (3.12)`,
-`pytest (3.13)`, `test-outcomes`, `secrets-scan`, `pattern-scan`, and
-`history-scan`. A
+these two workflows carry all eight required contexts: `pytest (3.12)`,
+`pytest (3.13)`, `stage0 (3.12)`, `stage0 (3.13)`, `test-outcomes`,
+`secrets-scan`, `pattern-scan`, and `history-scan`. A
 dispatch goes over the REST API rather than the webhook path, so a dispatch
 still works when delivery is degraded:
 
@@ -739,7 +745,7 @@ feature.
   cannot run outside a pull request live in `pr-metadata.yml`, which has no
   `workflow_dispatch`.
 - **⚠️ A dispatch of these two does *not* mean the PR is safe to label.**
-  The two workflows produce the six *required* contexts. The presence floor
+  The two workflows produce the eight *required* contexts. The presence floor
   of `merge-train` (`missing`, #1435, #1458) is the required set plus
   `merge_train_gate.FLOOR_NAMES`, the check-runs of every workflow that runs
   on every PR head. The train waits for a floor row that has not reported

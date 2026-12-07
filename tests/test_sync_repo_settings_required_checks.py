@@ -43,7 +43,9 @@ _READS = [["repo", "view"], ["api", f"repos/{_SLUG}/rules/branches/main"]]
 _RULES_READ = ["api", f"repos/{_SLUG}/rules/branches/main", "--paginate"]
 _DESIRED = [
     "secrets-scan", "pattern-scan", "history-scan",
-    "pytest (3.12)", "pytest (3.13)", "test-outcomes",
+    "pytest (3.12)", "pytest (3.13)",
+    "stage0 (3.12)", "stage0 (3.13)",
+    "test-outcomes",
 ]
 
 _FAKE_GH = r"""
@@ -200,8 +202,8 @@ def _with_checks(entries: list[dict[str, object]]) -> list[dict[str, object]]:
 
 
 @pytest.mark.parametrize("flags", [(), ("--dry-run",)])
-def test_dry_run_on_the_recorded_ruleset_shows_no_change(tmp_path: Path, flags: tuple[str, ...]) -> None:
-    proc, calls = _run(tmp_path, _stage(tmp_path), *flags)
+def test_dry_run_on_a_matching_ruleset_shows_no_change(tmp_path: Path, flags: tuple[str, ...]) -> None:
+    proc, calls = _run(tmp_path, _stage(tmp_path, _with_checks([{"context": c} for c in _DESIRED])), *flags)
     assert proc.returncode == 0, proc
     _assert_dry_run_reads(calls)
     assert _checks_section(proc.stdout) == [
@@ -210,6 +212,32 @@ def test_dry_run_on_the_recorded_ruleset_shows_no_change(tmp_path: Path, flags: 
         "API calls --apply makes for the required checks, before any other write:",
         f"  gh api {_RULESET}",
         "  (no PUT while the ruleset's list matches)",
+        f"  gh api repos/{_SLUG}/rules/branches/main --paginate",
+    ]
+
+
+def test_dry_run_on_the_recorded_ruleset_shows_stage0_additions(tmp_path: Path) -> None:
+    proc, calls = _run(tmp_path, _stage(tmp_path), "--dry-run")
+    assert proc.returncode == 0, proc
+    _assert_dry_run_reads(calls)
+    want = json.dumps([{"context": c} for c in _DESIRED], separators=(",", ":"))
+    assert _checks_section(proc.stdout) == [
+        f"Required status checks on main (ruleset {_RULESET_ID}):",
+        "    secrets-scan",
+        "    pattern-scan",
+        "    history-scan",
+        "    pytest (3.12)",
+        "    pytest (3.13)",
+        "  + stage0 (3.12)",
+        "  + stage0 (3.13)",
+        "    test-outcomes",
+        "API calls --apply makes for the required checks, before any other write:",
+        f"  gh api {_RULESET}",
+        f"  gh api -X PUT {_RULESET} --input -",
+        "    body: the GET's name, target, enforcement, conditions, bypass_actors, and rules,",
+        "    with the required_status_checks rule's list set to:",
+        f"    {want}",
+        f"  gh api {_RULESET}",
         f"  gh api repos/{_SLUG}/rules/branches/main --paginate",
     ]
 
@@ -227,6 +255,8 @@ def test_dry_run_prints_the_diff_and_the_exact_calls(tmp_path: Path) -> None:
         "    history-scan",
         "    pytest (3.12)",
         "  + pytest (3.13)",
+        "    stage0 (3.12)",
+        "    stage0 (3.13)",
         "    test-outcomes",
         "  - retired-check",
         "API calls --apply makes for the required checks, before any other write:",
@@ -250,7 +280,7 @@ def test_dry_run_keeps_an_existing_integration_id(tmp_path: Path) -> None:
 
 
 def test_dry_run_reads_only_the_rules_of_the_managed_ruleset(tmp_path: Path) -> None:
-    rules = _recorded_rules()
+    rules = _with_checks([{"context": c} for c in _DESIRED])
     rules.append({
         "type": "required_status_checks",
         "parameters": {"required_status_checks": [{"context": "org-wide-check"}]},

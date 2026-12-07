@@ -1,11 +1,12 @@
 name: nightly-canary
 
 # The full suite on main every night (#1786). `suite` runs the canary legs and
-# a report-only 3.14 leg, `suite-macos` runs a report-only macOS leg, and each
-# leg reruns its failures once. `triage` builds the night's record, checks
-# whether what failed still fails on the last green commit, and bisects the
-# rest. `publish` writes the night to the `test-results` branch. `report` opens,
-# updates and closes the night's `nightly-regression` issues.
+# a report-only 3.14 leg, `suite-macos` runs a report-only macOS leg, `stage0`
+# runs the stage 0 acceptance suite on Python 3.14, `stage0-macos` runs it on
+# macOS, and each leg reruns its failures once. `triage` builds the night's
+# record, checks whether what failed still fails on the last green commit, and
+# bisects the rest. `publish` writes the night to the `test-results` branch.
+# `report` opens, updates and closes the night's `nightly-regression` issues.
 # scripts/nightly_canary.py and scripts/nightly_bisect.py hold the rules, and
 # CONTRIBUTING.md says how to read the results.
 
@@ -244,8 +245,190 @@ jobs:
           path: bundle/
           retention-days: 30
 
+  stage0:
+    name: stage0 (${{ matrix.leg }})
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 70
+    continue-on-error: ${{ !matrix.canary }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - leg: '3.14'
+            canary: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 2
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
+        timeout-minutes: 3
+        with:
+          python-version: ${{ matrix.leg }}
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+      - run: uv sync --frozen --group dev --extra archive
+        timeout-minutes: 5
+      - name: The extras the tests need must be installed, or those tests skip
+        timeout-minutes: 1
+        run: |
+          uv run python - <<'PY'
+          import importlib.metadata
+          import re
+          import tomllib
+          from pathlib import Path
+
+          table = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["optional-dependencies"]
+          for extra in ("archive",):
+              assert table[extra], f"the [{extra}] extra lists no package"
+              for requirement in table[extra]:
+                  name = re.match(r"[A-Za-z0-9._-]+", requirement).group()
+                  print(extra, name, importlib.metadata.version(name))
+          PY
+      # Stage 0 tests wait on lsof to see which processes hold a file or sit
+      # in a folder, and the ubuntu-24.04 image does not ship it.
+      - name: Install lsof for the stage 0 tests
+        timeout-minutes: 2
+        run: command -v lsof || { sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends lsof; }
+      - name: Record the leg's environment
+        timeout-minutes: 1
+        run: uv run python scripts/nightly_canary.py env --out bundle/env.json
+      - name: Run the suite
+        id: suite
+        timeout-minutes: 40
+        continue-on-error: true
+        run: |
+          rc=0
+          uv run pytest tests/stage0 -q -rfEsxX --durations=25 --junitxml=bundle/junit.xml || rc=$?
+          echo "rc=$rc" >> "$GITHUB_OUTPUT"
+      - name: List the failed tests
+        id: failed
+        timeout-minutes: 1
+        if: steps.suite.outputs.rc == '1'
+        run: |
+          rc=0
+          uv run python scripts/nightly_canary.py failed-ids --junit bundle/junit.xml --repo-root . --out bundle/failed-ids.txt --github-output "$GITHUB_OUTPUT" || rc=$?
+          echo "failed-ids exited $rc"
+      - name: Rerun the failed tests once
+        id: rerun
+        if: steps.failed.outputs.rerun == 'true'
+        timeout-minutes: 5
+        continue-on-error: true
+        run: |
+          rc=0
+          uv run pytest @bundle/failed-ids.txt -p no:cacheprovider -q --junitxml=bundle/rerun.xml || rc=$?
+          echo "rc=$rc" >> "$GITHUB_OUTPUT"
+      - name: Sort the red tests into flaky and confirmed
+        timeout-minutes: 1
+        env:
+          SUITE_RC: ${{ steps.suite.outputs.rc }}
+          RERAN: ${{ steps.failed.outputs.rerun }}
+          RERUN_RC: ${{ steps.rerun.outputs.rc }}
+        run: |
+          set -euo pipefail
+          args=(--rc "${SUITE_RC:-124}" --junit bundle/junit.xml --out bundle/verdict.json)
+          if [ "$RERAN" = true ]; then
+            args+=(--rerun bundle/rerun.xml --rerun-rc "${RERUN_RC:-124}")
+          fi
+          uv run python scripts/nightly_canary.py verdict "${args[@]}"
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        timeout-minutes: 2
+        with:
+          name: nightly-stage0-${{ matrix.leg }}-${{ github.sha }}-a${{ github.run_attempt }}
+          path: bundle/
+          retention-days: 30
+
+  stage0-macos:
+    if: github.ref == 'refs/heads/main'
+    runs-on: macos-15
+    timeout-minutes: 75
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 2
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
+        timeout-minutes: 3
+        with:
+          python-version: '3.13'
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+      - run: uv sync --frozen --group dev --extra archive
+        timeout-minutes: 5
+      - name: The extras the tests need must be installed, or those tests skip
+        timeout-minutes: 1
+        run: |
+          uv run python - <<'PY'
+          import importlib.metadata
+          import re
+          import tomllib
+          from pathlib import Path
+
+          table = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["optional-dependencies"]
+          for extra in ("archive",):
+              assert table[extra], f"the [{extra}] extra lists no package"
+              for requirement in table[extra]:
+                  name = re.match(r"[A-Za-z0-9._-]+", requirement).group()
+                  print(extra, name, importlib.metadata.version(name))
+          PY
+      # macOS ships /usr/sbin/lsof natively; `command -v lsof` succeeds without apt-get.
+      - name: Install lsof for the stage 0 tests
+        timeout-minutes: 2
+        run: command -v lsof || { sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends lsof; }
+      - name: Record the leg's environment
+        timeout-minutes: 1
+        run: uv run python scripts/nightly_canary.py env --out bundle/env.json
+      - name: Run the suite
+        id: suite
+        timeout-minutes: 45
+        continue-on-error: true
+        run: |
+          rc=0
+          uv run pytest tests/stage0 -q -rfEsxX --durations=25 --junitxml=bundle/junit.xml || rc=$?
+          echo "rc=$rc" >> "$GITHUB_OUTPUT"
+      - name: List the failed tests
+        id: failed
+        timeout-minutes: 1
+        if: steps.suite.outputs.rc == '1'
+        run: |
+          rc=0
+          uv run python scripts/nightly_canary.py failed-ids --junit bundle/junit.xml --repo-root . --out bundle/failed-ids.txt --github-output "$GITHUB_OUTPUT" || rc=$?
+          echo "failed-ids exited $rc"
+      - name: Rerun the failed tests once
+        id: rerun
+        if: steps.failed.outputs.rerun == 'true'
+        timeout-minutes: 5
+        continue-on-error: true
+        run: |
+          rc=0
+          uv run pytest @bundle/failed-ids.txt -p no:cacheprovider -q --junitxml=bundle/rerun.xml || rc=$?
+          echo "rc=$rc" >> "$GITHUB_OUTPUT"
+      - name: Sort the red tests into flaky and confirmed
+        timeout-minutes: 1
+        env:
+          SUITE_RC: ${{ steps.suite.outputs.rc }}
+          RERAN: ${{ steps.failed.outputs.rerun }}
+          RERUN_RC: ${{ steps.rerun.outputs.rc }}
+        run: |
+          set -euo pipefail
+          args=(--rc "${SUITE_RC:-124}" --junit bundle/junit.xml --out bundle/verdict.json)
+          if [ "$RERAN" = true ]; then
+            args+=(--rerun bundle/rerun.xml --rerun-rc "${RERUN_RC:-124}")
+          fi
+          uv run python scripts/nightly_canary.py verdict "${args[@]}"
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        timeout-minutes: 2
+        with:
+          name: nightly-stage0-macos-3.13-${{ github.sha }}-a${{ github.run_attempt }}
+          path: bundle/
+          retention-days: 30
+
   triage:
-    needs: [suite, suite-macos]
+    needs: [suite, suite-macos, stage0, stage0-macos]
     # `!cancelled()` so a red leg reaches its record, while a manual cancel still
     # stops the run. The ref test because a skipped `suite` does not skip this
     # job under `!cancelled()`.
@@ -303,6 +486,7 @@ jobs:
           fi
           python3 scripts/nightly_canary.py record \
             --leg 3.12=bundles:canary --leg 3.13=bundles:canary --leg 3.14=bundles:extra --leg macos-3.13=bundles:extra \
+            --leg stage0-3.14=bundles:extra --leg stage0-macos-3.13=bundles:extra \
             --sha "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT" \
             --created-at "$created_at" --canary-legs 3.12,3.13 --out night/record.json
       # `ls-remote` exits 2 when the branch does not exist, the first night. Any
@@ -505,7 +689,7 @@ jobs:
           retention-days: 30
 
   publish:
-    needs: [suite, suite-macos, triage]
+    needs: [suite, suite-macos, stage0, stage0-macos, triage]
     if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -596,7 +780,7 @@ jobs:
           fi
 
   report:
-    needs: [suite-macos, publish]
+    needs: [suite-macos, stage0-macos, publish]
     # `!cancelled()` so a failed `suite`, `triage` or `publish` still reports, and
     # a night with no record opens its issue. The ref test because a skipped
     # `publish` does not skip this job under `!cancelled()`, and a dispatch from a

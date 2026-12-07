@@ -406,7 +406,7 @@ jobs:
   # nightly on main will write records to a `test-results` branch, which
   # then replaces this walk as the baseline source.
   test-outcomes:
-    needs: pytest
+    needs: [pytest, stage0]
     # `!cancelled()` so a red leg still gets its record: the diff of a
     # failing run is the one that explains what changed. Not `always()`,
     # which would still start this job after `concurrency` cancels the run
@@ -448,6 +448,13 @@ jobs:
           pattern: junit-*-${{ github.sha }}
           merge-multiple: true
           path: current
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        continue-on-error: true
+        timeout-minutes: 1
+        with:
+          pattern: stage0-junit-*-${{ github.sha }}
+          merge-multiple: true
+          path: current
       # The script is standard library only and runs on the image's own
       # python3, so the job does not pay for `uv sync`. A test pins that.
       - name: Build this run's record
@@ -461,6 +468,8 @@ jobs:
           python3 scripts/test_outcome_record.py record \
               --junit 3.12=current/junit-3.12.xml \
               --junit 3.13=current/junit-3.13.xml \
+              --stage0-junit 3.12=current/stage0-junit-3.12.xml \
+              --stage0-junit 3.13=current/stage0-junit-3.13.xml \
               --sha "$HEAD_SHA" --out current-record.json
       - name: Find the last green record on main
         continue-on-error: true
@@ -496,20 +505,25 @@ jobs:
         env:
           FULL_SUITE: ${{ needs.pytest.outputs.full_suite }}
           JOB_RESULT: ${{ needs.pytest.result }}
+          STAGE0_RAN: ${{ needs.stage0.outputs.stage0_ran }}
+          STAGE0_RESULT: ${{ needs.stage0.result }}
         run: |
           python3 scripts/test_outcome_record.py diff \
               --current current-record.json --baseline baseline-record.json \
               --full-suite "$FULL_SUITE" --pytest-result "$JOB_RESULT" \
+              --stage0-ran "$STAGE0_RAN" --stage0-result "$STAGE0_RESULT" \
               --allowlist .github/test-outcome-allowlist.txt \
               --summary "$GITHUB_STEP_SUMMARY" --block
 
   # Stage 0 (#2034) acceptance suite in its own parallel matrix so neither
-  # `pytest` nor `stage0` hits the 30-minute per-job timeout. Runs on the same
-  # pinned image and Python versions as `pytest`, and gates on code/stage0
-  # paths or manual dispatch.
+  # `pytest` nor `stage0` hits its per-job timeout. Runs on the same pinned
+  # image and Python versions as `pytest`, and gates on code/stage0 paths or
+  # manual dispatch.
   stage0:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
+    outputs:
+      stage0_ran: ${{ steps.filter.outputs.stage0 == 'true' || github.event_name == 'workflow_dispatch' }}
     strategy:
       fail-fast: false
       matrix:

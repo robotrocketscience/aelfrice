@@ -697,7 +697,7 @@ def test_stage0_job_mirrors_pytest_matrix_image_and_reporting() -> None:
     assert "name" not in keys, keys
     assert "continue-on-error" not in keys, keys
     assert keys.get("runs-on") == "ubuntu-24.04", keys
-    assert keys.get("timeout-minutes") == "30", keys
+    assert keys.get("timeout-minutes") == "45", keys
     strategy = [line.strip() for line in _block("strategy", 4, "stage0")]
     key, values = _matrix("stage0")
     assert (key, values) == _matrix(), (key, values)
