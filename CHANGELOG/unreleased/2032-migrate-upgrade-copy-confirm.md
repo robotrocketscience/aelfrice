@@ -1,7 +1,0 @@
-### Added
-
-- **`aelf migrate --upgrade` upgrades the active store on a sibling copy, prints a before-and-after report, and swaps it in only after confirmation ([#2032](https://github.com/robotrocketscience/aelfrice/issues/2032)).** Running `aelf migrate --upgrade` snapshots the resolved store via SQLite's online backup API into a sibling temporary directory, opens that copy to apply pending schema migrations and one-shot passes, checkpoints it into a standalone database file, and prints before-and-after counts for beliefs, edges, corroborations, tables, belief columns, schema markers, and file size. Answering `n` discards the staged copy, exits 0, and leaves the original store file byte-identical; answering `y` or passing `--yes` acquires an exclusive SQLite lock, verifies the schema and every table's rows match the backup snapshot so no concurrent insert or update is lost, tears down any WAL sidecar under that lock, and installs the upgraded copy atomically via SQLite page-level backup. Closed stdin without `--yes` or a concurrent store modification aborts with exit code 1 and leaves the original store intact.
-  On by default: yes (available on `aelf migrate --upgrade`).
-  Hook path: not reached by hooks; CLI-only command.
-  Measured on: synthetic v1.0 legacy, WAL-active, concurrent-insert and concurrent-update, symlink, and current temporary stores in `tests/test_migrate_upgrade_2032.py` and `tests/test_spec_intended_design.py`.
-  Precision: not a labeling feature.

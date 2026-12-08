@@ -4,7 +4,7 @@ This page is the maintainer's reference for cutting a new version.
 
 ## Versioning
 
-aelfrice uses semantic versioning (semver), and the current line is v5.x. The project no longer cuts the historical `0.x.y` milestones on the v1.0 path. The pre-v1.0 surface guarantees do not apply. For the historical record, see `CHANGELOG/v0.md`.
+aelfrice uses semantic versioning (semver), and the current line is v6.x. The project no longer cuts the historical `0.x.y` milestones on the v1.0 path. The pre-v1.0 surface guarantees do not apply. For the historical record, see `CHANGELOG/v0.md`.
 
 ## Cut a release
 

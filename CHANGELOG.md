@@ -12,7 +12,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 | Line  | File                                  | Status     |
 | ----- | ------------------------------------- | ---------- |
-| v5.x  | [`CHANGELOG/v5.md`](CHANGELOG/v5.md)  | current    |
+| v6.x  | [`CHANGELOG/v6.md`](CHANGELOG/v6.md)  | current    |
+| v5.x  | [`CHANGELOG/v5.md`](CHANGELOG/v5.md)  | archived   |
 | v4.x  | [`CHANGELOG/v4.md`](CHANGELOG/v4.md)  | archived   |
 | v3.x  | [`CHANGELOG/v3.md`](CHANGELOG/v3.md)  | archived   |
 | v2.x  | [`CHANGELOG/v2.md`](CHANGELOG/v2.md)  | archived   |
@@ -25,7 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   [`CHANGELOG/unreleased/`](CHANGELOG/unreleased/), named `<issue>-<slug>.md`.
   One entry per file: two PRs adding entries touch two different paths, so
   they cannot conflict. Do **not** edit the `[Unreleased]` block of the
-  current major's file ([`CHANGELOG/v5.md`](CHANGELOG/v5.md) at present) —
+  current major's file ([`CHANGELOG/v6.md`](CHANGELOG/v6.md) at present) —
   every open PR collides in it.
 - On release, `scripts/collate_changelog.py` folds both surfaces — any
   remaining `[Unreleased]` block content and every entry file — into a dated

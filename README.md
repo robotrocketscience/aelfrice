@@ -40,7 +40,7 @@ aelfrice supports the `claude` CLI fully. Codex support works but isn't yet on p
 - Codex shows no status line when aelfrice runs.
 - Codex doesn't get the git commit hook.
 
-[#1812](https://github.com/robotrocketscience/aelfrice/issues/1812) tracks these gaps. Gemini CLI and Antigravity aren't supported yet.
+[#1812](https://github.com/robotrocketscience/aelfrice/issues/1812) tracks these gaps. Gemini CLI isn't supported; Antigravity support ships via `aelf setup --host antigravity`.
 
 You install aelfrice once on each machine, then onboard each project.
 

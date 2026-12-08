@@ -1,8 +1,0 @@
-### Fixed
-
-- **Every compaction restores locked rules first, then core beliefs ([#2039](https://github.com/robotrocketscience/aelfrice/issues/2039)).** On `SessionStart` with `source == "compact"`, the hook emitted only locked beliefs in `<aelfrice-baseline>` followed by `<aelfrice-rebuild>` of recent turns and turn-matched hits, so unlocked core beliefs that the recent turns did not mention were missing after compaction. Post-compaction `SessionStart` now selects unlocked core beliefs through the same qualification rule, admission gate (#1638), posterior-descending order, and `AELFRICE_SESSION_START_CORE_BUDGET` cap (default 1,500 tokens) as the first-prompt `<core>` lane, and emits them in a `<core>` section inside `<aelfrice-baseline>` after the locked rules and before any `<aelfrice-rebuild>` block. Because `<aelfrice-baseline>` is emitted first inside the 9,500-character hook output limit, `<aelfrice-rebuild>` uses the room left after locks and `<core>`. Non-compact `SessionStart` (`startup`, `resume`, or empty source) continues to emit locked rules only. Under the block ceiling and the 9,500-character payload limit, `_write_memory_block` sheds `<core>` entries tail-first before touching locked rules and excludes dropped core IDs alongside omitted lock IDs from the injection epoch ledger and hook audit record.
-
-  - On by default: yes. Every post-compaction `SessionStart` (`source == "compact"`) includes `<core>` beliefs after locked rules by default, even when no recent turns are logged or `[rebuilder] trigger_mode = "manual"`.
-  - Hook path: SessionStart (`source == "compact"`), via `aelfrice.hook.session_start` and `_retrieve_compaction_baseline_with_block`.
-  - Measured on: nothing measured.
-  - Precision: not a labeling feature.
