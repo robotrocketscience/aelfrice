@@ -27,8 +27,8 @@ jobs:
   publish:
     runs-on: ubuntu-latest
     environment: pypi
-    # The v5.1.0 and v5.1.1 runs took 14 minutes, nearly all of it pytest.
-    timeout-minutes: 30
+    # Increased from 30m: the v6.0.0 serial suite exceeded 30m before ignoring e2e/stage0.
+    timeout-minutes: 45
     steps:
       - uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
         with:
@@ -60,7 +60,9 @@ jobs:
       # shipped the `.hypothesis/` cache this job's pytest wrote. A failed
       # test still stops the job before attestation and upload.
       - run: uv build
-      - run: uv run pytest tests/ -q
+      # `tests/e2e` and `tests/stage0` run as dedicated required PR checks on `main`
+      # (matching `ci.yml`), so skip them here to keep publish well under 45 minutes.
+      - run: uv run pytest tests/ --ignore=tests/e2e --ignore=tests/stage0 -q
       - uses: actions/attest-build-provenance@ef244123eb79f2f7a7e75d99086184180e6d0018 # v1.4.4
         with:
           subject-path: 'dist/*'

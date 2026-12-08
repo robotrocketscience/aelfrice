@@ -446,7 +446,7 @@ def test_publish_job_settings() -> None:
             f"job {job_id} has no timeout-minutes"
         )
     text = _publish_text()
-    assert re.search(r"^    timeout-minutes:\s*30\s*$", text, re.M)
+    assert re.search(r"^    timeout-minutes:\s*45\s*$", text, re.M)
     steps = _steps(_jobs(text)["publish"])
     for step in steps:
         if "actions/checkout@" in step:
