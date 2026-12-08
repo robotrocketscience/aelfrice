@@ -212,3 +212,4 @@
 {"date":"2026-12-05","sha":"3a9473acc480cf2dc31a4fd952e279a31c507398","replay_full_equality_result":"pass","total_log_rows":83,"mismatched":0,"derived_orphan":0,"edge_set_divergence":0,"mutable_divergence":0}
 {"date":"2026-12-06","sha":"3a9473acc480cf2dc31a4fd952e279a31c507398","replay_full_equality_result":"pass","total_log_rows":83,"mismatched":0,"derived_orphan":0,"edge_set_divergence":0,"mutable_divergence":0}
 {"date":"2026-12-07","sha":"23c8d6269c939d579891b2cfc9f80ebe85d29623","replay_full_equality_result":"pass","total_log_rows":83,"mismatched":0,"derived_orphan":0,"edge_set_divergence":0,"mutable_divergence":0}
+{"date":"2026-12-08","sha":"6cca74db7119af3ed5b9a98c676777f550af3f9a","replay_full_equality_result":"pass","total_log_rows":83,"mismatched":0,"derived_orphan":0,"edge_set_divergence":0,"mutable_divergence":0}
