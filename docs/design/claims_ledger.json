@@ -30,7 +30,7 @@
     {
       "id": "C03-onboard-docs-code-commits",
       "source": "README.md",
-      "claim": "/aelf:onboard adds your docs, docstrings, and recent commit subjects.",
+      "claim": "/aelf:onboard adds your docs, docstrings, recent commit subjects, and past session transcripts.",
       "test": "tests/test_spec_intended_design.py::test_onboarding_reads_docs_and_code",
       "mutant": {
         "file": "src/aelfrice/scanner.py",
@@ -85,7 +85,7 @@
     {
       "id": "C08-setup-claude-hooks",
       "source": "README.md",
-      "claim": "aelfrice supports the claude CLI fully.",
+      "claim": "aelfrice supports the claude CLI fully and Antigravity via --host antigravity.",
       "test": "tests/test_cli_setup.py::test_setup_default_on_auto_capture_writes_all_hooks",
       "mutant": {
         "file": "src/aelfrice/setup.py",
@@ -107,7 +107,7 @@
     {
       "id": "C10-setup-git-commit-hook",
       "source": "README.md",
-      "claim": "On the claude CLI, aelf setup adds a git commit hook only to the repository you run it in.",
+      "claim": "On the claude CLI, aelf setup adds a git commit hook only to the repository you run it in, and the commit hook stores nothing.",
       "test": "tests/test_commit_ingest_git_hook_1698.py::test_install_creates_an_executable_hook",
       "mutant": {
         "file": "src/aelfrice/setup.py",
@@ -118,7 +118,7 @@
     {
       "id": "C11-lock-command",
       "source": "README.md",
-      "claim": "/aelf:lock <text> Locks a belief as ground truth for every prompt.",
+      "claim": "/aelf:lock <text> Locks a belief as ground truth for every prompt (aelf lock also supports --trigger and --propose-trigger / --approve-trigger).",
       "test": "tests/test_cli.py::test_lock_inserts_locked_belief",
       "mutant": {
         "file": "src/aelfrice/cli.py",
@@ -151,7 +151,7 @@
     {
       "id": "C14-status-command",
       "source": "README.md",
-      "claim": "/aelf:status Shows the store in use, the rule that chose it, and counts of beliefs, threads, locks, feedback, and phantoms.",
+      "claim": "/aelf:status Shows the store in use, the rule that chose it, counts of beliefs, threads, locks, feedback, and phantoms, and a 7-day per-store feature table.",
       "test": "tests/test_cli.py::test_status_now_aliases_stats",
       "mutant": {
         "file": "src/aelfrice/cli.py",
@@ -1104,6 +1104,138 @@
         "old": "    lines.append(\"fix: run 'aelf doctor hooks --fix' to collapse them.\")",
         "new": "    lines.append(\"fix: run 'aelf doctor --prune' to collapse them.\")"
       }
+    },
+    {
+      "id": "C51-manual-only-locking",
+      "source": "README.md",
+      "claim": "Nothing locks a belief automatically: a belief becomes ground truth only when you lock it with /aelf:lock (or approve a proposed trigger with aelf lock --approve-trigger).",
+      "test": "tests/test_lock_overflow_block_no_autolock_2041.py::test_stop_hook_subprocess_never_autolocks_even_with_env_set",
+      "mutant": {
+        "file": "src/aelfrice/hook.py",
+        "old": "                    block = _format_stop_prompt(candidates)\n                    if block:",
+        "new": "                    block = \"\"\n                    if block:"
+      }
+    },
+    {
+      "id": "C52-session-start-trusted",
+      "source": "README.md",
+      "claim": "At non-compaction session starts, aelf-session-start-hook emits locked rules followed by the most-trusted unlocked memories.",
+      "test": "tests/test_hook_session_start_trusted_2037.py::test_session_start_emits_locks_then_trusted_by_posterior[startup]",
+      "mutant": {
+        "file": "src/aelfrice/hook.py",
+        "old": "                trusted_hits = _filter_session_exclusions(\n                    _retrieve_session_start_trusted_beliefs({h.id for h in hits}),\n                    session_id,\n                )",
+        "new": "                trusted_hits = []"
+      }
+    },
+    {
+      "id": "C53-kind-compression-prompt-hook",
+      "source": "README.md",
+      "claim": "On each prompt, the prompt hook keeps decisions (requirement), preferences (preference), and locked rules whole and shrinks looser kinds (factual, correction, speculative) to their first sentence plus the belief ID so more memories fit in the prompt budget.",
+      "test": "tests/test_hook_kind_compression_2038.py::test_hook_pack_keeps_decision_and_preference_whole_and_fills_freed_room",
+      "mutant": {
+        "file": "src/aelfrice/compression.py",
+        "old": "    rendered = _first_sentence(belief.content)",
+        "new": "    rendered = belief.content"
+      }
+    },
+    {
+      "id": "C54-session-fade-stop",
+      "source": "README.md",
+      "claim": "Unlocked beliefs retrieved during a session without direct positive use feedback fade on Stop (aelf-stop-hook drops their score once per session unless reverted by feedback), while locked rules never fade.",
+      "test": "tests/test_session_fade_2040.py::test_unused_retrieved_belief_fades_while_used_and_locked_do_not",
+      "mutant": {
+        "file": "src/aelfrice/feedback.py",
+        "old": "    if not session_id or delta <= 0.0 or not _session_fade_enabled(env):\n        return []",
+        "new": "    return []"
+      }
+    },
+    {
+      "id": "C55-lock-triggers-and-approvals",
+      "source": "README.md",
+      "claim": "Locks can carry --trigger conditions (word:phrase, action:pattern, or next-action), fire only when matched, print at most once per hook output, and wait for aelf lock --approve-trigger before agent proposals (--propose-trigger) take effect.",
+      "test": "tests/test_lock_triggers_2043.py::test_lock_trigger_fires_on_prompt_and_action_helpers",
+      "mutant": {
+        "file": "src/aelfrice/lock_triggers.py",
+        "old": "    trigger = LockTrigger.from_json(raw_trigger)\n    if trigger is None:\n        return True\n    return prompt_matches(trigger, prompt)",
+        "new": "    return False"
+      }
+    },
+    {
+      "id": "C56-pretooluse-lock-guard",
+      "source": "README.md",
+      "claim": "Before mutating or executing tool calls, PreToolUse (aelf-search-tool-hook) checks active prohibitive user locks and blocks violations across Bash, Edit, Write, MultiEdit, NotebookEdit, and Antigravity file/shell tools.",
+      "test": "tests/test_aelf_setup_lock_guard_edit.py::test_hook_search_tool_main_blocks_edit_write_tools_and_skips_search_injection",
+      "mutant": {
+        "file": "src/aelfrice/hook_search_tool.py",
+        "old": "        rc = _check_action_lock_violation(payload, serr, host=host)\n        if rc != 0:\n            return rc",
+        "new": "        rc = 0\n        if rc != 0:\n            return rc"
+      }
+    },
+    {
+      "id": "C57-antigravity-setup-hooks",
+      "source": "README.md",
+      "claim": "Running aelf setup --host antigravity writes the named aelfrice hook into $ANTIGRAVITY_HOME/hooks.json (or ~/.gemini/config/hooks.json) while preserving unrelated named hooks, installs Antigravity skills, emits injectSteps envelopes for SessionStart and PreInvocation, and blocks prohibited PreToolUse calls with a deny decision.",
+      "test": "tests/test_host_antigravity.py::test_antigravity_hooks_end_to_end_session_preinvocation_pretool_stop",
+      "mutant": {
+        "file": "src/aelfrice/hook_payload.py",
+        "old": "    if norm in (\"block\", \"deny\"):\n        mapped = \"deny\"",
+        "new": "    if False:\n        mapped = \"deny\""
+      }
+    },
+    {
+      "id": "C58-backfill-command",
+      "source": "README.md",
+      "claim": "aelf backfill Applies two-pass relabeling to a random batch of active, unlocked, non-speculative beliefs.",
+      "test": "tests/test_backfill_2031.py::test_select_batch_excludes_locked_retired_and_speculative",
+      "mutant": {
+        "file": "src/aelfrice/backfill.py",
+        "old": "    eligible = store.list_unlocked_active_beliefs()",
+        "new": "    eligible = []"
+      }
+    },
+    {
+      "id": "C59-migrate-upgrade-command",
+      "source": "README.md",
+      "claim": "aelf migrate --upgrade Upgrades the active store on a sibling copy, prints a before-and-after report, and swaps it in only after confirmation.",
+      "test": "tests/test_migrate_upgrade_2032.py::test_confirm_swaps_upgraded_copy_and_preserves_rows",
+      "mutant": {
+        "file": "src/aelfrice/migrate.py",
+        "old": "                src_conn.backup(dst_conn)",
+        "new": "                pass"
+      }
+    },
+    {
+      "id": "C60-resolve-command",
+      "source": "README.md",
+      "claim": "aelf resolve Resolves contradicting pairs with SUPERSEDES and RESOLVES edges.",
+      "test": "tests/test_resolves_from_contradiction_1658.py::test_resolution_writes_supersedes_and_resolves_winner_to_loser",
+      "mutant": {
+        "file": "src/aelfrice/contradiction.py",
+        "old": "        supersedes_created = existing is None and store.insert_edge(Edge(\n            src=winner.id,\n            dst=loser.id,\n            type=EDGE_SUPERSEDES,\n            weight=SUPERSEDES_WEIGHT,\n        ))",
+        "new": "        supersedes_created = False"
+      }
+    },
+    {
+      "id": "C61-doctor-clean-commit-triples",
+      "source": "README.md",
+      "claim": "aelf doctor --clean-commit-triples Deletes legacy commit-triple edges and unprotected stub beliefs (undoable with --restore-commit-triples).",
+      "test": "tests/test_remove_implements_tests_2051.py::test_ac1_cleanup_deletes_triple_rows_keeps_protected_prints_before_write_and_undoes",
+      "mutant": {
+        "file": "src/aelfrice/commit_triple_cleanup.py",
+        "old": "        if b.lock_level == LOCK_USER:\n            kept_locked.append(b.id)\n            continue",
+        "new": "        if False:\n            kept_locked.append(b.id)\n            continue"
+      }
+    },
+    {
+      "id": "C62-implements-tests-removed",
+      "source": "README.md",
+      "claim": "IMPLEMENTS and TESTS edges were removed in v6.0.0; legacy stores containing them still read cleanly, and aelf doctor --clean-commit-triples removes those legacy commit-triple rows.",
+      "test": "tests/test_remove_implements_tests_2051.py::test_ac1_cleanup_deletes_triple_rows_keeps_protected_prints_before_write_and_undoes",
+      "mutant": {
+        "file": "src/aelfrice/commit_triple_cleanup.py",
+        "old": "        if b.lock_level == LOCK_USER:\n            kept_locked.append(b.id)\n            continue",
+        "new": "        if False:\n            kept_locked.append(b.id)\n            continue"
+      }
     }
   ],
   "non_claims": [
@@ -1129,7 +1261,7 @@
     },
     {
       "source": "README.md",
-      "text": "/aelf:wonder writes it.",
+      "text": "/aelf:wonder writes it (or /aelf:onboard when marked by a subagent).",
       "reason": "Brief cross-reference inside the speculative row; behavior is covered by C19-wonder-command."
     },
     {

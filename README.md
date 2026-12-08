@@ -12,8 +12,8 @@
 
 **aelfrice gives an AI coding agent a local memory: before the model reads each prompt, a hook adds your locked beliefs and the best-ranked matches to it.** An agent forgets your corrections between sessions, so you repeat them. A belief is one statement that aelfrice has stored.
 
-- aelfrice stores sentences from your prompts as beliefs. `/aelf:onboard` adds your docs, docstrings, and recent commit subjects. The git hook that `aelf setup` installs runs after each commit and stores nothing.
-- By default, a belief becomes ground truth only when you lock it with `/aelf:lock`.
+- aelfrice stores sentences from your prompts as beliefs. `/aelf:onboard` adds your docs, docstrings, recent commit subjects, and past session transcripts. The git hook that `aelf setup` installs runs after each commit and stores nothing.
+- Nothing locks a belief automatically: a belief becomes ground truth only when you lock it with `/aelf:lock` (or approve a proposed trigger with `aelf lock --approve-trigger`).
 - Retrieval uses an entity index and BM25 over local SQLite and needs no account, telemetry, embeddings, or LLM.
 
 By default, aelfrice checks PyPI for updates and runs your `claude` CLI in the background to label new core beliefs, and `/aelf:onboard` classifies with your agent's model. See the [privacy document](docs/user/PRIVACY.md).
@@ -24,6 +24,10 @@ Each belief records its source, type, and Bayesian confidence score. Every 12 lo
 
 `/aelf:confirm` and `aelf feedback` change a belief's confidence, as does praise such as "perfect" for an answer it informed. Complaints such as "that's wrong" count only with [negative sentiment feedback](docs/user/CONFIG.md) on.
 
+At non-compaction session starts, `aelf-session-start-hook` emits locked rules followed by the most-trusted unlocked memories. On each prompt, the prompt hook keeps decisions (`requirement`), preferences (`preference`), and locked rules whole and shrinks looser kinds (`factual`, `correction`, `speculative`) to their first sentence plus the belief ID so more memories fit in the prompt budget. Unlocked beliefs retrieved during a session without direct positive use feedback fade on Stop (`aelf-stop-hook` drops their score once per session unless reverted by feedback), while locked rules never fade. Once confidence moves on evidence, the prompt hook enables an unseen-memory exploration slot automatically.
+
+Locks can carry `--trigger` conditions (`word:phrase`, `action:pattern`, or `next-action`), fire only when matched, print at most once per hook output, and wait for `aelf lock --approve-trigger` before agent proposals (`--propose-trigger`) take effect. When locks exceed the hook character limit, `UserPromptSubmit` and `PreToolUse` rank overflowing locks by relevance so rules closest to the prompt stay. Before mutating or executing tool calls, `PreToolUse` (`aelf-search-tool-hook`) checks active prohibitive user locks and blocks violations across `Bash`, `Edit`, `Write`, `MultiEdit`, `NotebookEdit`, and Antigravity file/shell tools.
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/how-it-works-dark.png">
@@ -33,14 +37,14 @@ Each belief records its source, type, and Bayesian confidence score. Every 12 lo
 
 ## Installation
 
-aelfrice supports the `claude` CLI fully. Codex support works but isn't yet on par with the `claude` CLI:
+aelfrice supports the `claude` CLI fully and Antigravity via `--host antigravity`. Codex support works via `--host codex` but isn't yet on par with the `claude` CLI:
 
 - Codex keeps hook output over about 2,500 tokens in a file and gives the model only a preview, so a large memory block can reach the model cut short.
 - A forked Codex thread gets no baseline block of your locked rules.
 - Codex shows no status line when aelfrice runs.
 - Codex doesn't get the git commit hook.
 
-[#1812](https://github.com/robotrocketscience/aelfrice/issues/1812) tracks these gaps. Gemini CLI isn't supported; Antigravity support ships via `aelf setup --host antigravity`.
+[#1812](https://github.com/robotrocketscience/aelfrice/issues/1812) tracks the Codex gaps. Running `aelf setup --host antigravity` writes the named `aelfrice` hook into `$ANTIGRAVITY_HOME/hooks.json` (or `~/.gemini/config/hooks.json`) while preserving unrelated named hooks, installs Antigravity skills, emits `injectSteps` envelopes for `SessionStart` and `PreInvocation`, and blocks prohibited `PreToolUse` calls with a `deny` decision. Gemini CLI isn't supported.
 
 You install aelfrice once on each machine, then onboard each project.
 
@@ -63,7 +67,7 @@ Run these commands in a terminal, from any folder:
    aelf setup
    ```
 
-   This adds the hooks and `/aelf:` commands for every project on the machine. On Codex, run `aelf setup --host codex` instead, then trust the hooks with `/hooks`. Codex uses `$aelf-*` in place of `/aelf:`.
+   This adds the hooks and `/aelf:` commands for every project on the machine. On Antigravity, run `aelf setup --host antigravity` instead; on Codex, run `aelf setup --host codex`, then trust the hooks with `/hooks`. Codex uses `$aelf-*` in place of `/aelf:`.
 
 To have your agent run these steps, paste this prompt into it, then exit and start a new session:
 
@@ -94,9 +98,9 @@ Install aelfrice from github.com/robotrocketscience/aelfrice for all my projects
    /aelf:lock never push directly to main
    ```
 
-aelfrice then runs without further commands. To check the install, run `/aelf:doctor` (`aelf doctor --host codex` on Codex). The [installation guide](docs/user/INSTALL.md) covers every option.
+aelfrice then runs without further commands. To check the install, run `/aelf:doctor` (`aelf doctor --host antigravity` on Antigravity, `aelf doctor --host codex` on Codex). The [installation guide](docs/user/INSTALL.md) covers every option.
 
-Each git repository keeps its own store, in its `.git` folder. Folders outside git share one store at `~/.aelfrice/memory.db`. On the `claude` CLI, `aelf setup` adds a git commit hook only to the repository you run it in. The hook stores nothing yet. Codex doesn't get this hook.
+Each git repository keeps its own store, in its `.git` folder. Folders outside git share one store at `~/.aelfrice/memory.db`. On the `claude` CLI, `aelf setup` adds a git commit hook only to the repository you run it in, and the commit hook stores nothing. Codex and Antigravity don't get this hook.
 
 <p align="center"><img src="docs/assets/retrieval-lanes.png" width="88%" alt="An illustrative schematic of the retrieval lanes of aelfrice over a belief graph: locked beliefs pinned at the query, keyword seeds from full-text search spreading outward, an optional typed-edge graph walk, and a structural lane for marker queries."></p>
 
@@ -104,11 +108,11 @@ Each git repository keeps its own store, in its `.git` folder. Folders outside g
 
 | Command | Does | Use when |
 |---|---|---|
-| `/aelf:lock <text>` | Locks a belief as ground truth for every prompt. | Must always hold. |
+| `/aelf:lock <text>` | Locks a belief as ground truth for every prompt (`aelf lock` also supports `--trigger` and `--propose-trigger` / `--approve-trigger`). | Must always hold. |
 | `/aelf:search <query>` | Lists matches, locks first. A hook also runs it on the agent's Grep, Glob, WebSearch, WebFetch, and Bash `grep` or `rg` calls and appends the results. | Checking a topic. |
 | `/aelf:locked` | Lists locked beliefs. | Reviewing locks. |
 | `/aelf:onboard <path>` | Scans a project and stores what it learns. | New project. |
-| `/aelf:status` | Shows the store in use, the rule that chose it, and counts of beliefs, threads, locks, feedback, and phantoms. | Health check. |
+| `/aelf:status` | Shows the store in use, the rule that chose it, counts of beliefs, threads, locks, feedback, and phantoms, and a 7-day per-store feature table. | Health check. |
 | `/aelf:doctor` | Checks hooks and store; exits nonzero on failure. | After setup, or no injection. |
 | `/aelf:unlock <id>` | Removes a belief's lock. | Lock no longer applies. |
 | `/aelf:confirm <id>` | Raises a belief's confidence without locking it. | Proved right, but not a rule to lock. |
@@ -146,6 +150,15 @@ Each git repository keeps its own store, in its `.git` folder. Folders outside g
 
 The [command reference](docs/user/COMMANDS.md) lists the terminal form of each command, such as `aelf lock "..."`.
 
+### Terminal maintenance commands
+
+| Command | Does | Use when |
+|---|---|---|
+| `aelf backfill` | Applies two-pass relabeling to a random batch of active, unlocked, non-speculative beliefs. | Updating stored belief types. |
+| `aelf migrate --upgrade` | Upgrades the active store on a sibling copy, prints a before-and-after report, and swaps it in only after confirmation. | Upgrading the store schema. |
+| `aelf resolve` | Resolves contradicting pairs with `SUPERSEDES` and `RESOLVES` edges. | Settling conflicts. |
+| `aelf doctor --clean-commit-triples` | Deletes legacy commit-triple edges and unprotected stub beliefs (undoable with `--restore-commit-triples`). | Cleaning pre-v6 commit triples. |
+
 ## Belief types and edges
 
 <p align="center">
@@ -163,7 +176,7 @@ Every belief has one type. A rule-based classifier types transcript text; `/aelf
 | `correction` | A fix to something said earlier. | The correction detector matches it. A sentence that also states a rule is a correction only when it announces one, with a word such as "actually" or "instead", a reference such as "we agreed", or a leading "No,". |
 | `requirement` | A rule that has to hold. | Contains "must", "required", or similar, and the correction rule above doesn't apply. |
 | `preference` | How you like things done. | Contains "I prefer", "always use", or similar. |
-| `speculative` | A phantom: a guess that isn't trusted yet. | `/aelf:wonder` writes it. |
+| `speculative` | A phantom: a guess that isn't trusted yet. | `/aelf:wonder` writes it (or `/aelf:onboard` when marked by a subagent). |
 
 Edges link a source belief to a target belief. Today, only `TEMPORAL_NEXT` and `DERIVED_FROM` are written for every conversation. Earlier releases also stored edges from relation phrases in commit messages, such as "X supersedes Y". The commit hook no longer stores anything, but a store from an earlier release keeps the beliefs and edges that hook wrote, and retrieval still reads them.
 
@@ -174,12 +187,12 @@ Edges link a source belief to a target belief. Today, only `TEMPORAL_NEXT` and `
 | `RELATES_TO` | Same topic as the target. | `/aelf:wonder`, and `/aelf:onboard` (marked `writer = "onboard"`, ignored by default readers until enabled). | When run |
 | `SUPPORTS` | Evidence for the target. | `/aelf:onboard` (marked `writer = "onboard"`, ignored by default readers until enabled). | When run |
 | `CITES` | Mentions the target. | Nothing writes it now. | No writer |
-| `IMPLEMENTS` | Code implementing the target. | Nothing writes it now. | No writer |
-| `TESTS` | Tests the target. | Nothing writes it now. | No writer |
 | `CONTRADICTS` | Conflicts with the target. | Ingest relationship detector; `/aelf:onboard` also writes it marked `writer = "onboard"` (ignored by default readers until enabled). | Off unless `[relationship_detector] auto_detect = true` |
 | `SUPERSEDES` | Replaces the target. | `aelf resolve` (keeps each contradicting pair's winner), and `/aelf:onboard` (marked `writer = "onboard"`, ignored by default readers until enabled). | When run |
 | `POTENTIALLY_STALE` | Flags an older target as possibly stale. | `/aelf:doctor --detect-stale`. | When run |
 | `RESOLVES` | A contradicting pair's winner resolves the loser. | `aelf resolve`, beside each `SUPERSEDES` edge ([issue #1658](https://github.com/robotrocketscience/aelfrice/issues/1658)). | When run |
+
+`IMPLEMENTS` and `TESTS` edges were removed in v6.0.0; legacy stores containing them still read cleanly, and `aelf doctor --clean-commit-triples` removes those legacy commit-triple rows.
 
 [Issue #1653](https://github.com/robotrocketscience/aelfrice/issues/1653) tracks writing more edges automatically.
 
