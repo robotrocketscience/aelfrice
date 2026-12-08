@@ -137,13 +137,16 @@ def _seed_store(path, *, locked: int, speculative: int, stale_targets: int) -> N
     conn.executescript(
         """
         CREATE TABLE beliefs (
-            id          TEXT PRIMARY KEY,
-            lock_level  TEXT NOT NULL DEFAULT 'none'
+            id              TEXT PRIMARY KEY,
+            lock_level      TEXT NOT NULL DEFAULT 'none',
+            valid_to        TEXT DEFAULT NULL,
+            lock_expires_at TEXT DEFAULT NULL
         );
         CREATE TABLE edges (
-            src   TEXT NOT NULL,
-            dst   TEXT NOT NULL,
-            type  TEXT NOT NULL,
+            src     TEXT NOT NULL,
+            dst     TEXT NOT NULL,
+            type    TEXT NOT NULL,
+            writer  TEXT DEFAULT NULL,
             PRIMARY KEY (src, dst, type)
         );
         """
@@ -265,3 +268,179 @@ def test_render_counts_only_when_no_upgrade(
     monkeypatch.setattr(_db_paths_mod, "db_path", lambda: p)
     out = statusline.render()
     assert out == "aelf L0=3 L1=7"
+
+
+def _mk_belief(bid: str, lock: str = "none"):
+    import hashlib
+    from aelfrice.models import Belief
+
+    c = f"belief {bid}"
+    return Belief(
+        id=bid,
+        content=c,
+        content_hash=hashlib.sha256(c.encode()).hexdigest(),
+        alpha=1.0,
+        beta=1.0,
+        type="factual",
+        lock_level=lock,
+        locked_at="2026-01-01T00:00:00+00:00" if lock != "none" else None,
+        created_at="2026-01-01T00:00:00+00:00",
+        last_retrieved_at=None,
+    )
+
+
+def test_count_badges_excludes_retired_beliefs_and_retired_stale_dst(
+    tmp_path,
+) -> None:
+    """#1991 repro: retired beliefs drop out of L0, L1, and ?."""
+    from aelfrice.models import EDGE_POTENTIALLY_STALE, Edge
+    from aelfrice.store import MemoryStore
+
+    db = tmp_path / "memory.db"
+    s = MemoryStore(str(db))
+    for i in (1, 2, 3):
+        s.insert_belief(_mk_belief(f"b{i}"))
+    s.insert_edge(Edge(src="b1", dst="b2", type=EDGE_POTENTIALLY_STALE, weight=1.0))
+    s.soft_delete_belief("b2")
+    s.soft_delete_belief("b3")
+    s.close()
+
+    assert statusline._count_badges(env={}, db_path_fn=lambda: db) == "aelf L0=0 L1=1"
+
+
+def test_count_badges_empty_when_all_beliefs_retired(tmp_path) -> None:
+    """#1991: a store with only retired beliefs renders empty like an empty store."""
+    from aelfrice.store import MemoryStore
+
+    db = tmp_path / "memory.db"
+    s = MemoryStore(str(db))
+    s.insert_belief(_mk_belief("b1", lock="user"))
+    s.insert_belief(_mk_belief("b2", lock="none"))
+    s.soft_delete_belief("b1")
+    s.soft_delete_belief("b2")
+    s.close()
+
+    assert statusline._count_badges(env={}, db_path_fn=lambda: db) == ""
+
+
+def test_count_badges_stale_from_retired_src_to_active_dst_still_counts(
+    tmp_path,
+) -> None:
+    """#1991 choice pinned: stale edge from retired src to active dst still counts."""
+    from aelfrice.models import EDGE_POTENTIALLY_STALE, Edge
+    from aelfrice.store import MemoryStore
+
+    db = tmp_path / "memory.db"
+    s = MemoryStore(str(db))
+    s.insert_belief(_mk_belief("src_ret"))
+    s.insert_belief(_mk_belief("dst_act"))
+    s.insert_belief(_mk_belief("l0_ret", lock="user"))
+    s.insert_edge(
+        Edge(src="src_ret", dst="dst_act", type=EDGE_POTENTIALLY_STALE, weight=1.0)
+    )
+    s.soft_delete_belief("src_ret")
+    s.soft_delete_belief("l0_ret")
+    s.close()
+
+    assert statusline._count_badges(env={}, db_path_fn=lambda: db) == "aelf L0=0 L1=1 ?=1"
+
+
+def test_count_badges_counts_expired_lock_in_l1_without_write_sweep(
+    tmp_path,
+) -> None:
+    """#1990 repro: expired time-boxed lock counts in L1 read-only before sweep."""
+    import sqlite3 as _sqlite3
+    from aelfrice.store import MemoryStore
+
+    db = tmp_path / "memory.db"
+    s = MemoryStore(str(db))
+    s.insert_belief(_mk_belief("b1", lock="user"))
+    s.insert_belief(_mk_belief("b2", lock="none"))
+    s.close()
+
+    with _sqlite3.connect(db) as conn:
+        conn.execute(
+            "UPDATE beliefs SET lock_expires_at='2026-01-02T00:00:00+00:00' WHERE id='b1'"
+        )
+
+    assert statusline._count_badges(env={}, db_path_fn=lambda: db) == "aelf L0=0 L1=2"
+
+    # Read-only statusline must not have mutated lock_level on disk.
+    with _sqlite3.connect(db) as conn:
+        lvl = conn.execute(
+            "SELECT lock_level FROM beliefs WHERE id='b1'"
+        ).fetchone()[0]
+    assert lvl == "user"
+
+
+def test_count_badges_expiry_boundary_matches_sweep_expired_locks(
+    tmp_path,
+) -> None:
+    """#1990 boundary: lock_expires_at == now counts in L1 (<=, matching sweep)."""
+    import sqlite3 as _sqlite3
+    from aelfrice.store import MemoryStore
+
+    now_iso = "2099-06-01T12:00:00+00:00"
+    db = tmp_path / "memory.db"
+    s = MemoryStore(str(db))
+    s.insert_belief(_mk_belief("at_boundary", lock="user"))
+    s.insert_belief(_mk_belief("before_now", lock="user"))
+    s.insert_belief(_mk_belief("after_now", lock="user"))
+    s.insert_belief(_mk_belief("permanent", lock="user"))
+    s.close()
+
+    with _sqlite3.connect(db) as conn:
+        conn.execute(
+            "UPDATE beliefs SET lock_expires_at=? WHERE id='at_boundary'",
+            (now_iso,),
+        )
+        conn.execute(
+            "UPDATE beliefs SET lock_expires_at='2099-06-01T11:59:59+00:00' WHERE id='before_now'"
+        )
+        conn.execute(
+            "UPDATE beliefs SET lock_expires_at='2099-06-01T12:00:01+00:00' WHERE id='after_now'"
+        )
+
+    # Without writing: at_boundary and before_now are in L1; after_now and permanent in L0.
+    assert (
+        statusline._count_badges(env={}, db_path_fn=lambda: db, now=now_iso)
+        == "aelf L0=2 L1=2"
+    )
+
+    # Confirm MemoryStore.sweep_expired_locks(now=now_iso) sweeps the exact same two rows.
+    s2 = MemoryStore(str(db))
+    swept = s2.sweep_expired_locks(now=now_iso)
+    s2.close()
+    assert swept == 2
+
+
+def test_count_badges_excludes_onboard_edges(tmp_path) -> None:
+    """Onboard-written POTENTIALLY_STALE edges (writer='onboard') are ignored."""
+    from aelfrice.models import EDGE_POTENTIALLY_STALE, EDGE_WRITER_ONBOARD, Edge
+    from aelfrice.store import MemoryStore
+
+    db = tmp_path / "memory.db"
+    s = MemoryStore(str(db))
+    s.insert_belief(_mk_belief("b1"))
+    s.insert_belief(_mk_belief("b2"))
+    s.insert_belief(_mk_belief("b3"))
+    s.insert_edge(
+        Edge(
+            src="b1",
+            dst="b2",
+            type=EDGE_POTENTIALLY_STALE,
+            weight=1.0,
+            writer=EDGE_WRITER_ONBOARD,
+        )
+    )
+    s.insert_edge(
+        Edge(
+            src="b1",
+            dst="b3",
+            type=EDGE_POTENTIALLY_STALE,
+            weight=1.0,
+        )
+    )
+    s.close()
+
+    assert statusline._count_badges(env={}, db_path_fn=lambda: db) == "aelf L0=0 L1=3 ?=1"

@@ -319,6 +319,10 @@ def test_prune_never_touches_user_owned_duplicates(tmp_path: Path) -> None:
 
 
 def test_doctor_reports_duplicates(tmp_path: Path) -> None:
+    import re
+    import shlex
+    from aelfrice.cli import _cmd_doctor, build_parser
+
     settings = tmp_path / "settings.json"
     live = str(_live(tmp_path, "aelf-hook"))
     _write(settings, {"UserPromptSubmit": [_entry(live), _entry(live)]})
@@ -328,7 +332,15 @@ def test_doctor_reports_duplicates(tmp_path: Path) -> None:
     assert len(report.duplicate_hook_entries) == 1
     rendered = format_report(report)
     assert "duplicate aelf-* hook entries" in rendered
-    assert "aelf doctor --prune" in rendered
+    assert "aelf doctor hooks --fix" in rendered
+    m = re.search(r"fix: run '([^']+)' to collapse them\.", rendered)
+    assert m is not None
+    argv = shlex.split(m.group(1))
+    assert argv[0] == "aelf"
+    parsed = build_parser().parse_args(argv[1:])
+    assert parsed.func is _cmd_doctor
+    assert parsed.scope == "hooks"
+    assert parsed.fix is True
 
 
 def test_doctor_quiet_about_duplicates_when_clean(tmp_path: Path) -> None:

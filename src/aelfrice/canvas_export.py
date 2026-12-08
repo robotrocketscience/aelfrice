@@ -68,10 +68,10 @@ POSTERIOR_LOW_CUTOFF: Final[float] = 0.25
 COLOR_LOCKED: Final[str] = "5"   # cyan
 COLOR_POSTERIOR_HIGH: Final[str] = "4"  # green
 COLOR_POSTERIOR_MID: Final[str] = ""    # default (no color)
-COLOR_POSTERIOR_LOW: Final[str] = "6"   # red
+COLOR_POSTERIOR_LOW: Final[str] = "1"   # red
 
 COLOR_EDGE_POSITIVE: Final[str] = "4"  # green
-COLOR_EDGE_NEGATIVE: Final[str] = "6"  # red
+COLOR_EDGE_NEGATIVE: Final[str] = "1"  # red
 COLOR_EDGE_NEUTRAL: Final[str] = ""    # default
 
 

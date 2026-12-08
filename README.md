@@ -171,13 +171,13 @@ Edges link a source belief to a target belief. Today, only `TEMPORAL_NEXT` and `
 |---|---|---|---|
 | `TEMPORAL_NEXT` | Stored right after the target in the same session. | Transcript ingest, for each new belief. | Yes |
 | `DERIVED_FROM` | Follows from the target: the previous turn, or an earlier clause in the same turn. | Transcript ingest. | Yes |
-| `RELATES_TO` | Same topic as the target. | `/aelf:wonder`. | When run |
-| `SUPPORTS` | Evidence for the target. | Nothing writes it now. | No writer |
+| `RELATES_TO` | Same topic as the target. | `/aelf:wonder`, and `/aelf:onboard` (marked `writer = "onboard"`, ignored by default readers until enabled). | When run |
+| `SUPPORTS` | Evidence for the target. | `/aelf:onboard` (marked `writer = "onboard"`, ignored by default readers until enabled). | When run |
 | `CITES` | Mentions the target. | Nothing writes it now. | No writer |
 | `IMPLEMENTS` | Code implementing the target. | Nothing writes it now. | No writer |
 | `TESTS` | Tests the target. | Nothing writes it now. | No writer |
-| `CONTRADICTS` | Conflicts with the target. | Ingest relationship detector. | Off unless `[relationship_detector] auto_detect = true` |
-| `SUPERSEDES` | Replaces the target. | `aelf resolve` (keeps each contradicting pair's winner). | When run |
+| `CONTRADICTS` | Conflicts with the target. | Ingest relationship detector; `/aelf:onboard` also writes it marked `writer = "onboard"` (ignored by default readers until enabled). | Off unless `[relationship_detector] auto_detect = true` |
+| `SUPERSEDES` | Replaces the target. | `aelf resolve` (keeps each contradicting pair's winner), and `/aelf:onboard` (marked `writer = "onboard"`, ignored by default readers until enabled). | When run |
 | `POTENTIALLY_STALE` | Flags an older target as possibly stale. | `/aelf:doctor --detect-stale`. | When run |
 | `RESOLVES` | A contradicting pair's winner resolves the loser. | `aelf resolve`, beside each `SUPERSEDES` edge ([issue #1658](https://github.com/robotrocketscience/aelfrice/issues/1658)). | When run |
 

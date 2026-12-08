@@ -180,3 +180,79 @@ def test_sort_puts_never_retrieved_first(isolated_db: Path) -> None:
     rows = [json.loads(line) for line in out.splitlines() if line.strip()]
     assert rows[0]["id"] == "bbbb77777777"
     assert rows[0]["cold_days"] is None
+
+
+def test_retired_belief_excluded_from_stale(isolated_db: Path) -> None:
+    """#2058: retired beliefs (valid_to IS NOT NULL) must not appear in stale."""
+    _seed(isolated_db, bid="cccc88888888", content="retired stale",
+          age_days=100, cold_days=50, locked=True)
+    _seed(isolated_db, bid="cccc99999999", content="active stale",
+          age_days=100, cold_days=50, locked=False)
+    s = MemoryStore(str(isolated_db))
+    try:
+        s.soft_delete_belief("cccc88888888")
+    finally:
+        s.close()
+
+    code, out = _run("stale", "--json")
+    assert code == 0
+    rows = [json.loads(line) for line in out.splitlines() if line.strip()]
+    assert [r["id"] for r in rows] == ["cccc99999999"]
+
+    code_locked, out_locked = _run("stale", "--locked-only")
+    assert code_locked == 0
+    assert "cccc888888" not in out_locked
+    assert "no stale beliefs" in out_locked
+
+
+def test_review_apply_keep_excludes_belief_from_stale(
+    isolated_db: Path, tmp_path: Path,
+) -> None:
+    """#2058: `aelf review --apply` keep sets last_confirmed_at and clears staleness."""
+    _seed(isolated_db, bid="dddd00001111", content="nightly build runs at 02:00 UTC",
+          age_days=100, cold_days=None, locked=False)
+
+    code_before, out_before = _run("stale", "--json")
+    assert code_before == 0
+    assert [json.loads(line)["id"] for line in out_before.splitlines() if line.strip()] == [
+        "dddd00001111"
+    ]
+
+    review_path = tmp_path / "review.md"
+    code_gen, out_gen = _run("review", "--generate", "--out", str(review_path))
+    assert code_gen == 0, out_gen
+    text = review_path.read_text(encoding="utf-8")
+    assert "[ ] keep" in text
+    review_path.write_text(text.replace("[ ] keep", "[x] keep", 1), encoding="utf-8")
+
+    code_apply, out_apply = _run("review", "--apply", "--out", str(review_path))
+    assert code_apply == 0, out_apply
+    assert "1 kept" in out_apply
+
+    code_after, out_after = _run("stale")
+    assert code_after == 0
+    assert "dddd000011" not in out_after
+    assert "no stale beliefs" in out_after
+
+
+def test_stale_respects_last_confirmed_at_age_and_cold_days(isolated_db: Path) -> None:
+    """#2058: once last_confirmed_at ages past --cold-for, belief resurfaces with confirmation cold_days."""
+    _seed(isolated_db, bid="dddd00002222", content="old confirmed belief",
+          age_days=100, cold_days=None, locked=False)
+    s = MemoryStore(str(isolated_db))
+    try:
+        s.update_last_confirmed_at("dddd00002222", _iso(20))
+    finally:
+        s.close()
+
+    # Confirmed 20d ago: excluded by --cold-for 30, listed by default --cold-for 14.
+    code_warm, out_warm = _run("stale", "--cold-for", "30")
+    assert code_warm == 0
+    assert "no stale beliefs" in out_warm
+
+    code_cold, out_cold = _run("stale", "--json")
+    assert code_cold == 0
+    rows = [json.loads(line) for line in out_cold.splitlines() if line.strip()]
+    assert len(rows) == 1
+    assert rows[0]["id"] == "dddd00002222"
+    assert rows[0]["cold_days"] is not None and 19 <= rows[0]["cold_days"] <= 21

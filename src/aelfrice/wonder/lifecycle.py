@@ -244,7 +244,8 @@ def wonder_gc(
     dry run. Since #1658 it excludes the phantoms the promotion guard
     keeps.
 
-    If ``dry_run`` is True, reports candidates without mutating the store.
+    If ``dry_run`` is True, reports candidates without mutating the store
+    (``deleted`` holds the count that would be retired).
     The second run in non-dry-run mode finds zero new candidates
     (idempotent because ``retire_belief_with_feedback`` guards on
     ``valid_to IS NULL``). Each phantom GC retires gets one
@@ -269,7 +270,7 @@ def wonder_gc(
     scanned = len(candidate_ids)
 
     if dry_run:
-        return WonderGCResult(scanned=scanned, deleted=0, surviving=scanned)
+        return WonderGCResult(scanned=scanned, deleted=scanned, surviving=0)
 
     # #2019: one transaction per phantom, holding the retirement and its
     # feedback row, so a failure leaves neither.

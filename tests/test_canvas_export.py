@@ -12,10 +12,12 @@ from pathlib import Path
 from aelfrice.bfs_multihop import ScoredHop, expand_bfs
 from aelfrice.canvas_export import (
     COLOR_EDGE_NEGATIVE,
+    COLOR_EDGE_NEUTRAL,
     COLOR_EDGE_POSITIVE,
     COLOR_LOCKED,
     COLOR_POSTERIOR_HIGH,
     COLOR_POSTERIOR_LOW,
+    COLOR_POSTERIOR_MID,
     NODE_HEIGHT,
     NODE_WIDTH,
     export_canvas,
@@ -346,3 +348,34 @@ def test_cli_writes_canvas_to_path(tmp_path: Path):
             os.environ.pop("AELFRICE_DB", None)
         else:
             os.environ["AELFRICE_DB"] = prev
+
+
+def test_color_constants_match_json_canvas_1_0_presets():
+    """#2061: pin preset numbers to the JSON Canvas 1.0 spec (1=red, 4=green, 5=cyan)."""
+    assert COLOR_LOCKED == "5"
+    assert COLOR_POSTERIOR_HIGH == "4"
+    assert COLOR_POSTERIOR_MID == ""
+    assert COLOR_POSTERIOR_LOW == "1"
+    assert COLOR_EDGE_POSITIVE == "4"
+    assert COLOR_EDGE_NEGATIVE == "1"
+    assert COLOR_EDGE_NEUTRAL == ""
+
+    low = _belief("b_low", "disputed", alpha=0.5, beta=5.0)
+    other = _belief("b_other", "other", alpha=1.0, beta=1.0)
+    store = _seed_store(
+        [low, other],
+        [Edge(src="b_low", dst="b_other", type=EDGE_CONTRADICTS, weight=1.0, anchor_text=None)],
+    )
+    try:
+        hops = [
+            ScoredHop(
+                belief=other, score=0.5, depth=1, path=[EDGE_CONTRADICTS],
+                belief_id_trail=("b_low", "b_other"),
+            )
+        ]
+        payload = export_canvas([low], hops, store)
+        nodes_by_id = {n["id"]: n for n in payload["nodes"]}
+        assert nodes_by_id["b_low"]["color"] == "1"
+        assert payload["edges"][0]["color"] == "1"
+    finally:
+        store.close()

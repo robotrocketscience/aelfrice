@@ -12,7 +12,7 @@ The benchmark harness shipped at v1.0 as the measurement instrument, not yet as 
 - The v1.6 deferred-feedback sweeper.
 - The v1.7 BM25F default-on flip, described later on this page.
 
-**At v1.3.0:** the ranking starts to use the posterior. The L1 score becomes `log(bm25) + 0.5 * log(posterior_mean)`. Locked beliefs (L0) bypass the scoring as before, and the cache invalidates correctly through the existing store-mutation hook.
+**At v1.3.0:** the ranking starts to use the posterior. The L1 score becomes `log(bm25) + 0.5 * log(posterior_mean)`. Locked beliefs (L0) bypass the scoring as before, and the cache invalidates correctly through the existing store-mutation hook. In practice, because retrieval exposure is audit-only and explicit or sentiment feedback reaches only a small share of beliefs, most beliefs remain on their `(type, source)` birth prior — so for most of a store, this blend term ranks beliefs by type and source rather than by observed confidence (see [`posterior_weight`](CONFIG.md#what-the-posterior-actually-holds)).
 
 **At v1.6.0:** the evaluation harness for mean reciprocal rank (MRR) uplift and expected calibration error (ECE) ships at `benchmarks/posterior_ranking/`. To run that harness, use `python -m benchmarks.posterior_ranking`. The heat-kernel composition wiring also lands, as a log-additive term in the ranking score (#151, #306, #310). Both of these ship default-OFF.
 

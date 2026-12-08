@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import os
 import sqlite3
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Final
 
@@ -105,16 +106,28 @@ lets a user keep the upgrade prefix only."""
 def _count_badges(
     env: dict[str, str] | None = None,
     db_path_fn: Callable[[], Path] | None = None,
+    *,
+    now: str | None = None,
 ) -> str:
     """Return the `aelf L0=N L1=N [?=M]` count snippet.
 
     Empty string when: counts suppressed via env var; DB file does
     not exist (no aelfrice setup in this repo); DB read raises (the
     statusline must never break the user's shell prompt); or the
-    store is empty (no L0 and no L1).
+    store holds no active beliefs (no L0 and no L1).
 
-    The `?=M` badge is omitted when M==0 — a clean store should not
-    draw user attention to a non-existent problem.
+    Counts only active beliefs (``valid_to IS NULL``). ``L0`` and
+    ``L1`` are exact complements: a time-boxed lock whose
+    ``lock_expires_at`` is at or before ``now`` (``<=`` using the same
+    ``datetime.now(timezone.utc).isoformat()`` format as
+    ``MemoryStore.sweep_expired_locks()``) counts in ``L1`` without
+    opening the store for writing.
+
+    The ``?=M`` badge counts distinct active destination beliefs
+    (``dst.valid_to IS NULL``) targeted by a non-onboard
+    ``POTENTIALLY_STALE`` edge (``writer IS NOT 'onboard'``). A stale
+    edge from a retired or absent source still counts, matching
+    ``edge_rerank`` and ``introspect``. Omitted when M==0.
     """
     src = os.environ if env is None else env
     if src.get(COUNTS_ENV) == "0":
@@ -127,21 +140,61 @@ def _count_badges(
             p = db_path_fn()
         if not p.exists():
             return ""
-        from aelfrice.models import EDGE_POTENTIALLY_STALE
+        from aelfrice.models import EDGE_POTENTIALLY_STALE, EDGE_WRITER_ONBOARD
         from aelfrice.store import read_only_uri
 
         conn = sqlite3.connect(read_only_uri(str(p)), uri=True)
         try:
-            l0 = conn.execute(
-                "SELECT COUNT(*) FROM beliefs WHERE lock_level != 'none'"
-            ).fetchone()[0]
-            l1 = conn.execute(
-                "SELECT COUNT(*) FROM beliefs WHERE lock_level = 'none'"
-            ).fetchone()[0]
-            stale = conn.execute(
-                "SELECT COUNT(DISTINCT dst) FROM edges WHERE type = ?",
-                (EDGE_POTENTIALLY_STALE,),
-            ).fetchone()[0]
+            belief_cols = {
+                row[1] for row in conn.execute("PRAGMA table_info(beliefs)")
+            }
+            edge_cols = {
+                row[1] for row in conn.execute("PRAGMA table_info(edges)")
+            }
+            active_clause = "valid_to IS NULL" if "valid_to" in belief_cols else "1=1"
+            if "lock_expires_at" in belief_cols:
+                now_iso = (
+                    now if now is not None
+                    else datetime.now(timezone.utc).isoformat()
+                )
+                l0 = conn.execute(
+                    f"SELECT COUNT(*) FROM beliefs WHERE {active_clause} "
+                    "AND lock_level != 'none' "
+                    "AND (lock_expires_at IS NULL OR lock_expires_at > ?)",
+                    (now_iso,),
+                ).fetchone()[0]
+                l1 = conn.execute(
+                    f"SELECT COUNT(*) FROM beliefs WHERE {active_clause} "
+                    "AND (lock_level = 'none' "
+                    "OR (lock_expires_at IS NOT NULL AND lock_expires_at <= ?))",
+                    (now_iso,),
+                ).fetchone()[0]
+            else:
+                l0 = conn.execute(
+                    f"SELECT COUNT(*) FROM beliefs WHERE {active_clause} "
+                    "AND lock_level != 'none'"
+                ).fetchone()[0]
+                l1 = conn.execute(
+                    f"SELECT COUNT(*) FROM beliefs WHERE {active_clause} "
+                    "AND lock_level = 'none'"
+                ).fetchone()[0]
+            dst_active = "dst.valid_to IS NULL" if "valid_to" in belief_cols else "1=1"
+            if "writer" in edge_cols:
+                stale = conn.execute(
+                    "SELECT COUNT(DISTINCT e.dst) "
+                    "FROM edges e "
+                    "JOIN beliefs dst ON dst.id = e.dst "
+                    f"WHERE e.type = ? AND {dst_active} AND e.writer IS NOT ?",
+                    (EDGE_POTENTIALLY_STALE, EDGE_WRITER_ONBOARD),
+                ).fetchone()[0]
+            else:
+                stale = conn.execute(
+                    "SELECT COUNT(DISTINCT e.dst) "
+                    "FROM edges e "
+                    "JOIN beliefs dst ON dst.id = e.dst "
+                    f"WHERE e.type = ? AND {dst_active}",
+                    (EDGE_POTENTIALLY_STALE,),
+                ).fetchone()[0]
         finally:
             conn.close()
     except (sqlite3.Error, OSError, ImportError):

@@ -546,6 +546,42 @@ def test_search_json_no_slot_conflict_field_when_env_off(
     assert all("slot_conflict_with" not in r for r in rows)
 
 
+def test_search_json_empty_store_emits_empty_array(isolated_db: Path) -> None:
+    """#1923: --json on an empty store must emit [] rather than prose."""
+    code, out = _run("search", "--json", "xenomorph12345")
+    assert code == 0
+    assert json.loads(out) == []
+
+
+def test_search_json_no_match_in_populated_store_emits_empty_array(
+    isolated_db: Path,
+) -> None:
+    """#1923: --json with no matching beliefs must emit [] rather than prose."""
+    from aelfrice.models import BELIEF_FACTUAL, LOCK_NONE, ORIGIN_AGENT_INFERRED, Belief
+    from aelfrice.store import MemoryStore
+
+    s = MemoryStore(str(isolated_db))
+    try:
+        s.insert_belief(Belief(
+            id="unlocked_nomatch",
+            content="we always sign commits with ssh",
+            content_hash="h_unlocked_nomatch",
+            alpha=1.0,
+            beta=1.0,
+            type=BELIEF_FACTUAL,
+            lock_level=LOCK_NONE,
+            locked_at=None,
+            created_at="2026-04-26T00:00:00Z",
+            last_retrieved_at=None,
+            origin=ORIGIN_AGENT_INFERRED,
+        ))
+    finally:
+        s.close()
+    code, out = _run("search", "--json", "xenomorph12345")
+    assert code == 0
+    assert json.loads(out) == []
+
+
 # --- stats --------------------------------------------------------------
 
 

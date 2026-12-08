@@ -1127,7 +1127,7 @@ def _cmd_search(args: argparse.Namespace, out: object) -> int:
         peer_lines.note_query(store)
         # Every peer hit is printed below, in the text and JSON forms.
         peer_lines.delivered = bool(peer_hits)
-        if not hits and not peer_hits:
+        if not hits and not peer_hits and not getattr(args, "json", False):
             n_beliefs = store.count_beliefs()
         else:
             n_beliefs = -1  # not consulted on the success path
@@ -1159,20 +1159,6 @@ def _cmd_search(args: argparse.Namespace, out: object) -> int:
     finally:
         store.close()
         peer_lines.write()
-    if not hits and not peer_hits:
-        if n_beliefs == 0:
-            print(
-                "no results — store is empty. Run `aelf onboard <path>` "
-                "to populate the belief graph.",
-                file=out,  # type: ignore[arg-type]
-            )
-        else:
-            print(
-                f"no results (store has {n_beliefs} belief(s); your query "
-                f"is not in the indexed graph)",
-                file=out,  # type: ignore[arg-type]
-            )
-        return 0
     if getattr(args, "json", False):
         import json as _json
         rows = []
@@ -1203,6 +1189,20 @@ def _cmd_search(args: argparse.Namespace, out: object) -> int:
             rows.append(row)
         print(_json.dumps(rows, indent=2), file=out)  # type: ignore[arg-type]
         peer_lines.write_delivered(out)
+        return 0
+    if not hits and not peer_hits:
+        if n_beliefs == 0:
+            print(
+                "no results — store is empty. Run `aelf onboard <path>` "
+                "to populate the belief graph.",
+                file=out,  # type: ignore[arg-type]
+            )
+        else:
+            print(
+                f"no results (store has {n_beliefs} belief(s); your query "
+                f"is not in the indexed graph)",
+                file=out,  # type: ignore[arg-type]
+            )
         return 0
     from aelfrice.user_locks import is_user_scope_lock
 
@@ -4146,11 +4146,14 @@ def _print_show_record(b: Belief, where: str | None, out: object) -> None:
 
 
 def _cmd_stale(args: argparse.Namespace, out: object) -> int:
-    """List beliefs that look stale by age + retrieval recency (#933).
+    """List active beliefs that look stale by age + activity recency (#933, #2058).
 
-    Deterministic threshold-based listing. Two windows:
+    Deterministic threshold-based listing. Conditions:
+      * valid_to IS NULL (active beliefs only),
       * created_at is more than --older-than days ago, AND
-      * last_retrieved_at is NULL OR more than --cold-for days ago.
+      * both last_retrieved_at and last_confirmed_at are NULL or more
+        than --cold-for days ago (so a ``keep`` verdict from
+        ``aelf review --apply`` resets the cold clock).
 
     No decay model, no relevance score — the user sets the thresholds
     and the SQL returns exactly the rows that match. Per #605, the
@@ -4174,18 +4177,22 @@ def _cmd_stale(args: argparse.Namespace, out: object) -> int:
     cold_cutoff = (now - timedelta(days=cold_for_days)).isoformat()
 
     sql_parts = [
-        "SELECT id, lock_level, content, created_at, last_retrieved_at",
+        "SELECT id, lock_level, content, created_at, last_retrieved_at, last_confirmed_at",
         "FROM beliefs",
-        "WHERE created_at < ?",
+        "WHERE valid_to IS NULL",
+        "  AND created_at < ?",
         "  AND (last_retrieved_at IS NULL OR last_retrieved_at < ?)",
+        "  AND (last_confirmed_at IS NULL OR last_confirmed_at < ?)",
     ]
-    params: list[object] = [older_cutoff, cold_cutoff]
+    params: list[object] = [older_cutoff, cold_cutoff, cold_cutoff]
     if locked_only:
         sql_parts.append("AND lock_level != 'none'")
-    # Sort: never-retrieved (cold infinity) first, then oldest cold, then oldest creation.
+    # Sort: never-retrieved-or-confirmed (cold infinity) first, then oldest
+    # activity (latest of last_retrieved_at / last_confirmed_at), then oldest creation.
     sql_parts.append(
-        "ORDER BY (last_retrieved_at IS NULL) DESC, "
-        "last_retrieved_at ASC, created_at ASC"
+        "ORDER BY (COALESCE(last_retrieved_at, last_confirmed_at) IS NULL) DESC, "
+        "MAX(COALESCE(last_retrieved_at, ''), COALESCE(last_confirmed_at, '')) ASC, "
+        "created_at ASC"
     )
     sql_parts.append("LIMIT ?")
     params.append(limit)
@@ -4197,7 +4204,7 @@ def _cmd_stale(args: argparse.Namespace, out: object) -> int:
     finally:
         store.close()
 
-    def _days_since(ts: str | None) -> int | None:
+    def _parse_ts(ts: str | None) -> datetime | None:
         if ts is None:
             return None
         # The store writes `Z`-suffixed ISO strings; fromisoformat on
@@ -4211,7 +4218,24 @@ def _cmd_stale(args: argparse.Namespace, out: object) -> int:
             return None
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=_tz.utc)
-        return (now - dt).days
+        return dt
+
+    def _days_since(ts: str | None) -> int | None:
+        dt = _parse_ts(ts)
+        return None if dt is None else (now - dt).days
+
+    def _cold_days_for_row(row: object) -> int | None:
+        dts = [
+            dt
+            for dt in (
+                _parse_ts(row["last_retrieved_at"]),  # type: ignore[index]
+                _parse_ts(row["last_confirmed_at"]),  # type: ignore[index]
+            )
+            if dt is not None
+        ]
+        if not dts:
+            return None
+        return (now - max(dts)).days
 
     if use_json:
         import json as _json
@@ -4219,7 +4243,7 @@ def _cmd_stale(args: argparse.Namespace, out: object) -> int:
             payload = {
                 "id": r["id"],
                 "age_days": _days_since(r["created_at"]),
-                "cold_days": _days_since(r["last_retrieved_at"]),
+                "cold_days": _cold_days_for_row(r),
                 "locked": r["lock_level"] != "none",
                 "snippet": (r["content"] or "")[:120],
             }
@@ -4236,7 +4260,7 @@ def _cmd_stale(args: argparse.Namespace, out: object) -> int:
     for r in rows:
         age = _days_since(r["created_at"])
         age_str = f"{age}d" if age is not None else "?"
-        cold = _days_since(r["last_retrieved_at"])
+        cold = _cold_days_for_row(r)
         cold_str = "∞" if cold is None else f"{cold}d"
         locked_mark = "✓" if r["lock_level"] != "none" else "✗"
         snippet = (r["content"] or "")[:70].replace("\n", " ")
@@ -12289,8 +12313,8 @@ def build_parser(*, show_advanced: bool = False) -> argparse.ArgumentParser:
     p_stale.add_argument(
         "--cold-for", type=int, default=14,
         help=(
-            "last_retrieved_at is NULL or more than N days ago "
-            "(default 14)"
+            "last_retrieved_at and last_confirmed_at are NULL or more "
+            "than N days ago (default 14)"
         ),
     )
     p_stale.add_argument(

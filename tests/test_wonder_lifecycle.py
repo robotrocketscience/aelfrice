@@ -308,8 +308,8 @@ def test_gc_dry_run_reports_candidates_without_deleting(store: MemoryStore) -> N
 
     assert isinstance(result, WonderGCResult)
     assert result.scanned == 2
-    assert result.deleted == 0
-    assert result.surviving == 2
+    assert result.deleted == 2
+    assert result.surviving == 0
 
     b1 = store.get_belief("spec1")
     assert b1 is not None

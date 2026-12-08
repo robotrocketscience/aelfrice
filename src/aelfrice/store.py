@@ -7599,7 +7599,11 @@ class MemoryStore:
         and not the other drops an expired lock out of both tiers and
         makes it invisible to L0 and L1 alike.
         After this sweep every existing `lock_level` read is correct
-        unchanged.
+        unchanged. Read-only paths that open ``mode=ro`` without
+        running this sweep (such as ``statusline._count_badges``) must
+        therefore apply the expiry predicate on *both* ``L0`` and ``L1``
+        as exact complements, for the same reason: applying it on only
+        one side would drop an expired lock out of both tiers.
 
         Three properties the tests pin, each deliberate:
 

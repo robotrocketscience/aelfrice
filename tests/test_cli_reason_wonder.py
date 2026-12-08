@@ -544,7 +544,8 @@ def test_wonder_gc_dry_run_reports_candidates(_isolated_db: Path) -> None:
     assert code == 0, out
     assert "wonder gc:" in out
     assert "scanned=1" in out
-    assert "would delete=0" in out
+    assert "would delete=1" in out
+    assert "surviving=0" in out
 
     # Belief must still be present (dry-run does not delete).
     s2 = MemoryStore(str(_isolated_db))

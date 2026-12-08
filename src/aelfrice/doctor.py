@@ -835,7 +835,7 @@ class DoctorReport:
     # `aelf-*` hook entries installed more than once for the same
     # (event, matcher, basenames) — every one of them fires per event,
     # so a duplicate is pure doubled latency (#1161). Repaired by
-    # `aelf doctor --prune`.
+    # `aelf doctor hooks --fix`.
     duplicate_hook_entries: list[DuplicateHookEntry] = field(
         default_factory=lambda: cast(list["DuplicateHookEntry"], [])
     )
@@ -2237,7 +2237,7 @@ def _format_duplicate_hook_entries_section(
         key=lambda d: (str(d.settings_path), d.event, d.basenames),
     ):
         lines.append(f"  {dupe.describe()}  [{dupe.settings_path}]")
-    lines.append("fix: run 'aelf doctor --prune' to collapse them.")
+    lines.append("fix: run 'aelf doctor hooks --fix' to collapse them.")
 
 
 def _format_cross_scope_logger_section(

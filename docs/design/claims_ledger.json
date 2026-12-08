@@ -393,7 +393,7 @@
     {
       "id": "C36-supersedes-resolve-edge",
       "source": "README.md",
-      "claim": "SUPERSEDES Replaces the target. aelf resolve (keeps each contradicting pair's winner).",
+      "claim": "SUPERSEDES Replaces the target. aelf resolve (keeps each contradicting pair's winner), and /aelf:onboard (marked writer = \"onboard\", ignored by default readers until enabled).",
       "test": "tests/test_resolves_from_contradiction_1658.py::test_resolution_writes_supersedes_and_resolves_winner_to_loser",
       "mutant": {
         "file": "src/aelfrice/contradiction.py",
@@ -1027,6 +1027,83 @@
         "old": "    repo_path = Path(args.path)\n    force = bool(getattr(args, \"force\", False))\n    store = _open_store_for_report(\"onboard\")",
         "new": "    repo_path = Path(args.path)\n    force = bool(getattr(args, \"force\", False))\n    store = _open_store()"
       }
+    },
+    {
+      "id": "C50-onboard-contradicts-edge",
+      "source": "README.md",
+      "claim": "Ingest relationship detector; /aelf:onboard also writes it marked writer = \"onboard\" (ignored by default readers until enabled).",
+      "test": "tests/test_onboard_edge_mark.py::test_get_edge_skips_the_onboard_row",
+      "mutant": {
+        "file": "src/aelfrice/store.py",
+        "old": "_EDGE_IN_USE: Final[str] = f\"writer IS NOT '{EDGE_WRITER_ONBOARD}'\"",
+        "new": "_EDGE_IN_USE: Final[str] = \"1=1\""
+      }
+    },
+    {
+      "id": "L32-v6-wonder-gc-dry-run",
+      "source": "CHANGELOG/unreleased/v6-cli-reporting-and-docs.md",
+      "claim": "For --gc-dry-run, wonder_gc(dry_run=True) returns the candidate count in deleted with surviving=0 so aelf wonder --gc --gc-dry-run prints would delete=N matching deleted=N (#2098).",
+      "test": "tests/test_cli_reason_wonder.py::test_wonder_gc_dry_run_reports_candidates",
+      "mutant": {
+        "file": "src/aelfrice/wonder/lifecycle.py",
+        "old": "    if dry_run:\n        return WonderGCResult(scanned=scanned, deleted=scanned, surviving=0)",
+        "new": "    if dry_run:\n        return WonderGCResult(scanned=scanned, deleted=0, surviving=scanned)"
+      }
+    },
+    {
+      "id": "L33-v6-search-json-empty",
+      "source": "CHANGELOG/unreleased/v6-cli-reporting-and-docs.md",
+      "claim": "The aelf search --json command emits [] when nothing matches even on an empty store (#1923).",
+      "test": "tests/test_cli.py::test_search_json_empty_store_emits_empty_array",
+      "mutant": {
+        "file": "src/aelfrice/cli.py",
+        "old": "    if getattr(args, \"json\", False):\n        import json as _json\n        rows = []",
+        "new": "    if hits and getattr(args, \"json\", False):\n        import json as _json\n        rows = []"
+      }
+    },
+    {
+      "id": "L34-v6-stale-active-and-confirmed",
+      "source": "CHANGELOG/unreleased/v6-cli-reporting-and-docs.md",
+      "claim": "The aelf stale command excludes retired beliefs (valid_to IS NULL) and respects last_confirmed_at set by aelf review --apply keep (#2058).",
+      "test": "tests/test_cli_stale.py::test_review_apply_keep_excludes_belief_from_stale",
+      "mutant": {
+        "file": "src/aelfrice/cli.py",
+        "old": "        \"WHERE valid_to IS NULL\",\n        \"  AND created_at < ?\",\n        \"  AND (last_retrieved_at IS NULL OR last_retrieved_at < ?)\",\n        \"  AND (last_confirmed_at IS NULL OR last_confirmed_at < ?)\",",
+        "new": "        \"WHERE created_at < ?\",\n        \"  AND (last_retrieved_at IS NULL OR last_retrieved_at < ?)\",\n        \"  AND ('' = ? OR 1=1)\","
+      }
+    },
+    {
+      "id": "L35-v6-statusline-active-and-expired",
+      "source": "CHANGELOG/unreleased/v6-cli-reporting-and-docs.md",
+      "claim": "The aelf statusline counts only active beliefs (valid_to IS NULL), places expired time-boxed locks in L1 read-only using the same <= boundary as sweep_expired_locks(), and ignores writer = \"onboard\" edges in ? (#1991, #1990).",
+      "test": "tests/test_statusline.py::test_count_badges_counts_expired_lock_in_l1_without_write_sweep",
+      "mutant": {
+        "file": "src/aelfrice/statusline.py",
+        "old": "            if \"lock_expires_at\" in belief_cols:",
+        "new": "            if False and \"lock_expires_at\" in belief_cols:"
+      }
+    },
+    {
+      "id": "L36-v6-export-canvas-red-preset",
+      "source": "CHANGELOG/unreleased/v6-cli-reporting-and-docs.md",
+      "claim": "The aelf export-canvas command uses JSON Canvas preset \"1\" (red) instead of \"6\" (purple) for COLOR_POSTERIOR_LOW and COLOR_EDGE_NEGATIVE (#2061).",
+      "test": "tests/test_canvas_export.py::test_color_constants_match_json_canvas_1_0_presets",
+      "mutant": {
+        "file": "src/aelfrice/canvas_export.py",
+        "old": "COLOR_POSTERIOR_LOW: Final[str] = \"1\"   # red\n\nCOLOR_EDGE_POSITIVE: Final[str] = \"4\"  # green\nCOLOR_EDGE_NEGATIVE: Final[str] = \"1\"  # red",
+        "new": "COLOR_POSTERIOR_LOW: Final[str] = \"6\"   # red\n\nCOLOR_EDGE_POSITIVE: Final[str] = \"4\"  # green\nCOLOR_EDGE_NEGATIVE: Final[str] = \"6\"  # red"
+      }
+    },
+    {
+      "id": "L37-v6-doctor-duplicate-hook-hint",
+      "source": "CHANGELOG/unreleased/v6-cli-reporting-and-docs.md",
+      "claim": "The aelf doctor command prints aelf doctor hooks --fix rather than the nonexistent --prune in its duplicate-hook hint (#1972).",
+      "test": "tests/test_hook_install_convergence.py::test_doctor_reports_duplicates",
+      "mutant": {
+        "file": "src/aelfrice/doctor.py",
+        "old": "    lines.append(\"fix: run 'aelf doctor hooks --fix' to collapse them.\")",
+        "new": "    lines.append(\"fix: run 'aelf doctor --prune' to collapse them.\")"
+      }
     }
   ],
   "non_claims": [
@@ -1059,6 +1136,11 @@
       "source": "docs/user/QUICKSTART.md",
       "text": "As of v3.0.1, aelfrice supports uv only (#730).",
       "reason": "Historical packaging version note since v3.0.1."
+    },
+    {
+      "source": "CHANGELOG/unreleased/v6-cli-reporting-and-docs.md",
+      "text": "Documentation updates README.md for /aelf:onboard writer = \"onboard\" edges (SUPPORTS, RELATES_TO, CONTRADICTS, SUPERSEDES) (#2091), drops the retired and expired statusline caveats from docs/user/INSTALL.md, and discloses in docs/user/LIMITATIONS.md that most beliefs remain on their (type, source) birth prior.",
+      "reason": "Summary of documentation edits across README.md, INSTALL.md, and LIMITATIONS.md; underlying behaviors are covered by C36, C50, and L35."
     }
   ],
   "pre_ledger_sources": [
