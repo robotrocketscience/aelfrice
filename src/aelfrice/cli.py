@@ -456,7 +456,7 @@ def _cmd_onboard_emit_candidates(args: argparse.Namespace, out: object) -> int:
     repo_path = Path(args.path)
     force = bool(getattr(args, "force", False))
     if not getattr(args, "yes", False):
-        store = _open_store()
+        store = _open_store_for_report("onboard")
         try:
             check = check_onboard_candidates(store, repo_path, force=force)
         finally:
@@ -489,23 +489,41 @@ def _cmd_onboard_emit_candidates(args: argparse.Namespace, out: object) -> int:
 
 
 def _is_pair_end(x: object) -> TypeGuard[int | str]:
-    """A sentence index (an int that is not a bool) or a belief id."""
-    return isinstance(x, (int, str)) and not isinstance(x, bool)
+    """A sentence index (non-negative int, not a bool) or a non-empty belief id."""
+    if isinstance(x, bool):
+        return False
+    if isinstance(x, int):
+        return x >= 0
+    if isinstance(x, str):
+        return bool(x.strip())
+    return False
 
 
 def _parse_onboard_edge_labels(raw: list[Any]) -> tuple[list[HostEdgeLabel], int]:
     """Edge labels from the accept payload, and the count of malformed
     entries, each refused with a warning so the rest of the run is kept.
     A pair end is a sentence index (int) or a belief id (str)."""
+    from aelfrice.classification import ONBOARD_EDGE_KINDS
+
     labels: list[HostEdgeLabel] = []
     malformed = 0
     for d in raw:
-        entry = cast(dict[str, Any], d) if isinstance(d, dict) else {}
+        if not isinstance(d, dict):
+            print(
+                f"aelf onboard --accept-classifications: refused edge {d}: "
+                "expected {src, dst, kind, reason} with src and dst a "
+                "sentence index or a belief id",
+                file=sys.stderr,
+            )
+            malformed += 1
+            continue
+        entry = cast(dict[str, Any], d)
         src, dst = entry.get("src"), entry.get("dst")
         kind, reason = entry.get("kind"), entry.get("reason")
         if not (
             _is_pair_end(src) and _is_pair_end(dst)
             and isinstance(kind, str)
+            and kind in ONBOARD_EDGE_KINDS
             and (reason is None or isinstance(reason, str))
         ):
             print(
@@ -578,7 +596,7 @@ def _cmd_onboard_accept_classifications(
     if isinstance(data, dict):
         data_obj = cast(dict[str, Any], data)
         raw_edges = data_obj.get("edges", [])
-        data = data_obj.get("classifications", [])
+        data = data_obj.get("classifications")
     if not isinstance(data, list) or not isinstance(raw_edges, list):
         print(
             "aelf onboard --accept-classifications: expected a JSON object "
@@ -588,6 +606,7 @@ def _cmd_onboard_accept_classifications(
         )
         return 1
     classifications: list[HostClassification] = []
+    seen_indices: set[int] = set()
     for d in cast(list[Any], data):
         if not isinstance(d, dict):
             print(
@@ -596,20 +615,53 @@ def _cmd_onboard_accept_classifications(
                 file=sys.stderr,
             )
             return 1
+        entry = cast(dict[str, Any], d)
         try:
-            classifications.append(
-                HostClassification(
-                    index=int(d["index"]),
-                    belief_type=str(d["belief_type"]),
-                    persist=bool(d["persist"]),
-                )
-            )
-        except (KeyError, TypeError, ValueError) as exc:
+            raw_index = entry["index"]
+            raw_type = entry["belief_type"]
+            raw_persist = entry["persist"]
+        except KeyError as exc:
             print(
                 f"aelf onboard --accept-classifications: bad entry {d}: {exc}",
                 file=sys.stderr,
             )
             return 1
+        if isinstance(raw_index, bool) or not isinstance(raw_index, int) or raw_index < 0:
+            print(
+                f"aelf onboard --accept-classifications: bad entry {d}: "
+                f"index must be a non-negative integer, got {raw_index!r}",
+                file=sys.stderr,
+            )
+            return 1
+        if not isinstance(raw_type, str):
+            print(
+                f"aelf onboard --accept-classifications: bad entry {d}: "
+                f"belief_type must be a string, got {raw_type!r}",
+                file=sys.stderr,
+            )
+            return 1
+        if not isinstance(raw_persist, bool):
+            print(
+                f"aelf onboard --accept-classifications: bad entry {d}: "
+                f"persist must be a boolean, got {raw_persist!r}",
+                file=sys.stderr,
+            )
+            return 1
+        if raw_index in seen_indices:
+            print(
+                f"aelf onboard --accept-classifications: bad entry {d}: "
+                f"duplicate index {raw_index}",
+                file=sys.stderr,
+            )
+            return 1
+        seen_indices.add(raw_index)
+        classifications.append(
+            HostClassification(
+                index=raw_index,
+                belief_type=raw_type,
+                persist=raw_persist,
+            )
+        )
     # After the classifications check, so no edge warning precedes an exit 1.
     edges, malformed_edges = _parse_onboard_edge_labels(cast(list[Any], raw_edges))
     store = _open_store()
@@ -666,7 +718,7 @@ def _cmd_onboard_check(args: argparse.Namespace, out: object) -> int:
         return 2
     repo_path = Path(args.path)
     force = bool(getattr(args, "force", False))
-    store = _open_store()
+    store = _open_store_for_report("onboard")
     try:
         result = check_onboard_candidates(store, repo_path, force=force)
     finally:
@@ -10731,7 +10783,7 @@ def _cmd_doctor_promote_retention(
     (issue #290 phase-3).
 
     A snapshot is promoted when corroborated >= 3 times across >= 2
-    distinct sessions with no inbound CONTRADICTS edge. See
+    distinct sessions with no CONTRADICTS edge. See
     docs/design/historical/belief_retention_class.md §4.
 
     Opt-in by design. Use

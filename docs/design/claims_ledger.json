@@ -1016,6 +1016,17 @@
         "old": "    if norm in (\"block\", \"deny\"):\n        mapped = \"deny\"",
         "new": "    if False:\n        mapped = \"deny\""
       }
+    },
+    {
+      "id": "L28-v6-onboard-and-graph-correctness",
+      "source": "CHANGELOG/unreleased/v6-onboard-and-graph-correctness.md",
+      "claim": "Updated src/aelfrice/slash_commands/onboard.md to list all five BELIEF_TYPES including speculative; tightened _cmd_onboard_accept_classifications, _parse_onboard_edge_labels, and accept_classifications to reject booleans for index, non-booleans for persist, duplicate or out-of-session indices, and malformed edge entries before any write; canonicalized CONTRADICTS endpoints (min(src, dst), max(src, dst)) in _write_edge_labels; updated find_promotable_snapshots, find_promotable_phantoms, evidence_promotion_candidates, and restatement_events in MemoryStore (and matching docstrings and docs/user/CONFIG.md) to check (e.src = b.id OR e.dst = b.id) symmetrically; replaced ^\\s*MIT License\\s*$ in src/aelfrice/noise_filter.py with ^[^\\S\\n]*MIT License[^\\S\\n]*$ so blank-line runs stay linear; and switched _cmd_onboard_check and the unconfirmed --emit-candidates branch to _open_store_for_report(\"onboard\") so pre-scans create no missing store and report unreadable closed WAL stores cleanly.",
+      "test": "tests/test_v6_onboard_and_graph_correctness.py::test_onboard_check_and_unconfirmed_emit_create_no_store",
+      "mutant": {
+        "file": "src/aelfrice/cli.py",
+        "old": "    repo_path = Path(args.path)\n    force = bool(getattr(args, \"force\", False))\n    store = _open_store_for_report(\"onboard\")",
+        "new": "    repo_path = Path(args.path)\n    force = bool(getattr(args, \"force\", False))\n    store = _open_store()"
+      }
     }
   ],
   "non_claims": [

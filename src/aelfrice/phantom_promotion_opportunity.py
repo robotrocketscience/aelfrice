@@ -492,7 +492,7 @@ def promotion_guarded_ids(
     A phantom is kept when #1650 evidence promotion could promote it and
     it has at least one support promotion counts. Promotion's gates
     apply unchanged, through the same code: the store gates (a user
-    lock, an inbound CONTRADICTS edge, negative-valence feedback, an
+    lock, a CONTRADICTS edge, negative-valence feedback, an
     earlier ``aelf demote``), an unparseable ``created_at``, and the
     sentence-residue check. A phantom that fails any of them can never
     be promoted, so it is not kept, whatever support it has. Typing a
@@ -553,7 +553,7 @@ def find_evidence_promotable_phantoms(
     the exact text, as ingest computes it), so matching is exact apart
     from surrounding whitespace, and each sentence costs a few indexed
     lookups rather than a scan of every belief. A twin with negative
-    feedback or an inbound CONTRADICTS edge supplies nothing.
+    feedback or a CONTRADICTS edge supplies nothing.
 
     Only user evidence is admitted: other corroboration sources and a
     NULL speaker never count, so model text and wonder's own creation
@@ -563,7 +563,7 @@ def find_evidence_promotable_phantoms(
     from the session that created the phantom.
 
     A phantom qualifies with at least ``min_supports`` supports from at
-    least ``min_sessions`` distinct sessions, no inbound CONTRADICTS
+    least ``min_sessions`` distinct sessions, no CONTRADICTS
     edge, no negative-valence feedback, no user lock, and no earlier
     ``aelf demote`` of an automatic promotion: that undo is a veto, so
     the rule never re-promotes what the user took back.

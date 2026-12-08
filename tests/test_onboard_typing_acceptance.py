@@ -578,8 +578,7 @@ def test_check_prints_counts_and_estimate_with_edge_labeling(tmp_path: Path) -> 
     assert est["belief_typing_calls"] >= 1
     assert est["edge_labeling_calls"] >= 1
     assert est["subagent_calls"] == est["belief_typing_calls"] + est["edge_labeling_calls"]
-    assert _query(root, "SELECT COUNT(*) FROM beliefs")[0][0] == 0
-    assert _query(root, "SELECT COUNT(*) FROM onboard_sessions")[0][0] == 0
+    assert not _db(root).exists(), "--check created a store where none existed"
 
 
 @pytest.mark.timeout(300)
@@ -596,8 +595,7 @@ def test_nothing_is_handed_out_for_labeling_without_confirmation(tmp_path: Path)
     assert _parse_estimate(shown) == check
     leaked = [k for k, t in SENTENCES.items() if t in shown]
     assert not leaked, f"candidate text handed out without confirmation: {leaked}"
-    assert _query(root, "SELECT COUNT(*) FROM onboard_sessions")[0][0] == 0
-    assert _query(root, "SELECT COUNT(*) FROM beliefs")[0][0] == 0
+    assert not _db(root).exists(), "--emit-candidates without --yes created a store"
 
     payload = _emit(root, corpus)
     assert len(payload["sentences"]) == check["beliefs"]

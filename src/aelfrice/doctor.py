@@ -3734,7 +3734,7 @@ def format_utc_created_at_report(report: UtcCreatedAtReport) -> str:
 # Promotion thresholds from docs/design/historical/belief_retention_class.md §4.
 # A snapshot belief is promoted to ``fact`` once it has been
 # corroborated at least N times across at least M distinct sessions
-# with no inbound CONTRADICTS edge. Constants are module-level so
+# with no CONTRADICTS edge. Constants are module-level so
 # tests can reference the canonical values.
 PROMOTE_RETENTION_MIN_CORROBORATIONS: Final[int] = 3
 PROMOTE_RETENTION_MIN_SESSIONS: Final[int] = 2
@@ -3772,7 +3772,7 @@ def promote_retention(
 
     Per docs/design/historical/belief_retention_class.md §4 a snapshot is promoted when
     it has been re-asserted ``min_corroborations`` times across
-    ``min_sessions`` distinct sessions with no inbound CONTRADICTS
+    ``min_sessions`` distinct sessions with no CONTRADICTS
     edge. Promotion writes two things per belief:
 
       1. ``UPDATE beliefs SET retention_class = 'fact'`` via

@@ -7967,7 +7967,7 @@ class MemoryStore:
           AND origin != 'speculative'
           AND COUNT(corroborations) >= min_corroborations
           AND COUNT(DISTINCT corroborations.session_id) >= min_sessions
-          AND no inbound CONTRADICTS edge targets the belief
+          AND no CONTRADICTS edge touches the belief
 
         ``origin != 'speculative'`` keeps phantoms out of the count-driven
         retention promotion (#1132). Phantoms ingest with
@@ -8007,7 +8007,7 @@ class MemoryStore:
               AND ep.episodes >= ?
               AND NOT EXISTS (
                   SELECT 1 FROM edges e
-                  WHERE e.dst = b.id AND e.type = 'CONTRADICTS' AND {_E_EDGE_IN_USE}
+                  WHERE (e.src = b.id OR e.dst = b.id) AND e.type = 'CONTRADICTS' AND {_E_EDGE_IN_USE}
               )
             ORDER BY b.created_at ASC
             {limit_clause}
@@ -8032,7 +8032,7 @@ class MemoryStore:
           AND valid_to IS NULL            (not GC'd by wonder_gc)
           AND COUNT(corroborations) >= min_corroborations
           AND COUNT(DISTINCT corroborations.session_id) >= min_sessions
-          AND no inbound CONTRADICTS edge targets the belief
+          AND no CONTRADICTS edge touches the belief
 
         This is a **read-only detector**. It does NOT promote — under the
         ratified #229 rule a phantom's origin advances only through explicit
@@ -8065,7 +8065,7 @@ class MemoryStore:
               AND ep.episodes >= ?
               AND NOT EXISTS (
                   SELECT 1 FROM edges e
-                  WHERE e.dst = b.id AND e.type = 'CONTRADICTS' AND {_E_EDGE_IN_USE}
+                  WHERE (e.src = b.id OR e.dst = b.id) AND e.type = 'CONTRADICTS' AND {_E_EDGE_IN_USE}
               )
             ORDER BY b.created_at ASC
             {limit_clause}
@@ -8079,7 +8079,7 @@ class MemoryStore:
         self, ids: Sequence[str] | None = None,
     ) -> list[Belief]:
         """Phantoms that could be promoted on evidence (#1650): live,
-        unlocked, with no inbound CONTRADICTS edge, no negative-valence
+        unlocked, with no CONTRADICTS edge, no negative-valence
         feedback, and no earlier ``aelf demote`` of an automatic promotion
         (that undo is a veto). Ordered by ``created_at`` then ``id``.
 
@@ -8097,7 +8097,7 @@ class MemoryStore:
               AND (? IS NULL OR b.id IN (SELECT je.value FROM json_each(?) je))
               AND NOT EXISTS (
                   SELECT 1 FROM edges e
-                  WHERE e.dst = b.id AND e.type = 'CONTRADICTS' AND {_E_EDGE_IN_USE})
+                  WHERE (e.src = b.id OR e.dst = b.id) AND e.type = 'CONTRADICTS' AND {_E_EDGE_IN_USE})
               AND NOT EXISTS (
                   SELECT 1 FROM feedback_history f
                   WHERE f.belief_id = b.id AND f.valence < 0)
@@ -8135,7 +8135,7 @@ class MemoryStore:
         Each live same-text belief other than ``exclude_id`` contributes
         its user-spoken corroborations, and its own creation when you
         typed it (``user_transcript``). A belief with negative feedback or
-        an inbound CONTRADICTS edge contributes nothing.
+        a CONTRADICTS edge contributes nothing.
         """
         twins = self._conn.execute(
             f"""
@@ -8144,7 +8144,7 @@ class MemoryStore:
               AND t.valid_to IS NULL AND t.id != ?
               AND NOT EXISTS (
                   SELECT 1 FROM edges e
-                  WHERE e.dst = t.id AND e.type = 'CONTRADICTS' AND {_E_EDGE_IN_USE})
+                  WHERE (e.src = t.id OR e.dst = t.id) AND e.type = 'CONTRADICTS' AND {_E_EDGE_IN_USE})
               AND NOT EXISTS (
                   SELECT 1 FROM feedback_history f
                   WHERE f.belief_id = t.id AND f.valence < 0)

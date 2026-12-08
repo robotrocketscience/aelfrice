@@ -334,6 +334,12 @@ def test_only_the_sanctioned_commands_take_the_read_only_path() -> None:
       (`not apply`) through `_open_store_for_report("doctor")` so previews
       neither create a missing store nor migrate an existing one; `--apply`
       routes through `_open_store()`.
+    * `_cmd_onboard_check` and `_cmd_onboard_emit_candidates` (#2095) route
+      their read-only pre-scans (`--check`, and `--emit-candidates` without
+      `--yes`) through `_open_store_for_report("onboard")` so pre-scans
+      never create a missing store and fail cleanly on a closed WAL store
+      in an unwritable directory; `--emit-candidates --yes` still routes
+      through `_open_store()`.
 
     The audit is asserted, not just asserted-to: `test_observational_
     commands_report_instead_of_tracebacking` drives all four against a
@@ -365,6 +371,7 @@ def test_only_the_sanctioned_commands_take_the_read_only_path() -> None:
         "_cmd_search", "_cmd_stats", "_cmd_locked", "_cmd_speculative",
         "_cmd_show", "_cmd_graph", "_cmd_stale", "_cmd_introspect",
         "_cmd_core", "_cmd_backfill",
+        "_cmd_onboard_check", "_cmd_onboard_emit_candidates",
         "_cmd_doctor_clean_commit_triples",
         "_cmd_doctor_restore_commit_triples",
         "_cmd_doctor_purge_commit_triples",

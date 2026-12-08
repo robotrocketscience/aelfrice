@@ -33,7 +33,7 @@ import re
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Final, cast
 
 from aelfrice.classification_core import (
     INGEST_CLASSIFIER_VERSION,
@@ -715,22 +715,28 @@ def _write_edge_labels(
                 # An end was never stored: the pair is handed out again.
                 n.skipped += 1
                 continue
-            elif store.insert_edge(
-                Edge(
-                    src=src.id,
-                    dst=dst.id,
-                    type=edge_type,
-                    weight=ONBOARD_EDGE_WEIGHT,
-                    anchor_text=e.reason if e.kind == ONBOARD_EDGE_KIND_NEEDS_REASON else None,
-                    writer=EDGE_WRITER_ONBOARD,
-                )
-            ):
-                n.written += 1
             else:
-                # Another writer, or an earlier label, holds this
-                # (src, dst, type) row. The pair is labeled all the same,
-                # so it is not handed out again.
-                n.skipped += 1
+                edge_src, edge_dst = (
+                    (min(src.id, dst.id), max(src.id, dst.id))
+                    if edge_type == EDGE_CONTRADICTS
+                    else (src.id, dst.id)
+                )
+                if store.insert_edge(
+                    Edge(
+                        src=edge_src,
+                        dst=edge_dst,
+                        type=edge_type,
+                        weight=ONBOARD_EDGE_WEIGHT,
+                        anchor_text=e.reason if e.kind == ONBOARD_EDGE_KIND_NEEDS_REASON else None,
+                        writer=EDGE_WRITER_ONBOARD,
+                    )
+                ):
+                    n.written += 1
+                else:
+                    # Another writer, or an earlier label, holds this
+                    # (src, dst, type) row. The pair is labeled all the same,
+                    # so it is not handed out again.
+                    n.skipped += 1
             if key is not None:
                 ledger.append((key, e.kind))
                 labeled.add((key, e.kind))
@@ -765,6 +771,8 @@ def accept_classifications(
     - session already in COMPLETED state (re-accepting is rejected so
       callers can't double-insert by replaying a stale message)
     - any classification whose `belief_type` is not in BELIEF_TYPES
+    - invalid `index`/`persist`, duplicate `index`, or an `index` the
+      session never handed out
 
     A bad edge label is refused and counted, not raised, so one bad
     label does not discard the rest of the run.
@@ -780,10 +788,23 @@ def accept_classifications(
     for c in classifications:
         if c.belief_type not in BELIEF_TYPES:
             raise ValueError(f"unknown belief_type: {c.belief_type}")
+    sentences_data = json.loads(session.candidates_json)
+    handed_indices = {int(sd["index"]) for sd in sentences_data}
+    by_index: dict[int, HostClassification] = {}
+    for c in classifications:
+        idx_obj = cast(object, c.index)
+        persist_obj = cast(object, c.persist)
+        if isinstance(idx_obj, bool) or not isinstance(idx_obj, int) or idx_obj < 0:
+            raise ValueError(f"invalid classification index: {c.index!r}")
+        if not isinstance(persist_obj, bool):
+            raise ValueError(f"invalid classification persist: {c.persist!r}")
+        if idx_obj in by_index:
+            raise ValueError(f"duplicate classification index: {idx_obj}")
+        if idx_obj not in handed_indices:
+            raise ValueError(f"unknown classification index: {idx_obj}")
+        by_index[idx_obj] = c
 
     timestamp = now if now is not None else _utc_now_iso()
-    sentences_data = json.loads(session.candidates_json)
-    by_index: dict[int, HostClassification] = {c.index: c for c in classifications}
 
     inserted = 0
     skipped_non_persisting = 0

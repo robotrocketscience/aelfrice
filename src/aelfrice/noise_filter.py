@@ -128,7 +128,7 @@ _LICENSE_PATTERNS: Final[tuple[re.Pattern[str], ...]] = (
         re.IGNORECASE,
     ),
     re.compile(r"gnu (lesser )?general public license", re.IGNORECASE),
-    re.compile(r"^\s*MIT License\s*$", re.IGNORECASE | re.MULTILINE),
+    re.compile(r"^[^\S\n]*MIT License[^\S\n]*$", re.IGNORECASE | re.MULTILINE),
     re.compile(r"\ball rights reserved\b\.?\s*$", re.IGNORECASE),
 )
 

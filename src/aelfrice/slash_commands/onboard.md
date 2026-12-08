@@ -55,11 +55,12 @@ user's existing session. Falls back to the regex classifier on
       - "preference": a stated preference or convention
       - "requirement": a "must" or "should" or hard rule
       - "correction": a fix-up of a prior fact ("not X, actually Y")
+      - "speculative": a tentative hypothesis, open question, or unverified conjecture
    2. `persist`: true if this sentence should be stored as a belief,
       false if it is too noisy, generic, or off-topic to keep.
 
    Respond with ONLY a JSON array, no prose, no markdown fences:
-   [{"index": <int>, "belief_type": "<one of the four>", "persist": <bool>}, ...]
+   [{"index": <int>, "belief_type": "<one of the five>", "persist": <bool>}, ...]
 
    Include one entry per input sentence, preserving the original
    `index` value. Do not invent indices.

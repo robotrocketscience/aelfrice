@@ -425,3 +425,14 @@ def test_slash_commands_match_visible_cli_subcommands() -> None:
         f"cli subcommands {sorted(cli_names)} != "
         f"EXPECTED ∪ HIDDEN {sorted(expected_total)}"
     )
+
+
+def test_onboard_slash_command_offers_all_five_belief_types() -> None:
+    """Core #3: onboard.md lists all 5 BELIEF_TYPES including speculative."""
+    from aelfrice.models import BELIEF_TYPES
+
+    text = (_slash_dir() / "onboard.md").read_text(encoding="utf-8")
+    assert "one of the five" in text
+    assert "one of the four" not in text
+    for btype in sorted(BELIEF_TYPES):
+        assert f'"{btype}"' in text, f"onboard.md missing belief_type {btype!r}"
