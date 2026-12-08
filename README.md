@@ -7,7 +7,7 @@
 [![License](https://img.shields.io/pypi/l/aelfrice.svg)](LICENSE)
 [![CI](https://github.com/robotrocketscience/aelfrice/actions/workflows/ci.yml/badge.svg)](https://github.com/robotrocketscience/aelfrice/actions/workflows/ci.yml)
 <!-- bench-canonical-badge:start -->
-reproducibility: ⚠️ 6/11 ok · last run 2026-12-07
+reproducibility: ⚠️ 6/11 ok · last run 2026-12-08
 <!-- bench-canonical-badge:end -->
 
 **aelfrice gives an AI coding agent a local memory: before the model reads each prompt, a hook adds your locked beliefs and the best-ranked matches to it.** An agent forgets your corrections between sessions, so you repeat them. A belief is one statement that aelfrice has stored.
@@ -40,7 +40,7 @@ aelfrice supports the `claude` CLI fully. Codex support works but isn't yet on p
 - Codex shows no status line when aelfrice runs.
 - Codex doesn't get the git commit hook.
 
-[#1812](https://github.com/robotrocketscience/aelfrice/issues/1812) tracks these gaps. Gemini CLI and Antigravity aren't supported yet.
+[#1812](https://github.com/robotrocketscience/aelfrice/issues/1812) tracks these gaps. Gemini CLI isn't supported; Antigravity support ships via `aelf setup --host antigravity`.
 
 You install aelfrice once on each machine, then onboard each project.
 
@@ -171,13 +171,13 @@ Edges link a source belief to a target belief. Today, only `TEMPORAL_NEXT` and `
 |---|---|---|---|
 | `TEMPORAL_NEXT` | Stored right after the target in the same session. | Transcript ingest, for each new belief. | Yes |
 | `DERIVED_FROM` | Follows from the target: the previous turn, or an earlier clause in the same turn. | Transcript ingest. | Yes |
-| `RELATES_TO` | Same topic as the target. | `/aelf:wonder`. | When run |
-| `SUPPORTS` | Evidence for the target. | Nothing writes it now. | No writer |
+| `RELATES_TO` | Same topic as the target. | `/aelf:wonder`, and `/aelf:onboard` (marked `writer = "onboard"`, ignored by default readers until enabled). | When run |
+| `SUPPORTS` | Evidence for the target. | `/aelf:onboard` (marked `writer = "onboard"`, ignored by default readers until enabled). | When run |
 | `CITES` | Mentions the target. | Nothing writes it now. | No writer |
 | `IMPLEMENTS` | Code implementing the target. | Nothing writes it now. | No writer |
 | `TESTS` | Tests the target. | Nothing writes it now. | No writer |
-| `CONTRADICTS` | Conflicts with the target. | Ingest relationship detector. | Off unless `[relationship_detector] auto_detect = true` |
-| `SUPERSEDES` | Replaces the target. | `aelf resolve` (keeps each contradicting pair's winner). | When run |
+| `CONTRADICTS` | Conflicts with the target. | Ingest relationship detector; `/aelf:onboard` also writes it marked `writer = "onboard"` (ignored by default readers until enabled). | Off unless `[relationship_detector] auto_detect = true` |
+| `SUPERSEDES` | Replaces the target. | `aelf resolve` (keeps each contradicting pair's winner), and `/aelf:onboard` (marked `writer = "onboard"`, ignored by default readers until enabled). | When run |
 | `POTENTIALLY_STALE` | Flags an older target as possibly stale. | `/aelf:doctor --detect-stale`. | When run |
 | `RESOLVES` | A contradicting pair's winner resolves the loser. | `aelf resolve`, beside each `SUPERSEDES` edge ([issue #1658](https://github.com/robotrocketscience/aelfrice/issues/1658)). | When run |
 
