@@ -425,45 +425,10 @@ def is_readonly_open_failure(exc: BaseException) -> bool:
     return "readonly" in text or "unable to open database file" in text
 
 
-def read_only_uri(path: str) -> str:
-    """Build the `mode=ro` SQLite URI for `path`, percent-encoded.
-
-    #1416. The URI used to be `f"file:{path}?mode=ro"`, which pastes an
-    unescaped filesystem path into a slot where `#` starts a fragment and
-    `?` starts the query string. Either character truncates the path *and*
-    discards `mode=ro`, so SQLite opens a different, shorter path
-    read-**write** and creates it as a zero-byte file. The #1416 schema
-    floor then finds no tables in that empty file and tells the user to
-    migrate a store that was already current. Measured on SQLite 3.50.4:
-    `<tmp>/repo#1/memory.db` and `<tmp>/repo?x/memory.db` both opened an
-    empty database and left a stray `<tmp>/repo` behind, and
-    `<tmp>/repo%41/memory.db` failed outright with "unable to open
-    database file". `as_uri()` opens all three correctly and writes
-    nothing.
-
-    Absolutised with `Path.absolute()`, which prefixes the working
-    directory and changes nothing else. Neither alternative is safe
-    here, and both were tried:
-
-    * `Path.resolve()` follows symlinks, while `self._db_path` keeps the
-      caller's spelling and is what places the `.bm25f` sidecar and
-      fills the error strings, so resolving would let the engine's path
-      and the store's reported path drift on a symlinked store.
-    * `os.path.abspath()` collapses `..` *lexically*, before the
-      kernel sees the path. On a configured path where a `..` follows a
-      symlinked directory — `AELFRICE_DB` is taken verbatim, so the user
-      picks the spelling — `link/../memory.db` collapses to a sibling of
-      `link`, while the writable `sqlite3.connect(path)` lets the kernel
-      resolve `..` *after* the symlink and reaches a different file.
-      Since `open_store_for_read` tries the writable open first and
-      falls back only on a permission failure, the same user would read
-      one database when the directory is writable and another when it is
-      not, silently. Measured on SQLite 3.50.4.
-
-    `absolute()` percent-encodes identically through `as_uri()` and
-    leaves `..` for the OS, exactly where the old string form left it.
-    """
-    return _file_uri(path, "ro")
+from aelfrice.config_discovery import (
+    _file_uri as _file_uri,
+    read_only_uri as read_only_uri,
+)
 
 
 def _is_unc_path(path: str, *, windows: bool | None = None) -> bool:
@@ -477,16 +442,6 @@ def _is_unc_path(path: str, *, windows: bool | None = None) -> bool:
     from pathlib import PureWindowsPath
 
     return PureWindowsPath(path).drive.startswith("\\\\")
-
-
-def _file_uri(path: str, mode: str) -> str:
-    """The percent-encoded `file:` URI opening `path` in `mode`.
-
-    See `read_only_uri` for why the path is absolutised this way.
-    """
-    from pathlib import Path
-
-    return Path(path).absolute().as_uri() + f"?mode={mode}"
 
 
 def _is_write_log_authoritative_inline() -> bool:
@@ -4289,15 +4244,20 @@ class MemoryStore:
         self._commit_mutation()
 
     def retire_belief_with_feedback(
-        self, belief_id: str, source: str, ts: str | None = None,
+        self,
+        belief_id: str,
+        source: str,
+        ts: str | None = None,
+        *,
+        valence: float = 0.0,
     ) -> bool:
         """Retire a belief and write its `feedback_history` row (#2019).
 
         Sets `valid_to` as :meth:`soft_delete_belief` does and, in the same
-        transaction, appends one row at valence 0.0 under `source`, so the
-        log records when and why the belief left retrieval. The posterior
-        doesn't move. If either write fails, neither lands. Inside an outer
-        `transaction()` block, both writes join that block.
+        transaction, appends one row at `valence` (default 0.0) under
+        `source`, so the log records when and why the belief left retrieval.
+        If either write fails, neither lands. Inside an outer `transaction()`
+        block, both writes join that block.
 
         Returns True when the belief moved from active to retired. On a
         belief that is already retired or unknown, it writes nothing and
@@ -4321,8 +4281,8 @@ class MemoryStore:
             )
             self._conn.execute(
                 "INSERT INTO feedback_history "
-                "(belief_id, valence, source, created_at) VALUES (?, 0.0, ?, ?)",
-                (belief_id, source, now),
+                "(belief_id, valence, source, created_at) VALUES (?, ?, ?, ?)",
+                (belief_id, valence, source, now),
             )
             unlocked = self._execute_clear_lock(
                 _CLEAR_LOCK_SQL, (LOCK_NONE, belief_id, LOCK_NONE),

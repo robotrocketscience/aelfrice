@@ -27,14 +27,49 @@ import time
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Final
+from typing import Any, Final
 from urllib.error import URLError
 from urllib.request import Request, urlopen
 
+from aelfrice.config_discovery import safe_home
+
 PACKAGE_NAME: Final[str] = "aelfrice"
 PYPI_JSON_URL: Final[str] = f"https://pypi.org/pypi/{PACKAGE_NAME}/json"
-CACHE_DIR: Final[Path] = Path.home() / ".cache" / "aelfrice"
-CACHE_FILE: Final[Path] = CACHE_DIR / "update_check.json"
+# Declarations only: resolved lazily via `__getattr__` (#1930).
+CACHE_DIR: Path
+CACHE_FILE: Path
+MIGRATED_TO_UV_SENTINEL: Path
+
+
+def _cache_dir() -> Path:
+    override = globals().get("CACHE_DIR")
+    if isinstance(override, Path):
+        return override
+    return safe_home() / ".cache" / "aelfrice"
+
+
+def _cache_file() -> Path:
+    override = globals().get("CACHE_FILE")
+    if isinstance(override, Path):
+        return override
+    return _cache_dir() / "update_check.json"
+
+
+def _migrated_to_uv_sentinel() -> Path:
+    override = globals().get("MIGRATED_TO_UV_SENTINEL")
+    if isinstance(override, Path):
+        return override
+    return safe_home() / ".aelfrice" / "migrated-to-uv"
+
+
+def __getattr__(name: str) -> Any:
+    if name == "CACHE_DIR":
+        return _cache_dir()
+    if name == "CACHE_FILE":
+        return _cache_file()
+    if name == "MIGRATED_TO_UV_SENTINEL":
+        return _migrated_to_uv_sentinel()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 CACHE_TTL_SECONDS: Final[int] = 15 * 60  # 15min: catch new releases within one cycle
 HTTP_TIMEOUT_SECONDS: Final[float] = 10.0
 USER_AGENT: Final[str] = f"aelfrice-update-check/{PACKAGE_NAME}"
@@ -161,7 +196,7 @@ def _write_cache(status: UpdateStatus, cache_path: Path | None = None) -> None:
     `~/.cache/aelfrice/`.
     """
     if cache_path is None:
-        cache_path = CACHE_FILE
+        cache_path = _cache_file()
     try:
         cache_path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
@@ -185,7 +220,7 @@ def read_cache(cache_path: Path | None = None) -> UpdateStatus:
     (#1320; see `_write_cache`).
     """
     if cache_path is None:
-        cache_path = CACHE_FILE
+        cache_path = _cache_file()
     try:
         raw = cache_path.read_text(encoding="utf-8")
         data = json.loads(raw)
@@ -244,7 +279,7 @@ def check_for_update(
     inherited HOME) stops the child, never `setattr`.
     """
     if cache_path is None:
-        cache_path = CACHE_FILE
+        cache_path = _cache_file()
     if is_disabled():
         return UpdateStatus.empty()
     installed = installed_version()
@@ -288,7 +323,7 @@ def maybe_check_for_update_async(
     `AELF_NO_UPDATE_CHECK=1`.
     """
     if cache_path is None:
-        cache_path = CACHE_FILE
+        cache_path = _cache_file()
     if is_disabled():
         return False
     status = read_cache(cache_path)
@@ -413,10 +448,10 @@ def _uv_tool_dir() -> Path:
         return Path(override)
     if _is_windows():
         appdata = os.environ.get("APPDATA")
-        base = Path(appdata) if appdata else Path.home() / "AppData" / "Roaming"
+        base = Path(appdata) if appdata else safe_home() / "AppData" / "Roaming"
         return base / "uv" / "data" / "tools"
     xdg = os.environ.get("XDG_DATA_HOME")
-    base = Path(xdg) if xdg else Path.home() / ".local" / "share"
+    base = Path(xdg) if xdg else safe_home() / ".local" / "share"
     return base / "uv" / "tools"
 
 
@@ -519,7 +554,7 @@ def _is_pipx_install() -> bool:
     if "/pipx/venvs/" in prefix_norm:
         return True
     # Filesystem check: covers users whose sys.prefix is symlinked.
-    pipx_venv_dir = Path.home() / ".local" / "pipx" / "venvs" / PACKAGE_NAME
+    pipx_venv_dir = safe_home() / ".local" / "pipx" / "venvs" / PACKAGE_NAME
     return pipx_venv_dir.exists()
 
 
@@ -1371,7 +1406,7 @@ def clear_cache(cache_path: Path | None = None) -> None:
     (#1320; see `_write_cache`).
     """
     if cache_path is None:
-        cache_path = CACHE_FILE
+        cache_path = _cache_file()
     try:
         cache_path.unlink()
     except FileNotFoundError:
@@ -1385,9 +1420,7 @@ def clear_cache(cache_path: Path | None = None) -> None:
 # Sentinel marking a successful migration. Persists across versions; once
 # a host has migrated, `aelf setup` short-circuits the migration check.
 # Lives alongside the auto_install stamp under ~/.aelfrice/.
-MIGRATED_TO_UV_SENTINEL: Final[Path] = (
-    Path.home() / ".aelfrice" / "migrated-to-uv"
-)
+# Declaration moved to top of module as `MIGRATED_TO_UV_SENTINEL: Path` (#1930).
 
 # Maximum wall-clock seconds for `uv tool install --force aelfrice`.
 # Bounded so a hung uv install does not block `aelf setup` indefinitely.
@@ -1444,7 +1477,7 @@ def maybe_migrate_to_uv(
     does NOT exist arms the subprocess rather than disarming it.
     """
     if sentinel_path is None:
-        sentinel_path = MIGRATED_TO_UV_SENTINEL
+        sentinel_path = _migrated_to_uv_sentinel()
     if not force and sentinel_path.exists():
         return MigrationResult(False, False, "already migrated (sentinel exists)")
     advice = upgrade_advice()
@@ -1486,20 +1519,6 @@ def maybe_migrate_to_uv(
             False,
             f"uv tool install exited {proc.returncode}: {tail[:200]}",
         )
-    # Success: write the sentinel before reporting, so a crash between
-    # subprocess return and notice print still leaves the host marked
-    # as migrated. The sentinel is a 2KB-or-less metadata file; we
-    # tolerate a sentinel-write failure (very rare) by returning
-    # succeeded=True with a reason mentioning the orphan and the
-    # missing sentinel — the operator can re-run /aelf:upgrade safely.
-    try:
-        sentinel_path.parent.mkdir(parents=True, exist_ok=True)
-        sentinel_path.write_text(
-            f"migrated from {advice.context} at {time.time():.0f}\n",
-            encoding="utf-8",
-        )
-    except OSError:
-        pass
     if _is_pipx_install():
         orphan_note = (
             "orphan pipx venv at ~/.local/pipx/venvs/aelfrice — "
@@ -1510,6 +1529,22 @@ def maybe_migrate_to_uv(
         orphan_note = (
             "orphan pip install left in place — "
             "remove with `pip uninstall -y aelfrice` after this process exits"
+        )
+    # Success requires writing the sentinel (#1993): if writing fails with
+    # OSError, report succeeded=False and name the unwritable sentinel path
+    # so callers do not treat an unrecorded migration as fully successful.
+    try:
+        sentinel_path.parent.mkdir(parents=True, exist_ok=True)
+        sentinel_path.write_text(
+            f"migrated from {advice.context} at {time.time():.0f}\n",
+            encoding="utf-8",
+        )
+    except OSError as exc:
+        return MigrationResult(
+            True,
+            False,
+            f"uv tool install succeeded, but could not write {sentinel_path} "
+            f"({exc}); {orphan_note}",
         )
     return MigrationResult(
         True, True, f"migrated to uv tool; {orphan_note}"

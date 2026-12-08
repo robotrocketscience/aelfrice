@@ -3,6 +3,7 @@ includes past session transcripts via `extract_transcripts` in `_scan_pool`.
 """
 from __future__ import annotations
 
+import contextlib
 import io
 import json
 import sqlite3
@@ -127,10 +128,9 @@ def test_extract_transcripts_handles_empty_missing_and_non_transcript_jsonl(
         outside,
         [{"role": "user", "text": "Symlink outside folder must not be followed."}],
     )
-    try:
+    # Windows or restricted sandboxes may disallow symlink creation (OSError).
+    with contextlib.suppress(OSError):
         (folder / "link.jsonl").symlink_to(outside)
-    except OSError:
-        pass
 
     assert extract_transcripts(folder) == []
 

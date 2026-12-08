@@ -792,6 +792,8 @@ def _sandbox_real_home(
         # Setting it here (children inherit) is what actually stops the
         # `aelf setup` integration tests rewriting ~/.aelfrice.
         mp.setenv("HOME", str(home))
+        if TIMEOUT_SCALE_ENV_VAR not in os.environ:
+            mp.setenv(TIMEOUT_SCALE_ENV_VAR, str(DEFAULT_TIMEOUT_SCALE))
         mp.setenv("AELF_NO_UPDATE_CHECK", "1")
         # #1513, and for the same reason: the SessionStart sidecar warm
         # spawns a detached interpreter that recomputes `db_path()` for

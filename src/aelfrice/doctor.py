@@ -39,10 +39,11 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Callable, Final, Literal, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Callable, Final, Literal, TypeVar, cast
 
 from aelfrice import launcher
 from aelfrice import setup as _setup
+from aelfrice.config_discovery import safe_home
 from aelfrice.setup import (
     PROJECT_SETTINGS_RELPATH,
     read_settings,
@@ -192,8 +193,7 @@ def _read_active_lock_pairs(path: str, now: str) -> list[tuple[str, str]]:
     This reader's URI comes from `store.read_only_uri`, which
     percent-encodes the path: pasted in raw, a `#` or `?` in it would cut
     the path short and drop `mode=ro`, creating an empty file at the
-    prefix (#1416, #1947). Other `mode=ro` connections in this module
-    still build the URI by hand.
+    prefix (#1416, #1947).
     """
     from aelfrice.store import read_only_uri
 
@@ -347,9 +347,11 @@ def diagnose_dangling_edges(store_path: str) -> DanglingEdgeStats | None:
     """
     if store_path == ":memory:" or not Path(store_path).exists():
         return None
+    from aelfrice.store import read_only_uri  # noqa: PLC0415
+
     conn: sqlite3.Connection | None = None
     try:
-        conn = sqlite3.connect(f"file:{store_path}?mode=ro", uri=True)
+        conn = sqlite3.connect(read_only_uri(store_path), uri=True)
         # One LEFT JOIN pair drives both queries: `beliefs.id` is the
         # primary key, so each probe is an index lookup rather than a
         # scan of the belief table.
@@ -489,9 +491,11 @@ def diagnose_ingest_rule_set(
         )
 
         current_hash = rule_set_hash()
+    from aelfrice.store import read_only_uri  # noqa: PLC0415
+
     conn: sqlite3.Connection | None = None
     try:
-        conn = sqlite3.connect(f"file:{store_path}?mode=ro", uri=True)
+        conn = sqlite3.connect(read_only_uri(store_path), uri=True)
         row = conn.execute(
             "SELECT COUNT(*), "
             "SUM(rule_set_hash IS NULL OR rule_set_hash = ''), "
@@ -653,18 +657,37 @@ _SILENT_FAILURE_MARKER: Final[str] = "2>/dev/null || true"
 
 # Where setup-installed bash hook wrappers should append stderr.
 # `aelf doctor` reads (but does not create) this path.
-HOOK_FAILURES_LOG: Final[Path] = (
-    Path.home() / ".aelfrice" / "logs" / "hook-failures.log"
-)
+# Declarations only: resolved lazily via `__getattr__` (#1930).
+HOOK_FAILURES_LOG: Path
 # How many trailing lines of the hook-failures log to surface.
 _HOOK_FAILURES_TAIL: Final[int] = 10
 
 # Root directory under which per-project aelfrice state lives.
 # Each sub-directory is a project-id slug; memory.db sits directly inside.
 # Override via `aelfrice_projects_dir` kwarg on `diagnose()` (tests use this).
-_AELFRICE_PROJECTS_DIR: Final[Path] = (
-    Path.home() / ".aelfrice" / "projects"
-)
+_AELFRICE_PROJECTS_DIR: Path
+
+
+def _hook_failures_log() -> Path:
+    override = globals().get("HOOK_FAILURES_LOG")
+    if isinstance(override, Path):
+        return override
+    return safe_home() / ".aelfrice" / "logs" / "hook-failures.log"
+
+
+def _aelfrice_projects_dir() -> Path:
+    override = globals().get("_AELFRICE_PROJECTS_DIR")
+    if isinstance(override, Path):
+        return override
+    return safe_home() / ".aelfrice" / "projects"
+
+
+def __getattr__(name: str) -> Any:
+    if name == "HOOK_FAILURES_LOG":
+        return _hook_failures_log()
+    if name == "_AELFRICE_PROJECTS_DIR":
+        return _aelfrice_projects_dir()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 @dataclass(frozen=True)
@@ -976,7 +999,7 @@ def diagnose(
         user_path, project_path,
     )
     log_path = (
-        hook_failures_log if hook_failures_log is not None else HOOK_FAILURES_LOG
+        hook_failures_log if hook_failures_log is not None else _hook_failures_log()
     )
     report.hook_failures_log = log_path
     report.hook_failures_tail = _tail_log(log_path, _HOOK_FAILURES_TAIL)
@@ -986,7 +1009,7 @@ def diagnose(
     _proj_dir = (
         aelfrice_projects_dir
         if aelfrice_projects_dir is not None
-        else _AELFRICE_PROJECTS_DIR
+        else _aelfrice_projects_dir()
     )
     report.legacy_schema_dbs = _check_legacy_schema_dbs(projects_dir=_proj_dir)
     # #1161: read incomplete one-shot migrations off the active store.
@@ -2010,7 +2033,7 @@ def format_report(report: DoctorReport) -> str:
             lines.append(f"      command:  {f.command}")
         lines.append(
             "fix: rewrite the hook command to redirect stderr to "
-            f"{HOOK_FAILURES_LOG} (use `>>` not `>`), or remove the "
+            f"{_hook_failures_log()} (use `>>` not `>`), or remove the "
             "wrapper entirely if the script is meant to surface errors."
         )
     if report.hook_failures_tail:
@@ -2258,12 +2281,12 @@ def _read_failed_store_migrations(store_path: str) -> dict[str, str]:
     """
     if store_path == ":memory:" or not Path(store_path).exists():
         return {}
-    from aelfrice.store import SCHEMA_META_MIGRATION_FAILED_PREFIX
+    from aelfrice.store import SCHEMA_META_MIGRATION_FAILED_PREFIX, read_only_uri
 
     prefix = SCHEMA_META_MIGRATION_FAILED_PREFIX
     conn: sqlite3.Connection | None = None
     try:
-        conn = sqlite3.connect(f"file:{store_path}?mode=ro", uri=True)
+        conn = sqlite3.connect(read_only_uri(store_path), uri=True)
         rows = conn.execute(
             "SELECT key, value FROM schema_meta WHERE key LIKE ? "
             "ORDER BY key ASC",
@@ -2293,7 +2316,9 @@ def _check_legacy_schema_dbs(
     Any DB that raises a connection or query error is silently skipped —
     doctor is diagnostic only.
     """
-    root = projects_dir if projects_dir is not None else _AELFRICE_PROJECTS_DIR
+    from aelfrice.store import read_only_uri  # noqa: PLC0415
+
+    root = projects_dir if projects_dir is not None else _aelfrice_projects_dir()
     if not root.is_dir():
         return []
 
@@ -2302,7 +2327,7 @@ def _check_legacy_schema_dbs(
 
     for db_path in sorted(root.glob("*/memory.db")):
         try:
-            uri = f"file:{db_path}?mode=ro"
+            uri = read_only_uri(str(db_path))
             con = sqlite3.connect(uri, uri=True)
         except Exception:  # noqa: BLE001
             continue
@@ -2366,7 +2391,9 @@ def _check_dormant_dbs(
     table) is reported with `row_count=0` rather than skipped — the
     file is still a pruneable artefact even when the schema is unreadable.
     """
-    root = projects_dir if projects_dir is not None else _AELFRICE_PROJECTS_DIR
+    from aelfrice.store import read_only_uri  # noqa: PLC0415
+
+    root = projects_dir if projects_dir is not None else _aelfrice_projects_dir()
     if not root.is_dir():
         return []
 
@@ -2385,7 +2412,7 @@ def _check_dormant_dbs(
 
         row_count = 0
         try:
-            uri = f"file:{db_path}?mode=ro"
+            uri = read_only_uri(str(db_path))
             con = sqlite3.connect(uri, uri=True)
         except Exception:  # noqa: BLE001
             con = None

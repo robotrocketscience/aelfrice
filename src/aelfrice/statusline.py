@@ -128,7 +128,9 @@ def _count_badges(
         if not p.exists():
             return ""
         from aelfrice.models import EDGE_POTENTIALLY_STALE
-        conn = sqlite3.connect(f"file:{p}?mode=ro", uri=True)
+        from aelfrice.store import read_only_uri
+
+        conn = sqlite3.connect(read_only_uri(str(p)), uri=True)
         try:
             l0 = conn.execute(
                 "SELECT COUNT(*) FROM beliefs WHERE lock_level != 'none'"

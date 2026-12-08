@@ -271,3 +271,28 @@ def test_migrate_subprocess_command_shape(
     assert captured["kwargs"]["capture_output"] is True
     assert captured["kwargs"]["text"] is True
     assert captured["kwargs"]["timeout"] == 99
+
+
+def test_migrate_sentinel_write_oserror_reports_failure(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """When writing migrated-to-uv raises OSError, succeeded must be False (#1993)."""
+    blocker = tmp_path / "blocker"
+    blocker.write_text("regular file", encoding="utf-8")
+    sentinel = blocker / "migrated-to-uv"
+
+    monkeypatch.setattr(
+        lifecycle, "upgrade_advice", lambda: _make_advice("non_uv"),
+    )
+    monkeypatch.setattr(lifecycle.shutil, "which", lambda name: "/usr/local/bin/uv")
+    monkeypatch.setattr(lifecycle, "_is_pipx_install", lambda: False)
+    monkeypatch.setattr(
+        subprocess, "run", lambda *a, **k: _fake_proc(returncode=0),
+    )
+
+    result = lifecycle.maybe_migrate_to_uv(sentinel_path=sentinel)
+    assert result.attempted is True
+    assert result.succeeded is False
+    assert str(sentinel) in result.reason
+    assert "pip uninstall -y aelfrice" in result.reason
+    assert not sentinel.exists()

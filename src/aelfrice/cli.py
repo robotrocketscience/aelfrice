@@ -28,7 +28,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Final, Mapping, Sequence, TypeGuard, cast
 
-from aelfrice.config_discovery import discover_config
+from aelfrice.config_discovery import discover_config, safe_home
 from aelfrice.doc_linker import ANCHOR_MANUAL, link_belief_to_document
 from aelfrice.auditor import (
     CORPUS_MIN_DEFAULT as AUDIT_CORPUS_MIN_DEFAULT,
@@ -214,12 +214,12 @@ from aelfrice.setup import (
     uninstall_user_prompt_submit_hook,
 )
 from aelfrice.db_paths import (
-    DEFAULT_DB_DIR,
     DEFAULT_DB_FILENAME,
     GIT_STATE_OUTSIDE,
     GIT_STATE_UNKNOWN,
     GIT_STATE_WORK_TREE,
     STORE_RULE_MARKER,
+    GitLookupTimeoutError,
     StoreMarkerError,
     StoreNotFound,
     _ensure_parent_dir,
@@ -234,7 +234,28 @@ from aelfrice.db_paths import (
     store_identity,
     user_db_path,
 )
-from aelfrice.store import MemoryStore, ReadOnlyStoreUnavailable
+from aelfrice.store import MemoryStore, ReadOnlyStoreUnavailable, read_only_uri
+
+# Declarations only: resolved lazily via `__getattr__` (#1930).
+DEFAULT_DB_DIR: Path
+_CLAUDE_PROJECTS_DIR: Path
+
+
+def _claude_projects_dir() -> Path:
+    override = globals().get("_CLAUDE_PROJECTS_DIR")
+    if isinstance(override, Path):
+        return override
+    return safe_home() / ".claude" / "projects"
+
+
+def __getattr__(name: str) -> Any:
+    if name == "DEFAULT_DB_DIR":
+        from aelfrice import db_paths as _db_paths  # noqa: PLC0415
+
+        return _db_paths.DEFAULT_DB_DIR
+    if name == "_CLAUDE_PROJECTS_DIR":
+        return _claude_projects_dir()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 if TYPE_CHECKING:
     # Types only. Counter code imports `aelfrice.feature_counters` where it
@@ -2625,7 +2646,7 @@ def _remove_store_if_still_ours_and_empty(
         if (st.st_dev, st.st_ino) != ident:
             reason = "it is no longer the file this command created"
         else:
-            conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+            conn = sqlite3.connect(read_only_uri(str(path)), uri=True)
             try:
                 beliefs = conn.execute("SELECT COUNT(*) FROM beliefs").fetchone()[0]
                 ingests = conn.execute("SELECT COUNT(*) FROM ingest_log").fetchone()[0]
@@ -5132,13 +5153,12 @@ def _cmd_retire(args: argparse.Namespace, out: object) -> int:
             )
             return 1
         source = "user_retired_force" if args.force else "user_retired"
-        store.insert_feedback_event(
-            belief_id=args.belief_id,
+        store.retire_belief_with_feedback(
+            args.belief_id,
+            source,
+            ts=_utc_now_iso(),
             valence=-1.0,
-            source=source,
-            created_at=_utc_now_iso(),
         )
-        store.soft_delete_belief(args.belief_id)
         undo = (
             "aelf restore --user" if getattr(args, "user_scope", False)
             else "aelf restore"
@@ -6798,9 +6818,6 @@ def _print_setup_next_step(
     )
 
 
-_CLAUDE_PROJECTS_DIR: Final[Path] = Path.home() / ".claude" / "projects"
-
-
 def _print_setup_jsonl_history_hint(out: object) -> None:
     """One-line hint when historical the upstream auto-memory tool JSONLs exist on disk.
 
@@ -6812,10 +6829,11 @@ def _print_setup_jsonl_history_hint(out: object) -> None:
     Quietly does nothing when the directory is missing or empty.
     Capped at counting up to 1000 files to keep setup fast.
     """
-    if not _CLAUDE_PROJECTS_DIR.is_dir():
+    projects_dir = _claude_projects_dir()
+    if not projects_dir.is_dir():
         return
     count = 0
-    for _ in _CLAUDE_PROJECTS_DIR.glob("**/*.jsonl"):
+    for _ in projects_dir.glob("**/*.jsonl"):
         count += 1
         if count >= 1000:
             break
@@ -6823,9 +6841,9 @@ def _print_setup_jsonl_history_hint(out: object) -> None:
         return
     suffix = "+" if count >= 1000 else ""
     print(
-        f"hint: {_CLAUDE_PROJECTS_DIR} has {count}{suffix} historical "
+        f"hint: {projects_dir} has {count}{suffix} historical "
         f"session JSONL(s). To ingest them retroactively: "
-        f"`aelf ingest-transcript --batch {_CLAUDE_PROJECTS_DIR}` "
+        f"`aelf ingest-transcript --batch {projects_dir}` "
         f"(see docs/user/INSTALL.md § Batch ingest of historical sessions "
         f"for the privacy trade-off).",
         file=out,  # type: ignore[arg-type]
@@ -7439,6 +7457,9 @@ def _cmd_unsetup(args: argparse.Namespace, out: object) -> int:
         return 1
     except SettingsChangedDuringTransaction as exc:
         print(f"unsetup aborted: {exc}", file=out)  # type: ignore[arg-type]
+        return 1
+    except (json.JSONDecodeError, ValueError, OSError) as exc:
+        print(f"unsetup failed: {exc}", file=sys.stderr)
         return 1
 
 
@@ -8099,6 +8120,8 @@ def _cmd_uninstall(args: argparse.Namespace, out: object) -> int:
 
     # --- Hook + statusline removal (default on, --keep-hook opts out)-
     cleaned: list[Path] = []
+    failed_targets: list[Path] = []
+    unsetup_code = 0
     host = host_of(args)
     if not args.keep_hook:
         if host != CLAUDE_HOST:
@@ -8110,7 +8133,7 @@ def _cmd_uninstall(args: argparse.Namespace, out: object) -> int:
             # Claude scope repeats an identical teardown and then names
             # Claude files that were never opened. One call, and
             # `cleaned` stays empty because no settings.json was touched.
-            _cmd_unsetup(
+            rc = _cmd_unsetup(
                 argparse.Namespace(
                     scope=None,
                     project_root=None,
@@ -8123,6 +8146,8 @@ def _cmd_uninstall(args: argparse.Namespace, out: object) -> int:
                 ),
                 out,
             )
+            if rc != 0:
+                unsetup_code = rc
         else:
             # #1332: every scope that has hooks, not just user. `setup`
             # auto-detects scope (project when cwd's .venv is the running
@@ -8153,8 +8178,13 @@ def _cmd_uninstall(args: argparse.Namespace, out: object) -> int:
                     # forever.
                     rebuilder=True,
                 )
-                _cmd_unsetup(unsetup_args, out)
-                cleaned.append(target)
+                rc = _cmd_unsetup(unsetup_args, out)
+                if rc == 0:
+                    cleaned.append(target)
+                else:
+                    failed_targets.append(target)
+                    if unsetup_code == 0:
+                        unsetup_code = rc
 
         # #1332: the teardown is not durable without this. `cli.main()`
         # calls `auto_install_at_cli_entry` on *every* invocation, and it
@@ -8184,9 +8214,14 @@ def _cmd_uninstall(args: argparse.Namespace, out: object) -> int:
             _write_uninstall_opt_out(out)
 
     _print_uninstall_remaining(
-        cleaned, keep_hook=bool(args.keep_hook), host=host, out=out,
+        cleaned,
+        keep_hook=bool(args.keep_hook),
+        host=host,
+        out=out,
+        hook_cleanup_failed=unsetup_code != 0,
+        failed_targets=failed_targets,
     )
-    return 0
+    return unsetup_code
 
 
 def _uninstall_settings_targets(args: argparse.Namespace) -> list[Path]:
@@ -8260,7 +8295,13 @@ def _write_uninstall_opt_out(out: object) -> None:
 
 
 def _print_uninstall_remaining(
-    cleaned: list[Path], *, keep_hook: bool, host: str = DEFAULT_HOST, out: object
+    cleaned: list[Path],
+    *,
+    keep_hook: bool,
+    host: str = DEFAULT_HOST,
+    out: object,
+    hook_cleanup_failed: bool = False,
+    failed_targets: list[Path] | None = None,
 ) -> None:
     """Say what is still on the machine (#1332 AC3).
 
@@ -8280,6 +8321,25 @@ def _print_uninstall_remaining(
         # even when absent, and claiming a cleanup that found nothing
         # would be the same kind of overclaim this issue is about.
         print(f"\nhook cleanup ran on: {listed}", file=out)  # type: ignore[arg-type]
+        if hook_cleanup_failed:
+            failed_listed = ", ".join(str(p) for p in (failed_targets or ()))
+            detail = f": {failed_listed}" if failed_listed else ""
+            print(
+                f"hook cleanup failed on{detail}",
+                file=out,  # type: ignore[arg-type]
+            )
+    elif hook_cleanup_failed and host != CLAUDE_HOST:
+        print(
+            f"\nhook cleanup failed on the {host} host; see errors above.",
+            file=out,  # type: ignore[arg-type]
+        )
+    elif hook_cleanup_failed:
+        failed_listed = ", ".join(str(p) for p in (failed_targets or ()))
+        detail = f": {failed_listed}" if failed_listed else ""
+        print(
+            f"\nhook cleanup failed on{detail}; see errors above.",
+            file=out,  # type: ignore[arg-type]
+        )
     elif host != CLAUDE_HOST:
         # Reachable, and the only way to reach it: a non-claude teardown
         # edits no settings.json at all, so `cleaned` is empty by
@@ -14696,6 +14756,10 @@ def main(argv: Sequence[str] | None = None, out: object = None) -> int:
         # back would write this folder's beliefs to the shared store.
         print(f"aelf {cmd}: {exc}", file=sys.stderr)
         code = 2
+    except GitLookupTimeoutError as exc:
+        # #2087: git rev-parse timed out and could not safely resolve repo.
+        print(f"aelf {cmd}: {exc}", file=sys.stderr)
+        code = 1
     # Emitted on the failure path too: a store this binary cannot open is
     # one of the likelier moments for "a newer aelfrice is available" to
     # be the actionable next step, and suppressing the banner exactly

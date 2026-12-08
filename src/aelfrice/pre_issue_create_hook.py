@@ -47,6 +47,7 @@ import shlex
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 from typing import Callable, cast
 
 from aelfrice import feature_sites
@@ -72,7 +73,28 @@ GH_RESULT_LIMIT: int = 20
 GIT_LOG_LIMIT: int = 20
 """Maximum commit-message candidates requested from `git log`."""
 
-_CLAUDE_DIR: Path = Path.home() / ".claude"
+def _safe_home() -> Path:
+    try:
+        return Path.home()
+    except RuntimeError:
+        return Path(os.path.expanduser("~"))
+
+
+# Declaration only: resolved lazily via `__getattr__` (#1930).
+_CLAUDE_DIR: Path
+
+
+def _claude_dir() -> Path:
+    override = globals().get("_CLAUDE_DIR")
+    if isinstance(override, Path):
+        return override
+    return _safe_home() / ".claude"
+
+
+def __getattr__(name: str) -> Any:
+    if name == "_CLAUDE_DIR":
+        return _claude_dir()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 # ---------------------------------------------------------------------------
 # Stop-words (tiny set — filters noise, not meaning)
@@ -197,7 +219,7 @@ def _safe_read_body_file(path_str: str) -> str:
         return ""
     # Refuse paths that originate under ~/.claude/
     try:
-        resolved.relative_to(_CLAUDE_DIR.resolve())
+        resolved.relative_to(_claude_dir().resolve())
         return ""  # inside ~/.claude/ — refuse
     except ValueError:
         # relative_to raises ValueError when resolved is NOT under

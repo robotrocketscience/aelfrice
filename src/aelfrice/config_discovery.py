@@ -35,6 +35,7 @@ in the package that names a config filename and climbs parents.
 """
 from __future__ import annotations
 
+import os
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -46,6 +47,7 @@ __all__ = [
     "WORKTREE_MARKER",
     "config_discovery_scope",
     "discover_config",
+    "safe_home",
 ]
 
 # The project-config filename every reader walks up looking for.
@@ -78,6 +80,20 @@ _CONFIG_DISCOVERY_MEMO: ContextVar[dict[Path, Path | None] | None] = ContextVar(
 # from cwd. Not a real path, and cannot collide with one: every other
 # key is an absolute resolved directory.
 _CWD_KEY: Final[Path] = Path("\x00cwd")
+
+
+def safe_home() -> Path:
+    """Resolve the user's home directory without failing on ``~``-prefixed ``HOME``.
+
+    ``Path.home()`` raises ``RuntimeError`` when ``os.path.expanduser("~")``
+    returns a path starting with ``~`` (for example ``HOME="~/sandbox"`` or
+    ``HOME="~"``). Try ``Path.home()`` first so tests patching ``Path.home``
+    still apply, and fall back to ``Path(os.path.expanduser("~"))`` (#1930).
+    """
+    try:
+        return Path.home()
+    except RuntimeError:
+        return Path(os.path.expanduser("~"))
 
 
 def _home_dir() -> Path | None:
@@ -261,3 +277,20 @@ def ignored_home_config_notice(start: Path | None = None) -> str | None:
         f"{CONFIG_FILENAME} (#1582). Copy it to the project's root to keep "
         "its settings."
     )
+
+
+def _file_uri(path: str, mode: str) -> str:
+    """The percent-encoded `file:` URI opening `path` in `mode`.
+
+    See `read_only_uri` for why the path is absolutised this way.
+    """
+    return Path(path).absolute().as_uri() + f"?mode={mode}"
+
+
+def read_only_uri(path: str, *, immutable: bool = False) -> str:
+    """Build the `mode=ro` SQLite URI for `path`, percent-encoded (#1416, #1980).
+
+    When `immutable=True`, appends `&immutable=1` for read-only media.
+    """
+    uri = _file_uri(path, "ro")
+    return f"{uri}&immutable=1" if immutable else uri

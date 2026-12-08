@@ -55,9 +55,10 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Final, Literal, cast, overload
+from typing import Any, Final, Literal, cast, overload
 
 from aelfrice import launcher
+from aelfrice.config_discovery import safe_home
 from aelfrice.search_tool_names import SEARCH_TOOL_MATCHER
 from aelfrice.session_ring import exclusive_file_lock
 
@@ -71,11 +72,33 @@ SETTINGS_LOCK_TIMEOUT_BACKGROUND: Final[float] = 2.0
 
 SettingsScope = Literal["user", "project"]
 
-USER_SETTINGS_PATH: Final[Path] = Path.home() / ".claude" / "settings.json"
+# Declarations only: resolved lazily via `__getattr__` so importing `setup`
+# never calls `Path.home()` when `HOME` starts with `~` (#1930).
+USER_SETTINGS_PATH: Path
 PROJECT_SETTINGS_RELPATH: Final[Path] = Path(".claude") / "settings.json"
-SLASH_COMMANDS_DIR_DEFAULT: Final[Path] = (
-    Path.home() / ".claude" / "commands" / "aelf"
-)
+SLASH_COMMANDS_DIR_DEFAULT: Path
+
+
+def _user_settings_path() -> Path:
+    override = globals().get("USER_SETTINGS_PATH")
+    if isinstance(override, Path):
+        return override
+    return safe_home() / ".claude" / "settings.json"
+
+
+def _slash_commands_dir_default() -> Path:
+    override = globals().get("SLASH_COMMANDS_DIR_DEFAULT")
+    if isinstance(override, Path):
+        return override
+    return safe_home() / ".claude" / "commands" / "aelf"
+
+
+def __getattr__(name: str) -> Any:
+    if name == "USER_SETTINGS_PATH":
+        return _user_settings_path()
+    if name == "SLASH_COMMANDS_DIR_DEFAULT":
+        return _slash_commands_dir_default()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 _SLASH_COMMANDS_PACKAGE: Final[str] = "aelfrice"
 _SLASH_COMMANDS_SUBDIR: Final[str] = "slash_commands"
 _HOOK_SCRIPT_NAME: Final[str] = "aelf-hook"
@@ -143,7 +166,7 @@ def default_settings_path(
     `project_root` defaults to the current working directory.
     """
     if scope == "user":
-        return USER_SETTINGS_PATH
+        return _user_settings_path()
     root = project_root if project_root is not None else Path.cwd()
     return root / PROJECT_SETTINGS_RELPATH
 
@@ -1944,7 +1967,7 @@ def install_slash_commands(
     Atomicity: each file is written to a sibling `.tmp` file and then
     `os.replace`d into place, matching the settings-json write pattern.
     """
-    target = dest_dir if dest_dir is not None else SLASH_COMMANDS_DIR_DEFAULT
+    target = dest_dir if dest_dir is not None else _slash_commands_dir_default()
     bundle = _bundled_slash_files()
 
     written: list[str] = []
@@ -2006,7 +2029,7 @@ def uninstall_slash_commands(
     with other names are left alone.  Returns `pruned` listing every file
     that was deleted.  `written` and `already` are always empty.
     """
-    target = dest_dir if dest_dir is not None else SLASH_COMMANDS_DIR_DEFAULT
+    target = dest_dir if dest_dir is not None else _slash_commands_dir_default()
     bundle = _bundled_slash_files()
 
     pruned: list[str] = []

@@ -35,7 +35,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import IO, TYPE_CHECKING, Any, Final, cast
 
-from aelfrice.config_discovery import discover_config
+from aelfrice.config_discovery import discover_config, safe_home
 
 from aelfrice.models import EDGE_TEMPORAL_NEXT, Edge
 
@@ -445,9 +445,21 @@ def rechain_sessions(
 # Persists across versions (lives beside the uv-migration + auto_install
 # stamps under ~/.aelfrice/); once written, `aelf setup` short-circuits
 # the check. Reversal is `aelf spine clear`, not deleting this file.
-SPINE_BACKFILLED_SENTINEL: Final[Path] = (
-    Path.home() / ".aelfrice" / "spine-backfilled"
-)
+# Declaration only: resolved lazily via `__getattr__` (#1930).
+SPINE_BACKFILLED_SENTINEL: Path
+
+
+def _spine_backfilled_sentinel() -> Path:
+    override = globals().get("SPINE_BACKFILLED_SENTINEL")
+    if isinstance(override, Path):
+        return override
+    return safe_home() / ".aelfrice" / "spine-backfilled"
+
+
+def __getattr__(name: str) -> Any:
+    if name == "SPINE_BACKFILLED_SENTINEL":
+        return _spine_backfilled_sentinel()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 @dataclass(frozen=True)
@@ -502,7 +514,7 @@ def maybe_backfill_temporal_spine(
     returns a result describing it and leaves the store untouched.
     """
     if sentinel_path is None:
-        sentinel_path = SPINE_BACKFILLED_SENTINEL
+        sentinel_path = _spine_backfilled_sentinel()
     if sentinel_path.exists():
         return SpineAutoBackfillResult(
             False, 0, "already backfilled (sentinel exists)"

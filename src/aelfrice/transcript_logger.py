@@ -47,9 +47,10 @@ import traceback
 from collections.abc import Generator
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import IO, Callable, Final, cast
+from typing import IO, Any, Callable, Final, cast
 
 from aelfrice import feature_sites
+from aelfrice.config_discovery import safe_home
 from aelfrice.stream_encoding import ensure_utf8_streams, read_payload_text
 from aelfrice.hook_payload import normalize_hook_payload, payload_prompt_id
 
@@ -61,7 +62,22 @@ SCHEMA_VERSION: Final[int] = 1
 TURNS_FILENAME: Final[str] = "turns.jsonl"
 ARCHIVE_DIRNAME: Final[str] = "archive"
 TRANSCRIPTS_SUBDIR: Final[str] = "transcripts"
-LEGACY_TRANSCRIPTS_DIR: Final[Path] = Path.home() / ".aelfrice" / "transcripts"
+# Declaration only: resolved lazily via `__getattr__` / `_legacy_transcripts_dir()`
+# so importing `transcript_logger` never calls `Path.home()` (#1930).
+LEGACY_TRANSCRIPTS_DIR: Path
+
+
+def _legacy_transcripts_dir() -> Path:
+    override = globals().get("LEGACY_TRANSCRIPTS_DIR")
+    if isinstance(override, Path):
+        return override
+    return safe_home() / ".aelfrice" / "transcripts"
+
+
+def __getattr__(name: str) -> Any:
+    if name == "LEGACY_TRANSCRIPTS_DIR":
+        return _legacy_transcripts_dir()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 EVENT_USER_PROMPT_SUBMIT: Final[str] = "UserPromptSubmit"
 EVENT_STOP: Final[str] = "Stop"
@@ -190,7 +206,7 @@ def transcripts_dir() -> Path:
     git_dir = _git_common_dir()
     if git_dir is not None:
         return git_dir / "aelfrice" / TRANSCRIPTS_SUBDIR
-    return LEGACY_TRANSCRIPTS_DIR
+    return _legacy_transcripts_dir()
 
 
 def turns_path() -> Path:

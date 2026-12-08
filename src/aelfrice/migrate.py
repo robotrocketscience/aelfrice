@@ -38,6 +38,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Final
 
+from aelfrice.config_discovery import safe_home
 from aelfrice.db_paths import (
     check_database_header,
     repo_identity_from_db_path,
@@ -67,7 +68,7 @@ LEGACY_DB_DIR_RELATIVE_TO_HOME: Final[str] = ".aelfrice"
 
 def default_legacy_db_path() -> Path:
     """Where the v1.0 global DB lives by default."""
-    return Path.home() / LEGACY_DB_DIR_RELATIVE_TO_HOME / LEGACY_DB_NAME
+    return safe_home() / LEGACY_DB_DIR_RELATIVE_TO_HOME / LEGACY_DB_NAME
 
 
 @dataclass(frozen=True)
@@ -303,7 +304,7 @@ def migrate(
 
     # Read-only connection to the legacy DB. The mode=ro URI rejects
     # writes at the SQLite layer.
-    legacy_uri = f"file:{legacy_path}?mode=ro"
+    legacy_uri = read_only_uri(str(legacy_path))
     legacy_conn = sqlite3.connect(legacy_uri, uri=True)
     legacy_conn.row_factory = sqlite3.Row
     # #970: stamp source-'' project rows with the SOURCE repo identity so

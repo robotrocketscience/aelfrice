@@ -242,8 +242,7 @@ def apply_decisions(
 
     Verdict semantics:
     - keep   → update_last_confirmed_at(belief_id, now)
-    - remove → soft_delete_belief (existing primitive), followed by an
-               explicit insert_feedback_event(source="review:remove") audit row
+    - remove → retire_belief_with_feedback(bid, "review:remove", ts=now, valence=0.0)
     - lock   → set lock_level=user, locked_at=now, origin=user_stated,
                write a 'review:lock' audit row
     - skip   → no-op (belief stays in the next review cycle)
@@ -275,13 +274,11 @@ def apply_decisions(
             report.kept.append(bid)
 
         elif verdict == "remove":
-            store.soft_delete_belief(bid, ts=now)
-            # Write an audit row so the removal is traceable.
-            store.insert_feedback_event(
-                belief_id=bid,
+            store.retire_belief_with_feedback(
+                bid,
+                "review:remove",
+                ts=now,
                 valence=0.0,
-                source="review:remove",
-                created_at=now,
             )
             report.removed.append(bid)
 

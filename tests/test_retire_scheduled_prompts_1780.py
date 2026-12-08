@@ -557,7 +557,6 @@ _FEEDBACK_WRITERS: dict[tuple[str, str], tuple[str, ...]] = {
     ("cli.py", "_cmd_delete"): ("person: user_deleted, negative",),
     ("cli.py", "_cmd_feedback"): ("person: any --source label",),
     ("cli.py", "_cmd_restore"): ("person: user_restored",),
-    ("cli.py", "_cmd_retire"): ("person: user_retired, negative",),
     ("contradiction.py", "resolve_contradiction"): (
         "audit: contradiction_tiebreaker:<rule>, 0",
     ),
@@ -582,7 +581,7 @@ _FEEDBACK_WRITERS: dict[tuple[str, str], tuple[str, ...]] = {
     ("relay_rows.py", "restore_relay_rows"): ("person: user_restored",),
     ("relay_rows.py", "retire_relay_rows"): ("audit: relay_rows:retire, 0",),
     ("review.py", "apply_decisions"): (
-        "audit: review:remove, 0", "audit: review:lock, 0",
+        "audit: review:lock, 0",
     ),
     ("sentiment_feedback.py", "apply_sentiment_to_pending"): (
         "automatic: sentiment_inferred",
@@ -595,8 +594,8 @@ _FEEDBACK_WRITERS: dict[tuple[str, str], tuple[str, ...]] = {
         "audit: lock:retire, 0",
     ),
     ("store.py", "MemoryStore.retire_belief_with_feedback"): (
-        "audit: wonder_gc, prune_noise, scheduled_prompt or claude_memory"
-        ":retire, 0",
+        "caller valence (0.0 for wonder_gc, prune_noise, scheduled_prompt, "
+        "review:remove, or claude_memory:retire; -1.0 for user_retired)",
         "audit: lock:retire, 0",
     ),
     ("store.py", "MemoryStore.revert_session_fade"): (
@@ -727,17 +726,23 @@ def test_every_feedback_writer_is_classified() -> None:
     # record_retrieval writes `hook` unless a caller passes another source.
     assert retrieval_sources == []
     # An audit row keeps nothing only because its valence is 0, so a
-    # site's notes must state the valence it writes.
-    checked = 0
+    # write's note must state the valence it writes when fixed at the site.
+    site_exprs: dict[tuple[str, str], list[str | None]] = {}
     for site, expr in valences:
-        for suffix, holds in _VALENCE_RULES.items():
-            if all(n.endswith(suffix) for n in _FEEDBACK_WRITERS[site]):
-                value = _valence_value(site[0], expr)
-                assert value is not None and holds(value), (site, expr)
-                checked += 1
+        site_exprs.setdefault(site, []).append(expr)
+    checked = 0
+    for site, notes in _FEEDBACK_WRITERS.items():
+        for expr, note in zip(site_exprs[site], notes, strict=True):
+            for suffix, holds in _VALENCE_RULES.items():
+                if note.endswith(suffix):
+                    value = _valence_value(site[0], expr)
+                    assert value is not None and holds(value), (site, note, expr)
+                    checked += 1
     assert checked == sum(
-        len(notes) for notes in _FEEDBACK_WRITERS.values()
-        if any(n.endswith(tuple(_VALENCE_RULES)) for n in notes)
+        1
+        for notes in _FEEDBACK_WRITERS.values()
+        for n in notes
+        if n.endswith(tuple(_VALENCE_RULES))
     )
 
 

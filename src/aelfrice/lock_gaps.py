@@ -502,10 +502,11 @@ def _open_gaps(
     # SessionStart notice has it loaded already; other callers pay for it
     # only when a failed request is on record.
     from aelfrice.db_paths import store_file_present  # noqa: PLC0415
+    from aelfrice.store import read_only_uri  # noqa: PLC0415
 
     if not store_file_present(path):
         return list(candidates)
-    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    conn = sqlite3.connect(read_only_uri(str(path)), uri=True)
     try:
         ids = _statement_belief_ids(conn, {g.arg_sha256 for g in candidates})
         return [

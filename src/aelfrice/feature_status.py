@@ -53,6 +53,7 @@ from functools import cache, cached_property
 from pathlib import Path
 from typing import Any, Final, cast
 
+from aelfrice.config_discovery import safe_home
 from aelfrice.feature_sites import BELIEF_STEPS_KEY as STEP_TAGS_KEY
 from aelfrice.feature_sites import BLOCK_STEPS_KEY as BLOCK_STEPS_KEY
 
@@ -1642,7 +1643,7 @@ def render_features(
         contextlib.redirect_stderr(io.StringIO()),
         _deep_toml_reads_as_malformed(),
     ):
-        ctx = build_context(folder, env, time.time(), Path.home())
+        ctx = build_context(folder, env, time.time(), safe_home())
         lines = ["", f"features: last {WINDOW_DAYS} days to {ctx.clock.to_date} UTC"]
         if all_stores:
             lines.extend(_all_store_groups(ctx))

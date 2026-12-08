@@ -236,8 +236,10 @@ def open_peer_connection(path: Path) -> sqlite3.Connection:
 
     Caller owns ``close()``.
     """
+    from aelfrice.config_discovery import read_only_uri  # noqa: PLC0415
+
     resolved = path.resolve()
-    conn = sqlite3.connect(f"file:{resolved}?mode=ro", uri=True)
+    conn = sqlite3.connect(read_only_uri(str(resolved)), uri=True)
     try:
         conn.execute("PRAGMA schema_version").fetchone()
     except sqlite3.OperationalError as exc:
@@ -250,6 +252,8 @@ def open_peer_connection(path: Path) -> sqlite3.Connection:
             raise
         # Read-only medium: no -shm can be created. See above.
         conn.close()
-        conn = sqlite3.connect(f"file:{resolved}?mode=ro&immutable=1", uri=True)
+        conn = sqlite3.connect(
+            read_only_uri(str(resolved), immutable=True), uri=True,
+        )
     conn.row_factory = sqlite3.Row
     return conn

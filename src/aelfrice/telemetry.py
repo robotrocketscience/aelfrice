@@ -92,10 +92,25 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, cast
 
+from aelfrice.config_discovery import safe_home
 from aelfrice.models import EDGE_WRITER_ONBOARD
 from aelfrice.store import MemoryStore
 
-DEFAULT_TELEMETRY_PATH: Path = Path.home() / ".aelfrice" / "telemetry.jsonl"
+# Declaration only: resolved lazily via `__getattr__` (#1930).
+DEFAULT_TELEMETRY_PATH: Path
+
+
+def _default_telemetry_path() -> Path:
+    override = globals().get("DEFAULT_TELEMETRY_PATH")
+    if isinstance(override, Path):
+        return override
+    return safe_home() / ".aelfrice" / "telemetry.jsonl"
+
+
+def __getattr__(name: str) -> Any:
+    if name == "DEFAULT_TELEMETRY_PATH":
+        return _default_telemetry_path()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 # Velocity tiers: items/hour thresholds.
 _VELOCITY_TIERS: list[tuple[float, str]] = [
@@ -377,7 +392,7 @@ def compute_session_delta(
     if now is None:
         now = datetime.now(timezone.utc)
     if telemetry_path is None:
-        telemetry_path = DEFAULT_TELEMETRY_PATH
+        telemetry_path = _default_telemetry_path()
 
     ts = now.isoformat()
 
@@ -473,7 +488,7 @@ def emit_session_delta(
         return
 
     if path is None:
-        path = DEFAULT_TELEMETRY_PATH
+        path = _default_telemetry_path()
 
     if now is None:
         now = datetime.now(timezone.utc)

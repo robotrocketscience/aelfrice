@@ -18,6 +18,7 @@ Imports here must stay leaf-side: `aelfrice.store` (which imports
 from __future__ import annotations
 
 import hashlib
+import math
 import os
 import re
 import stat
@@ -27,7 +28,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import TYPE_CHECKING, Any, Final, cast
 
-from aelfrice.config_discovery import WORKTREE_MARKER, discover_config
+from aelfrice.config_discovery import WORKTREE_MARKER, discover_config, safe_home
 from aelfrice.store import MemoryStore
 
 if TYPE_CHECKING:
@@ -37,8 +38,45 @@ if TYPE_CHECKING:
 # <git-common-dir>/aelfrice/memory.db, so the parent dir name is this.
 _REPO_STORE_PARENT_DIRNAME: Final[str] = "aelfrice"
 
-DEFAULT_DB_DIR: Final[Path] = Path.home() / ".aelfrice"
+# Declaration only: resolved lazily via `__getattr__` / `_default_db_dir()`
+# so importing `db_paths` never calls `Path.home()` when `HOME` starts with `~` (#1930).
+DEFAULT_DB_DIR: Path
 DEFAULT_DB_FILENAME: Final[str] = "memory.db"
+
+#: Default wall-clock timeout for `git rev-parse` calls in this module (#2087).
+GIT_LOOKUP_TIMEOUT_SECONDS: Final[float] = 5.0
+_MAX_TIMEOUT_SCALE: Final[float] = 1000.0
+
+
+class GitLookupTimeoutError(TimeoutError):
+    """Raised when `git rev-parse` times out and the repo cannot be resolved safely (#2087)."""
+
+
+def _default_db_dir() -> Path:
+    override = globals().get("DEFAULT_DB_DIR")
+    if isinstance(override, Path):
+        return override
+    return safe_home() / ".aelfrice"
+
+
+def __getattr__(name: str) -> Any:
+    if name == "DEFAULT_DB_DIR":
+        return _default_db_dir()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def _git_lookup_timeout() -> float:
+    """Timeout for `git rev-parse` calls, scaled by `AELF_TEST_TIMEOUT_SCALE` (#2087)."""
+    raw = os.environ.get("AELF_TEST_TIMEOUT_SCALE")
+    if raw is None:
+        return GIT_LOOKUP_TIMEOUT_SECONDS
+    try:
+        scale = float(raw)
+    except (TypeError, ValueError):
+        return GIT_LOOKUP_TIMEOUT_SECONDS
+    if not math.isfinite(scale) or scale <= 0 or scale > _MAX_TIMEOUT_SCALE:
+        return GIT_LOOKUP_TIMEOUT_SECONDS
+    return GIT_LOOKUP_TIMEOUT_SECONDS * scale
 
 
 # #1734: one prompt-hook fire asked for the git-common-dir 5 times, and
@@ -65,6 +103,82 @@ def clear_git_common_dir_cache() -> None:
     already looked up. The test suite calls it before each test.
     """
     _git_common_dir_cache.clear()
+
+
+def _fallback_git_common_dir_on_timeout(
+    start: Path | None,
+    timeout_s: float,
+    exc: subprocess.TimeoutExpired,
+) -> Path | None:
+    """Resolve the git common dir without `git` after a timeout (#2087).
+
+    Reads `.git` (directory or `gitdir:` + `commondir`) or a bare repo when
+    no git discovery environment variable is set. Raises `GitLookupTimeoutError`
+    if any discovery variable is set or if `.git` cannot be read cleanly, so a
+    slow `git` inside a repository never silently falls back to the global store.
+    """
+    if any(os.environ.get(k) for k in _GIT_DISCOVERY_ENV):
+        raise GitLookupTimeoutError(
+            f"git rev-parse timed out after {timeout_s:g}s with git discovery "
+            "environment variables set; refusing to fall back to the global store"
+        ) from exc
+    try:
+        where = Path(os.getcwd() if start is None else os.path.abspath(start))
+    except (OSError, ValueError) as cwd_exc:
+        raise GitLookupTimeoutError(
+            f"git rev-parse timed out after {timeout_s:g}s and cwd is unreadable: {cwd_exc}"
+        ) from cwd_exc
+
+    for current in (where, *where.parents):
+        dot_git = current / WORKTREE_MARKER
+        try:
+            os.lstat(dot_git)
+        except (FileNotFoundError, NotADirectoryError):
+            if _is_git_dir(current):
+                return current.resolve()
+            continue
+        except OSError as stat_exc:
+            raise GitLookupTimeoutError(
+                f"git rev-parse timed out after {timeout_s:g}s and {dot_git} "
+                f"cannot be inspected: {stat_exc}"
+            ) from stat_exc
+
+        try:
+            if dot_git.is_dir():
+                if _is_git_dir(dot_git):
+                    return dot_git.resolve()
+                raise GitLookupTimeoutError(
+                    f"git rev-parse timed out after {timeout_s:g}s and {dot_git} "
+                    "is not a complete git directory"
+                ) from exc
+            if dot_git.is_file():
+                text = dot_git.read_text(encoding="utf-8", errors="strict").strip()
+                if not text.startswith("gitdir:"):
+                    raise GitLookupTimeoutError(
+                        f"git rev-parse timed out after {timeout_s:g}s and "
+                        f"{dot_git} has no gitdir: pointer"
+                    ) from exc
+                gitdir = (current / text[len("gitdir:"):].strip()).resolve()
+                commondir_file = gitdir / "commondir"
+                if commondir_file.is_file():
+                    common_rel = commondir_file.read_text(
+                        encoding="utf-8", errors="strict"
+                    ).strip()
+                    return (gitdir / common_rel).resolve()
+                if _is_git_dir(gitdir):
+                    return gitdir
+                raise GitLookupTimeoutError(
+                    f"git rev-parse timed out after {timeout_s:g}s and "
+                    f"{gitdir} is not a complete git directory"
+                ) from exc
+        except GitLookupTimeoutError:
+            raise
+        except (OSError, ValueError) as read_exc:
+            raise GitLookupTimeoutError(
+                f"git rev-parse timed out after {timeout_s:g}s and {dot_git} "
+                f"cannot be read: {read_exc}"
+            ) from read_exc
+    return None
 
 
 def _git_common_dir(start: Path | None = None) -> Path | None:
@@ -96,8 +210,8 @@ def _git_common_dir(start: Path | None = None) -> Path | None:
             if start is None
             else _lookup_git_common_dir(start)
         )
-    except subprocess.TimeoutExpired:
-        return None
+    except subprocess.TimeoutExpired as exc:
+        return _fallback_git_common_dir_on_timeout(start, _git_lookup_timeout(), exc)
     if key is not None:
         _git_common_dir_cache[key] = found
     return found
@@ -134,7 +248,7 @@ def _lookup_git_common_dir(start: Path | None = None) -> Path | None:
             encoding="utf-8",
             errors="strict",
             check=False,
-            timeout=5,
+            timeout=_git_lookup_timeout(),
             cwd=start,
         )
     except (
@@ -185,7 +299,7 @@ def git_folder_state(start: Path | None = None) -> str:
             encoding="utf-8",
             errors="replace",
             check=False,
-            timeout=5,
+            timeout=_git_lookup_timeout(),
             cwd=start,
             env={**os.environ, "LC_ALL": "C"},
         )
@@ -578,7 +692,7 @@ def _is_git_dir(path: Path) -> bool:
 
 def _is_global_store(path: Path) -> bool:
     """True when `path` is the global store, `~/.aelfrice/memory.db`."""
-    return _same_file(path, DEFAULT_DB_DIR / DEFAULT_DB_FILENAME)
+    return _same_file(path, _default_db_dir() / DEFAULT_DB_FILENAME)
 
 
 def _names_owned_store(path: Path) -> bool:
@@ -709,7 +823,7 @@ def _resolve(start: Path | None, git_start: Path | None) -> StoreSelection:
             git_dir / _REPO_STORE_PARENT_DIRNAME / DEFAULT_DB_FILENAME,
             STORE_RULE_GIT,
         )
-    return StoreSelection(DEFAULT_DB_DIR / DEFAULT_DB_FILENAME, STORE_RULE_GLOBAL)
+    return StoreSelection(_default_db_dir() / DEFAULT_DB_FILENAME, STORE_RULE_GLOBAL)
 
 
 def repository_store_path(root: Path) -> Path | None:
@@ -787,7 +901,7 @@ def user_db_path() -> Path:
     override = os.environ.get(USER_DB_ENV)
     if override:
         return Path(override)
-    return DEFAULT_DB_DIR / USER_STORE_DIRNAME / DEFAULT_DB_FILENAME
+    return _default_db_dir() / USER_STORE_DIRNAME / DEFAULT_DB_FILENAME
 
 
 def _ensure_parent_dir(path: Path) -> None:

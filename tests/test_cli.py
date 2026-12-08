@@ -15,7 +15,8 @@ from pathlib import Path
 
 import pytest
 
-from aelfrice.cli import DEFAULT_DB_DIR, DEFAULT_DB_FILENAME, db_path, main
+from aelfrice import cli as cli_mod
+from aelfrice.cli import DEFAULT_DB_FILENAME, db_path, main
 from aelfrice.models import (
     EDGE_POTENTIALLY_STALE,
     EDGE_TYPES,
@@ -103,7 +104,7 @@ def test_db_path_falls_back_to_home_outside_git(
     non_git = tmp_path / "no-repo"
     non_git.mkdir()
     monkeypatch.chdir(non_git)
-    assert db_path() == DEFAULT_DB_DIR / DEFAULT_DB_FILENAME
+    assert db_path() == cli_mod.DEFAULT_DB_DIR / DEFAULT_DB_FILENAME
 
 
 @pytest.mark.timeout(30)

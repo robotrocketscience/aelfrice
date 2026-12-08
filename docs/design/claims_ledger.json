@@ -199,7 +199,7 @@
       "test": "tests/test_cli_retire_restore.py::test_retire_drops_from_active_list",
       "mutant": {
         "file": "src/aelfrice/cli.py",
-        "old": "        store.soft_delete_belief(args.belief_id)",
+        "old": "        store.retire_belief_with_feedback(\n            args.belief_id,\n            source,\n            ts=_utc_now_iso(),\n            valence=-1.0,\n        )",
         "new": "        pass"
       }
     },

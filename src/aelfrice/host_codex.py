@@ -50,6 +50,7 @@ from typing import Final, TypeVar, cast
 
 _T = TypeVar("_T")
 
+from aelfrice.config_discovery import safe_home
 from aelfrice.launcher import (
     command_launcher_key,
     command_program_keys,
@@ -126,7 +127,7 @@ def resolve_codex_home() -> Path:
     if not raw:
         # Unset or empty: Codex's own fallback, and the pre-#1427
         # behaviour, byte for byte.
-        return Path.home() / CODEX_DEFAULT_DIRNAME
+        return safe_home() / CODEX_DEFAULT_DIRNAME
     try:
         home = Path(raw).expanduser().absolute()
     except (OSError, ValueError) as exc:  # pragma: no cover - platform-dep
@@ -914,7 +915,7 @@ def remove_codex_hooks(
 # `resolve_codex_home` is: an import-time `Path.home()` freezes `$HOME`.
 def resolve_agents_skills_dir() -> Path:
     """The user-scope agent-skills root, `~/.agents/skills` (#1427)."""
-    return Path.home() / ".agents" / "skills"
+    return safe_home() / ".agents" / "skills"
 
 
 # Every generated SKILL.md carries this marker on its first body line. It

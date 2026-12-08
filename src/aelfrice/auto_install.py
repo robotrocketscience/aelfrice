@@ -45,9 +45,10 @@ import sys
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Final, cast
+from typing import Any, Callable, Final, cast
 
 from aelfrice import setup as _setup
+from aelfrice.config_discovery import safe_home
 from aelfrice.file_lock import try_lock_exclusive, unlock
 from aelfrice.setup import (
     SettingsScope,
@@ -78,9 +79,42 @@ from aelfrice.setup import (
 )
 
 NO_AUTO_INSTALL_ENV: Final[str] = "AELFRICE_NO_AUTO_INSTALL"
-AELFRICE_DOTDIR: Final[Path] = Path.home() / ".aelfrice"
-STAMP_PATH: Final[Path] = AELFRICE_DOTDIR / "installed-manifest-version"
-OPT_OUT_PATH: Final[Path] = AELFRICE_DOTDIR / "opt-out-hooks.json"
+# Declarations only: resolved lazily via `__getattr__` so importing `auto_install`
+# never calls `Path.home()` when `HOME` starts with `~` (#1930).
+AELFRICE_DOTDIR: Path
+STAMP_PATH: Path
+OPT_OUT_PATH: Path
+
+
+def _aelfrice_dotdir() -> Path:
+    override = globals().get("AELFRICE_DOTDIR")
+    if isinstance(override, Path):
+        return override
+    return safe_home() / ".aelfrice"
+
+
+def _stamp_path() -> Path:
+    override = globals().get("STAMP_PATH")
+    if isinstance(override, Path):
+        return override
+    return _aelfrice_dotdir() / "installed-manifest-version"
+
+
+def _opt_out_path() -> Path:
+    override = globals().get("OPT_OUT_PATH")
+    if isinstance(override, Path):
+        return override
+    return _aelfrice_dotdir() / "opt-out-hooks.json"
+
+
+def __getattr__(name: str) -> Any:
+    if name == "AELFRICE_DOTDIR":
+        return _aelfrice_dotdir()
+    if name == "STAMP_PATH":
+        return _stamp_path()
+    if name == "OPT_OUT_PATH":
+        return _opt_out_path()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 # Advisory lock serialising concurrent manifest merges. A filename rather
 # than a full path because it is created beside whichever `stamp_path` the
@@ -255,7 +289,7 @@ def read_stamp(stamp_path: Path | None = None) -> str:
     `maybe_install_manifest` (#839).
     """
     if stamp_path is None:
-        stamp_path = STAMP_PATH
+        stamp_path = _stamp_path()
     try:
         return stamp_path.read_text(encoding="utf-8").strip() or _UNSTAMPED
     except OSError:
@@ -295,7 +329,7 @@ def read_opt_outs(opt_out_path: Path | None = None) -> frozenset[str]:
     honoured (#1320; see `read_stamp`).
     """
     if opt_out_path is None:
-        opt_out_path = OPT_OUT_PATH
+        opt_out_path = _opt_out_path()
     if not opt_out_path.exists():
         return frozenset()
     try:
@@ -329,7 +363,7 @@ def read_host_opt_outs(opt_out_path: Path | None = None) -> frozenset[str]:
     omitted — late-bound (#1320; see `read_stamp`).
     """
     if opt_out_path is None:
-        opt_out_path = OPT_OUT_PATH
+        opt_out_path = _opt_out_path()
     if not opt_out_path.exists():
         return frozenset()
     try:
@@ -358,7 +392,7 @@ def _write_host_opt_outs(
 ) -> None:
     """Rewrite the ledger preserving the per-hook `opt_out` key."""
     if opt_out_path is None:
-        opt_out_path = OPT_OUT_PATH
+        opt_out_path = _opt_out_path()
     doc: dict[str, object] = {"opt_out": sorted(read_opt_outs(opt_out_path))}
     if hosts:
         doc["opt_out_hosts"] = sorted(hosts)
@@ -368,7 +402,7 @@ def _write_host_opt_outs(
 def add_host_opt_out(host: str, opt_out_path: Path | None = None) -> None:
     """Persist a host-level auto-install opt-out (#1053). Idempotent."""
     if opt_out_path is None:
-        opt_out_path = OPT_OUT_PATH
+        opt_out_path = _opt_out_path()
     current = set(read_host_opt_outs(opt_out_path))
     if host in current:
         return
@@ -379,7 +413,7 @@ def add_host_opt_out(host: str, opt_out_path: Path | None = None) -> None:
 def remove_host_opt_out(host: str, opt_out_path: Path | None = None) -> bool:
     """Drop a host-level opt-out. Returns True if one was removed."""
     if opt_out_path is None:
-        opt_out_path = OPT_OUT_PATH
+        opt_out_path = _opt_out_path()
     current = set(read_host_opt_outs(opt_out_path))
     if host not in current:
         return False
@@ -400,7 +434,7 @@ def _write_opt_outs(
     `aelf setup` toggled any hook (#1320).
     """
     if opt_out_path is None:
-        opt_out_path = OPT_OUT_PATH
+        opt_out_path = _opt_out_path()
     doc: dict[str, object] = {"opt_out": sorted(hook_names)}
     hosts = read_host_opt_outs(opt_out_path)
     if hosts:
@@ -418,7 +452,7 @@ def add_opt_out(hook_name: str, opt_out_path: Path | None = None) -> None:
     omitted — late-bound (#1320; see `read_stamp`).
     """
     if opt_out_path is None:
-        opt_out_path = OPT_OUT_PATH
+        opt_out_path = _opt_out_path()
     current = set(read_opt_outs(opt_out_path))
     if hook_name in current:
         return
@@ -436,7 +470,7 @@ def remove_opt_out(hook_name: str, opt_out_path: Path | None = None) -> None:
     omitted — late-bound (#1320; see `read_stamp`).
     """
     if opt_out_path is None:
-        opt_out_path = OPT_OUT_PATH
+        opt_out_path = _opt_out_path()
     current = set(read_opt_outs(opt_out_path))
     if hook_name not in current:
         return
@@ -622,9 +656,9 @@ def maybe_install_manifest(
     next invocation retries).
     """
     if stamp_path is None:
-        stamp_path = STAMP_PATH
+        stamp_path = _stamp_path()
     if opt_out_path is None:
-        opt_out_path = OPT_OUT_PATH
+        opt_out_path = _opt_out_path()
     prev = read_stamp(stamp_path)
     if not force and prev == installed_version:
         return AutoInstallResult(
@@ -906,7 +940,7 @@ def auto_install_at_cli_entry(installed_version: str) -> None:
     # anyone who opted the claude host out) gets no settings.json
     # mutation at CLI entry, without per-command env prefixes. An
     # explicit `aelf setup` still installs — and clears the opt-out.
-    if "claude" in read_host_opt_outs(OPT_OUT_PATH):
+    if "claude" in read_host_opt_outs(_opt_out_path()):
         return
     if not is_running_from_uv_tool_install():
         return

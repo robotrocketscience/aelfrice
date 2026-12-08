@@ -40,7 +40,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Final
+from typing import Any, Final
 
 __all__ = [
     "MCP_CLEANUP_SENTINEL",
@@ -51,13 +51,32 @@ __all__ = [
     "remove_registration",
 ]
 
+def _safe_home() -> Path:
+    try:
+        return Path.home()
+    except RuntimeError:
+        return Path(os.path.expanduser("~"))
+
+
 # Sentinel marking a completed cleanup. Host-scoped, not project-scoped:
 # there is one install, one uv environment and one host config per machine,
 # so a store-adjacent sentinel would re-run this once per repo. Named and
 # placed like `migrated-to-uv` and `spine-backfilled`.
-MCP_CLEANUP_SENTINEL: Final[Path] = (
-    Path.home() / ".aelfrice" / "mcp-surface-removed"
-)
+# Declaration only: resolved lazily via `__getattr__` (#1930).
+MCP_CLEANUP_SENTINEL: Path
+
+
+def _mcp_cleanup_sentinel() -> Path:
+    override = globals().get("MCP_CLEANUP_SENTINEL")
+    if isinstance(override, Path):
+        return override
+    return _safe_home() / ".aelfrice" / "mcp-surface-removed"
+
+
+def __getattr__(name: str) -> Any:
+    if name == "MCP_CLEANUP_SENTINEL":
+        return _mcp_cleanup_sentinel()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 # The command shapes `docs/user/MCP.md` and, before it, `docs/INSTALL.md`
 # published over the surface's life. A predicate written from the *current*
@@ -280,7 +299,7 @@ def candidate_config_paths() -> list[Path]:
     override = os.environ.get("AELFRICE_MCP_CONFIG", "").strip()
     if override:
         return [Path(override).expanduser()]
-    home = Path.home()
+    home = _safe_home()
     candidates = [
         home / ".claude.json",
         home / ".mcp.json",
@@ -325,7 +344,7 @@ def mcp_extra_is_installed(receipt_path: Path | None = None) -> bool:
     """
     if receipt_path is None:
         receipt_path = (
-            Path.home() / ".local" / "share" / "uv" / "tools"
+            _safe_home() / ".local" / "share" / "uv" / "tools"
             / "aelfrice" / "uv-receipt.toml"
         )
     try:
@@ -457,7 +476,7 @@ def maybe_clean_up_mcp(
     failure re-arms rather than recording a cleanup that did not happen.
     """
     if sentinel_path is None:
-        sentinel_path = MCP_CLEANUP_SENTINEL
+        sentinel_path = _mcp_cleanup_sentinel()
     if not force and sentinel_path.exists():
         return McpCleanupResult(False, "already reported (sentinel exists)")
 
