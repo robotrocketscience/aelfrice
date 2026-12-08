@@ -46,7 +46,9 @@ import tomllib
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Final, cast
+from typing import Final, TypeVar, cast
+
+_T = TypeVar("_T")
 
 from aelfrice.launcher import (
     command_launcher_key,
@@ -435,6 +437,7 @@ _HOOKS_COMMIT_ATTEMPTS: Final[int] = 3
 #: object rather than None, because `null` parses to None and must stay
 #: distinguishable from a syntax error (see `_plan_install`).
 _UNPARSEABLE: Final[object] = object()
+UNPARSEABLE_SENTINEL: Final[object] = _UNPARSEABLE
 
 #: Stands in for "this key is not in the document". Same reason as
 #: `_UNPARSEABLE`, one level down: `dict.get(k)` answers None both for a
@@ -443,6 +446,7 @@ _UNPARSEABLE: Final[object] = object()
 #: and `{"hooks":{"UserPromptSubmit":null}}` be reshaped with no error
 #: and no `--force` after the top-level case had been fixed.
 _ABSENT: Final[object] = object()
+ABSENT_SENTINEL: Final[object] = _ABSENT
 
 
 def _json_type_name(value: object) -> str:
@@ -464,6 +468,9 @@ def _json_type_name(value: object) -> str:
     if isinstance(value, dict):
         return "object"
     return type(value).__name__
+
+
+json_type_name = _json_type_name
 
 
 def _fingerprint(path: Path) -> str:
@@ -723,6 +730,29 @@ def _plan_remove(
     return json.dumps(doc, indent=2) + "\n", result
 
 
+def commit_hooks_json_transaction(
+    hooks_path: Path,
+    plan: Callable[[str | None], tuple[str | None, _T]],
+    on_error: Callable[[str], _T],
+) -> _T:
+    """Run `plan` against `hooks_path` under lock, and commit atomically.
+
+    Shared by Codex and Antigravity `hooks.json` transactions (#1428).
+    """
+    from aelfrice.session_ring import FileLockTimeout, exclusive_file_lock
+
+    try:
+        with exclusive_file_lock(hooks_path, timeout=_HOOKS_LOCK_TIMEOUT):
+            # Nothing inside this block raises `FileLockTimeout`, so the
+            # handler below can only be the acquisition failing.
+            return _commit_under_lock(hooks_path, plan, on_error)
+    except FileLockTimeout as exc:
+        return on_error(
+            f"another aelfrice process is writing {hooks_path} "
+            f"({exc}); nothing was changed. Re-run the command."
+        )
+
+
 def _commit_hooks_transaction(
     hooks_path: Path,
     plan: Callable[[str | None], tuple[str | None, CodexInstallResult]],
@@ -751,27 +781,21 @@ def _commit_hooks_transaction(
     enter this transaction at all when the file is absent, precisely
     because entering it would create the directory and the lock.
     """
-    from aelfrice.session_ring import FileLockTimeout, exclusive_file_lock
+    def _on_error(msg: str) -> CodexInstallResult:
+        return CodexInstallResult(path=hooks_path, changed=False, error=msg)
 
-    try:
-        with exclusive_file_lock(hooks_path, timeout=_HOOKS_LOCK_TIMEOUT):
-            # Nothing inside this block raises `FileLockTimeout`, so the
-            # handler below can only be the acquisition failing.
-            return _commit_under_lock(hooks_path, plan)
-    except FileLockTimeout as exc:
-        return CodexInstallResult(
-            path=hooks_path, changed=False,
-            error=(
-                f"another aelfrice process is writing {hooks_path} "
-                f"({exc}); nothing was changed. Re-run the command."
-            ),
-        )
+    return commit_hooks_json_transaction(
+        hooks_path,
+        plan,
+        _on_error,
+    )
 
 
 def _commit_under_lock(
     hooks_path: Path,
-    plan: Callable[[str | None], tuple[str | None, CodexInstallResult]],
-) -> CodexInstallResult:
+    plan: Callable[[str | None], tuple[str | None, _T]],
+    on_error: Callable[[str], _T],
+) -> _T:
     """The bounded read-plan-commit loop. Caller holds the lock."""
     for _ in range(_HOOKS_COMMIT_ATTEMPTS):
         text, fingerprint = _read_hooks_snapshot(hooks_path)
@@ -787,20 +811,16 @@ def _commit_under_lock(
             # the rename. The previous document is still complete on
             # disk; report rather than unwind a traceback through the
             # CLI, which is all the caller could do with it anyway.
-            return CodexInstallResult(
-                path=hooks_path, changed=False,
-                error=f"could not write {hooks_path} ({exc}); "
-                      "the existing file is unchanged",
+            return on_error(
+                f"could not write {hooks_path} ({exc}); "
+                "the existing file is unchanged"
             )
         if committed:
             return result
-    return CodexInstallResult(
-        path=hooks_path, changed=False,
-        error=(
-            f"{hooks_path} was modified by another process during each of "
-            f"{_HOOKS_COMMIT_ATTEMPTS} attempts; nothing was written. "
-            "Re-run the command."
-        ),
+    return on_error(
+        f"{hooks_path} was modified by another process during each of "
+        f"{_HOOKS_COMMIT_ATTEMPTS} attempts; nothing was written. "
+        "Re-run the command."
     )
 
 
@@ -972,6 +992,9 @@ def _direct_cli_invocations(text: str) -> str:
     return text.replace(_UV_RUN_PREFIX, _DIRECT_PREFIX)
 
 
+direct_cli_invocations = _direct_cli_invocations
+
+
 def _parse_slash_frontmatter(text: str) -> tuple[dict[str, str], str]:
     """Split a slash-command file into (frontmatter, body).
 
@@ -1004,6 +1027,9 @@ def _parse_slash_frontmatter(text: str) -> tuple[dict[str, str], str]:
             front[key] = val.strip()
     body = "\n".join(lines[close + 1:])
     return front, body.lstrip("\n")
+
+
+parse_slash_frontmatter = _parse_slash_frontmatter
 
 
 def codex_skill_from_slash(filename: str, text: str) -> tuple[str, str]:
@@ -1184,6 +1210,9 @@ def _remove_owned_skill_dir(
         )
     else:
         pruned.append(child.name)
+
+
+remove_owned_skill_dir = _remove_owned_skill_dir
 
 
 def onboard_skill_installed(dest_dir: Path | None = None) -> bool:

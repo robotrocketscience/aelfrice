@@ -21,7 +21,9 @@ flows here automatically.
 """
 from __future__ import annotations
 
+import argparse
 import hashlib
+import io
 import json
 import os
 import re
@@ -62,7 +64,10 @@ from aelfrice.config_discovery import (
 )
 from aelfrice.hook_payload import (
     HOOK_PAYLOAD_CHAR_LIMIT,
+    format_antigravity_inject_steps,
+    format_antigravity_stop,
     lock_overflow_line,
+    normalize_hook_payload,
     payload_prompt_id,
     rank_locks_by_relevance,
 )
@@ -3443,9 +3448,13 @@ def user_prompt_submit(
         payload_cwd: Path | None = None
         try:
             payload_obj = json.loads(raw) if raw else {}
-            cwd_field = payload_obj.get(_CWD_KEY) if isinstance(
-                payload_obj, dict,
-            ) else None
+            if isinstance(payload_obj, dict):
+                norm_payload = normalize_hook_payload(
+                    cast(dict[str, object], payload_obj),
+                )
+                cwd_field = norm_payload.get(_CWD_KEY)
+            else:
+                cwd_field = None
             if isinstance(cwd_field, str) and cwd_field:
                 payload_cwd = Path(cwd_field)
         except Exception:
@@ -5032,7 +5041,7 @@ def _extract_session_id(raw: str) -> str | None:
     if not isinstance(payload, dict):
         return None
     payload_typed = cast(dict[str, object], payload)
-    sid = payload_typed.get("session_id")
+    sid = payload_typed.get("session_id") or payload_typed.get("conversationId")
     if isinstance(sid, str) and sid:
         return sid
     return None
@@ -5066,7 +5075,7 @@ def _extract_prompt(raw: str) -> str | None:
     if not isinstance(payload, dict):
         return None
     payload_typed = cast(dict[str, object], payload)
-    prompt = payload_typed.get(_PROMPT_KEY)
+    prompt = payload_typed.get(_PROMPT_KEY) or payload_typed.get("lastUserInput")
     if not isinstance(prompt, str):
         return None
     if not prompt.strip():
@@ -7288,7 +7297,7 @@ def _parse_pre_compact_payload(raw: str) -> dict[str, object] | None:
         return None
     if not isinstance(payload, dict):
         return None
-    return cast(dict[str, object], payload)
+    return normalize_hook_payload(cast(dict[str, object], payload))
 
 
 def _read_recent_for_pre_compact(
@@ -7464,6 +7473,7 @@ def session_start(
     stdin: IO[str] | None = None,
     stdout: IO[str] | None = None,
     stderr: IO[str] | None = None,
+    host: str = "claude",
 ) -> int:
     """Run the SessionStart hook. Always returns 0.
 
@@ -7471,30 +7481,25 @@ def session_start(
     protocol compatibility — `session_id` is read for audit
     cross-reference, and `source`/`cwd`/`transcript_path` control
     non-compaction vs compaction handling) and emits `<aelfrice-baseline>`
-    to stdout. Fires once per session, before any user message.
-
-    v2.0 contract (#379, supersedes #373): locked beliefs are the
-    always-injected pool. Every session opens with all
-    `lock_state != LOCK_NONE` beliefs — no top-K, no scoring, no
-    prompt-similarity gating. On non-compaction session starts
-    (`source != "compact"`), `<aelfrice-baseline>` also carries the
-    most-trusted unlocked core memories after the locked rules (#2037),
-    packed under `AELFRICE_SESSION_START_CORE_BUDGET`
-    (`DEFAULT_SESSION_START_CORE_TOKEN_BUDGET`). On post-compaction starts
-    (`source == "compact"`, #2039), `<aelfrice-baseline>` emits locked
-    rules first and then a `<core>` section of unlocked core beliefs
-    (capped by `AELFRICE_SESSION_START_CORE_BUDGET`), followed by the
-    `<aelfrice-rebuild>` block in the remaining payload room.
-
-    Empty store / no qualifying beliefs: emit nothing (return 0). Per
-    the non-blocking hook contract, every failure path returns 0;
-    internal exceptions write to stderr and are otherwise swallowed.
-
-    Under the #379 contract the `<locked>` pool is unbudgeted and bounded
-    by lock count; trailing trusted/core beliefs obey
-    `AELFRICE_SESSION_START_CORE_BUDGET` and the overall block obeys
-    `HOOK_PAYLOAD_CHAR_LIMIT`.
+    to stdout (wrapped in Antigravity `injectSteps` JSON when
+    `host == "antigravity"`). Fires once per session, before any user message.
     """
+    if host == "antigravity":
+        sout = stdout if stdout is not None else sys.stdout
+        buf = io.StringIO()
+        rc = _session_start_impl(stdin=stdin, stdout=buf, stderr=stderr)
+        sout.write(json.dumps(format_antigravity_inject_steps(buf.getvalue())) + "\n")
+        return rc
+    return _session_start_impl(stdin=stdin, stdout=stdout, stderr=stderr)
+
+
+def _session_start_impl(
+    *,
+    stdin: IO[str] | None = None,
+    stdout: IO[str] | None = None,
+    stderr: IO[str] | None = None,
+) -> int:
+    """Core SessionStart implementation writing raw context to `stdout`."""
     sin = stdin if stdin is not None else sys.stdin
     sout = stdout if stdout is not None else sys.stdout
     # #1639: the recap line is printed last, after both blocks, but it is
@@ -8594,6 +8599,40 @@ def stop(
     stdout: IO[str] | None = None,
     stderr: IO[str] | None = None,
     env: dict[str, str] | None = None,
+    host: str = "claude",
+) -> int:
+    """Run the Stop hook. Always returns 0."""
+    if host == "antigravity":
+        sout = stdout if stdout is not None else sys.stdout
+        buf = io.StringIO()
+        rc = _stop_impl(stdin=stdin, stdout=buf, stderr=stderr, env=env)
+        raw_out = buf.getvalue().strip()
+        if raw_out:
+            try:
+                parsed = json.loads(raw_out)
+                if isinstance(parsed, dict):
+                    hs = cast(dict[str, object], parsed).get("hookSpecificOutput")
+                    if isinstance(hs, dict):
+                        ctx = cast(dict[str, object], hs).get("additionalContext")
+                        if isinstance(ctx, str) and ctx:
+                            sout.write(
+                                json.dumps(format_antigravity_stop("continue", ctx)) + "\n"
+                            )
+                            return rc
+            except json.JSONDecodeError:
+                # Non-JSON inner output falls back to an empty Antigravity Stop envelope.
+                pass
+        sout.write(json.dumps(format_antigravity_stop()) + "\n")
+        return rc
+    return _stop_impl(stdin=stdin, stdout=stdout, stderr=stderr, env=env)
+
+
+def _stop_impl(
+    *,
+    stdin: IO[str] | None = None,
+    stdout: IO[str] | None = None,
+    stderr: IO[str] | None = None,
+    env: dict[str, str] | None = None,
 ) -> int:
     """Run the Stop hook. Always returns 0.
 
@@ -8641,11 +8680,12 @@ def stop(
         if not raw or not raw.strip():
             return 0
         try:
-            payload = json.loads(raw)
+            raw_payload = json.loads(raw)
         except json.JSONDecodeError:
             return 0
-        if not isinstance(payload, dict):
+        if not isinstance(raw_payload, dict):
             return 0
+        payload = normalize_hook_payload(cast(dict[str, object], raw_payload))
         session_id = _extract_session_id(raw)
         if not session_id:
             return 0
@@ -9907,13 +9947,117 @@ def build_session_start_recap_line(
     )
 
 
-def main() -> int:
-    """Entry point for `python -m aelfrice.hook`."""
+def run_user_prompt_submit(
+    *,
+    stdin: IO[str] | None = None,
+    stdout: IO[str] | None = None,
+    stderr: IO[str] | None = None,
+    token_budget: int | None = None,
+    host: str = "claude",
+) -> int:
+    """Run UserPromptSubmit / Antigravity PreInvocation with host output format."""
+    if host == "antigravity":
+        sout = stdout if stdout is not None else sys.stdout
+        buf = io.StringIO()
+        rc = user_prompt_submit(
+            stdin=stdin, stdout=buf, stderr=stderr, token_budget=token_budget,
+        )
+        sout.write(json.dumps(format_antigravity_inject_steps(buf.getvalue())) + "\n")
+        return rc
+    return user_prompt_submit(
+        stdin=stdin, stdout=stdout, stderr=stderr, token_budget=token_budget,
+    )
+
+
+def hook_lock_guard(
+    *,
+    stdin: IO[str] | None = None,
+    stdout: IO[str] | None = None,
+    stderr: IO[str] | None = None,
+    host: str = "claude",
+) -> int:
+    """Run the PreToolUse prohibitive user-lock guard (and search hook)."""
+    from aelfrice.hook_search_tool import main as search_tool_main  # noqa: PLC0415
+
+    return search_tool_main(
+        stdin=stdin, stdout=stdout, stderr=stderr, host=host,
+    )
+
+
+def _parse_hook_args(
+    argv: Sequence[str] | None,
+    *,
+    stdin: IO[str] | None,
+    host: str | None,
+    allow_subcommand: bool = False,
+) -> tuple[str | None, str]:
+    from aelfrice.hosts import DEFAULT_HOST, SUPPORTED_HOSTS  # noqa: PLC0415
+
+    raw_argv = (
+        list(argv)
+        if argv is not None
+        else (sys.argv[1:] if stdin is None else [])
+    )
+    if not raw_argv:
+        resolved = host if host is not None else DEFAULT_HOST
+        if resolved not in SUPPORTED_HOSTS:
+            raise SystemExit(2)
+        return None, resolved
+    parser = argparse.ArgumentParser(add_help=False)
+    if allow_subcommand:
+        parser.add_argument(
+            "hook_event",
+            nargs="?",
+            choices=(
+                "user-prompt-submit",
+                "pre-invocation",
+                "session-start",
+                "pre-tool-use",
+                "lock-guard",
+                "stop",
+            ),
+            default=None,
+        )
+    parser.add_argument("--host", choices=SUPPORTED_HOSTS, default=DEFAULT_HOST)
+    ns = parser.parse_args(raw_argv)
+    resolved_host = host if host is not None else cast(str, ns.host)
+    if resolved_host not in SUPPORTED_HOSTS:
+        raise SystemExit(2)
+    event = cast(str | None, getattr(ns, "hook_event", None))
+    return event, resolved_host
+
+
+def main(
+    argv: Sequence[str] | None = None,
+    *,
+    stdin: IO[str] | None = None,
+    stdout: IO[str] | None = None,
+    stderr: IO[str] | None = None,
+    host: str | None = None,
+) -> int:
+    """Entry point for `python -m aelfrice.hook` / `aelf-hook`."""
+    event, resolved_host = _parse_hook_args(
+        argv, stdin=stdin, host=host, allow_subcommand=True,
+    )
     ensure_utf8_streams()
+    if event == "session-start":
+        return main_session_start(
+            stdin=stdin, stdout=stdout, stderr=stderr, host=resolved_host,
+        )
+    if event in ("pre-tool-use", "lock-guard"):
+        return main_pre_tool_use(
+            stdin=stdin, stdout=stdout, stderr=stderr, host=resolved_host,
+        )
+    if event == "stop":
+        return main_stop(
+            stdin=stdin, stdout=stdout, stderr=stderr, host=resolved_host,
+        )
     _counters_begin("K01")
     _count("H01")
     try:
-        return user_prompt_submit()
+        return run_user_prompt_submit(
+            stdin=stdin, stdout=stdout, stderr=stderr, host=resolved_host,
+        )
     finally:
         _counters_finish()
 
@@ -9929,24 +10073,60 @@ def main_pre_compact() -> int:
         _counters_finish()
 
 
-def main_session_start() -> int:
+def main_session_start(
+    argv: Sequence[str] | None = None,
+    *,
+    stdin: IO[str] | None = None,
+    stdout: IO[str] | None = None,
+    stderr: IO[str] | None = None,
+    host: str | None = None,
+) -> int:
     """Entry point for the SessionStart hook console script."""
+    _, resolved_host = _parse_hook_args(argv, stdin=stdin, host=host)
     ensure_utf8_streams()
     _counters_begin("K03")
     _count("H02")
     try:
-        return session_start()
+        return session_start(
+            stdin=stdin, stdout=stdout, stderr=stderr, host=resolved_host,
+        )
     finally:
         _counters_finish()
 
 
-def main_stop() -> int:
+def main_pre_tool_use(
+    argv: Sequence[str] | None = None,
+    *,
+    stdin: IO[str] | None = None,
+    stdout: IO[str] | None = None,
+    stderr: IO[str] | None = None,
+    host: str | None = None,
+) -> int:
+    """Entry point for PreToolUse lock-guard invocations."""
+    _, resolved_host = _parse_hook_args(argv, stdin=stdin, host=host)
+    ensure_utf8_streams()
+    return hook_lock_guard(
+        stdin=stdin, stdout=stdout, stderr=stderr, host=resolved_host,
+    )
+
+
+def main_stop(
+    argv: Sequence[str] | None = None,
+    *,
+    stdin: IO[str] | None = None,
+    stdout: IO[str] | None = None,
+    stderr: IO[str] | None = None,
+    host: str | None = None,
+) -> int:
     """Entry point for the Stop hook console script (#582)."""
+    _, resolved_host = _parse_hook_args(argv, stdin=stdin, host=host)
     ensure_utf8_streams()
     _counters_begin("K04")
     _count("H03")
     try:
-        return stop()
+        return stop(
+            stdin=stdin, stdout=stdout, stderr=stderr, host=resolved_host,
+        )
     finally:
         _counters_finish()
 

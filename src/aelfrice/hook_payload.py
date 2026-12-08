@@ -26,7 +26,10 @@ import math
 import re
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
-from typing import Final
+from typing import Final, cast
+
+_CLAUDE_HOST: Final[str] = "claude"
+_ANTIGRAVITY_HOST: Final[str] = "antigravity"
 
 HOOK_PAYLOAD_CHAR_LIMIT: Final[int] = 9_500
 """Characters one hook fire may write to stdout in total (#1639).
@@ -373,9 +376,15 @@ _GIT_GLOBAL_FLAGS_WITH_ARG: Final[frozenset[str]] = frozenset({
 
 _FILE_EDIT_TOOLS: Final[frozenset[str]] = frozenset({
     "Edit", "Write", "MultiEdit", "NotebookEdit", "apply_patch",
+    "write_to_file", "replace_file_content", "multi_replace_file_content",
+    "edit_file", "write_file",
 })
 _READ_SEARCH_TOOLS: Final[frozenset[str]] = frozenset({
     "Read", "Grep", "Glob", "WebSearch", "WebFetch",
+    "grep_search", "find_by_name", "view_file", "read_file",
+})
+_ANTIGRAVITY_READ_TOOLS: Final[frozenset[str]] = frozenset({
+    "Read", "view_file", "read_file",
 })
 _READONLY_SHELL_CMDS: Final[frozenset[str]] = frozenset({
     "cat", "head", "tail", "less", "more", "grep", "egrep", "fgrep", "rg",
@@ -755,15 +764,18 @@ def _classify_tool_stages(
     shell_tool_name: str,
 ) -> list[tuple[set[str], set[str], set[str]]]:
     """Return per-stage `(actions, invoked_commands, target_tokens)`."""
-    if tool_name == shell_tool_name or tool_name in ("Bash", "shell"):
-        cmd = tool_input.get("command")
+    if tool_name == shell_tool_name or tool_name in ("Bash", "shell", "run_command"):
+        cmd = tool_input.get("command") or tool_input.get("CommandLine")
         if not isinstance(cmd, str) or not cmd.strip():
             return []
         return _classify_bash_stages(cmd)
 
     if tool_name in _FILE_EDIT_TOOLS:
         parts: list[str] = []
-        for key in ("file_path", "path", "notebook_path", "target_file"):
+        for key in (
+            "file_path", "path", "notebook_path", "target_file",
+            "TargetFile", "Path", "AbsolutePath",
+        ):
             val = tool_input.get(key)
             if isinstance(val, str) and val.strip():
                 parts.append(val)
@@ -784,13 +796,17 @@ def _classify_tool_stages(
 
     if tool_name in _READ_SEARCH_TOOLS:
         parts = []
-        for key in ("file_path", "path", "pattern", "query", "prompt", "url"):
+        for key in (
+            "file_path", "path", "pattern", "query", "prompt", "url",
+            "Path", "AbsolutePath", "Pattern", "Query", "SearchPath",
+            "SearchDirectory",
+        ):
             val = tool_input.get(key)
             if isinstance(val, str) and val.strip():
                 parts.append(val)
         if not parts:
             return []
-        if tool_name == "Read":
+        if tool_name in _ANTIGRAVITY_READ_TOOLS:
             actions = {"read"}
         elif tool_name == "WebFetch":
             actions = {"fetch", "read"}
@@ -980,3 +996,183 @@ def check_lock_violation(
                     continue
                 return bid, content
     return None
+
+
+# ---------------------------------------------------------------------------
+# Antigravity camelCase payload normalization & stdout formatting
+# ---------------------------------------------------------------------------
+
+_ANTIGRAVITY_CAMEL_KEYS: Final[frozenset[str]] = frozenset({
+    "conversationId",
+    "lastUserInput",
+    "transcriptPath",
+    "workspacePaths",
+    "hookEventName",
+    "toolCall",
+})
+
+_ANTIGRAVITY_ARG_ALIASES: Final[tuple[tuple[str, tuple[str, ...]], ...]] = (
+    ("command", ("CommandLine",)),
+    ("file_path", ("TargetFile", "AbsolutePath", "Path")),
+    ("query", ("Query",)),
+    ("pattern", ("Pattern",)),
+    ("path", ("SearchPath", "SearchDirectory")),
+)
+
+
+def _first_nonempty_str(mapping: Mapping[str, object], keys: Sequence[str]) -> str | None:
+    for key in keys:
+        val = mapping.get(key)
+        if isinstance(val, str) and val.strip():
+            return val
+    return None
+
+
+def _normalize_tool_input(raw_input: Mapping[str, object]) -> dict[str, object]:
+    out = dict(raw_input)
+    for target_key, source_keys in _ANTIGRAVITY_ARG_ALIASES:
+        existing = out.get(target_key)
+        if isinstance(existing, str) and existing.strip():
+            continue
+        candidate = _first_nonempty_str(out, source_keys)
+        if candidate is not None:
+            out[target_key] = candidate
+    return out
+
+
+def is_antigravity_payload(
+    payload: Mapping[str, object], *, host: str = _CLAUDE_HOST,
+) -> bool:
+    """True when `host` is Antigravity or `payload` carries camelCase keys."""
+    if host == _ANTIGRAVITY_HOST:
+        return True
+    return any(key in payload for key in _ANTIGRAVITY_CAMEL_KEYS)
+
+
+def normalize_hook_payload(
+    payload: Mapping[str, object], *, host: str = _CLAUDE_HOST,
+) -> dict[str, object]:
+    """Normalize Antigravity camelCase fields into snake_case hook fields.
+
+    Preserves all original keys. Runs when `host == "antigravity"` or when
+    Antigravity camelCase keys are auto-detected on `payload`.
+    """
+    out: dict[str, object] = dict(payload)
+    if not is_antigravity_payload(out, host=host):
+        return out
+
+    if not isinstance(out.get("session_id"), str) or not str(out.get("session_id")).strip():
+        conv_id = out.get("conversationId")
+        if isinstance(conv_id, str) and conv_id.strip():
+            out["session_id"] = conv_id
+
+    if not isinstance(out.get("prompt"), str) or not str(out.get("prompt")).strip():
+        last_input = out.get("lastUserInput")
+        if isinstance(last_input, str) and last_input.strip():
+            out["prompt"] = last_input
+
+    if not isinstance(out.get("transcript_path"), str) or not str(out.get("transcript_path")).strip():
+        tp = out.get("transcriptPath")
+        if isinstance(tp, str) and tp.strip():
+            out["transcript_path"] = tp
+
+    if not isinstance(out.get("cwd"), str) or not str(out.get("cwd")).strip():
+        ws = out.get("workspacePaths")
+        if isinstance(ws, list):
+            for entry in cast(list[object], ws):
+                if isinstance(entry, str) and entry.strip():
+                    out["cwd"] = entry
+                    break
+
+    if not isinstance(out.get("hook_event_name"), str) or not str(out.get("hook_event_name")).strip():
+        ev = out.get("hookEventName")
+        if isinstance(ev, str) and ev.strip():
+            out["hook_event_name"] = ev
+
+    tool_call = out.get("toolCall")
+    if isinstance(tool_call, dict):
+        tc = cast(dict[str, object], tool_call)
+        if not isinstance(out.get("tool_name"), str) or not str(out.get("tool_name")).strip():
+            tc_name = tc.get("name")
+            if isinstance(tc_name, str) and tc_name.strip():
+                out["tool_name"] = tc_name
+        if not isinstance(out.get("tool_input"), dict):
+            raw_args = tc.get("args")
+            if not isinstance(raw_args, dict):
+                raw_args = tc.get("arguments")
+            if not isinstance(raw_args, dict):
+                raw_args = tc.get("input")
+            if isinstance(raw_args, dict):
+                out["tool_input"] = _normalize_tool_input(
+                    cast(dict[str, object], raw_args),
+                )
+
+    existing_ti = out.get("tool_input")
+    if isinstance(existing_ti, dict):
+        out["tool_input"] = _normalize_tool_input(
+            cast(dict[str, object], existing_ti),
+        )
+    return out
+
+
+def format_antigravity_inject_steps(context: str) -> dict[str, object]:
+    """Format SessionStart / PreInvocation context for Antigravity stdout."""
+    if not context.strip():
+        return {}
+    return {
+        "injectSteps": [
+            {"systemMessage": {"systemMessage": context}},
+        ],
+    }
+
+
+def format_antigravity_pre_tool_use(
+    decision: str, reason: str = "",
+) -> dict[str, object]:
+    """Format a PreToolUse decision dict for Antigravity stdout."""
+    norm = decision.strip().lower()
+    if norm in ("block", "deny"):
+        mapped = "deny"
+    elif norm in ("allow", "ask", "force_ask"):
+        mapped = norm
+    else:
+        mapped = "allow"
+    out: dict[str, object] = {"decision": mapped}
+    if reason:
+        out["reason"] = reason
+    return out
+
+
+def antigravity_pre_tool_use_from_hook_output(
+    output: Mapping[str, object],
+) -> dict[str, object]:
+    """Translate a Claude-style PreToolUse output dict to Antigravity shape."""
+    hook_specific = output.get("hookSpecificOutput")
+    reason = ""
+    raw_decision = output.get("decision")
+    if isinstance(hook_specific, dict):
+        hs = cast(dict[str, object], hook_specific)
+        perm = hs.get("permissionDecision")
+        if isinstance(perm, str) and perm.strip():
+            raw_decision = perm
+        r = hs.get("permissionDecisionReason") or hs.get("additionalContext")
+        if isinstance(r, str):
+            reason = r
+    if not reason:
+        r_top = output.get("reason")
+        if isinstance(r_top, str):
+            reason = r_top
+    decision_str = raw_decision if isinstance(raw_decision, str) else "allow"
+    return format_antigravity_pre_tool_use(decision_str, reason=reason)
+
+
+def format_antigravity_stop(
+    decision: str | None = None, reason: str = "",
+) -> dict[str, object]:
+    """Format Stop output for Antigravity stdout."""
+    if isinstance(decision, str) and decision.strip().lower() in ("block", "continue"):
+        out: dict[str, object] = {"decision": "continue"}
+        if reason:
+            out["reason"] = reason
+        return out
+    return {}

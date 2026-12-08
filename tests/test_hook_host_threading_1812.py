@@ -18,6 +18,8 @@ from aelfrice import hook_claude_memory_mirror as mirror
 from aelfrice import hook_search_tool as search
 from aelfrice.hosts import SUPPORTED_HOSTS
 from aelfrice.search_tool_names import (
+    ANTIGRAVITY_SEARCH_TOOL_NAMES,
+    ANTIGRAVITY_SHELL_TOOL_NAME,
     SEARCH_TOOL_NAMES,
     SEARCH_TOOL_NAMES_BY_HOST,
     SHELL_TOOL_NAME_BY_HOST,
@@ -30,8 +32,12 @@ _GREP_COMMAND = {"command": "grep -rn needle_token src"}
 def test_every_host_has_search_and_shell_tool_names() -> None:
     assert tuple(SEARCH_TOOL_NAMES_BY_HOST) == SUPPORTED_HOSTS
     assert tuple(SHELL_TOOL_NAME_BY_HOST) == SUPPORTED_HOSTS
-    assert set(SEARCH_TOOL_NAMES_BY_HOST.values()) == {SEARCH_TOOL_NAMES}
-    assert set(SHELL_TOOL_NAME_BY_HOST.values()) == {"Bash"}
+    assert SEARCH_TOOL_NAMES_BY_HOST["claude"] == SEARCH_TOOL_NAMES
+    assert SEARCH_TOOL_NAMES_BY_HOST["codex"] == SEARCH_TOOL_NAMES
+    assert SEARCH_TOOL_NAMES_BY_HOST["antigravity"] == ANTIGRAVITY_SEARCH_TOOL_NAMES
+    assert SHELL_TOOL_NAME_BY_HOST["claude"] == "Bash"
+    assert SHELL_TOOL_NAME_BY_HOST["codex"] == "Bash"
+    assert SHELL_TOOL_NAME_BY_HOST["antigravity"] == ANTIGRAVITY_SHELL_TOOL_NAME
 
 
 @pytest.mark.timeout(30)
@@ -150,6 +156,7 @@ def test_the_mirror_reads_write_tools_for_the_claude_host_only(
     assert mirror._file_path_for_memory_write(payload, "claude") is not None
     # A host with no entry keeps no claude-memory files to mirror.
     assert mirror._file_path_for_memory_write(payload, "codex") is None
+    assert mirror._file_path_for_memory_write(payload, "antigravity") is None
 
 
 @pytest.mark.timeout(30)

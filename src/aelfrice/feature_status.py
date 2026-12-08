@@ -209,6 +209,7 @@ _FALSY: Final[frozenset[str]] = frozenset({"0", "false", "no", "off"})
 
 _HOST_CLAUDE: Final[str] = "claude"
 _HOST_CODEX: Final[str] = "codex"
+_HOST_ANTIGRAVITY: Final[str] = "antigravity"
 
 OPT_OUT_NAMES: Final[Mapping[str, str]] = {
     "H01": "user_prompt_submit_retrieval",
@@ -1002,11 +1003,55 @@ def _git_block_present(start: Path) -> bool:
     return GIT_HOOK_BEGIN in lines and GIT_HOOK_END in lines
 
 
+_ANTIGRAVITY_ROW_SPEC: Final[Mapping[str, tuple[str, str]]] = {
+    "H01": ("PreInvocation", "aelf-hook"),
+    "H02": ("SessionStart", "aelf-session-start-hook"),
+    "H03": ("Stop", "aelf-stop-hook"),
+    "H07": ("PreToolUse", "aelf-search-tool-hook"),
+}
+
+
+def _antigravity_row_present(ag_doc: Mapping[str, Any], row: str) -> bool:
+    spec = _ANTIGRAVITY_ROW_SPEC.get(row)
+    if spec is None or not ag_doc:
+        return False
+    entry = ag_doc.get("aelfrice")
+    if not isinstance(entry, dict):
+        return False
+    ed = cast(dict[str, Any], entry)
+    if ed.get("enabled") is False:
+        return False
+    event, script = spec
+    raw_items = ed.get(event)
+    if not isinstance(raw_items, list):
+        return False
+    from aelfrice.launcher import command_program_keys, owned_keys
+
+    keys = owned_keys((script,))
+    handlers: list[object] = []
+    if event == "PreToolUse":
+        for group in cast(list[object], raw_items):
+            if isinstance(group, dict):
+                grp_hooks = cast(dict[str, Any], group).get("hooks")
+                if isinstance(grp_hooks, list):
+                    handlers.extend(cast(list[object], grp_hooks))
+    else:
+        handlers.extend(cast(list[object], raw_items))
+    for h in handlers:
+        if not isinstance(h, dict):
+            continue
+        cmd = cast(dict[str, Any], h).get("command")
+        if isinstance(cmd, str) and any(k in keys for k in command_program_keys(cmd)):
+            return True
+    return False
+
+
 def registration(start: Path | None, home: Path) -> dict[str, bool]:
     """Whether each hook row is registered: for at least one host, every
     entry that host's installer writes for the row is present. With no
     working folder (`start` None), the project settings file and the git
     hook read as not there."""
+    from aelfrice.host_antigravity import AntigravityHomeError, antigravity_hooks_path
     from aelfrice.host_codex import CodexHomeError, codex_hooks_path
 
     claude = [_read_json_file(home / ".claude" / "settings.json")]
@@ -1016,6 +1061,10 @@ def registration(start: Path | None, home: Path) -> dict[str, bool]:
         codex = [_read_json_file(codex_hooks_path())]
     except (CodexHomeError, OSError):
         codex = []
+    try:
+        antigravity = _read_json_file(antigravity_hooks_path())
+    except (AntigravityHomeError, OSError):
+        antigravity = {}
     claude_entries, codex_entries = host_entries()
     out: dict[str, bool] = {}
     for row in HOOK_ROWS:
@@ -1025,14 +1074,18 @@ def registration(start: Path | None, home: Path) -> dict[str, bool]:
             on_claude = all(_entry_present(claude, e) for e in claude_entries[row])
         codex_want = codex_entries.get(row, ())
         on_codex = bool(codex_want) and all(_entry_present(codex, e) for e in codex_want)
-        out[row] = on_claude or on_codex
+        on_ag = _antigravity_row_present(antigravity, row)
+        out[row] = on_claude or on_codex or on_ag
     return out
 
 
 def _hosts_installing(row: str) -> frozenset[str]:
+    hosts = {_HOST_CLAUDE}
     if row in host_entries()[1]:
-        return frozenset({_HOST_CLAUDE, _HOST_CODEX})
-    return frozenset({_HOST_CLAUDE})
+        hosts.add(_HOST_CODEX)
+    if row in _ANTIGRAVITY_ROW_SPEC:
+        hosts.add(_HOST_ANTIGRAVITY)
+    return frozenset(hosts)
 
 
 def hook_states(start: Path, home: Path, env: Mapping[str, str], *,

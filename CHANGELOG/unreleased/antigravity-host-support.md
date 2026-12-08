@@ -1,0 +1,8 @@
+### Added
+
+- **Antigravity host support (`--host antigravity`).** Aelfrice supports `--host antigravity` across `setup`, `unsetup`, `uninstall`, `doctor`, and hook entry points while keeping `--host gemini` rejected. Running `aelf setup --host antigravity` writes the named `aelfrice` hook into `$ANTIGRAVITY_HOME/hooks.json` (or `~/.gemini/config/hooks.json`), preserves unrelated named hooks, and installs Antigravity skills into the Antigravity skills directory without Codex-specific rewrites. When invoked with `--host antigravity`, aelfrice normalizes camelCase payloads, emits `injectSteps` envelopes for `SessionStart` and `PreInvocation`, and blocks prohibited `PreToolUse` calls (`write_to_file`, `replace_file_content`, `multi_replace_file_content`, `edit_file`, `write_file`, `run_command`) with a `deny` decision.
+
+  - On by default: opt-in per host via `--host antigravity` (`DEFAULT_HOST` remains `claude`).
+  - Reached from the hook path: `SessionStart` -> `aelf-session-start-hook --host antigravity`, `PreInvocation` -> `aelf-hook --host antigravity`, `PreToolUse` (`write_to_file|replace_file_content|multi_replace_file_content|edit_file|write_file|run_command`) -> `aelf-search-tool-hook --host antigravity`, `Stop` -> `aelf-stop-hook --host antigravity`.
+  - Measured on: synthetic Antigravity homes, `hooks.json` fixtures, skills bundles, and camelCase hook payloads in `tests/test_host_antigravity.py`.
+  - Precision: 0 false blocks on unrelated targets and 0 overwrites of unrelated named hooks in `tests/test_host_antigravity.py`; live Antigravity runtime telemetry was not measured.

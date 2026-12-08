@@ -8,6 +8,7 @@ import sys
 import pytest
 
 from aelfrice.hosts import (
+    ANTIGRAVITY_HOST,
     CLAUDE_HOST,
     CODEX_HOST,
     DEFAULT_HOST,
@@ -21,17 +22,19 @@ def test_the_default_host_is_claude() -> None:
     assert DEFAULT_HOST == "claude"
     assert CLAUDE_HOST == "claude"
     assert CODEX_HOST == "codex"
+    assert ANTIGRAVITY_HOST == "antigravity"
 
 
 @pytest.mark.timeout(30)
 def test_supported_hosts_lists_claude_then_codex() -> None:
-    assert SUPPORTED_HOSTS == ("claude", "codex")
+    assert SUPPORTED_HOSTS == ("claude", "codex", "antigravity")
 
 
 @pytest.mark.timeout(30)
 def test_host_of_reads_the_namespace() -> None:
     assert host_of(argparse.Namespace(host="codex")) == "codex"
     assert host_of(argparse.Namespace(host="claude")) == "claude"
+    assert host_of(argparse.Namespace(host="antigravity")) == "antigravity"
 
 
 @pytest.mark.timeout(30)

@@ -47,6 +47,8 @@ network boundary.
 """
 from __future__ import annotations
 
+import argparse
+import io
 import json
 import os
 import re
@@ -54,6 +56,7 @@ import sys
 import tempfile
 import time
 import traceback
+from collections.abc import Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, IO, Final, cast
@@ -66,12 +69,14 @@ from aelfrice.hook_payload import (
     check_lock_violation,
     escape_attr,
     escape_for_hook_block,
+    format_antigravity_pre_tool_use,
     is_actionable_tool_call,
     lock_overflow_line,
+    normalize_hook_payload,
     score_lock_relevance,
 )
 from aelfrice.render_cost import chars_to_tokens
-from aelfrice.hosts import DEFAULT_HOST
+from aelfrice.hosts import ANTIGRAVITY_HOST, DEFAULT_HOST, SUPPORTED_HOSTS
 # Re-exported for the matcher binding test (#1626), which reads the claude
 # names from this module. The `as` form marks the re-export for pyright.
 from aelfrice.search_tool_names import SEARCH_TOOL_NAMES as SEARCH_TOOL_NAMES
@@ -869,6 +874,8 @@ def read_telemetry(path: Path) -> list[dict[str, object]]:
 def _read_payload(
     stdin: IO[str],
     stderr: IO[str] | None = None,
+    *,
+    host: str = DEFAULT_HOST,
 ) -> dict[str, object] | None:
     raw = read_payload_text(stdin, stderr)
     if raw is None or not raw.strip():
@@ -879,7 +886,7 @@ def _read_payload(
         return None
     if not isinstance(parsed, dict):
         return None
-    return cast(dict[str, object], parsed)
+    return normalize_hook_payload(cast(dict[str, object], parsed), host=host)
 
 
 # `SEARCH_TOOL_NAMES` (read per host above): #1626 widened it to the web
@@ -914,11 +921,11 @@ def _extract_query(payload: dict[str, object]) -> str | None:
     # tokenises into host fragments that match nothing useful.
     raw: object = None
     is_pattern = False
-    for field in ("pattern", "query", "prompt"):
+    for field in ("pattern", "query", "prompt", "file_path", "path"):
         candidate = ti.get(field)
         if isinstance(candidate, str) and candidate.strip():
             raw = candidate
-            is_pattern = field == "pattern"
+            is_pattern = field in ("pattern", "file_path", "path")
             break
     if not isinstance(raw, str) or not raw.strip():
         return None
@@ -1572,29 +1579,29 @@ def _do_search(
         )
 
 
-def _check_action_lock_violation(
+def _check_action_lock_violation_reason(
     payload: dict[str, object],
     stderr: IO[str],
     *,
     host: str = DEFAULT_HOST,
-) -> int:
-    """Exit 2 when a PreToolUse tool call breaks an active user lock (#2041).
+) -> str | None:
+    """Return block reason when a PreToolUse tool call breaks an active user lock (#2041).
 
-    Pure-stdlib pre-check runs first so read-only / search calls return 0
+    Pure-stdlib pre-check runs first so read-only / search calls return None
     without importing `db_paths` / `store` / `user_locks` or opening the DB.
-    Fail-open (returns 0) on missing store, unsupported tool input, or
+    Fail-open (returns None) on missing store, unsupported tool input, or
     import/database errors. Never imports `aelfrice.session_ring`.
     """
     tool_name = payload.get("tool_name")
     tool_input = payload.get("tool_input")
     if not isinstance(tool_name, str) or not isinstance(tool_input, dict):
-        return 0
+        return None
     ti = cast(dict[str, object], tool_input)
     shell_name = SHELL_TOOL_NAME_BY_HOST[host]
     if not is_actionable_tool_call(
         tool_name=tool_name, tool_input=ti, shell_tool_name=shell_name,
     ):
-        return 0
+        return None
     try:
         from aelfrice.db_paths import db_path  # noqa: PLC0415
         from aelfrice.store import MemoryStore  # noqa: PLC0415
@@ -1603,11 +1610,11 @@ def _check_action_lock_violation(
             read_user_locks,
         )
     except ImportError:
-        return 0
+        return None
     try:
         p = db_path()
     except Exception:
-        return 0
+        return None
     repo_locks: list[Belief] = []
     if str(p) != ":memory:" and p.exists():
         try:
@@ -1629,7 +1636,7 @@ def _check_action_lock_violation(
     except Exception:
         user_locks = []
     if not repo_locks and not user_locks:
-        return 0
+        return None
     now_iso = datetime.now(timezone.utc).isoformat()
     active_repo = [
         b for b in repo_locks
@@ -1641,7 +1648,7 @@ def _check_action_lock_violation(
     ]
     active_locked = merge_lock_sets(active_repo, active_user)
     if not active_locked:
-        return 0
+        return None
     hit = check_lock_violation(
         [(b.id, b.content) for b in active_locked],
         tool_name=tool_name,
@@ -1649,44 +1656,126 @@ def _check_action_lock_violation(
         shell_tool_name=shell_name,
     )
     if hit is None:
-        return 0
+        return None
     bid, content = hit
-    stderr.write(
-        f"aelfrice: blocked {tool_name} call; breaks user lock {bid}: "
-        f"{content}\n"
-    )
+    return f"aelfrice: blocked {tool_name} call; breaks user lock {bid}: {content}"
+
+
+def _check_action_lock_violation(
+    payload: dict[str, object],
+    stderr: IO[str],
+    *,
+    host: str = DEFAULT_HOST,
+) -> int:
+    """Exit 2 when a PreToolUse tool call breaks an active user lock (#2041)."""
+    reason = _check_action_lock_violation_reason(payload, stderr, host=host)
+    if reason is None:
+        return 0
+    stderr.write(f"{reason}\n")
     return 2
 
 
+def _extract_additional_context(raw_output: str) -> str:
+    if not raw_output.strip():
+        return ""
+    try:
+        parsed = json.loads(raw_output)
+    except json.JSONDecodeError:
+        return raw_output.strip()
+    if isinstance(parsed, dict):
+        hs = cast(dict[str, object], parsed).get("hookSpecificOutput")
+        if isinstance(hs, dict):
+            ctx = cast(dict[str, object], hs).get("additionalContext")
+            if isinstance(ctx, str):
+                return ctx
+    return ""
+
+
+def _run_antigravity_pre_tool_use(
+    payload: dict[str, object],
+    stdout: IO[str],
+    stderr: IO[str],
+) -> int:
+    reason = _check_action_lock_violation_reason(
+        payload, stderr, host=ANTIGRAVITY_HOST,
+    )
+    if reason is not None:
+        stderr.write(f"{reason}\n")
+        stdout.write(
+            json.dumps(format_antigravity_pre_tool_use("deny", reason)) + "\n"
+        )
+        return 0
+    buf = io.StringIO()
+    _do_search(payload, buf, stderr=stderr, host=ANTIGRAVITY_HOST)
+    context = _extract_additional_context(buf.getvalue())
+    stdout.write(
+        json.dumps(format_antigravity_pre_tool_use("allow", context)) + "\n"
+    )
+    return 0
+
+
+def _resolve_hook_host(
+    argv: Sequence[str] | None, *, stdin: IO[str] | None, host: str | None,
+) -> str:
+    if host is not None:
+        if host not in SUPPORTED_HOSTS:
+            raise SystemExit(2)
+        return host
+    raw_argv = (
+        list(argv)
+        if argv is not None
+        else (sys.argv[1:] if stdin is None else [])
+    )
+    if not raw_argv:
+        return DEFAULT_HOST
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--host", choices=SUPPORTED_HOSTS, default=DEFAULT_HOST)
+    ns = parser.parse_args(raw_argv)
+    return cast(str, ns.host)
+
+
 def main(
+    argv: Sequence[str] | None = None,
     *,
     stdin: IO[str] | None = None,
     stdout: IO[str] | None = None,
     stderr: IO[str] | None = None,
-    host: str = DEFAULT_HOST,
+    host: str | None = None,
 ) -> int:
     """Hook entry point. Returns 2 if a tool call breaks a lock, else 0.
 
-    `host` selects the tool names the payload is read with (#1812). The
-    console script passes none, so every installed hook reads the default.
+    `host` selects the tool names and output shape the payload is read with
+    (#1812). When omitted, `--host` is parsed from `argv` (or `sys.argv[1:]`
+    on console script runs), defaulting to `DEFAULT_HOST`.
     """
+    host = _resolve_hook_host(argv, stdin=stdin, host=host)
     sin = stdin if stdin is not None else sys.stdin
     sout = stdout if stdout is not None else sys.stdout
     serr = stderr if stderr is not None else sys.stderr
     ensure_utf8_streams((sout, serr))
     try:
-        payload = _read_payload(sin, serr)
+        payload = _read_payload(sin, serr, host=host)
         if payload is None:
+            if host == ANTIGRAVITY_HOST:
+                sout.write(
+                    json.dumps(format_antigravity_pre_tool_use("allow")) + "\n"
+                )
             return 0
         if stdin is None:
             # Stage 0: the console script's run, not an in-process call.
             feature_sites.begin_payload_hook("K05", payload)
+        if host == ANTIGRAVITY_HOST:
+            return _run_antigravity_pre_tool_use(payload, sout, serr)
         rc = _check_action_lock_violation(payload, serr, host=host)
         if rc != 0:
             return rc
         _do_search(payload, sout, stderr=serr, host=host)
     except Exception:  # non-blocking: surface but never raise
         traceback.print_exc(file=serr)
+        if host == ANTIGRAVITY_HOST:
+            sout.write(
+                json.dumps(format_antigravity_pre_tool_use("allow")) + "\n"
+            )
     finally:
         feature_sites.finish()
     return 0

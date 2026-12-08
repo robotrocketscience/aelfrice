@@ -1075,7 +1075,7 @@ def payload_session_id(payload: dict[str, object]) -> str | None:
     its lines can be attributed to this session, and read the payload's
     `transcript_path` instead (#1744).
     """
-    sid = payload.get("session_id")
+    sid = payload.get("session_id") or payload.get("conversationId")
     return sid if isinstance(sid, str) and sid.strip() else None
 
 

@@ -52,6 +52,7 @@ from aelfrice.health import (
     regime_description,
 )
 from aelfrice.hosts import (
+    ANTIGRAVITY_HOST,
     CLAUDE_HOST,
     CODEX_HOST,
     DEFAULT_HOST,
@@ -6721,6 +6722,7 @@ def _sync_setup_opt_outs_and_stamp(args: argparse.Namespace) -> None:
 # configured, so it is named only where Codex has no `$aelf-onboard` skill.
 _ONBOARD_IN_AGENT: Final[str] = "`/aelf:onboard .` in your agent"
 _ONBOARD_IN_CODEX: Final[str] = "`$aelf-onboard .` in Codex"
+_ONBOARD_IN_ANTIGRAVITY: Final[str] = "`aelf-onboard .` in Antigravity"
 _ONBOARD_IN_TERMINAL: Final[str] = "`aelf onboard .`"
 
 
@@ -7164,6 +7166,264 @@ def _cmd_doctor_codex(
     return 1 if faults else 0
 
 
+def _cmd_setup_antigravity(
+    args: argparse.Namespace,
+    out: object,
+    *,
+    hooks_path: Path | None = None,
+    skills_dest: Path | None = None,
+) -> int:
+    """`aelf setup --host antigravity`: write `$ANTIGRAVITY_HOME/hooks.json` and skills."""
+    from aelfrice.host_antigravity import (
+        AntigravityHomeError,
+        antigravity_hooks_path,
+        install_antigravity_hooks,
+        install_antigravity_skills,
+        onboard_antigravity_skill_installed,
+        resolve_antigravity_skills_dir,
+    )
+
+    try:
+        target = hooks_path if hooks_path is not None else antigravity_hooks_path()
+    except AntigravityHomeError as exc:
+        print(f"setup --host antigravity: {exc}", file=sys.stderr)
+        return 1
+    result = install_antigravity_hooks(
+        target,
+        scope="user",
+        force=bool(getattr(args, "force", False)),
+    )
+    if result.error:
+        print(f"setup --host antigravity: {result.error}", file=sys.stderr)
+        return 1
+    verb = "wrote" if result.changed else "already current:"
+    print(
+        f"{verb} {result.path} "
+        f"(events: {', '.join(result.installed_events)})",
+        file=out,  # type: ignore[arg-type]
+    )
+    for line in result.guidance:
+        print(f"  next: {line}", file=out)  # type: ignore[arg-type]
+
+    skills_target = (
+        skills_dest
+        if skills_dest is not None
+        else resolve_antigravity_skills_dir(target.parent)
+    )
+    try:
+        sk = install_antigravity_skills(skills_target)
+    except OSError as exc:
+        print(
+            f"setup --host antigravity: hooks written, but the skills "
+            f"install failed: {exc}",
+            file=sys.stderr,
+        )
+        return 1
+    if sk.written:
+        print(
+            f"installed {len(sk.written)} Antigravity skill(s) in "
+            f"{sk.dest_dir}: {', '.join(sk.written)}",
+            file=out,  # type: ignore[arg-type]
+        )
+    if sk.pruned:
+        print(
+            f"removed {len(sk.pruned)} stale Antigravity skill(s) from "
+            f"{sk.dest_dir}: {', '.join(sk.pruned)}",
+            file=out,  # type: ignore[arg-type]
+        )
+    if sk.skipped:
+        print(
+            f"skipped {len(sk.skipped)} skill name(s) already taken "
+            f"by non-aelfrice skills in {sk.dest_dir} (not "
+            f"overwritten): {', '.join(sk.skipped)}",
+            file=out,  # type: ignore[arg-type]
+        )
+    for msg in sk.failed:
+        print(f"[warn] antigravity skill: {msg}", file=out)  # type: ignore[arg-type]
+    if not (sk.written or sk.pruned or sk.skipped or sk.failed):
+        print(
+            f"Antigravity skills already up to date in {sk.dest_dir}",
+            file=out,  # type: ignore[arg-type]
+        )
+
+    from aelfrice.auto_install import add_host_opt_out, read_host_opt_outs
+    from aelfrice.host_antigravity import claude_host_has_aelfrice_hooks
+    from aelfrice.setup import USER_SETTINGS_PATH
+
+    if claude_host_has_aelfrice_hooks(USER_SETTINGS_PATH):
+        print(
+            "  note: Claude-host aelfrice hooks detected; leaving "
+            "Claude auto-install enabled (dual-host).",
+            file=out,  # type: ignore[arg-type]
+        )
+    elif CLAUDE_HOST not in read_host_opt_outs():
+        add_host_opt_out(CLAUDE_HOST)
+        print(
+            "  note: opted the claude host out of auto-install "
+            "(#1053) — aelf will no longer rewrite "
+            "~/.claude/settings.json at CLI entry. Undo with "
+            "`aelf setup` (default claude host).",
+            file=out,  # type: ignore[arg-type]
+        )
+    _print_setup_next_step(
+        out,
+        _ONBOARD_IN_ANTIGRAVITY
+        if onboard_antigravity_skill_installed(skills_target)
+        else _ONBOARD_IN_TERMINAL,
+    )
+    return 0
+
+
+def _cmd_unsetup_antigravity(
+    args: argparse.Namespace,
+    out: object,
+    *,
+    hooks_path: Path | None = None,
+    skills_dest: Path | None = None,
+) -> int:
+    """`aelf unsetup --host antigravity`: remove aelfrice hooks.json & skills."""
+    from aelfrice.host_antigravity import (
+        AntigravityHomeError,
+        antigravity_hooks_path,
+        remove_antigravity_hooks,
+        remove_antigravity_skills,
+        resolve_antigravity_skills_dir,
+    )
+
+    _ = args
+    try:
+        target = hooks_path if hooks_path is not None else antigravity_hooks_path()
+    except AntigravityHomeError as exc:
+        print(f"unsetup --host antigravity: {exc}", file=sys.stderr)
+        return 1
+    result = remove_antigravity_hooks(target)
+    if result.error:
+        print(f"unsetup --host antigravity: {result.error}", file=sys.stderr)
+        return 1
+    if result.changed:
+        print(
+            f"removed aelfrice entries from {result.path} "
+            f"(events: {', '.join(result.installed_events)})",
+            file=out,  # type: ignore[arg-type]
+        )
+    else:
+        print(
+            f"no aelfrice entries in {result.path}",
+            file=out,  # type: ignore[arg-type]
+        )
+
+    skills_target = (
+        skills_dest
+        if skills_dest is not None
+        else resolve_antigravity_skills_dir(target.parent)
+    )
+    try:
+        sk = remove_antigravity_skills(skills_target)
+    except OSError as exc:
+        print(
+            f"unsetup --host antigravity: skills removal failed: {exc}",
+            file=sys.stderr,
+        )
+        return 1
+    if sk.pruned:
+        print(
+            f"removed {len(sk.pruned)} Antigravity skill(s) from "
+            f"{sk.dest_dir}: {', '.join(sk.pruned)}",
+            file=out,  # type: ignore[arg-type]
+        )
+    else:
+        print(
+            f"no aelfrice Antigravity skills in {sk.dest_dir}",
+            file=out,  # type: ignore[arg-type]
+        )
+    for msg in sk.failed:
+        print(f"[warn] antigravity skill: {msg}", file=out)  # type: ignore[arg-type]
+    return 0
+
+
+def _cmd_doctor_antigravity(
+    args: argparse.Namespace,
+    out: object,
+    *,
+    antigravity_dir: Path | None = None,
+    skills_dest: Path | None = None,
+) -> int:
+    """`aelf doctor --host antigravity`: scan the Antigravity host."""
+    from aelfrice import launcher
+    from aelfrice.host_antigravity import (
+        AntigravityHomeError,
+        count_installed_antigravity_skills,
+        doctor_antigravity,
+        modified_antigravity_skills,
+        orphaned_antigravity_skills,
+        resolve_antigravity_skills_dir,
+    )
+
+    _ = args
+    try:
+        report = doctor_antigravity(antigravity_dir)
+    except AntigravityHomeError as exc:
+        print(f"doctor --host antigravity: {exc}", file=sys.stderr)
+        return 1
+    ok = "ok" if report.hooks_file_valid else "-"
+    print(
+        f"[i] antigravity home: {report.antigravity_dir}",
+        file=out,  # type: ignore[arg-type]
+    )
+    print(
+        f"[{ok}] antigravity hooks.json: present={report.hooks_file_present} "
+        f"valid={report.hooks_file_valid} "
+        f"aelfrice_handlers={report.owned_handler_count}",
+        file=out,  # type: ignore[arg-type]
+    )
+    skills_dir = (
+        skills_dest
+        if skills_dest is not None
+        else resolve_antigravity_skills_dir(report.antigravity_dir)
+    )
+    n_skills = count_installed_antigravity_skills(skills_dir)
+    orphaned = orphaned_antigravity_skills(skills_dir)
+    print(
+        f"[i] antigravity skills (aelf-*): {n_skills} installed "
+        f"({len(orphaned)} orphaned) in {skills_dir}",
+        file=out,  # type: ignore[arg-type]
+    )
+    for warning in report.warnings:
+        print(f"[warn] {warning}", file=out)  # type: ignore[arg-type]
+
+    faults = report.tampering()
+    modified = (
+        modified_antigravity_skills(skills_dir)
+        if report.owned_handler_count else []
+    )
+    if modified:
+        faults.append(
+            "installed aelf-* skill(s) do not match what this build "
+            "generates (edited, or left stale by an upgrade): "
+            + ", ".join(modified)
+            + " — re-run `aelf setup --host antigravity`",
+        )
+    if orphaned and report.owned_handler_count:
+        faults.append(
+            "installed aelf-* skill(s) are no longer part of this build "
+            "(renamed or removed): "
+            + ", ".join(orphaned)
+            + " — re-run `aelf setup --host antigravity`",
+        )
+    if report.owned_handler_count and launcher.which_on_path("aelf") is None:
+        faults.append(
+            "Antigravity wiring is installed but `aelf` is not on PATH — "
+            "install the CLI with `uv tool install aelfrice`, then put its "
+            "bin directory on PATH with `uv tool update-shell`",
+        )
+    for fault in faults:
+        print(f"[FAIL] {fault}", file=out)  # type: ignore[arg-type]
+
+    if report.hooks_file_present and not report.hooks_file_valid:
+        return 1
+    return 1 if faults else 0
+
+
 def _cmd_unsetup(args: argparse.Namespace, out: object) -> int:
     """Remove the hooks, reporting lock contention rather than raising
     (#1161). Mirrors `_cmd_setup`."""
@@ -7409,16 +7669,19 @@ _HostCommand = Callable[[argparse.Namespace, object], int]
 _SETUP_BY_HOST: Final[Mapping[str, _HostCommand]] = {
     CLAUDE_HOST: _cmd_setup_claude,
     CODEX_HOST: _cmd_setup_codex,
+    ANTIGRAVITY_HOST: _cmd_setup_antigravity,
 }
 _UNSETUP_BY_HOST: Final[Mapping[str, _HostCommand]] = {
     CLAUDE_HOST: _cmd_unsetup_claude,
     CODEX_HOST: _cmd_unsetup_codex,
+    ANTIGRAVITY_HOST: _cmd_unsetup_antigravity,
 }
 # Doctor differs: the claude host runs the full `_cmd_doctor`, whose
 # brain-graph checks are host-independent. A host listed here replaces
 # that run with a scan of its own wiring.
 _DOCTOR_BY_HOST: Final[Mapping[str, _HostCommand]] = {
     CODEX_HOST: _cmd_doctor_codex,
+    ANTIGRAVITY_HOST: _cmd_doctor_antigravity,
 }
 
 
@@ -12622,11 +12885,11 @@ def build_parser(*, show_advanced: bool = False) -> argparse.ArgumentParser:
     p_doctor.add_argument(
         "--host", choices=SUPPORTED_HOSTS, default=DEFAULT_HOST,
         help=(
-            "host to diagnose. 'codex' scans the Codex home's hooks.json "
-            "shape ($CODEX_HOME, else ~/.codex), "
-            "aelfrice hook coverage, the `hooks` feature state, and "
-            "[hooks.state] trust coverage (#1052); brain-graph checks "
-            "are host-independent and are skipped in this mode."
+            "host to diagnose. 'codex' scans $CODEX_HOME/hooks.json "
+            "(else ~/.codex) and skills; 'antigravity' scans "
+            "$ANTIGRAVITY_HOME/hooks.json (else ~/.gemini/config) and skills. "
+            "Brain-graph checks are host-independent and are skipped in "
+            "non-claude host modes."
         ),
     )
     p_doctor.add_argument(
@@ -13335,17 +13598,17 @@ def build_parser(*, show_advanced: bool = False) -> argparse.ArgumentParser:
             "host to install hooks for. 'claude' (default) targets "
             "settings.json; 'codex' writes the portable aelfrice hook "
             "subset into $CODEX_HOME/hooks.json (else ~/.codex) and prints "
-            "trust-approval "
-            "guidance (#1052). Tool-matcher hooks are Claude-only "
-            "pending #1055."
+            "trust-approval guidance (#1052); 'antigravity' installs the "
+            "aelfrice named hook into $ANTIGRAVITY_HOME/hooks.json (else "
+            "~/.gemini/config) and skills under <antigravity_home>/skills/."
         ),
     )
     p_setup.add_argument(
         "--force", action="store_true",
         help=(
-            "with --host codex: replace an existing hooks.json that is "
-            "unparseable instead of refusing. No effect on the claude "
-            "host path."
+            "with --host codex or --host antigravity: replace an existing "
+            "hooks.json that is unparseable instead of refusing. No effect "
+            "on the claude host path."
         ),
     )
     p_setup.add_argument(
@@ -13570,8 +13833,9 @@ def build_parser(*, show_advanced: bool = False) -> argparse.ArgumentParser:
         help=(
             "host whose hook wiring the unsetup half removes. 'codex' "
             "removes the aelfrice entries from $CODEX_HOME/hooks.json "
-            "(else ~/.codex) and "
-            "the $aelf-* agent skills (#1136); data disposition "
+            "(else ~/.codex) and the $aelf-* agent skills (#1136); "
+            "'antigravity' removes the aelfrice hook and skills from "
+            "$ANTIGRAVITY_HOME (else ~/.gemini/config); data disposition "
             "(--keep-db / --purge / --archive) is host-independent."
         ),
     )
@@ -13616,8 +13880,10 @@ def build_parser(*, show_advanced: bool = False) -> argparse.ArgumentParser:
     p_unsetup.add_argument(
         "--host", choices=SUPPORTED_HOSTS, default=DEFAULT_HOST,
         help=(
-            "host to remove hooks from. 'codex' removes only "
-            "aelfrice-owned entries from $CODEX_HOME/hooks.json (#1052)."
+            "host to remove hooks from. 'codex' removes aelfrice-owned "
+            "entries from $CODEX_HOME/hooks.json (#1052); 'antigravity' "
+            "removes the aelfrice named hook and skills from "
+            "$ANTIGRAVITY_HOME (else ~/.gemini/config)."
         ),
     )
     p_unsetup.add_argument(
@@ -14126,6 +14392,16 @@ _CODEX_APPLICABLE_DESTS: Final[dict[str, frozenset[str]]] = {
     "unsetup": frozenset({"host"}),
 }
 
+_ANTIGRAVITY_APPLICABLE_DESTS: Final[dict[str, frozenset[str]]] = {
+    "setup": frozenset({"host", "force"}),
+    "unsetup": frozenset({"host"}),
+}
+
+_HOST_APPLICABLE_DESTS: Final[dict[str, dict[str, frozenset[str]]]] = {
+    CODEX_HOST: _CODEX_APPLICABLE_DESTS,
+    ANTIGRAVITY_HOST: _ANTIGRAVITY_APPLICABLE_DESTS,
+}
+
 
 def _subparser_map(
     action: argparse.Action,
@@ -14279,18 +14555,21 @@ def _codex_option_rejection(
     """The #1429 refusal text for `argv`, or None if there is nothing to
     refuse. Pure: it reads the parser and the argv, and changes no state.
     """
-    if cmd not in _CODEX_APPLICABLE_DESTS:
+    host = host_of(args)
+    applicable_by_cmd = _HOST_APPLICABLE_DESTS.get(host)
+    if applicable_by_cmd is None or cmd not in applicable_by_cmd:
         return None
-    if host_of(args) != CODEX_HOST:
-        return None
-    inapplicable = codex_inapplicable_options(parser, cmd)
-    supplied = _explicitly_supplied_dests(argv)
+    applicable = applicable_by_cmd[cmd]
     sub = _subcommand_parser(parser, cmd)
-    actions = (
-        {a.dest: a for a in sub._actions if a.option_strings}  # noqa: SLF001
-        if sub is not None
-        else {}
-    )
+    if sub is None:
+        return None
+    inapplicable = {
+        dest: opt
+        for dest, opt in _option_dests(sub).items()
+        if dest not in applicable
+    }
+    supplied = _explicitly_supplied_dests(argv)
+    actions = {a.dest: a for a in sub._actions if a.option_strings}  # noqa: SLF001
     offenders = sorted(
         _typed_spelling(actions[dest], argv, opt) if dest in actions else opt
         for dest, opt in inapplicable.items()
@@ -14298,14 +14577,14 @@ def _codex_option_rejection(
     )
     if not offenders:
         return None
-    every: list[str] = list(_option_dests(sub).values()) if sub is not None else []
+    every: list[str] = list(_option_dests(sub).values())
     refused = set(inapplicable.values())
     accepted = sorted(opt for opt in every if opt not in refused)
     return (
-        f"{cmd} --host codex: refusing {', '.join(offenders)} — the codex "
+        f"{cmd} --host {host}: refusing {', '.join(offenders)} — the {host} "
         f"host path never reads these options, so accepting them would "
         f"discard them silently (#1429). Nothing was changed. "
-        f"`aelf {cmd} --host codex` accepts only {', '.join(accepted)}; "
+        f"`aelf {cmd} --host {host}` accepts only {', '.join(accepted)}; "
         f"re-run without the rest."
     )
 

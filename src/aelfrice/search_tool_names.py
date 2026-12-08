@@ -18,7 +18,7 @@ from __future__ import annotations
 
 from typing import Final, Mapping
 
-from aelfrice.hosts import CLAUDE_HOST, CODEX_HOST
+from aelfrice.hosts import ANTIGRAVITY_HOST, CLAUDE_HOST, CODEX_HOST
 
 # #1626: every tool that performs a search, not just the local ones.
 #
@@ -47,6 +47,17 @@ regex metacharacter, which the binding test asserts."""
 SHELL_TOOL_NAME: Final[str] = "Bash"
 """The tool name a shell command arrives under, which the Bash lane reads."""
 
+ANTIGRAVITY_SEARCH_TOOL_NAMES: Final[tuple[str, ...]] = (
+    "grep_search",
+    "find_by_name",
+    "view_file",
+    "read_file",
+)
+"""Antigravity read/search tool names handled by the search-tool lane."""
+
+ANTIGRAVITY_SHELL_TOOL_NAME: Final[str] = "run_command"
+"""Antigravity shell tool name."""
+
 # #1812: the tool names the search-tool hook acts on, per host. The hook
 # process reads the host from its caller, and the console script passes
 # the default, so a Codex payload is read with the claude names. That is
@@ -55,8 +66,10 @@ SHELL_TOOL_NAME: Final[str] = "Bash"
 SEARCH_TOOL_NAMES_BY_HOST: Final[Mapping[str, tuple[str, ...]]] = {
     CLAUDE_HOST: SEARCH_TOOL_NAMES,
     CODEX_HOST: SEARCH_TOOL_NAMES,
+    ANTIGRAVITY_HOST: ANTIGRAVITY_SEARCH_TOOL_NAMES,
 }
 SHELL_TOOL_NAME_BY_HOST: Final[Mapping[str, str]] = {
     CLAUDE_HOST: SHELL_TOOL_NAME,
     CODEX_HOST: SHELL_TOOL_NAME,
+    ANTIGRAVITY_HOST: ANTIGRAVITY_SHELL_TOOL_NAME,
 }

@@ -51,7 +51,7 @@ from typing import IO, Callable, Final, cast
 
 from aelfrice import feature_sites
 from aelfrice.stream_encoding import ensure_utf8_streams, read_payload_text
-from aelfrice.hook_payload import payload_prompt_id
+from aelfrice.hook_payload import normalize_hook_payload, payload_prompt_id
 
 # Imported lazily to keep module import fast for the hook hot path.
 # `_git_common_dir` is reused from cli.py; if that import is ever
@@ -228,7 +228,7 @@ def _read_payload(
         return None
     if not isinstance(payload, dict):
         return None
-    return cast(dict[str, object], payload)
+    return normalize_hook_payload(cast(dict[str, object], payload))
 
 
 def _turn_context() -> dict[str, str | None]:
@@ -1260,7 +1260,7 @@ def main(
         event = payload.get("hook_event_name")
         if not isinstance(event, str):
             return 0
-        if event == EVENT_USER_PROMPT_SUBMIT:
+        if event in (EVENT_USER_PROMPT_SUBMIT, "PreInvocation"):
             # The one handler that writes notes; it gets main's stream.
             _handle_user_prompt_submit(payload, serr)
             return 0

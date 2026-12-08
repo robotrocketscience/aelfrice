@@ -983,6 +983,39 @@
         "old": "        + extract_ast(repo_path, recency=recency)\n        + extract_transcripts(repo_path, recency=recency)",
         "new": "        + extract_ast(repo_path, recency=recency)"
       }
+    },
+    {
+      "id": "L29-antigravity-supported-hosts",
+      "source": "CHANGELOG/unreleased/antigravity-host-support.md",
+      "claim": "Aelfrice supports --host antigravity across setup, unsetup, uninstall, doctor, and hook entry points while keeping --host gemini rejected.",
+      "test": "tests/test_host_antigravity.py::test_cli_antigravity_lifecycle_and_gemini_rejected",
+      "mutant": {
+        "file": "src/aelfrice/hosts.py",
+        "old": "SUPPORTED_HOSTS: Final[tuple[str, ...]] = (\n    CLAUDE_HOST,\n    CODEX_HOST,\n    ANTIGRAVITY_HOST,\n)",
+        "new": "SUPPORTED_HOSTS: Final[tuple[str, ...]] = (\n    CLAUDE_HOST,\n    CODEX_HOST,\n)"
+      }
+    },
+    {
+      "id": "L30-antigravity-setup-preserves-hooks",
+      "source": "CHANGELOG/unreleased/antigravity-host-support.md",
+      "claim": "Running aelf setup --host antigravity writes the named aelfrice hook into $ANTIGRAVITY_HOME/hooks.json (or ~/.gemini/config/hooks.json), preserves unrelated named hooks, and installs Antigravity skills into the Antigravity skills directory without Codex-specific rewrites.",
+      "test": "tests/test_host_antigravity.py::test_install_preserves_other_named_hooks_and_is_idempotent",
+      "mutant": {
+        "file": "src/aelfrice/host_antigravity.py",
+        "old": "    updated = dict(existing)\n    updated[ANTIGRAVITY_HOOK_KEY] = desired",
+        "new": "    updated = {ANTIGRAVITY_HOOK_KEY: desired}"
+      }
+    },
+    {
+      "id": "L31-antigravity-hooks-runtime",
+      "source": "CHANGELOG/unreleased/antigravity-host-support.md",
+      "claim": "When invoked with --host antigravity, aelfrice normalizes camelCase payloads, emits injectSteps envelopes for SessionStart and PreInvocation, and blocks prohibited PreToolUse calls (write_to_file, replace_file_content, multi_replace_file_content, edit_file, write_file, run_command) with a deny decision.",
+      "test": "tests/test_host_antigravity.py::test_antigravity_hooks_end_to_end_session_preinvocation_pretool_stop",
+      "mutant": {
+        "file": "src/aelfrice/hook_payload.py",
+        "old": "    if norm in (\"block\", \"deny\"):\n        mapped = \"deny\"",
+        "new": "    if False:\n        mapped = \"deny\""
+      }
     }
   ],
   "non_claims": [
