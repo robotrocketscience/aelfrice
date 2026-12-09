@@ -354,7 +354,14 @@ def test_repair_retires_a_shared_version_after_both_files_changed(env: Env) -> N
 def test_repair_keeps_the_only_version_of_a_file_it_does_not_read(env: Env) -> None:
     shared = _ledger(2)
     f = env.write_fact("a.md", shared)
-    env.write_fact("b.md", shared).unlink()
+    other_memory = (
+        env.home / ".claude" / "projects"
+        / encode_project_path(str(env.root / "other")) / "memory"
+    )
+    other_memory.mkdir(parents=True)
+    other_b = other_memory / "b.md"
+    other_b.write_text(_FRONTMATTER + shared, encoding="utf-8")
+    env.mirror(other_b, tool="Write")
     [(x, _)] = env.active()
     f.write_text(_FRONTMATTER + _ledger(3), encoding="utf-8")
     applied = env.run("aelf", "doctor", "--retire-mirror-versions", "--apply")

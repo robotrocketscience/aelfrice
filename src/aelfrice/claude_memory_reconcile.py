@@ -152,6 +152,53 @@ def derive_memory_belief(text: str) -> Belief | None:
     ).belief
 
 
+def _current_ids_in_dir(
+    memory_dir: Path, *, exclude_path: Path | None = None,
+) -> set[str]:
+    """Current belief ids derived from fact files under ``memory_dir``."""
+    if not memory_dir.is_dir():
+        return set()
+    excluded = exclude_path.resolve() if exclude_path is not None else None
+    ids: set[str] = set()
+    for path, text in _fact_files(memory_dir):
+        if excluded is not None and path.resolve() == excluded:
+            continue
+        belief = derive_memory_belief(text)
+        if belief is not None:
+            ids.add(belief.id)
+    return ids
+
+
+def _other_projects_current_ids(memory_dir: Path) -> set[str]:
+    """The current version's id of each fact file in the other projects'
+    claude-memory directories beside ``memory_dir``."""
+    projects_dir = memory_dir.parent.parent
+    if not projects_dir.is_dir():
+        return set()
+    resolved_self = memory_dir.resolve()
+    ids: set[str] = set()
+    for other in sorted(projects_dir.glob("*/memory")):
+        if not other.is_dir() or other.resolve() == resolved_self:
+            continue
+        ids.update(_current_ids_in_dir(other))
+    return ids
+
+
+def _held_elsewhere_ids_for_file(source_path: Path) -> set[str]:
+    """Current belief ids held by any other existing fact file on disk (#2084).
+
+    Covers both sibling fact files in the same ``memory/`` directory and,
+    when ``source_path`` sits inside ``.../memory/<name>.md``, fact files in
+    other projects' ``*/memory/`` directories. Read before taking the write
+    lock so directory scans do not stall concurrent writers.
+    """
+    memory_dir = source_path.parent
+    ids = _current_ids_in_dir(memory_dir, exclude_path=source_path)
+    if memory_dir.name == "memory":
+        ids.update(_other_projects_current_ids(memory_dir))
+    return ids
+
+
 def ingest_memory_text(
     store: "MemoryStore",
     text: str,
@@ -171,6 +218,11 @@ def ingest_memory_text(
     belief = derive_memory_belief(text)
     if belief is None:
         return None
+    held_elsewhere_ids: set[str] = (
+        _held_elsewhere_ids_for_file(Path(source_path))
+        if source_path is not None
+        else set()
+    )
     with store.transaction(immediate=True):
         if source_path is None:
             belief_id, _ = store.insert_or_corroborate(
@@ -179,7 +231,10 @@ def ingest_memory_text(
             return belief_id
         source_uri = mirror_source_uri(source_path)
         belief_id = store_current_version(store, belief, source_uri)
-        retire_other_versions(store, belief_id, source_uri)
+        retire_other_versions(
+            store, belief_id, source_uri,
+            held_elsewhere_ids=held_elsewhere_ids,
+        )
     return belief_id
 
 
@@ -223,21 +278,34 @@ def _mirror_retired(store: "MemoryStore", belief_id: str) -> bool:
 
 
 def retire_other_versions(
-    store: "MemoryStore", belief_id: str, source_uri: str,
+    store: "MemoryStore",
+    belief_id: str,
+    source_uri: str,
+    *,
+    held_elsewhere_ids: Container[str] = (),
 ) -> list[str]:
     """Retire each active belief anchored to ``source_uri`` but ``belief_id``.
 
     Retires as :meth:`MemoryStore.retire_belief_with_feedback` does, under
     ``claude_memory:retire`` (#2023), and keeps what
-    :func:`_kept_reason` keeps. Returns the retired ids.
+    :func:`_kept_reason` keeps. When ``belief_id`` itself stayed retired
+    outside the mirror, keeps the newest retirable active version so the
+    file does not end with zero active beliefs (#2084). Returns the
+    retired ids.
     """
-    retired: list[str] = []
+    current_active = store.get_belief(belief_id) is not None
+    retirable: list[str] = []
     for old_id in store.list_active_belief_ids_for_document(source_uri):
         if old_id == belief_id:
             continue
         old = store.get_belief(old_id)
-        if old is None or _kept_reason(store, old, {source_uri}):
+        if old is None or _kept_reason(old, held_elsewhere_ids):
             continue
+        retirable.append(old_id)
+    if not current_active and retirable:
+        retirable.pop()
+    retired: list[str] = []
+    for old_id in retirable:
         if store.retire_belief_with_feedback(
             old_id, FEEDBACK_SOURCE_CLAUDE_MEMORY_RETIRE,
         ):
@@ -246,48 +314,19 @@ def retire_other_versions(
 
 
 def _kept_reason(
-    store: "MemoryStore", belief: Belief, read_uris: Container[str],
+    belief: Belief, held_elsewhere_ids: Container[str],
 ) -> str | None:
     """Why an earlier version stays active, or ``None`` to retire it.
 
-    ``"locked"`` for a user lock. ``"elsewhere"`` when a fact file whose URI
-    is not in ``read_uris`` still holds it (:func:`_holds`).
+    ``"locked"`` for a user lock. ``"elsewhere"`` when an existing fact
+    file outside the current file(s) still derives ``belief.id`` on disk
+    (#2084).
     """
     if belief.lock_level == LOCK_USER:
         return "locked"
-    if any(
-        a.doc_uri not in read_uris
-        and a.doc_uri.startswith(MIRROR_SOURCE_URI_PREFIX)
-        and _holds(store, a.doc_uri, belief.id)
-        for a in store.get_doc_anchors(belief.id)
-    ):
+    if belief.id in held_elsewhere_ids:
         return "elsewhere"
     return None
-
-
-def _holds(store: "MemoryStore", source_uri: str, belief_id: str) -> bool:
-    """Whether ``belief_id`` is the current version of the file at ``source_uri``.
-
-    The file's active versions are its current one plus earlier ones kept
-    for another reason: a user lock, or another fact file's anchor. With
-    those set aside, the file holds ``belief_id`` when it is the one left.
-    """
-    others = [
-        bid for bid in store.list_active_belief_ids_for_document(source_uri)
-        if bid != belief_id
-    ]
-    anchors = store.get_doc_anchors_batch(others)
-    for bid in others:
-        other = store.get_belief(bid)
-        if other is None or other.lock_level == LOCK_USER:
-            continue
-        if not any(
-            a.doc_uri != source_uri
-            and a.doc_uri.startswith(MIRROR_SOURCE_URI_PREFIX)
-            for a in anchors[bid]
-        ):
-            return False
-    return True
 
 
 # What the repair's ``--apply`` does to a fact file's current version.
@@ -347,20 +386,6 @@ def _fact_files(memory_dir: Path) -> list[tuple[Path, str]]:
     return files
 
 
-def _other_projects_current_ids(memory_dir: Path) -> set[str]:
-    """The current version's id of each fact file in the other projects'
-    claude-memory directories beside ``memory_dir``."""
-    ids: set[str] = set()
-    for other in sorted(memory_dir.parent.parent.glob("*/memory")):
-        if other == memory_dir or not other.is_dir():
-            continue
-        for _, text in _fact_files(other):
-            belief = derive_memory_belief(text)
-            if belief is not None:
-                ids.add(belief.id)
-    return ids
-
-
 def retire_mirror_versions(
     store: "MemoryStore", memory_dir: Path, *, dry_run: bool = True,
 ) -> MirrorVersionReport:
@@ -374,24 +399,24 @@ def retire_mirror_versions(
     the mirror minted it and its first line matches the first line of
     exactly one fact file's current body. A mirrored belief that matches
     no file, or more than one, is listed and kept, and so is one that
-    :func:`_kept_reason` keeps, with ``memory_dir``'s files as the files
-    read. A belief without an anchor that is the current version of a fact
-    file in another project's claude-memory directory is kept too, since a
-    store can hold more than one project's beliefs.
+    :func:`_kept_reason` keeps (a locked belief or one that is still the
+    current version of a fact file in another project's claude-memory
+    directory, whether anchored or pre-#2023).
 
-    With ``dry_run=False`` it stores each file's current version as
-    :func:`store_current_version` does, restore included, then retires
+    With ``dry_run=False`` it reads and derives the other projects' fact
+    files before taking the write lock (#2084), then inside the lock
+    reads ``memory_dir``, stores each file's current version as
+    :func:`store_current_version` does, restore included, and retires
     exactly the candidates the dry run lists, under
     ``claude_memory:retire``. ``aelf restore <id>`` undoes one. The dry
-    run writes nothing. The apply takes the write lock before it reads a
-    fact file, so a mirror write cannot land between the read and the
-    retire.
+    run writes nothing.
     """
     if dry_run:
         return _plan_mirror_versions(store, memory_dir, dry_run=True)[0]
+    other_ids = _other_projects_current_ids(memory_dir)
     with store.transaction(immediate=True):
         report, derived = _plan_mirror_versions(
-            store, memory_dir, dry_run=False,
+            store, memory_dir, dry_run=False, other_ids=other_ids,
         )
         for i, (source_uri, belief) in enumerate(derived):
             name, _, action = report.current[i]
@@ -430,7 +455,11 @@ def _current_action(
 
 
 def _plan_mirror_versions(
-    store: "MemoryStore", memory_dir: Path, *, dry_run: bool,
+    store: "MemoryStore",
+    memory_dir: Path,
+    *,
+    dry_run: bool,
+    other_ids: set[str] | None = None,
 ) -> tuple[MirrorVersionReport, list[tuple[str, Belief]]]:
     """The report :func:`retire_mirror_versions` prints, and each fact
     file's source URI with its current version's belief. Writes nothing.
@@ -468,8 +497,11 @@ def _plan_mirror_versions(
         if is_claude_memory_id(bid, content)
     }
     pool = sorted((set(mirrored) | anchored_ids) - current_ids)
-    other_ids: set[str] | None = None
+    if other_ids is None:
+        other_ids = _other_projects_current_ids(memory_dir)
     anchors = store.get_doc_anchors_batch(pool)
+    candidate_order: dict[str, tuple[str, str]] = {}
+    candidate_owners: dict[str, list[str]] = {}
     for bid in pool:
         mirror_uris = [
             a.doc_uri for a in anchors.get(bid, [])
@@ -491,18 +523,33 @@ def _plan_mirror_versions(
             report.unattributed.append(bid)
             continue
         entry = (", ".join(owners), bid)
-        reason = _kept_reason(store, belief, name_by_uri)
-        if reason is None and not mirror_uris:
-            if other_ids is None:
-                other_ids = _other_projects_current_ids(memory_dir)
-            if bid in other_ids:
-                reason = "elsewhere"
+        reason = _kept_reason(belief, other_ids)
         if reason == "locked":
             report.locked.append(entry)
         elif reason == "elsewhere":
             report.elsewhere.append(entry)
         else:
+            candidate_order[bid] = (belief.created_at, bid)
+            candidate_owners[bid] = owners
             report.candidates.append(entry)
+    stays_retired_files = {
+        name for name, _, action in report.current
+        if action == CURRENT_STAYS_RETIRED
+    }
+    if stays_retired_files and report.candidates:
+        keep_ids: set[str] = set()
+        for fname in stays_retired_files:
+            file_cands = [
+                bid for _, bid in report.candidates
+                if fname in candidate_owners[bid]
+            ]
+            if file_cands:
+                keep_ids.add(max(file_cands, key=lambda bid: candidate_order[bid]))
+        if keep_ids:
+            report.candidates = [
+                entry for entry in report.candidates
+                if entry[1] not in keep_ids
+            ]
     return report, derived
 
 

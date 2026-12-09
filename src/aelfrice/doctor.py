@@ -227,7 +227,7 @@ def diagnose_user_lock_duplicates(
     store, there is one set of locks and nothing to list.
     """
     from aelfrice.db_paths import (  # noqa: PLC0415
-        store_file_present,
+        store_file_size,
         user_db_path,
     )
     from aelfrice.user_locks import (  # noqa: PLC0415
@@ -241,7 +241,7 @@ def diagnose_user_lock_duplicates(
     # A path that can't be checked (a parent without search permission)
     # is unknown, never missing: the store may be there.
     try:
-        user_present = user_path != ":memory:" and store_file_present(user_path)
+        user_present = user_path != ":memory:" and bool(store_file_size(user_path))
     except OSError as exc:
         return UserLockDuplicateReport(
             known=False, user_store=user_path,
@@ -250,7 +250,7 @@ def diagnose_user_lock_duplicates(
     if not user_present:
         return UserLockDuplicateReport(known=True, user_store=user_path)
     try:
-        repo_present = store_path != ":memory:" and store_file_present(store_path)
+        repo_present = store_path != ":memory:" and bool(store_file_size(store_path))
     except OSError as exc:
         return UserLockDuplicateReport(
             known=False, user_store=user_path, user_store_present=True,

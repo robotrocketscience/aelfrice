@@ -282,6 +282,8 @@ def _feed_log_event(
     event: str,
     belief_id: str | None,
     args: argparse.Namespace | None = None,
+    *,
+    db_dir: Path | None = None,
     **extra: object,
 ) -> None:
     """Append a row to the belief-write feed log (#931).
@@ -301,7 +303,7 @@ def _feed_log_event(
             if isinstance(val, str) and val:
                 payload["snippet"] = val[:120]
                 break
-    feed_log.append(event, **payload)
+    feed_log.append(event, db_dir=db_dir, **payload)
 
 
 def _git_first_commit_age_days() -> int | None:
@@ -1285,7 +1287,7 @@ def _cmd_reason(args: argparse.Namespace, out: object) -> int:
     Read-only: never writes to the store.
     """
     peer_lines = _PeerReadLines("reason")
-    store = _open_store()
+    store = _open_store_for_report("reason")
     try:
         seeds: list = []
         seed_scopes: dict[str, str | None] = {}
@@ -1585,7 +1587,7 @@ def _cmd_export_canvas(args: argparse.Namespace, out: object) -> int:
     import json as _json
 
     peer_lines = _PeerReadLines("export-canvas")
-    store = _open_store()
+    store = _open_store_for_report("export-canvas")
     try:
         seeds: list = []
         seed_scopes: dict[str, str | None] = {}
@@ -1900,7 +1902,7 @@ def _cmd_wonder_axes(args: argparse.Namespace, out: object) -> int:
     else:
         agent_count = getattr(args, "axes_agents", 4)
 
-    store = _open_store()
+    store = _open_store_for_report("wonder")
     try:
         payload = build_dispatch_payload(
             store, query,
@@ -1949,7 +1951,11 @@ def _cmd_wonder_gc(args: argparse.Namespace, out: object) -> int:
     """
     from aelfrice.wonder.lifecycle import wonder_gc
 
-    store = _open_store()
+    store = (
+        _open_store_for_report("wonder")
+        if args.gc_dry_run
+        else _open_store()
+    )
     try:
         result = wonder_gc(
             store,
@@ -2107,7 +2113,7 @@ def _cmd_wonder(args: argparse.Namespace, out: object) -> int:
 
     from aelfrice.wonder.result import WonderResult
 
-    store = _open_store()
+    store = _open_store() if persist else _open_store_for_report("wonder")
     try:
         seed_b: object | None
         if args.seed:
@@ -3405,7 +3411,20 @@ def _cmd_lock(args: argparse.Namespace, out: object) -> int:
 
         for msg in messages_out:
             print(msg, file=out)  # type: ignore[arg-type]
-        _feed_log_event("belief.locked", actual_id, args, kind=feed_kind, **feed_scope)
+        feed_db_dir: Path | None = None
+        if user_scope:
+            from aelfrice import feed_log
+
+            if not feed_log.feed_path().parent.is_dir():
+                feed_db_dir = user_db_path().parent
+        _feed_log_event(
+            "belief.locked",
+            actual_id,
+            args,
+            db_dir=feed_db_dir,
+            kind=feed_kind,
+            **feed_scope,
+        )
 
         # #1016-C lock-dedup hygiene: warn when this lock is a near-
         # duplicate of an existing lock. Locks are injected unbounded and
@@ -3644,7 +3663,11 @@ def _cmd_category(args: argparse.Namespace, out: object) -> int:
     # unnecessary in this newly-authored function.
     w = cast("Any", out)
     action: str = cast("str", args.action)
-    store = _open_store()
+    store = (
+        _open_store_for_report("category")
+        if action in {"list", "show"}
+        else _open_store()
+    )
     try:
         if action == "init":
             # Skip categories that already exist so a re-run (e.g. after an
@@ -4408,7 +4431,7 @@ def _cmd_review(args: argparse.Namespace, out: object) -> int:
         return 0
 
     # --- Generate mode ---
-    store = _open_store()
+    store = _open_store_for_report("review")
     try:
         now_dt = datetime.now(timezone.utc)
         candidates = select_candidates(store)
@@ -4577,7 +4600,7 @@ def _cmd_audit_claude_memory(args: argparse.Namespace, out: object) -> int:
     ]
 
     # Collect locked aelfrice beliefs and extract slots.
-    store = _open_store()
+    store = _open_store_for_report("audit-claude-memory")
     try:
         locked = store.list_locked_beliefs()
         db = db_path()
@@ -8664,7 +8687,7 @@ def _cmd_health(args: argparse.Namespace, out: object) -> int:
         _load_peer_deps()
     except ValueError as e:
         peer_config_error = str(e)
-    store = _open_store()
+    store = _open_store_for_report(getattr(args, "cmd", None) or "health")
     try:
         report = audit(
             store,
@@ -8840,7 +8863,7 @@ def _sentiment_from_prose_state() -> tuple[str, int]:
     if not enabled:
         return ("disabled", 0)
     try:
-        store = _open_store()
+        store = open_store_for_read()
     except Exception:  # noqa: BLE001
         return ("enabled", 0)
     try:
@@ -9474,7 +9497,7 @@ def _cmd_regime(args: argparse.Namespace, out: object) -> int:
     — it never affects exit status.
     """
     _ = args
-    store = _open_store()
+    store = _open_store_for_report("regime")
     try:
         report = assess_health(store)
     finally:
@@ -10216,7 +10239,7 @@ def _cmd_doctor_replay(args: argparse.Namespace, out: object) -> int:
     drift_examples: int = 10 if _de_raw is None else int(_de_raw)
     replay_scope: str = getattr(args, "replay_scope", "all") or "all"
 
-    store = _open_store()
+    store = _open_store_for_report("doctor")
     try:
         report = replay_full_equality(
             store,
@@ -10491,7 +10514,7 @@ def _cmd_doctor_retire_mirror_versions(
             file=out,  # type: ignore[arg-type]
         )
         return 1
-    store = _open_store()
+    store = _open_store() if apply else _open_store_for_report("doctor")
     try:
         report = retire_mirror_versions(store, memory_dir, dry_run=not apply)
     finally:
@@ -11116,7 +11139,18 @@ def _print_doctor_store_check(out: object) -> None:
     """
     try:
         selection = resolve_store()
-        store = _open_store(selection)
+        store = open_store_for_read(selection)
+    except StoreNotFound as exc:
+        print("", file=out)  # type: ignore[arg-type]
+        print(f"store: {exc}", file=out)  # type: ignore[arg-type]
+        print(
+            f"store rule: {selection.describe()}",
+            file=out,  # type: ignore[arg-type]
+        )
+        _print_doctor_session_ring(out)
+        return
+    except ReadOnlyStoreUnavailable:
+        raise
     except Exception:  # pragma: no cover - defensive
         return
     try:
@@ -11262,7 +11296,11 @@ def _cmd_sweep_feedback(args: argparse.Namespace, out: object) -> int:
     )
     limit = int(args.limit) if args.limit is not None else 10_000
 
-    store = _open_store()
+    store = (
+        _open_store()
+        if getattr(args, "gc", False)
+        else _open_store_for_report("sweep-feedback")
+    )
     purged: int | None = None
     try:
         result = sweep_deferred_feedback(
@@ -11384,7 +11422,10 @@ def _cmd_session_delta(args: argparse.Namespace, out: object) -> int:
     telemetry_path: _Path | None = (
         _Path(args.telemetry_path) if args.telemetry_path else DEFAULT_TELEMETRY_PATH
     )
-    store = _open_store()
+    if not session_id:
+        emit_session_delta(session_id, store=None, path=telemetry_path)
+        return 0
+    store = _open_store_for_report("session-delta")
     try:
         emit_session_delta(session_id, store=store, path=telemetry_path)
     finally:

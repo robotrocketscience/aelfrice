@@ -340,6 +340,14 @@ def test_only_the_sanctioned_commands_take_the_read_only_path() -> None:
       never create a missing store and fail cleanly on a closed WAL store
       in an unwritable directory; `--emit-candidates --yes` still routes
       through `_open_store()`.
+    * `_cmd_reason`, `_cmd_export_canvas`, `_cmd_wonder` (without `--persist`),
+      `_cmd_wonder_axes`, `_cmd_wonder_gc` (`--gc-dry-run`), `_cmd_category`
+      (`list`/`show`), `_cmd_review` (generate mode), `_cmd_audit_claude_memory`,
+      `_cmd_health`, `_cmd_regime`, `_cmd_doctor_replay`,
+      `_cmd_doctor_retire_mirror_versions` (dry run), `_cmd_sweep_feedback`
+      (without `--gc`), and `_cmd_session_delta` (#2054, #2082) only read
+      the store in those modes and route through `_open_store_for_report`
+      so they never create a missing store or overwrite a 1-byte file.
 
     The audit is asserted, not just asserted-to: `test_observational_
     commands_report_instead_of_tracebacking` drives all four against a
@@ -375,6 +383,12 @@ def test_only_the_sanctioned_commands_take_the_read_only_path() -> None:
         "_cmd_doctor_clean_commit_triples",
         "_cmd_doctor_restore_commit_triples",
         "_cmd_doctor_purge_commit_triples",
+        "_cmd_reason", "_cmd_export_canvas",
+        "_cmd_wonder", "_cmd_wonder_axes", "_cmd_wonder_gc",
+        "_cmd_category", "_cmd_review", "_cmd_audit_claude_memory",
+        "_cmd_health", "_cmd_regime",
+        "_cmd_doctor_replay", "_cmd_doctor_retire_mirror_versions",
+        "_cmd_sweep_feedback", "_cmd_session_delta",
     }, "amend the #1416 ruling before routing another command"
     # The adjacent writers, named so a future edit that lands one line
     # off is caught here rather than in a user's store.

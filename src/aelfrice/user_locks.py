@@ -155,21 +155,22 @@ def open_user_store_for_read() -> MemoryStore | None:
     """The user store opened read-only, or None when it doesn't exist.
 
     For commands that look a user lock up by id (`aelf show`,
-    `aelf feedback`). Never creates the file. Raises what the read-only
-    open raises when the file exists but can't be opened, `SQLITE_NOTADB`
-    for any non-empty file that holds no database
+    `aelf feedback`). Never creates the file. Treats a 0-byte file as
+    absent (`db_paths.store_file_size`), matching `open_user_store_if_present()`.
+    Raises what the read-only open raises when the file exists but can't be
+    opened, `SQLITE_NOTADB` for any non-empty file that holds no database
     (`db_paths.check_database_header`), and the `OSError` of a path it
-    can't check (`db_paths.store_file_present`).
+    can't check (`db_paths.store_file_size`).
     """
     from aelfrice.db_paths import (  # noqa: PLC0415
         check_database_header,
-        store_file_present,
+        store_file_size,
         user_db_path,
     )
     from aelfrice.store import MemoryStore  # noqa: PLC0415
 
     path = user_db_path()
-    if str(path) == ":memory:" or not store_file_present(path):
+    if str(path) == ":memory:" or not store_file_size(path):
         return None
     check_database_header(path)
     return MemoryStore(str(path), project_context_default="", read_only=True)
@@ -201,7 +202,7 @@ def read_user_locks(
     """
     from aelfrice.db_paths import (  # noqa: PLC0415
         check_database_header,
-        store_file_present,
+        store_file_size,
         user_db_path,
     )
     from aelfrice.store import (  # noqa: PLC0415
@@ -213,11 +214,11 @@ def read_user_locks(
     if str(path) == ":memory:":
         return []
     try:
-        present = store_file_present(path)
+        size = store_file_size(path)
     except OSError as exc:
         _warn_once(path, exc, stderr, fallback)
         return []
-    if not present:
+    if not size:
         return []
     if repo_db_path is not None and _same_file(path, repo_db_path):
         return []

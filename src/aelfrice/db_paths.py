@@ -1391,11 +1391,27 @@ def _open_store(selection: StoreSelection | None = None) -> MemoryStore:
     A caller that also reports which store it chose resolves once and
     passes the selection, so a marker that changes in between can't
     split its output.
+
+    Refuses a non-empty file whose 16-byte header is not SQLite's
+    (`check_database_header`), so a corrupted or 1-byte file is never
+    overwritten with an empty store (#2082).
     """
+    import sqlite3
+
+    from aelfrice.store import ReadOnlyStoreUnavailable
+
     if selection is None:
         selection = resolve_store()
     p = selection.path
     if str(p) != ":memory:":
+        try:
+            check_database_header(p)
+        except sqlite3.DatabaseError as exc:
+            if exc.sqlite_errorname != "SQLITE_NOTADB":
+                raise
+            raise ReadOnlyStoreUnavailable(
+                f"cannot open the store at {p}: {exc}",
+            ) from exc
         _ensure_parent_dir(p)
     return MemoryStore(
         str(p),

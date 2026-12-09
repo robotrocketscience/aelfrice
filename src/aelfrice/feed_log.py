@@ -83,12 +83,13 @@ def _rotate_if_needed(p: Path) -> None:
         return
 
 
-def append(event: str, **fields: Any) -> None:
+def append(event: str, *, db_dir: Path | None = None, **fields: Any) -> None:
     """Append one JSONL row to the feed log.
 
     `event` is the canonical event type (`belief.locked`,
     `belief.ingested`, `wonder.promoted`, `feedback.applied`).
-    Additional structured fields are merged into the row.
+    Additional structured fields are merged into the row. `db_dir`
+    overrides the directory `feed_path()` chooses when given.
 
     Returns None unconditionally. All errors (env-disabled, missing
     parent dir, json-serialisation, OS write failures) are swallowed
@@ -98,7 +99,7 @@ def append(event: str, **fields: Any) -> None:
         return
     row: dict[str, Any] = {"ts": _utc_now_iso(), "event": event, **fields}
     try:
-        p = feed_path()
+        p = feed_path(db_dir=db_dir)
         p.parent.mkdir(parents=True, exist_ok=True)
         _rotate_if_needed(p)
         with p.open("a", encoding="utf-8") as f:
