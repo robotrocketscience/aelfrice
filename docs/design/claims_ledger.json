@@ -1106,6 +1106,17 @@
       }
     },
     {
+      "id": "L38-codex-exec-not-operator",
+      "source": "CHANGELOG/unreleased/2099-codex-exec-not-operator.md",
+      "claim": "On UserPromptSubmit and Stop, the turn logger skips codex exec turns via transcript_logger._skip_headless and print_mode.is_codex_exec_turn on prompt and the per-session turn marker on Stop.",
+      "test": "tests/test_print_mode_codex_exec.py::test_a_codex_exec_turn_is_not_logged",
+      "mutant": {
+        "file": "src/aelfrice/transcript_logger.py",
+        "old": "        if not headless and CODEX_TURN_ID_KEY in payload:",
+        "new": "        if False and CODEX_TURN_ID_KEY in payload:"
+      }
+    },
+    {
       "id": "C51-manual-only-locking",
       "source": "README.md",
       "claim": "Nothing locks a belief automatically: a belief becomes ground truth only when you lock it with /aelf:lock (or approve a proposed trigger with aelf lock --approve-trigger).",
