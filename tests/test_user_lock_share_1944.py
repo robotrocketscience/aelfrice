@@ -34,6 +34,7 @@ from aelfrice.hook import user_prompt_submit
 from aelfrice.models import BELIEF_FACTUAL, LOCK_NONE, LOCK_USER, Belief
 from aelfrice.retrieval import retrieve
 from aelfrice.store import MemoryStore
+from tests.core_evidence import record_core_evidence_for_store
 
 N_USER = 40
 USER_PAD = "keep the user rule in mind for every change you make. " * 6
@@ -75,6 +76,7 @@ def _seed(path: Path, beliefs: list[Belief]) -> None:
     try:
         for b in beliefs:
             s.insert_belief(b)
+        record_core_evidence_for_store(s)
     finally:
         s.close()
 
