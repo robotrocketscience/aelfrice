@@ -46,7 +46,8 @@ from aelfrice.models import (
 # with `raw_meta["role"] == "user"`, `derive()` recognises this as
 # user-typed chat content (#888) and applies the undeflated prior +
 # ORIGIN_USER_TRANSCRIPT, distinguishing it from scanner-extracted
-# document content (origin=agent_inferred, deflated alpha).
+# document content (origin=agent_inferred, deflated alpha). A row that
+# also carries `META_PASTED` gets the deflated prior and agent_inferred.
 _TRANSCRIPT_SOURCE_LABEL: Final[str] = "transcript"
 
 
@@ -97,6 +98,14 @@ META_TURN_SHA: Final[str] = "turn_sha"
 # the same as one that was held, and the classifier reads the first and not the
 # second. A row without it reads as stored, as every row before #1874 does.
 META_HOLED: Final[str] = "holed"
+
+# A user-turn sentence that ingest found only inside a `<pasted_content>`
+# block. The host writes those tags around a paste it collapses to a
+# placeholder. The user picked the text but didn't write it, so `derive()`
+# gives the row the agent prior and `agent_inferred` origin. Ingest sets it,
+# to True, only on such rows; any other value, or no key, reads as typed, as
+# every row from before the key does.
+META_PASTED: Final[str] = "pasted"
 TURN_SHA_LEN: Final[int] = 16
 
 
@@ -494,15 +503,18 @@ def derive(inp: DerivationInput) -> DerivationOutput:
     #    in posterior rerank and never escape the noise floor. Treat
     #    them as USER_SOURCE for the prior; tag with ORIGIN_USER_TRANSCRIPT
     #    so they remain distinct from explicit `aelf lock` intent.
+    #    A user-turn row marked `META_PASTED` came from a paste: it keeps
+    #    the user turn's span handling but takes the agent prior and origin.
     raw_meta = inp.raw_meta or {}
-    is_user_transcript = (
+    in_user_turn = (
         inp.source_kind == INGEST_SOURCE_TRANSCRIPT
         and is_typed_by_user(source, raw_meta.get("role"))
     )
+    is_user_transcript = in_user_turn and raw_meta.get(META_PASTED) is not True
     classify_source = USER_SOURCE if is_user_transcript else source
-    # #1874: a sentence the user typed keeps its inline code and URLs in the
+    # #1874: a sentence in a user turn keeps its inline code and URLs in the
     # store, and the classifier reads it without them.
-    classify_text = typed_text(raw, raw_meta) if is_user_transcript else raw
+    classify_text = typed_text(raw, raw_meta) if in_user_turn else raw
     result = classify_sentence(classify_text, classify_source)
     if not result.persist:
         return DerivationOutput(

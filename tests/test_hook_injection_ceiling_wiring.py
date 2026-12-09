@@ -783,6 +783,201 @@ def test_the_exploration_ledger_is_pre_ceiling_and_the_exposure_tables_are_not(
     assert [bid for bid in injected if bid not in rendered] == []
 
 
+def test_ups_ceiling_with_2042_exploration_enabled_and_disabled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#2135: #2042 exploration + ceiling trim keeps core drop accounting honest.
+
+    Posterior feedback rows in `feedback_history` flip
+    `MemoryStore.has_confidence_moved()` to True and auto-enable #2042
+    exploration without `AELFRICE_EXPLORATION=1`. Isolating each arm's
+    store directory keeps `session_first_prompt.json` independent even when
+    both arms share the same `session_id`; sharing that state file across
+    two stores in one directory caused the second arm to drop
+    `<session-start>` silently.
+
+    Covers both arms (exploration disabled via `AELFRICE_EXPLORATION=0` vs
+    enabled via `has_confidence_moved()`): the ceiling must keep shedding
+    `<core>` before the prompt's own hits, keep every lock, report the exact
+    dropped `<core>` count on stderr, and keep the audit row and exposure
+    tables aligned with the emitted block.
+    """
+    monkeypatch.delenv("AELFRICE_EXPLORATION", raising=False)
+    monkeypatch.setenv("AELFRICE_HOOK_AUDIT", "1")
+    shared_session = "s-2042-ceiling"
+
+    def _seed_arm(name: str, *, with_feedback: bool) -> tuple[Path, Path, list[str], list[str], list[str]]:
+        arm_dir = tmp_path / name
+        arm_dir.mkdir()
+        db = arm_dir / "memory.db"
+        locks, cores, hits = _seed(
+            db,
+            n_locks=10, lock_chars=150,
+            n_core=20, core_chars=200,
+            n_hits=20, hit_chars=400,
+        )
+        if with_feedback:
+            st = MemoryStore(str(db))
+            try:
+                st.insert_feedback_event(
+                    hits[0], 1.0, "user", "2026-04-26T00:00:00Z",
+                )
+            finally:
+                st.close()
+        return arm_dir, db, locks, cores, hits
+
+    ctl_dir, ctl_db, _, ctl_cores, _ = _seed_arm("control", with_feedback=True)
+    off_dir, off_db, off_locks, off_cores, off_hits = _seed_arm(
+        "explore_off", with_feedback=True,
+    )
+    on_dir, on_db, on_locks, on_cores, on_hits = _seed_arm(
+        "explore_on", with_feedback=True,
+    )
+
+    # Untrimmed control with #2042 active.
+    monkeypatch.setenv(_CEILING_ENV, "0")
+    ctl_out, ctl_err = _fire_ups(
+        ctl_dir, ctl_db, monkeypatch, session_id=shared_session,
+    )
+    assert ctl_err == "", ctl_err
+    monkeypatch.delenv(_CEILING_ENV, raising=False)
+
+    # Trimmed arm with exploration explicitly disabled.
+    monkeypatch.setenv("AELFRICE_EXPLORATION", "0")
+    off_out, off_err = _fire_ups(
+        off_dir, off_db, monkeypatch, session_id=shared_session,
+    )
+    monkeypatch.delenv("AELFRICE_EXPLORATION", raising=False)
+
+    # Trimmed arm with #2042 exploration auto-enabled via feedback_history.
+    on_out, on_err = _fire_ups(
+        on_dir, on_db, monkeypatch, session_id=shared_session,
+    )
+
+    ctl_core_count = sum(1 for b in ctl_cores if f'<belief id="{b}"' in ctl_out)
+    assert ctl_core_count == len(ctl_cores)
+
+    for label, db, out, err, locks, cores, hits, expect_explore in (
+        ("off", off_db, off_out, off_err, off_locks, off_cores, off_hits, False),
+        ("on", on_db, on_out, on_err, on_locks, on_cores, on_hits, True),
+    ):
+        assert len(out) <= 9_500, (label, len(out))
+        assert [b for b in locks if f'<belief id="{b}"' not in out] == []
+        emitted_cores = [b for b in cores if f'<belief id="{b}"' in out]
+        dropped_cores = len(cores) - len(emitted_cores)
+        assert dropped_cores > 0, (label, err)
+        m = re.search(r"dropped (\d+) belief element", err)
+        assert m is not None and int(m.group(1)) == dropped_cores, (
+            label, err, dropped_cores,
+        )
+        emitted_hits = [b for b in hits if f'<belief id="{b}"' in out]
+        assert len(emitted_hits) > 0, label
+        _assert_audit_row_is_the_emitted_block(
+            db, AUDIT_HOOK_USER_PROMPT_SUBMIT, out,
+        )
+        st = MemoryStore(str(db))
+        try:
+            assert st.has_confidence_moved() is True
+            exp_rows = st._conn.execute(  # noqa: SLF001
+                "SELECT drawn_ids, displaced_ids FROM exploration_events"
+            ).fetchall()
+            if expect_explore:
+                assert len(exp_rows) == 1, label
+                drawn = json.loads(exp_rows[0]["drawn_ids"])
+                assert drawn and drawn[0] in emitted_hits, (drawn, emitted_hits)
+            else:
+                assert exp_rows == [], label
+            inj_ids = {
+                str(r[0]) for r in st._conn.execute(  # noqa: SLF001
+                    "SELECT belief_id FROM injection_events WHERE session_id = ?",
+                    (shared_session,),
+                ).fetchall()
+            }
+            rendered_ids = set(re.findall(r'<belief id="([^"]+)"', out))
+            assert inj_ids <= rendered_ids, (inj_ids - rendered_ids)
+        finally:
+            st.close()
+
+
+def test_2042_exploration_skips_already_rendered_core_and_prices_seen_hits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#2135: #2042 must neither draw an already-rendered `<core>` belief nor
+    over-credit a `seen` hit when displacing from the tail.
+
+    1. When `exploration_pool` is empty and `#2042` falls back to
+       `unseen_exploration_pool`, `<core>` beliefs already rendered in
+       `<session-start>` must not be drawn as "unseen" — doing so displaced a
+       prompt-matched hit just to emit a `seen` pointer (or get trimmed).
+    2. When `core_matches_prompt=True`, hits already rendered in `<core>` render
+       as `seen` manifest lines (~10 tokens) rather than full `<belief>`
+       elements (~65 tokens); pricing them at manifest cost prevents
+       exploration from growing the block and forcing extra `<core>` drops.
+    """
+    monkeypatch.delenv("AELFRICE_EXPLORATION", raising=False)
+    monkeypatch.setenv("AELFRICE_EXPLORATION_CADENCE", "1")
+
+    # Arm 1: unseen non-core belief exists outside the query; `<core>` beliefs
+    # also exist in `unseen_exploration_pool`. Exploration must draw the
+    # truly unseen non-core belief and keep every prompt-matched hit intact
+    # or replace one with that unseen belief — never draw a `<core>` id.
+    arm1 = tmp_path / "arm1"
+    arm1.mkdir()
+    db1 = arm1 / "memory.db"
+    _, core1, hit1 = _seed(
+        db1, n_locks=10, lock_chars=150, n_core=20, core_chars=200, n_hits=5, hit_chars=400,
+    )
+    st1 = MemoryStore(str(db1))
+    try:
+        st1.insert_feedback_event(hit1[0], 1.0, "user", "2026-04-26T00:00:00Z")
+    finally:
+        st1.close()
+
+    out1, err1 = _fire_ups(arm1, db1, monkeypatch, session_id="s-arm1")
+    assert "dropped" in err1, err1
+    # All 5 prompt-matched hits survive because no non-core unseen belief exists
+    # and `<core>` beliefs are already rendered in `<session-start>`.
+    assert [b for b in hit1 if f'<belief id="{b}"' in out1] == hit1
+    st1 = MemoryStore(str(db1))
+    try:
+        assert st1._conn.execute("SELECT COUNT(*) FROM exploration_events").fetchone()[0] == 0
+    finally:
+        st1.close()
+
+    # Arm 2: `core_matches_prompt=True` with `#2042` enabled vs disabled.
+    # Displacing `seen` `<core>` hits must not grow the block and force extra
+    # `<core>` drops compared to exploration disabled.
+    core_counts: dict[str, int] = {}
+    for label, explore_env in (("off", "0"), ("on", None)):
+        arm2 = tmp_path / f"arm2_{label}"
+        arm2.mkdir()
+        db2 = arm2 / "memory.db"
+        _, core2, hit2 = _seed(
+            db2,
+            n_locks=10, lock_chars=150,
+            n_core=20, core_chars=200,
+            core_matches_prompt=True,
+            n_hits=20, hit_chars=400,
+        )
+        st2 = MemoryStore(str(db2))
+        try:
+            st2.insert_feedback_event(hit2[0], 1.0, "user", "2026-04-26T00:00:00Z")
+        finally:
+            st2.close()
+        if explore_env is not None:
+            monkeypatch.setenv("AELFRICE_EXPLORATION", explore_env)
+        else:
+            monkeypatch.delenv("AELFRICE_EXPLORATION", raising=False)
+        out2, err2 = _fire_ups(arm2, db2, monkeypatch, session_id="s-arm2")
+        assert "dropped" in err2, (label, err2)
+        emitted_core2 = [b for b in core2 if f'<belief id="{b}"' in out2]
+        m = re.search(r"dropped (\d+) belief element", err2)
+        assert m is not None and int(m.group(1)) == len(core2) - len(emitted_core2)
+        core_counts[label] = len(emitted_core2)
+    monkeypatch.delenv("AELFRICE_EXPLORATION", raising=False)
+    assert core_counts["on"] >= core_counts["off"], core_counts
+
+
 def test_ups_seen_pointer_on_turn_two_names_a_belief_turn_one_rendered(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

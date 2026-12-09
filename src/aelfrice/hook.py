@@ -3989,6 +3989,17 @@ def user_prompt_submit(
             # the call keeps the coverage instrument this lane exists to
             # produce free of draws nobody saw.
             if emit_memory_block:
+                pre_already_rendered = _session_start_dedupe_ids(
+                    session_start_block
+                )
+                if _turn_differential_enabled():
+                    from aelfrice.injection_ledger import (  # noqa: PLC0415
+                        read_rendered,
+                    )
+
+                    pre_already_rendered = pre_already_rendered | read_rendered(
+                        session_id
+                    )
                 hits = _substitute_exploration_slots(
                     hits,
                     session_id=session_id,
@@ -3996,6 +4007,7 @@ def user_prompt_submit(
                     store=ups_store,
                     serr=serr,
                     cwd=payload_cwd,
+                    already_rendered=pre_already_rendered,
                 )
             # #288 phase-1a extension: emit one rebuild_log row per
             # UPS retrieval. Without this the high-frequency rebuild
@@ -4859,6 +4871,7 @@ def _substitute_exploration_slots(
     store: MemoryStore | None,
     serr: IO[str],
     cwd: Path | None = None,
+    already_rendered: frozenset[str] = frozenset(),
 ) -> list[Belief]:
     """Give a never-injected belief a slot in the pack (#1279, #1176 p5).
 
@@ -4965,7 +4978,7 @@ def _substitute_exploration_slots(
         ):
             return hits
 
-        present = {h.id for h in hits}
+        present = {h.id for h in hits} | already_rendered
         active_ctx = active_project_context()
         pool = [
             b
@@ -5018,7 +5031,9 @@ def _substitute_exploration_slots(
             if cand.lock_level == LOCK_USER:
                 continue
             displaced.append(cand)
-            freed += _ups_belief_line_cost(cand)
+            freed += _ups_belief_line_cost(
+                cand, already_rendered=already_rendered,
+            )
         if freed < need:
             # Nothing but locks, or the tail is too small to pay for the draw.
             # Skipping is correct: the alternative is growing the block.
@@ -5534,7 +5549,11 @@ def _user_scope_attr(h: Belief) -> str:
     return ' scope="user"' if is_user_scope_lock(h) else ""
 
 
-def _ups_belief_line_cost(b: Belief) -> int:
+def _ups_belief_line_cost(
+    b: Belief,
+    *,
+    already_rendered: frozenset[str] = frozenset(),
+) -> int:
     """Pack cost of one belief, in the currency this lane emits (#1551).
 
     Passed to `retrieve()` as `belief_cost_fn`. Without it the packer
@@ -5564,17 +5583,25 @@ def _ups_belief_line_cost(b: Belief) -> int:
     its own shape renders locks in that shape as well. `_split_belief_lines`
     emits the same two-space-indented, escaped manifest line.
 
+    When `already_rendered` is passed by `_substitute_exploration_slots`, a
+    hit whose text is already in the envelope or current session epoch
+    renders as a `seen` manifest line rather than a full `<belief>`
+    element, so displacing it only frees that manifest line's tokens.
+
     Not charged: `_group_by_provenance`'s evidence attributes, which widen
     the element when `AELFRICE_PROVENANCE_RENDER` is on. That flag is
     default-off, and the block ceiling bounds the result either way.
     """
-    from aelfrice.retrieval import (  # noqa: PLC0415
+    from aelfrice.lock_manifest import (  # noqa: PLC0415
         is_reference_lock,
         lock_manifest_line,
+        seen_manifest_line,
     )
 
     if is_reference_lock(b):
         line = "  " + _escape_for_hook_block(lock_manifest_line(b))
+    elif b.id in already_rendered:
+        line = "  " + _escape_for_hook_block(seen_manifest_line(b))
     else:
         line = _belief_element_line(b)
     return int(

@@ -46,6 +46,7 @@ from typing import Final, cast
 
 from aelfrice.derivation import (
     DerivationInput,
+    META_PASTED,
     META_TURN_SHA,
     DerivationOutput,
     RouteOverrides,
@@ -359,13 +360,19 @@ def _write_derived_row(
             source_path_hash = sph
     # #1650: a transcript row records who spoke in `raw_meta["role"]`; the
     # corroboration keeps it so promotion can count only the user's words.
+    # A sentence the user pasted records no speaker (#1955): the user didn't
+    # write it, so it can't count as the user restating a belief.
     speaker: str | None = None
     if (
         corroboration_source == CORROBORATION_SOURCE_TRANSCRIPT_INGEST
         and isinstance(raw_meta, dict)
     ):
-        role = cast("dict[str, object]", raw_meta).get("role")
-        if isinstance(role, str) and role in CORROBORATION_SPEAKERS:
+        meta = cast("dict[str, object]", raw_meta)
+        role = meta.get("role")
+        if (
+            isinstance(role, str) and role in CORROBORATION_SPEAKERS
+            and meta.get(META_PASTED) is not True
+        ):
             speaker = role
 
     # `ts=inp.ts` (#1373, #1157 §7): the log row's own timestamp is the

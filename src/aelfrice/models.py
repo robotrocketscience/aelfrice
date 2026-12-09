@@ -188,6 +188,8 @@ ORIGIN_USER_VALIDATED: Final[str] = "user_validated"
 # `aelf remember` intent) and from agent_inferred (which covers
 # scanner-extracted code beliefs at deflated prior). Carries the full
 # undeflated factual prior because the user actually typed the words.
+# A sentence found only in a `<pasted_content>` block of a user turn is
+# agent_inferred instead (#1955): the user chose it but didn't write it.
 ORIGIN_USER_TRANSCRIPT: Final[str] = "user_transcript"
 ORIGIN_AGENT_INFERRED: Final[str] = "agent_inferred"
 ORIGIN_AGENT_REMEMBERED: Final[str] = "agent_remembered"

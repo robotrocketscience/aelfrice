@@ -10,7 +10,8 @@ matcher passes its precision gate (``docs/design/feature-supports-writer.md``).
 
 A supporter counts only when it is provably the user's: its
 ``ingest_log`` row is a ``transcript`` ingest whose ``raw_meta`` records
-``"role": "user"`` and whose first derived belief is the supporter. A
+``"role": "user"`` and no paste marker (#1955), and whose first derived
+belief is the supporter. A
 supporter with no session is skipped, because nothing shows a target
 came from another session. A target is any active belief whose origin
 is not in ``USER_ORIGINS``, that holds every candidate term of the user
@@ -49,7 +50,7 @@ from pathlib import Path
 from typing import IO, TYPE_CHECKING, Any, Final, cast
 
 from aelfrice.config_discovery import discover_config
-from aelfrice.derivation import typed_text
+from aelfrice.derivation import META_PASTED, typed_text
 from aelfrice.models import (
     INGEST_SOURCE_TRANSCRIPT,
     ORIGIN_USER_CORRECTED,
@@ -165,6 +166,9 @@ def _user_typed(entry: Mapping[str, object] | None, belief_id: str) -> bool:
     if not isinstance(meta, dict):
         return False
     if cast("dict[str, object]", meta).get("role") != _USER_ROLE:
+        return False
+    # #1955: a sentence the user pasted isn't one the user typed.
+    if cast("dict[str, object]", meta).get(META_PASTED) is True:
         return False
     ids = entry.get("derived_belief_ids")
     if not isinstance(ids, list) or not ids:

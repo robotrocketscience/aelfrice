@@ -1,10 +1,11 @@
 """#1691: pasted terminal and tool output is not the user's belief.
 
-The #1649 gate keeps a `<pasted_content>` block, because a paste is the
-user's choice of what to say. When the paste was a terminal's output, each
-line of it became a belief: a pasted `git status` came back on the next
-turn as "On branch ..." and "(use "git restore <file>..." ...)". Pasted
-prose is still kept; only output is dropped.
+The #1649 gate keeps the prose in a `<pasted_content>` block. When the paste
+was a terminal's output, each line of it became a belief: a pasted
+`git status` came back on the next turn as "On branch ..." and
+"(use "git restore <file>..." ...)". Pasted prose is still kept; only output
+is dropped. The prior that kept prose gets is #1955's
+(`test_pasted_prose_prior_1955.py`).
 """
 from __future__ import annotations
 

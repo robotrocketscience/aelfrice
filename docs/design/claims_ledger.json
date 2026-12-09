@@ -1346,6 +1346,28 @@
         "old": "    \"read_file\",\n    \"search_web\",\n)",
         "new": "    \"read_file\",\n)"
       }
+    },
+    {
+      "id": "L46-2135-exploration-skips-already-rendered",
+      "source": "CHANGELOG/unreleased/2135-exploration-ceiling-pasted-prose.md",
+      "claim": "The prompt hook passes already_rendered IDs to hook._substitute_exploration_slots so #2042 exploration skips beliefs already rendered in the session-start sub-block or the epoch ledger and prices displaced seen hits at manifest-line cost rather than full element cost, preventing unseen-fallback draws from displacing prompt-matched hits for already-rendered core entries or growing the block and triggering extra ceiling drops while keeping trim-drop reporting accurate.",
+      "test": "tests/test_hook_injection_ceiling_wiring.py::test_2042_exploration_skips_already_rendered_core_and_prices_seen_hits",
+      "mutant": {
+        "file": "src/aelfrice/hook.py",
+        "old": "                hits = _substitute_exploration_slots(\n                    hits,\n                    session_id=session_id,\n                    query=prompt,\n                    store=ups_store,\n                    serr=serr,\n                    cwd=payload_cwd,\n                    already_rendered=pre_already_rendered,\n                )",
+        "new": "                hits = _substitute_exploration_slots(\n                    hits,\n                    session_id=session_id,\n                    query=prompt,\n                    store=ups_store,\n                    serr=serr,\n                    cwd=payload_cwd,\n                )"
+      }
+    },
+    {
+      "id": "L47-2135-pasted-prose-agent-prior",
+      "source": "CHANGELOG/unreleased/2135-exploration-ceiling-pasted-prose.md",
+      "claim": "When ingesting user turns from JSONL transcripts, aelfrice marks sentences found only in host-written pasted_content blocks with derivation.META_PASTED so derivation.derive gives them ORIGIN_AGENT_INFERRED and the deflated agent prior while omitting user corroboration speakers and reworded support; typed user speech, untagged short pastes, unclosed or mismatched paste tags, and typed mentions of pasted_content tags keep the user prior.",
+      "test": "tests/test_pasted_prose_prior_1955.py::test_typed_and_pasted_text_in_one_turn_get_their_own_priors",
+      "mutant": {
+        "file": "src/aelfrice/ingest.py",
+        "old": "            if sentence in pasted_only:\n                row_meta = {**row_meta, META_PASTED: True}",
+        "new": "            if False and sentence in pasted_only:\n                row_meta = {**row_meta, META_PASTED: True}"
+      }
     }
   ],
   "non_claims": [

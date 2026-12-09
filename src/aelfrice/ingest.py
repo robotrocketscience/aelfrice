@@ -23,12 +23,19 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Final, cast
+from typing import Final, NamedTuple, cast
 
 from aelfrice.classification_core import INGEST_CLASSIFIER_VERSION, rule_set_hash
-from aelfrice.derivation import META_DERIVED_FROM, META_HOLED, META_TURN_SHA, TURN_SHA_LEN
+from aelfrice.derivation import (
+    META_DERIVED_FROM,
+    META_HOLED,
+    META_PASTED,
+    META_TURN_SHA,
+    TURN_SHA_LEN,
+)
 from aelfrice.derivation_worker import run_worker
 from aelfrice.noise_filter import (
+    PASTE_TAG_RE,
     cut_relay,
     paste_segments,
     speech_before_pastes,
@@ -204,6 +211,7 @@ def _ingest_turn(
     *,
     bulk: bool = False,  # noqa: ARG001
     role: str | None = None,
+    parts: SpeechParts | None = None,
 ) -> TurnIngest:
     """Ingest one turn; return both the inserted and the resolved views.
 
@@ -219,6 +227,11 @@ def _ingest_turn(
     same turn, it attaches as `anchor_text` on an intra-turn
     DERIVED_FROM edge between the surrounding beliefs; unanchored
     sub-floor sentences are silently dropped.
+
+    `parts` is the user record `text` was cut from. A sentence found only
+    in one of its host-written pastes is logged with `META_PASTED`, so
+    `derive()` gives it the agent prior (#1955). Without `parts`, every
+    sentence reads as typed.
     """
     # #1874: only a sentence the user typed keeps its inline code and URLs, so
     # every other row, including agent_inferred ones, reads as it did before.
@@ -231,6 +244,7 @@ def _ingest_turn(
     )
 
     ts = created_at or _now_utc_iso()
+    pasted_only = _pasted_only_sentences(parts, keep_spans=keep_spans)
 
     # #888: when the caller supplies a `role` (typically 'user' from
     # ingest_jsonl after the #785 assistant-row gate), stamp it on the
@@ -280,6 +294,8 @@ def _ingest_turn(
                 }
             if holed_sentences[idx] != sentence:
                 row_meta = {**row_meta, META_HOLED: holed_sentences[idx]}
+            if sentence in pasted_only:
+                row_meta = {**row_meta, META_PASTED: True}
             log_id = store.record_ingest(
                 source_kind=INGEST_SOURCE_TRANSCRIPT,
                 source_path=source,
@@ -608,6 +624,64 @@ def _filter_pastes(text: str) -> str:
     )
 
 
+# The `id` attribute of a paste tag, quoted or bare.
+_PASTE_ID_RE: Final[re.Pattern[str]] = re.compile(
+    r"""\bid\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))""", re.IGNORECASE,
+)
+
+
+def _paste_tag_id(tag: str) -> str | None:
+    m = _PASTE_ID_RE.search(tag)
+    if m is None:
+        return None
+    return next((g for g in m.groups() if g), None)
+
+
+def _host_blocks(text: str, segments: list[tuple[int, int, int]]) -> set[int]:
+    """The paste blocks of `text` the host wrote: closed, one id on both tags.
+
+    The host writes each collapsed paste with the same id on its opener and
+    its closer (#1955). For the prior, a block counts as pasted only then.
+    An unclosed block, one whose tags carry no id, and one whose closer
+    names another id read as typed, so a tag the user types in a sentence
+    never takes the words after it. `paste_segments` still reads every
+    opener as a paste, and the logger's paste counts keep that rule.
+    """
+    tags = {m.start(): m for m in PASTE_TAG_RE.finditer(text)}
+    openers = {m.end(): m for m in tags.values() if m.group(1) != "/"}
+    first: dict[int, int] = {}
+    last: dict[int, int] = {}
+    for block, s, e in segments:
+        if block >= 0:
+            first.setdefault(block, s)
+            last[block] = e
+    out: set[int] = set()
+    for block, s in first.items():
+        opener = openers.get(s)
+        closer = tags.get(last[block])
+        # A block's last piece ends at a closer, or at the end of `text`.
+        if opener is None or closer is None:
+            continue
+        pid = _paste_tag_id(opener.group(0))
+        if pid is not None and pid == _paste_tag_id(closer.group(0)):
+            out.add(block)
+    return out
+
+
+class SpeechParts(NamedTuple):
+    """A user record's speech, split into what was typed and what was pasted.
+
+    `speech` is what `_user_speech` returns. `pasted` holds the prose of
+    each block the host wrote (`_host_blocks`), in order, and `typed` is
+    the rest of `speech`. A block a nested opener splits is one entry, its
+    pieces joined as `speech` joins them.
+    """
+
+    speech: str
+    typed: str
+    pasted: tuple[str, ...]
+
+
 def _user_speech(text: str) -> str | None:
     """The part of a user record the user wrote, or None if there is none.
 
@@ -628,10 +702,13 @@ def _user_speech(text: str) -> str | None:
     drops a pasted tool glyph or shell line on its own sentence, without
     taking the user's other sentences in the record with it.
 
-    Prose the user pasted (`<pasted_content>`) is kept on purpose: a paste
-    is the user's choice of what to say, even when it quotes another
-    session (operator ruling, 2026-09-30). Quoted model prose with no
-    wrapper cannot be told from the user's own by any deterministic test.
+    Prose the user pasted (`<pasted_content>`) is kept, even when it quotes
+    another session. The user picked it but didn't write it, so ingest
+    stores each sentence found only in a paste with the agent prior
+    (`_user_speech_parts`, `META_PASTED`, #1955). The host decides which
+    pastes it wraps in these tags. A paste it leaves untagged is read as
+    typed: quoted model prose with no wrapper cannot be told from the
+    user's own by any deterministic test.
     Pasted terminal and tool output is not kept: before #1691 each line of
     a pasted `git status` became a belief (`_pasted_prose`).
 
@@ -653,6 +730,57 @@ def _user_speech(text: str) -> str | None:
         return None
     rest = _filter_pastes(rest).strip()
     return rest or None
+
+
+def _user_speech_parts(text: str) -> SpeechParts | None:
+    """`_user_speech`, with the typed text and each paste's prose kept apart.
+
+    It cuts the record as `_user_speech` does, through `speech_before_pastes`
+    and `paste_segments`, so `speech` equals `_user_speech(text)` and None
+    comes back exactly when that is None. Only the blocks `_host_blocks`
+    takes are pasted; the text of any other block is typed.
+    """
+    rest = speech_before_pastes(cut_relay(text))
+    if rest is None:
+        return None
+    segments = paste_segments(rest)
+    host = _host_blocks(rest, segments)
+    pieces = [
+        (block, rest[s:e] if block < 0 else _pasted_prose(rest[s:e]))
+        for block, s, e in segments
+    ]
+    speech = "".join(piece for _, piece in pieces).strip()
+    if not speech:
+        return None
+    return SpeechParts(
+        speech=speech,
+        typed="".join(piece for block, piece in pieces if block not in host),
+        pasted=tuple(
+            "".join(piece for block, piece in pieces if block == n)
+            for n in sorted(host)
+        ),
+    )
+
+
+def _pasted_only_sentences(
+    parts: SpeechParts | None, *, keep_spans: bool,
+) -> frozenset[str]:
+    """The sentences a turn's pastes give that its typed text doesn't.
+
+    Each part is split on its own, by the rule `_ingest_turn` splits the
+    whole speech with. A sentence the user also typed stays typed. A
+    sentence that runs across a paste's edge matches no sentence of a
+    paste, so it reads as typed too.
+    """
+    if parts is None or not parts.pasted:
+        return frozenset()
+    from_pastes: set[str] = set()
+    for block in parts.pasted:
+        from_pastes.update(partition_sentences(block, keep_spans=keep_spans)[0])
+    if not from_pastes:
+        return frozenset()
+    typed = partition_sentences(parts.typed, keep_spans=keep_spans)[0]
+    return frozenset(from_pastes.difference(typed))
 
 
 def user_turn_key(obj: dict[str, object]) -> tuple[str, str] | None:
@@ -743,6 +871,7 @@ class JsonlUserTurn:
     role: str
     session_id: str | None
     ts: str | None
+    parts: SpeechParts | None = None
 
 
 def _parse_jsonl_user_turn(
@@ -803,12 +932,19 @@ def _parse_jsonl_user_turn(
     speech = _user_speech(text)
     if speech is None:
         return None, capture_print_mode
+    # #1955: the parts say which sentences came from a paste. They count only
+    # when they give the same speech, so a caller that replaces `_user_speech`
+    # gets every sentence read as typed.
+    parts = _user_speech_parts(text)
+    if parts is not None and parts.speech != speech:
+        parts = None
     return (
         JsonlUserTurn(
             speech=speech,
             role=role,
             session_id=normalized["session_id"],
             ts=normalized["ts"],
+            parts=parts,
         ),
         capture_print_mode,
     )
@@ -900,6 +1036,7 @@ def ingest_jsonl_with_counts(
                 store=store, text=speech, source=source_label,
                 session_id=sess_str, created_at=created_at,
                 role=role,
+                parts=parsed.parts,
             )
             turns_ingested += 1
             new_count = len(turn.inserted)
