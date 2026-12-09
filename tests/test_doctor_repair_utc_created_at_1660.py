@@ -23,6 +23,7 @@ from aelfrice.doctor import (
 from aelfrice.models import (
     BELIEF_FACTUAL,
     EDGE_TEMPORAL_NEXT,
+    INGEST_SOURCE_FILESYSTEM,
     LOCK_NONE,
     Belief,
     Edge,
@@ -36,10 +37,11 @@ from aelfrice.temporal_spine import (
 
 
 def _mk(store: MemoryStore, bid: str, created_at: str, session: str) -> None:
+    content = f"belief {bid} states one fact"
     store.insert_belief(
         Belief(
             id=bid,
-            content=f"belief {bid} states one fact",
+            content=content,
             content_hash=f"h_{bid}",
             alpha=1.0,
             beta=1.0,
@@ -50,6 +52,13 @@ def _mk(store: MemoryStore, bid: str, created_at: str, session: str) -> None:
             last_retrieved_at=None,
             session_id=session,
         )
+    )
+    store.record_ingest(
+        source_kind=INGEST_SOURCE_FILESYSTEM,
+        raw_text=content,
+        session_id=session,
+        ts="2026-01-01T00:00:00Z",
+        derived_belief_ids=[bid],
     )
 
 

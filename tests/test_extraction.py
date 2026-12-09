@@ -263,3 +263,48 @@ def test_extraction_is_stable_on_its_own_output(text: str) -> None:
     """A belief's stored text splits to itself, as `stored_sentences` needs."""
     for form in sentence_forms(text):
         assert sentence_forms(form.whole) == [form]
+
+
+# --- #2066: bare "No." / "No!" / "Nope." / "Nope!" announcement leads -------
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        (
+            "No. Releases must not skip the changelog.",
+            ["No. Releases must not skip the changelog."],
+        ),
+        (
+            "No! The deploy must not run on Fridays.",
+            ["No! The deploy must not run on Fridays."],
+        ),
+        (
+            "Nope. Releases must not skip the changelog.",
+            ["Nope. Releases must not skip the changelog."],
+        ),
+        (
+            "First note stays put. No. Releases must not skip the changelog.",
+            ["First note stays put.", "No. Releases must not skip the changelog."],
+        ),
+        ("No.", []),
+        ("First note stays put. No.", ["First note stays put."]),
+        (
+            "No.\n\nReleases must not skip the changelog.",
+            ["Releases must not skip the changelog."],
+        ),
+    ],
+)
+def test_bare_announcement_lead_joins_following_sentence(
+    text: str, expected: list[str],
+) -> None:
+    assert extract_sentences(text) == expected
+    for form in sentence_forms(text):
+        assert sentence_forms(form.whole) == [form]
+
+
+def test_bare_announcement_lead_preserves_inline_span_parity() -> None:
+    text = "No. `uv run` must not be skipped before commits."
+    forms = sentence_forms(text)
+    assert [f.whole for f in forms] == [text]
+    assert [f.holed for f in forms] == [extraction.holed_form(text)]

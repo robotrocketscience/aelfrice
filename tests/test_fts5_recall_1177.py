@@ -217,3 +217,28 @@ def test_search_still_works_when_the_probe_is_unavailable(
     expr = store._fts5_match_expression(query)  # noqa: SLF001
     assert expr == _escape_fts5_query_disjunctive(query)
     assert store.search_beliefs(query, limit=5)
+
+
+def test_rarest_tokens_deduplicates_and_breaks_ties_lexicographically(
+    store: MemoryStore,
+) -> None:
+    """#2060: repeated words must not fill the 3-term cut and ties must break
+    by token so query word permutations produce identical rarest tokens."""
+    for bid, content in (
+        ("d1", "zebra widget"),
+        ("d2", "apple widget"),
+        ("d3", "mango widget"),
+        ("d4", "banana widget"),
+    ):
+        store.insert_belief(_mk(bid, content))
+
+    # Repeated 'zebra' must not consume 3 slots and crowd out apple/banana.
+    deduped = store._fts5_rarest_tokens(  # noqa: SLF001
+        ["zebra", "zebra", "zebra", "mango", "banana", "apple"], 3,
+    )
+    assert deduped == ["apple", "banana", "mango"]
+
+    # Permutations of tied-df terms produce identical expressions.
+    expr_a = store._fts5_match_expression("zebra mango banana apple")  # noqa: SLF001
+    expr_b = store._fts5_match_expression("apple banana mango zebra")  # noqa: SLF001
+    assert expr_a == expr_b == '"apple" OR "banana" OR "mango"'

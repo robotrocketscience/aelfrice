@@ -298,7 +298,7 @@ def seed_store(path: Path, size: int) -> None:
     TEMPORAL_NEXT backfill, and every `LOCK_EVERY`-th belief is user-locked.
     Refuses a path that already exists.
     """
-    from aelfrice.models import LOCK_NONE, LOCK_USER, Belief
+    from aelfrice.models import INGEST_SOURCE_TRANSCRIPT, LOCK_NONE, LOCK_USER, Belief
     from aelfrice.store import MemoryStore
     from aelfrice.temporal_spine import backfill_temporal_spine
 
@@ -313,9 +313,11 @@ def seed_store(path: Path, size: int) -> None:
                 content = _sentence(rng, i)
                 created = (_EPOCH + timedelta(minutes=i)).isoformat()
                 locked = i % LOCK_EVERY == 0
+                bid = f"perf{i:06d}"
+                sid = f"perf-sess-{i // SESSION_LEN:04d}"
                 store.insert_belief(
                     Belief(
-                        id=f"perf{i:06d}",
+                        id=bid,
                         content=content,
                         content_hash=hashlib.sha256(content.encode()).hexdigest(),
                         alpha=1.0 + rng.randint(0, 4),
@@ -325,9 +327,16 @@ def seed_store(path: Path, size: int) -> None:
                         locked_at=created if locked else None,
                         created_at=created,
                         last_retrieved_at=None,
-                        session_id=f"perf-sess-{i // SESSION_LEN:04d}",
+                        session_id=sid,
                         origin="user_stated" if locked else "agent_inferred",
                     )
+                )
+                store.record_ingest(
+                    source_kind=INGEST_SOURCE_TRANSCRIPT,
+                    raw_text=content,
+                    session_id=sid,
+                    ts=created,
+                    derived_belief_ids=[bid],
                 )
         backfill_temporal_spine(store)
     finally:

@@ -214,3 +214,32 @@ def test_ingest_turn_ids_filters_transcript_noise_and_keeps_real_sentence(
     assert real_sentence in belief.content, (
         f"Belief content {belief.content!r} does not contain the real sentence."
     )
+
+
+@pytest.mark.parametrize(
+    "prompt",
+    [
+        "No. Releases must not skip the changelog.",
+        "No! The deploy must not run on Fridays.",
+        "Nope. Releases must not skip the changelog.",
+    ],
+)
+def test_ingest_turn_preserves_bare_no_announcement_and_types_correction(
+    store: MemoryStore, prompt: str,
+) -> None:
+    """#2066: bare 'No.' / 'No!' before a rule stays attached and types correction."""
+    from aelfrice.ingest import _ingest_turn
+
+    res = _ingest_turn(
+        store,
+        prompt,
+        "transcript",
+        session_id="sess-2066",
+        created_at="2026-06-01T00:00:00Z",
+        role="user",
+    )
+    assert len(res.inserted) == 1
+    belief = store.get_belief(res.inserted[0])
+    assert belief is not None
+    assert belief.content == prompt
+    assert belief.type == "correction"

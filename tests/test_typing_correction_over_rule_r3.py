@@ -67,10 +67,11 @@ ONBOARD_ANNOUNCED: dict[str, str] = {
     "nope_comma": "Nope, the build must not fail.",
 }
 
-# Transcript ingest splits a prompt at "No." and "No!" and drops the short
-# "No" part, so the rule after it is stored on its own. Those two forms
-# are pinned on the onboarding path only.
+# Transcript ingest preserves bare "No." and "No!" onto the following rule
+# (#2066), matching the onboarding path's classification.
 TRANSCRIPT_ANNOUNCED: dict[str, str] = {
+    "no_period": "No. Releases must not skip the changelog.",
+    "no_bang": "No! The deploy must not run on Fridays.",
     "no_semicolon": "No; the job must not run twice.",
     "no_colon": "No: the cache must not be shared.",
     "nope_comma": "Nope, the hook must not block the prompt.",

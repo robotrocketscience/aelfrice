@@ -38,7 +38,7 @@ user's existing session. Falls back to the regex classifier on
    `aelf onboard "<path>" --emit-candidates --yes`
    Parse the JSON. Capture `session_id`, `n_already_present`,
    `sentences` (a list of `{index, text, source}`), and `pairs` (a list
-   of `{src, dst, src_text, dst_text}`). A pair end is a sentence
+   of `{src, dst, src_text, dst_text, src_source, dst_source, src_date, dst_date}`). A pair end is a sentence
    `index` (a number) or the id of a belief already in the store (a
    string). Without `--yes` the command prints the estimate and hands
    out nothing.
@@ -77,7 +77,15 @@ user's existing session. Falls back to the regex classifier on
    For each pair, pick one `kind`:
    - "supports": src gives evidence for, or backs up, dst
    - "contradicts": src and dst cannot both be true
-   - "replaces": src is the newer statement and replaces dst
+   - "replaces": src is the newer statement and replaces dst. Choose
+     "replaces" ONLY when chronology (`src_date` vs `dst_date` when both
+     are non-null and differ) or explicit textual evidence (e.g. "now
+     uses X instead of Y", "supersedes", "deprecated in favor of", or
+     explicit version/date progression) establishes which statement is
+     newer. When timestamps are missing or tied and the text does not
+     establish order, do NOT guess "replaces" — use "contradicts" if
+     they cannot both be true, or "relates_to" (with a short `reason`)
+     otherwise.
    - "relates_to": they are about the same thing in another way; give
      a short `reason` that says how
    - "none": they are not related
@@ -86,8 +94,9 @@ user's existing session. Falls back to the regex classifier on
    [{"src": <src as given>, "dst": <dst as given>, "kind": "<kind>", "reason": "<only for relates_to>"}, ...]
 
    Include one entry per input pair and copy the `src` and `dst` values
-   exactly. If "supports" or "replaces" runs from dst to src, swap the
-   two values in your entry.
+   exactly. If "supports" or (with established chronological or textual
+   order) "replaces" runs from dst to src, swap the two values in your
+   entry.
 
    Pairs:
    <PAIRS_JSON>

@@ -81,6 +81,7 @@ from typing import Final, Sequence
 from aelfrice import __version__ as AELFRICE_VERSION
 from aelfrice.models import (
     BELIEF_FACTUAL,
+    INGEST_SOURCE_TRANSCRIPT,
     LOCK_NONE,
     ORIGIN_UNKNOWN,
     Belief,
@@ -195,9 +196,11 @@ def seed_spine_corpus(
         sid = _session_id(s)
         for i in range(per_session):
             content = _belief_content(s, i)
+            bid = _belief_id(s, i)
+            ts = _created_at(s, i)
             store.insert_belief(
                 Belief(
-                    id=_belief_id(s, i),
+                    id=bid,
                     content=content,
                     content_hash=hashlib.sha256(content.encode()).hexdigest(),
                     alpha=1.0,
@@ -205,11 +208,18 @@ def seed_spine_corpus(
                     type=BELIEF_FACTUAL,
                     lock_level=LOCK_NONE,
                     locked_at=None,
-                    created_at=_created_at(s, i),
+                    created_at=ts,
                     last_retrieved_at=None,
                     origin=ORIGIN_UNKNOWN,
                     session_id=sid,
                 )
+            )
+            store.record_ingest(
+                source_kind=INGEST_SOURCE_TRANSCRIPT,
+                raw_text=content,
+                session_id=sid,
+                ts=ts,
+                derived_belief_ids=[bid],
             )
             inserted += 1
 

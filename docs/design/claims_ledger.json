@@ -1368,6 +1368,50 @@
         "old": "            if sentence in pasted_only:\n                row_meta = {**row_meta, META_PASTED: True}",
         "new": "            if False and sentence in pasted_only:\n                row_meta = {**row_meta, META_PASTED: True}"
       }
+    },
+    {
+      "id": "L48-v6-spine-ulid-ordering",
+      "source": "CHANGELOG/unreleased/v6-ingest-spine-reason-onboard.md",
+      "claim": "MemoryStore.session_predecessor_id and MemoryStore.session_belief_ids_ordered now order per-session beliefs by (created_at, ingest_log.id, beliefs.id) using the earliest qualifying ingest_log row (excluding legacy_unknown synth rows) and omit beliefs with no qualifying log row so neither live capture nor aelf spine backfill invents guessed links, bringing aelf spine verify to zero key gap (#2074).",
+      "test": "tests/test_temporal_spine.py::test_spine_writers_order_by_ingest_log_ulid_and_verify_zero_gap",
+      "mutant": {
+        "file": "src/aelfrice/store.py",
+        "old": "            ORDER BY b.session_id ASC, b.created_at ASC, ql.log_id ASC, b.id ASC",
+        "new": "            ORDER BY b.session_id ASC, b.created_at ASC, b.rowid ASC"
+      }
+    },
+    {
+      "id": "L49-v6-transcript-bare-no-correction",
+      "source": "CHANGELOG/unreleased/v6-ingest-spine-reason-onboard.md",
+      "claim": "In transcript ingest, aelfrice sentence extraction (sentence_forms) joins bare leading \"No.\", \"No!\", \"Nope.\", and \"Nope!\" announcements onto the following sentence so transcript ingest preserves announces_correction and types rules after them as correction, matching onboarding (#2066).",
+      "test": "tests/test_ingest.py::test_ingest_turn_preserves_bare_no_announcement_and_types_correction",
+      "mutant": {
+        "file": "src/aelfrice/extraction.py",
+        "old": "            if _HOLD not in part and _BARE_ANNOUNCEMENT_LEAD_RE.match(part.strip()):",
+        "new": "            if False:"
+      }
+    },
+    {
+      "id": "L50-v6-reason-seeds-order-independent",
+      "source": "CHANGELOG/unreleased/v6-ingest-spine-reason-onboard.md",
+      "claim": "MemoryStore._fts5_rarest_tokens and _fts5_match_expression now deduplicate repeated query tokens before slicing to _FTS5_RAREST_TERMS and sort by (document_frequency, token) so aelf reason produces identical seeds across query word permutations and repeated words (#2060).",
+      "test": "tests/test_cli_reason_wonder.py::test_reason_seeds_independent_of_query_word_order_and_repeats",
+      "mutant": {
+        "file": "src/aelfrice/store.py",
+        "old": "        ranked.sort(key=lambda pair: (pair[0], pair[1]))",
+        "new": "        ranked.sort(key=lambda pair: pair[0])"
+      }
+    },
+    {
+      "id": "L51-v6-onboard-replaces-chronology",
+      "source": "CHANGELOG/unreleased/v6-ingest-spine-reason-onboard.md",
+      "claim": "The /aelf:onboard pair labeler (select_candidate_pairs and OnboardPair) now emits src_source, dst_source, src_date, and dst_date (orienting strictly newer-to-older when timestamps differ), and src/aelfrice/slash_commands/onboard.md requires subagents to choose replaces only when chronology or explicit textual evidence establishes order, falling back to contradicts or relates_to on ties or missing dates (#2096).",
+      "test": "tests/test_v6_onboard_and_graph_correctness.py::test_emit_candidates_includes_pair_chronology_metadata_for_transcripts",
+      "mutant": {
+        "file": "src/aelfrice/classification.py",
+        "old": "                        src_date=src_item.commit_date,\n                        dst_date=dst_item.commit_date,",
+        "new": "                        src_date=None,\n                        dst_date=None,"
+      }
     }
   ],
   "non_claims": [

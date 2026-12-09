@@ -217,12 +217,22 @@ def test_a071_opt_out_sync(ps: PlantedStore) -> None:
 
 def test_a075_spine_backfill_sentinel(ps: PlantedStore) -> None:
     from aelfrice import temporal_spine
+    from aelfrice.models import INGEST_SOURCE_TRANSCRIPT
+
     sentinel(ps, "spine-backfilled").unlink()
     assert run(ps, "A075").status == "silent"
+    store = ps.open()
     for t in ("First step of the session.", "Second step of the session.",
               "Third step of the session."):
-        ps.belief(t, session_id="s1")
-    res = temporal_spine.maybe_backfill_temporal_spine(ps.open())
+        bid = ps.belief(t, session_id="s1")
+        store.record_ingest(
+            source_kind=INGEST_SOURCE_TRANSCRIPT,
+            raw_text=t,
+            session_id="s1",
+            ts="2026-01-01T00:00:00Z",
+            derived_belief_ids=[bid],
+        )
+    res = temporal_spine.maybe_backfill_temporal_spine(store)
     assert (res.ran, res.n_edges) == (True, 2)
     r = run(ps, "A075")
     assert r.status == "fired" and r.count == 1
@@ -237,11 +247,21 @@ def test_a075_spine_backfill_sentinel(ps: PlantedStore) -> None:
 
 
 def test_setup_fires_the_setup_traces(ps: PlantedStore, monkeypatch: pytest.MonkeyPatch) -> None:
+    from aelfrice.models import INGEST_SOURCE_TRANSCRIPT
+
     stub_uv(ps.root, monkeypatch)
     sentinel(ps, "migrated-to-uv").unlink()
     sentinel(ps, "spine-backfilled").unlink()
-    ps.belief("First step of the session.", session_id="s1")
-    ps.belief("Second step of the session.", session_id="s1")
+    store = ps.open()
+    for t in ("First step of the session.", "Second step of the session."):
+        bid = ps.belief(t, session_id="s1")
+        store.record_ingest(
+            source_kind=INGEST_SOURCE_TRANSCRIPT,
+            raw_text=t,
+            session_id="s1",
+            ts="2026-01-01T00:00:00Z",
+            derived_belief_ids=[bid],
+        )
     assert ps.cli("setup", "--scope", "user", "--no-commit-ingest") == 0
     assert run(ps, "A064").status == "fired"
     assert run(ps, "A075").status == "fired"

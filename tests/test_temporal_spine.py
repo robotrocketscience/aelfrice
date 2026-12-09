@@ -19,9 +19,12 @@ from aelfrice.ingest import ingest_turn
 from aelfrice.models import (
     BELIEF_FACTUAL,
     EDGE_TEMPORAL_NEXT,
+    INGEST_SOURCE_LEGACY_UNKNOWN,
+    INGEST_SOURCE_TRANSCRIPT,
     LOCK_NONE,
     Belief,
 )
+from aelfrice.spine_recompute import spine_divergence
 from aelfrice.store import MemoryStore
 from aelfrice.temporal_spine import (
     ENV_TEMPORAL_SPINE_WRITE,
@@ -41,6 +44,9 @@ def _make_belief(
     content: str,
     session_id: str | None = None,
     created_at: str = "2026-01-01T00:00:00Z",
+    log_id: str | None = None,
+    with_log: bool = True,
+    source_kind: str = INGEST_SOURCE_TRANSCRIPT,
 ) -> Belief:
     b = Belief(
         id=belief_id,
@@ -56,6 +62,23 @@ def _make_belief(
         session_id=session_id,
     )
     store.insert_belief(b)
+    if with_log and session_id is not None:
+        if log_id is not None:
+            import json
+            store._conn.execute(  # type: ignore[attr-defined]  # noqa: SLF001
+                "INSERT INTO ingest_log (id, source_kind, raw_text, session_id, ts, "
+                "derived_belief_ids) VALUES (?, ?, ?, ?, ?, ?)",
+                (log_id, source_kind, content, session_id, created_at, json.dumps([belief_id])),
+            )
+            store._conn.commit()  # type: ignore[attr-defined]  # noqa: SLF001
+        else:
+            store.record_ingest(
+                source_kind=source_kind,
+                raw_text=content,
+                session_id=session_id,
+                ts=created_at,
+                derived_belief_ids=[belief_id],
+            )
     return b
 
 
@@ -167,7 +190,7 @@ def test_predecessor_orders_by_created_at(store: MemoryStore) -> None:
 
 
 def test_predecessor_tie_breaks_on_insertion_order(store: MemoryStore) -> None:
-    # Identical created_at: insertion order (rowid) decides the chain.
+    # Identical created_at: qualifying ingest_log ULID decides the chain.
     ts = "2026-01-01T00:00:00Z"
     _make_belief(store, belief_id="z-late", content="inserted first",
                  session_id="s1", created_at=ts)
@@ -872,3 +895,138 @@ def test_cli_spine_clear_empty_store_is_zero(tmp_path, monkeypatch, capsys) -> N
     MemoryStore(str(db)).close()
     assert cli.main(["spine", "clear"]) == 0
     assert "deleted 0 TEMPORAL_NEXT edge(s)" in capsys.readouterr().out
+
+
+# --- #2074: order by ingest_log ULID, never guess on no-log beliefs ----------
+
+
+def test_spine_writers_order_by_ingest_log_ulid_and_verify_zero_gap(
+    tmp_path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#2074: tied created_at with rowid order != ingest_log ULID order.
+
+    Both the live writer (`write_temporal_spine`) and `aelf spine backfill`
+    must emit the ingest_log ULID order, and `aelf spine verify` must report
+    zero gap.
+    """
+    import io
+    from aelfrice import cli
+
+    db = tmp_path / "spine-2074.db"
+    monkeypatch.setenv("AELFRICE_DB", str(db))
+    ts = "2026-06-01T12:00:00Z"
+
+    # Insert in rowid order: b_mid (rowid 1), c_last (rowid 2), a_first (rowid 3)
+    # while ingest_log ULIDs order them: c_last (01AAA) < a_first (01BBB) < b_mid (01CCC).
+    # Note belief IDs ("a_first" < "b_mid" < "c_last") also disagree with ULIDs.
+    seed = MemoryStore(str(db))
+    try:
+        _make_belief(
+            seed, belief_id="b_mid", content="second by rowid-1, third by log",
+            session_id="s-2074", created_at=ts, log_id="01CCCCCCCCCCCCCCCCCCCCCCCC",
+        )
+        _make_belief(
+            seed, belief_id="c_last", content="second by rowid-2, first by log",
+            session_id="s-2074", created_at=ts, log_id="01AAAAAAAAAAAAAAAAAAAAAAAA",
+        )
+        _make_belief(
+            seed, belief_id="a_first", content="third by rowid-3, second by log",
+            session_id="s-2074", created_at=ts, log_id="01BBBBBBBBBBBBBBBBBBBBBBBB",
+        )
+        # Later corroboration on c_last must not reorder it after a_first/b_mid.
+        seed._conn.execute(  # type: ignore[attr-defined]  # noqa: SLF001
+            "INSERT INTO ingest_log (id, source_kind, raw_text, session_id, ts, "
+            "derived_belief_ids) VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                "01ZZZZZZZZZZZZZZZZZZZZZZZZ",
+                INGEST_SOURCE_TRANSCRIPT,
+                "corroboration",
+                "s-2074",
+                ts,
+                '["c_last"]',
+            ),
+        )
+        seed._conn.commit()  # type: ignore[attr-defined]  # noqa: SLF001
+
+        assert seed.session_predecessor_id("c_last") is None
+        assert seed.session_predecessor_id("a_first") == "c_last"
+        assert seed.session_predecessor_id("b_mid") == "a_first"
+        assert seed.session_belief_ids_ordered() == [
+            ("s-2074", "c_last"),
+            ("s-2074", "a_first"),
+            ("s-2074", "b_mid"),
+        ]
+
+        report = write_temporal_spine(seed, new_belief_ids=["b_mid", "c_last", "a_first"])
+        assert report.n_edges_written == 2
+        expected = [
+            ("a_first", "c_last", TEMPORAL_SPINE_EDGE_WEIGHT),
+            ("b_mid", "a_first", TEMPORAL_SPINE_EDGE_WEIGHT),
+        ]
+        assert _spine_edges(seed) == expected
+
+        div_live = spine_divergence(seed)
+        assert div_live.missing_other == 0
+        assert div_live.n_recomputed_only == 0
+        assert div_live.reproduced_share == 1.0
+    finally:
+        seed.close()
+
+    # Clear and rebuild via `aelf spine backfill`, then verify via `aelf spine verify`.
+    assert cli.main(["spine", "clear"], out=io.StringIO()) == 0
+    assert cli.main(["spine", "backfill"], out=io.StringIO()) == 0
+    verify_buf = io.StringIO()
+    assert cli.main(["spine", "verify"], out=verify_buf) == 0
+    verify_out = verify_buf.getvalue()
+    assert "reproduced (eligible) : 2 (100.00% of the 2 fan-in-1 eligible)" in verify_out
+    assert "recomputed-only       : 0" in verify_out
+    assert "other               : 0" in verify_out
+
+    check = MemoryStore(str(db))
+    try:
+        assert _spine_edges(check) == [
+            ("a_first", "c_last", TEMPORAL_SPINE_EDGE_WEIGHT),
+            ("b_mid", "a_first", TEMPORAL_SPINE_EDGE_WEIGHT),
+        ]
+    finally:
+        check.close()
+
+
+def test_no_qualifying_ingest_log_row_gets_no_guessed_link(
+    store: MemoryStore,
+) -> None:
+    """#2074 / ADR 0019 AC2: beliefs lacking a qualifying ingest_log row
+    (missing row or legacy_unknown-only) get no guessed link from either writer.
+    """
+    ts = "2026-06-01T12:00:00Z"
+    _make_belief(
+        store, belief_id="q1", content="qualifying first",
+        session_id="s1", created_at=ts, log_id="01AAAAAAAAAAAAAAAAAAAAAAAA",
+    )
+    _make_belief(
+        store, belief_id="orphan", content="no ingest log row",
+        session_id="s1", created_at=ts, with_log=False,
+    )
+    _make_belief(
+        store, belief_id="synth", content="legacy_unknown synth row only",
+        session_id="s1", created_at=ts, log_id="01BBBBBBBBBBBBBBBBBBBBBBBB",
+        source_kind=INGEST_SOURCE_LEGACY_UNKNOWN,
+    )
+    _make_belief(
+        store, belief_id="q2", content="qualifying second",
+        session_id="s1", created_at=ts, log_id="01CCCCCCCCCCCCCCCCCCCCCCCC",
+    )
+
+    assert store.session_predecessor_id("orphan") is None
+    assert store.session_predecessor_id("synth") is None
+    assert store.session_predecessor_id("q2") == "q1"
+    assert store.session_belief_ids_ordered() == [("s1", "q1"), ("s1", "q2")]
+
+    live_report = write_temporal_spine(store, new_belief_ids=["q1", "orphan", "synth", "q2"])
+    assert live_report.n_edges_written == 1
+    assert _spine_edges(store) == [("q2", "q1", TEMPORAL_SPINE_EDGE_WEIGHT)]
+
+    clear_temporal_spine(store)
+    bf_report = backfill_temporal_spine(store)
+    assert bf_report.n_edges_written == 1
+    assert _spine_edges(store) == [("q2", "q1", TEMPORAL_SPINE_EDGE_WEIGHT)]

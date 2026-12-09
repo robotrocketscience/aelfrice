@@ -624,3 +624,34 @@ def test_wonder_gc_ttl_days_override(_isolated_db: Path) -> None:
     code2, out2 = _run("wonder", "--gc", "--gc-dry-run", "--gc-ttl-days", "3")
     assert code2 == 0
     assert "scanned=1" in out2
+
+
+def test_reason_seeds_independent_of_query_word_order_and_repeats(
+    _isolated_db: Path,
+) -> None:
+    """#2060: two permutations of the same query words (including >3 tied-df
+    tokens and repeated words) produce identical `aelf reason` seeds."""
+    s = MemoryStore(str(_isolated_db))
+    try:
+        for bid, content in (
+            ("b_alpha", "alpha configuration setting"),
+            ("b_bravo", "bravo configuration setting"),
+            ("b_charlie", "charlie configuration setting"),
+            ("b_delta", "delta configuration setting"),
+            ("b_echo", "echo configuration setting"),
+        ):
+            s.insert_belief(_mk_belief(bid, content))
+    finally:
+        s.close()
+
+    code1, out1 = _run("reason", "delta bravo alpha charlie echo", "--json")
+    code2, out2 = _run("reason", "echo charlie alpha bravo delta", "--json")
+    code3, out3 = _run("reason", "delta delta delta bravo alpha charlie echo", "--json")
+    assert code1 == 0 and code2 == 0 and code3 == 0
+
+    seeds1 = [seed["id"] for seed in json.loads(out1)["seeds"]]
+    seeds2 = [seed["id"] for seed in json.loads(out2)["seeds"]]
+    seeds3 = [seed["id"] for seed in json.loads(out3)["seeds"]]
+    assert seeds1 == ["b_alpha", "b_bravo", "b_charlie"]
+    assert seeds2 == seeds1
+    assert seeds3 == seeds1

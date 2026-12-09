@@ -314,9 +314,11 @@ def backfill_temporal_spine(
 
     Existing stores predate the ingest-time writer; the migration story
     cannot be "re-ingest everything". This walks every session's beliefs
-    in ``(created_at, rowid)`` order and links each consecutive pair
+    that carry a qualifying `ingest_log` row in ``(created_at,
+    ingest_log.id, beliefs.id)`` order and links each consecutive pair
     with the same edge the writer would have produced (src = successor,
-    dst = predecessor, weight ``TEMPORAL_SPINE_EDGE_WEIGHT``).
+    dst = predecessor, weight ``TEMPORAL_SPINE_EDGE_WEIGHT``). Beliefs
+    without a qualifying `ingest_log` row are left unlinked (ADR 0019).
 
     **Idempotent** per ``(src, dst, TEMPORAL_NEXT)`` triple: pairs whose
     edge exists are counted and skipped, so re-running after a partial
@@ -400,7 +402,7 @@ def rechain_sessions(
     store: "MemoryStore", session_ids: "Iterable[str]",
 ) -> tuple[int, int]:
     """Rebuild the spine chain of each named session from the current
-    `(created_at, rowid)` order. Returns `(removed, written)`.
+    `(created_at, ingest_log.id, beliefs.id)` order. Returns `(removed, written)`.
 
     For #1660: after `created_at` values change, a session's chain can
     link pairs out of order. Every spine-shaped edge out of a member that

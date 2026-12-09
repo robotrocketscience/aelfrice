@@ -39,6 +39,7 @@ import pytest
 from aelfrice.models import (
     BELIEF_FACTUAL,
     EDGE_TEMPORAL_NEXT,
+    INGEST_SOURCE_TRANSCRIPT,
     LOCK_NONE,
     Belief,
 )
@@ -86,6 +87,14 @@ def _make_belief(
         last_retrieved_at=None,
         session_id=session_id,
     ))
+    if session_id is not None:
+        store.record_ingest(
+            source_kind=INGEST_SOURCE_TRANSCRIPT,
+            raw_text=content,
+            session_id=session_id,
+            ts=created_at,
+            derived_belief_ids=[belief_id],
+        )
 
 
 # ---------------------------------------------------------------------------

@@ -171,14 +171,19 @@ class OnboardPair:
     """One candidate pair for the host to label with an edge kind.
 
     Each end is a sentence `index` from the session (an `int`) or the id
-    of a belief already in the store (a `str`). The texts ride along so
-    the labeler needs nothing else.
+    of a belief already in the store (a `str`). The texts, sources, and
+    optional ISO-8601 timestamps ride along so the labeler can verify
+    whether chronology establishes `replaces` (#2096).
     """
 
     src: int | str
     dst: int | str
     src_text: str
     dst_text: str
+    src_source: str | None = None
+    dst_source: str | None = None
+    src_date: str | None = None
+    dst_date: str | None = None
 
 
 @dataclass(frozen=True)
@@ -375,6 +380,19 @@ def _present_belief(store: "MemoryStore", text: str, bid: str) -> Belief | None:
     )
 
 
+def _parse_iso_timestamp(ts: str | None) -> datetime | None:
+    """Parse an ISO-8601 timestamp into UTC for chronological pair comparison."""
+    if not ts:
+        return None
+    try:
+        dt = datetime.fromisoformat(ts)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
 @dataclass(frozen=True)
 class _PoolItem:
     """One pair end: a pending sentence (`ref` is its index) or a stored,
@@ -383,6 +401,7 @@ class _PoolItem:
     ref: int | str
     text: str
     source: str
+    commit_date: str | None = None
 
 
 @dataclass
@@ -441,7 +460,14 @@ def _scan_pool(
                 and present.id not in seen_stored
             ):
                 seen_stored.add(present.id)
-                pool.stored.append(_PoolItem(present.id, present.content, c.source))
+                pool.stored.append(
+                    _PoolItem(
+                        present.id,
+                        present.content,
+                        c.source,
+                        commit_date=present.created_at or c.commit_date,
+                    )
+                )
             continue
         if bid in rejected_ids:
             pool.n_already_rejected += 1
@@ -511,14 +537,34 @@ def select_candidate_pairs(
                 a, b = items[i], items[j]
                 if hashes[i] == hashes[j] or _hash_pair_key(hashes[i], hashes[j]) in labeled:
                     continue
-                pairs.append(OnboardPair(a.ref, b.ref, a.text, b.text))
+                dt_a = _parse_iso_timestamp(a.commit_date)
+                dt_b = _parse_iso_timestamp(b.commit_date)
+                if dt_a is not None and dt_b is not None and dt_b > dt_a:
+                    src_item, dst_item = b, a
+                else:
+                    src_item, dst_item = a, b
+                pairs.append(
+                    OnboardPair(
+                        src_item.ref,
+                        dst_item.ref,
+                        src_item.text,
+                        dst_item.text,
+                        src_source=src_item.source,
+                        dst_source=dst_item.source,
+                        src_date=src_item.commit_date,
+                        dst_date=dst_item.commit_date,
+                    )
+                )
                 per_item[i] += 1
                 per_item[j] += 1
     return pairs
 
 
 def _pool_pairs(store: "MemoryStore", pool: _Pool) -> list[OnboardPair]:
-    items = [_PoolItem(s.index, s.text, s.source) for s in pool.pending] + pool.stored
+    items = [
+        _PoolItem(s.index, s.text, s.source, commit_date=s.commit_date)
+        for s in pool.pending
+    ] + pool.stored
     return select_candidate_pairs(items, store.list_onboard_pair_label_keys())
 
 

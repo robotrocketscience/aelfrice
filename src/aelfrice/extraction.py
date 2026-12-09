@@ -40,6 +40,14 @@ CODE_FENCE_RE: re.Pattern[str] = re.compile(
 # Minimum character length for a sentence fragment to be kept.
 _MIN_LEN: int = 10
 
+# Bare leading correction announcement ("No.", "No!", "Nope.", "Nope!") that
+# sentence splitting cuts from the rule immediately after it (#2066). Joining
+# it onto the following sentence preserves `announces_correction` for transcript
+# ingest, matching onboarding.
+_BARE_ANNOUNCEMENT_LEAD_RE: re.Pattern[str] = re.compile(
+    r"^(?:no|nope)[.!]+$", re.IGNORECASE
+)
+
 _CODE_SPAN_RE: re.Pattern[str] = re.compile(r"`[^`]*`")
 _URL_RE: re.Pattern[str] = re.compile(r"https?://\S+")
 
@@ -232,8 +240,12 @@ def sentence_forms(text: str) -> list[SentenceForms]:
     # always the stand-in for the next held span, even in a discarded fragment.
     spans = iter(held)
     forms: list[SentenceForms] = []
+    pending_lead: str | None = None
     # Step 4: split on newlines first
     for line in cleaned.splitlines():
+        if not line.strip() and _HOLD not in line:
+            pending_lead = None
+            continue
         # Step 5: within each line, split on sentence-ending punctuation followed
         # by space. The stop stays with the preceding sentence, and a span in the
         # whitespace goes with the following one.
@@ -243,8 +255,24 @@ def sentence_forms(text: str) -> list[SentenceForms]:
             line,
         ).split("\n")
         for part in parts:
-            holed = part.replace(_HOLD, " ").strip()
-            whole = re.sub(_HOLD, lambda _: next(spans), part).strip()
+            if not part.strip() and _HOLD not in part:
+                continue
+            if _HOLD not in part and _BARE_ANNOUNCEMENT_LEAD_RE.match(part.strip()):
+                stripped_lead = part.strip()
+                pending_lead = (
+                    f"{pending_lead} {stripped_lead}"
+                    if pending_lead is not None
+                    else stripped_lead
+                )
+                continue
+            combined = (
+                f"{pending_lead} {part.lstrip(' \t')}"
+                if pending_lead is not None
+                else part
+            )
+            pending_lead = None
+            holed = combined.replace(_HOLD, " ").strip()
+            whole = re.sub(_HOLD, lambda _: next(spans), combined).strip()
             # Step 6: discard fragments under 10 characters
             if len(holed) >= _MIN_LEN:
                 forms.append(SentenceForms(holed, whole))

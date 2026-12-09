@@ -546,3 +546,128 @@ def test_onboard_check_on_readonly_store_and_frozen_wal_folder(tmp_path: Path) -
         store_dir5.chmod(0o755)
         for child in store_dir5.iterdir():
             child.chmod(0o644)
+
+
+# --- #2096: onboard pair chronology / textual-order guard for replaces ------
+
+
+@pytest.mark.source_scan
+@pytest.mark.timeout(60)
+def test_onboard_md_requires_chronology_or_textual_evidence_for_replaces() -> None:
+    """#2096: onboard.md forbids guessing `replaces` when timestamps/text tie."""
+    repo_root = Path(__file__).resolve().parents[1]
+    text = (repo_root / "src" / "aelfrice" / "slash_commands" / "onboard.md").read_text(
+        encoding="utf-8",
+    )
+    assert "src_date" in text and "dst_date" in text
+    assert "src_source" in text and "dst_source" in text
+    lower = text.lower()
+    assert "only when chronology" in lower
+    assert "missing or tied" in lower
+    assert "relates_to" in text and "contradicts" in text
+
+
+def test_select_candidate_pairs_orients_by_chronology_and_emits_metadata() -> None:
+    """#2096: strict timestamp difference orients newer->older and emits dates/sources;
+    tied or missing timestamps preserve deterministic order without inventing order."""
+    from aelfrice.classification import (
+        _PoolItem,  # pyright: ignore[reportPrivateUsage]
+        select_candidate_pairs,
+    )
+
+    # Chronological difference: item at index 1 is strictly newer than item at index 0,
+    # regardless of content_hash order.
+    older = _PoolItem(
+        ref=0,
+        text="Frobnicator persistence originally used sqlite storage engine.",
+        source="transcript:session.jsonl",
+        commit_date="2026-01-01T00:00:00Z",
+    )
+    newer = _PoolItem(
+        ref=1,
+        text="Frobnicator persistence later migrated to postgres storage engine.",
+        source="transcript:session.jsonl",
+        commit_date="2026-06-01T00:00:00Z",
+    )
+    for items in ([older, newer], [newer, older]):
+        pairs = select_candidate_pairs(items, set())
+        assert len(pairs) == 1
+        p = pairs[0]
+        assert p.src == 1 and p.dst == 0
+        assert p.src_date == "2026-06-01T00:00:00Z"
+        assert p.dst_date == "2026-01-01T00:00:00Z"
+        assert p.src_source == "transcript:session.jsonl"
+        assert p.dst_source == "transcript:session.jsonl"
+
+    # Tied timestamps: emitted metadata exposes the tie (src_date == dst_date).
+    tie_a = _PoolItem(
+        ref=0,
+        text="Frobnicator persistence originally used sqlite storage engine.",
+        source="doc:README.md:p0",
+        commit_date="2026-03-01T00:00:00Z",
+    )
+    tie_b = _PoolItem(
+        ref=1,
+        text="Frobnicator persistence later migrated to postgres storage engine.",
+        source="doc:README.md:p1",
+        commit_date="2026-03-01T00:00:00Z",
+    )
+    tied_pairs = select_candidate_pairs([tie_a, tie_b], set())
+    assert len(tied_pairs) == 1
+    tp = tied_pairs[0]
+    assert tp.src_date == tp.dst_date == "2026-03-01T00:00:00Z"
+    assert {tp.src_source, tp.dst_source} == {"doc:README.md:p0", "doc:README.md:p1"}
+
+    # Missing timestamp on one or both ends: emitted metadata exposes None.
+    undated = _PoolItem(
+        ref=2,
+        text="Frobnicator persistence also supports memory storage engine.",
+        source="doc:README.md:p2",
+        commit_date=None,
+    )
+    mixed_pairs = select_candidate_pairs([tie_a, undated], set())
+    assert len(mixed_pairs) == 1
+    mp = mixed_pairs[0]
+    assert None in (mp.src_date, mp.dst_date)
+
+
+@pytest.mark.timeout(120)
+def test_emit_candidates_includes_pair_chronology_metadata_for_transcripts(
+    tmp_path: Path,
+) -> None:
+    """#2096: CLI `--emit-candidates --yes` exposes src_date/dst_date/src_source/dst_source."""
+    (tmp_path / "home").mkdir(parents=True, exist_ok=True)
+    repo = tmp_path / "repo"
+    repo.mkdir(parents=True, exist_ok=True)
+    # Two transcript turns with distinct timestamps sharing rare term 'frobnicator'.
+    turns = [
+        {
+            "role": "user",
+            "text": "The frobnicator worker writes checkpoint files to local disk.",
+            "session_id": "s-2096",
+            "ts": "2026-01-10T00:00:00Z",
+        },
+        {
+            "role": "user",
+            "text": "The frobnicator worker writes checkpoint files to object storage.",
+            "session_id": "s-2096",
+            "ts": "2026-05-10T00:00:00Z",
+        },
+    ]
+    (repo / "turns.jsonl").write_text(
+        "\n".join(json.dumps(t) for t in turns) + "\n",
+        encoding="utf-8",
+    )
+    payload = _emit(tmp_path, repo)
+    matching = [
+        p for p in payload["pairs"]
+        if "frobnicator" in p["src_text"] and "frobnicator" in p["dst_text"]
+    ]
+    assert len(matching) == 1
+    pair = matching[0]
+    assert pair["src_date"] == "2026-05-10T00:00:00Z"
+    assert pair["dst_date"] == "2026-01-10T00:00:00Z"
+    assert pair["src_source"] == "transcript:turns.jsonl"
+    assert pair["dst_source"] == "transcript:turns.jsonl"
+    assert "object storage" in pair["src_text"]
+    assert "local disk" in pair["dst_text"]

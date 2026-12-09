@@ -4951,7 +4951,7 @@ class MemoryStore:
     def _fts5_rarest_tokens(
         self, tokens: list[str], keep: int,
     ) -> list[str] | None:
-        """The `keep` rarest of `tokens`, ascending by document frequency.
+        """The `keep` rarest of `tokens`, ascending by `(document_frequency, token)`.
 
         Rarity is measured on the terms FTS5 derives from each token, but
         the returned values are the **original** tokens: re-emitting a
@@ -4960,6 +4960,11 @@ class MemoryStore:
         to something else (`abus` -> `abu`), and those documents would
         silently stop matching.
 
+        Repeated tokens are deduplicated before probing so duplicate words
+        in a query cannot fill the `keep`-term cut, and ties on document
+        frequency break lexicographically on `token` so the cut is
+        independent of query word order (#2060).
+
         Tokens that index no terms at all are dropped: a term absent from
         the index matches nothing, so ORing it in is pure cost. Returns
         None when the probe is unavailable or nothing resolved, which
@@ -4967,11 +4972,12 @@ class MemoryStore:
         """
         if not self._ensure_fts5_query_probe():
             return None
+        unique_tokens = list(dict.fromkeys(tokens))
         try:
             self._conn.execute("DELETE FROM temp.fts5_probe_1177")
             self._conn.executemany(
                 "INSERT INTO temp.fts5_probe_1177(rowid, t) VALUES (?, ?)",
-                list(enumerate(tokens)),
+                list(enumerate(unique_tokens)),
             )
             # One round trip: the instance vocab's `doc` is the rowid we
             # just assigned, so it maps each term back to its token.
@@ -4981,7 +4987,7 @@ class MemoryStore:
             ):
                 terms_for.setdefault(int(row["doc"]), []).append(str(row["term"]))
             ranked: list[tuple[int, str]] = []
-            for idx, token in enumerate(tokens):
+            for idx, token in enumerate(unique_tokens):
                 freqs = [
                     int(r["doc"])
                     for term in terms_for.get(idx, ())
@@ -4999,7 +5005,7 @@ class MemoryStore:
             return None
         if not ranked:
             return None
-        ranked.sort(key=lambda pair: pair[0])
+        ranked.sort(key=lambda pair: (pair[0], pair[1]))
         return [token for _, token in ranked[:keep]]
 
     def _fts5_match_expression(
@@ -5031,11 +5037,11 @@ class MemoryStore:
         Empty / whitespace-only input returns the empty string, matching
         `_escape_fts5_query`; callers treat that as "no match".
         """
-        tokens = [t for t in query.split() if t]
+        tokens = list(dict.fromkeys(t for t in query.split() if t))
         if not tokens:
             return ""
         if len(tokens) <= keep:
-            return _escape_fts5_query_disjunctive(query)
+            return " OR ".join(_quote_fts5_token(t) for t in tokens)
         rarest = self._fts5_rarest_tokens(tokens, keep)
         if rarest is None:
             return _escape_fts5_query_disjunctive(query)
@@ -8831,52 +8837,121 @@ class MemoryStore:
     def session_predecessor_id(self, belief_id: str) -> str | None:
         """Id of the belief immediately before `belief_id` in its session.
 
-        Ordering is `(created_at, rowid)` — creation time, with insertion
-        order as the tie-break for identical timestamps. Returns None when
-        the belief does not exist, carries a NULL `session_id`, or is the
-        first belief of its session. Soft-deleted (`valid_to` set) beliefs
-        are eligible predecessors — spine chain integrity must survive GC
-        (#1064; skip-but-continue happens at traversal time, not here).
+        Ordering is `(created_at, ingest_log.id, beliefs.id)` — creation time,
+        with the belief's earliest qualifying `ingest_log` ULID (excluding
+        `legacy_unknown` synth rows) as the durable tie-break and `beliefs.id`
+        breaking any remaining tie, matching `spine_recompute.py` and ADR 0019
+        (#2074). Returns None when the belief does not exist, carries a NULL or
+        empty `session_id`, has no qualifying `ingest_log` row (never guess a
+        link), or is the first qualifying belief of its session. Soft-deleted
+        (`valid_to` set) beliefs are eligible predecessors — spine chain
+        integrity must survive GC (#1064; skip-but-continue happens at traversal
+        time, not here).
 
         Consumer: the #1064 temporal-spine writer
-        (`aelfrice.temporal_spine.write_temporal_spine`) and the
-        `aelf spine backfill` path. Uses `idx_beliefs_session`, so the
-        lookup is O(log n) per call.
+        (`aelfrice.temporal_spine.write_temporal_spine`). Uses
+        `idx_beliefs_session` for the session lookup.
         """
-        cur = self._conn.execute(
-            """
-            SELECT b2.id
-            FROM beliefs AS b1
-            JOIN beliefs AS b2
-              ON b2.session_id = b1.session_id
-            WHERE b1.id = ?
-              AND b1.session_id IS NOT NULL
-              AND (b2.created_at < b1.created_at
-                   OR (b2.created_at = b1.created_at
-                       AND b2.rowid < b1.rowid))
-            ORDER BY b2.created_at DESC, b2.rowid DESC
-            LIMIT 1
-            """,
+        row = self._conn.execute(
+            "SELECT session_id, created_at FROM beliefs WHERE id = ?",
             (belief_id,),
-        )
-        row = cur.fetchone()
-        return str(row["id"]) if row is not None else None
+        ).fetchone()
+        if row is None:
+            return None
+        session_id = row["session_id"]
+        if not session_id:
+            return None
+        created_at = str(row["created_at"])
+
+        peer_rows = self._conn.execute(
+            "SELECT id, created_at FROM beliefs "
+            "WHERE session_id = ? AND created_at <= ?",
+            (str(session_id), created_at),
+        ).fetchall()
+        if len(peer_rows) <= 1:
+            return None
+
+        peer_ids = [str(r["id"]) for r in peer_rows]
+        if belief_id not in peer_ids:
+            return None
+
+        log_rows = self._conn.execute(
+            """
+            SELECT je.value AS belief_id, MIN(il.id) AS log_id
+            FROM ingest_log AS il
+            JOIN json_each(
+                CASE
+                    WHEN json_valid(il.derived_belief_ids)
+                     AND json_type(il.derived_belief_ids) = 'array'
+                    THEN il.derived_belief_ids
+                    ELSE '[]'
+                END
+            ) AS je
+            WHERE il.derived_belief_ids IS NOT NULL
+              AND il.source_kind != ?
+              AND je.value IN (SELECT p.value FROM json_each(?) AS p)
+            GROUP BY je.value
+            """,
+            (INGEST_SOURCE_LEGACY_UNKNOWN, json.dumps(peer_ids)),
+        ).fetchall()
+        log_keys = {str(r["belief_id"]): str(r["log_id"]) for r in log_rows}
+
+        target_log_id = log_keys.get(belief_id)
+        if target_log_id is None:
+            return None
+
+        target_key = (created_at, target_log_id, belief_id)
+        best_key: tuple[str, str, str] | None = None
+        best_id: str | None = None
+        for r in peer_rows:
+            pid = str(r["id"])
+            if pid == belief_id:
+                continue
+            plog = log_keys.get(pid)
+            if plog is None:
+                continue
+            pkey = (str(r["created_at"]), plog, pid)
+            if pkey < target_key and (best_key is None or pkey > best_key):
+                best_key = pkey
+                best_id = pid
+        return best_id
 
     def session_belief_ids_ordered(self) -> list[tuple[str, str]]:
-        """All `(session_id, belief_id)` pairs with a non-NULL session,
-        ordered by `(session_id, created_at, rowid)`.
+        """All `(session_id, belief_id)` pairs with a non-empty session and a
+        qualifying `ingest_log` row, ordered by
+        `(session_id, created_at, ingest_log.id, beliefs.id)` (#2074).
 
-        Consecutive rows within one session are exactly the pairs the
-        #1064 temporal-spine chain links. Consumer: `aelf spine backfill`
-        (`aelfrice.temporal_spine.backfill_temporal_spine`).
+        Beliefs with no qualifying `ingest_log` row (or only `legacy_unknown`
+        rows) are omitted so repairs and backfills never invent guessed links
+        (ADR 0019). Consecutive rows within one session are exactly the pairs
+        the #1064 temporal-spine chain links. Consumer: `aelf spine backfill`
+        (`aelfrice.temporal_spine.backfill_temporal_spine`) and
+        `rechain_sessions`.
         """
         cur = self._conn.execute(
             """
-            SELECT session_id, id
-            FROM beliefs
-            WHERE session_id IS NOT NULL
-            ORDER BY session_id, created_at, rowid
-            """
+            WITH qualifying_logs AS (
+                SELECT je.value AS belief_id, MIN(il.id) AS log_id
+                FROM ingest_log AS il
+                JOIN json_each(
+                    CASE
+                        WHEN json_valid(il.derived_belief_ids)
+                         AND json_type(il.derived_belief_ids) = 'array'
+                        THEN il.derived_belief_ids
+                        ELSE '[]'
+                    END
+                ) AS je
+                WHERE il.derived_belief_ids IS NOT NULL
+                  AND il.source_kind != ?
+                GROUP BY je.value
+            )
+            SELECT b.session_id, b.id
+            FROM beliefs AS b
+            JOIN qualifying_logs AS ql ON ql.belief_id = b.id
+            WHERE b.session_id IS NOT NULL AND b.session_id != ''
+            ORDER BY b.session_id ASC, b.created_at ASC, ql.log_id ASC, b.id ASC
+            """,
+            (INGEST_SOURCE_LEGACY_UNKNOWN,),
         )
         return [(str(r["session_id"]), str(r["id"])) for r in cur.fetchall()]
 
