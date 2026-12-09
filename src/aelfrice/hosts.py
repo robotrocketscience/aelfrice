@@ -55,7 +55,10 @@ def resolve_hook_host(
 
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--host", choices=SUPPORTED_HOSTS, default=DEFAULT_HOST)
-    ns = parser.parse_args(raw_argv)
+    if argv is None:
+        ns, _ = parser.parse_known_args(raw_argv)
+    else:
+        ns = parser.parse_args(raw_argv)
     return cast(str, ns.host)
 
 

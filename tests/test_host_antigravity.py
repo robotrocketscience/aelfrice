@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import re
+import sys
 from pathlib import Path
 
 import pytest
@@ -869,3 +871,45 @@ def test_antigravity_search_web_invoke_subagent_and_transcript_logger_parity(
     broken = doctor_antigravity(hooks_file.parent)
     assert "PreToolUse:aelf-agent-context-hook" in broken.missing_handlers
     assert "PreInvocation:aelf-transcript-logger" in broken.missing_handlers
+
+
+def test_resolve_hook_host_ignores_positional_argv_and_hook_states_antigravity_opt_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Implicit sys.argv fallback ignores positional script args, and Antigravity
+    rows do not keep H06/H10 set on when only Claude is opted out and Antigravity
+    hooks are absent (#2135)."""
+    from aelfrice import feature_status
+    from aelfrice.hosts import resolve_hook_host
+
+    monkeypatch.setattr(sys, "argv", ["script", "/tmp/reads", "a", "2.0", "15.0"])
+    assert resolve_hook_host(None) == "claude"
+    monkeypatch.setattr(
+        sys, "argv", ["script", "--host", "antigravity", "/tmp/reads", "a"],
+    )
+    assert resolve_hook_host(None) == "antigravity"
+
+    home = tmp_path / "home"
+    (home / ".aelfrice").mkdir(parents=True)
+    (home / ".aelfrice" / "opt-out-hooks.json").write_text(
+        json.dumps({"opt_out_hosts": ["claude"]}),
+        encoding="utf-8",
+    )
+    ag_hooks = home / ".gemini" / "config" / "hooks.json"
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("AELFRICE_ANTIGRAVITY_HOME", str(ag_hooks.parent))
+    monkeypatch.setenv("AELFRICE_CODEX_HOME", str(home / ".codex"))
+
+    states_absent = feature_status.hook_states(
+        tmp_path, home, os.environ, project=tmp_path,
+    )
+    assert states_absent["H06"] == (False, False)
+    assert states_absent["H10"] == (False, False)
+
+    install_antigravity_hooks(ag_hooks)
+    states_present = feature_status.hook_states(
+        tmp_path, home, os.environ, project=tmp_path,
+    )
+    assert states_present["H06"] == (True, True)
+    assert states_present["H10"] == (True, True)
+

@@ -1015,16 +1015,28 @@ _ANTIGRAVITY_ROW_SPEC: Final[Mapping[str, tuple[str, str]]] = {
 }
 
 
+def _antigravity_enabled(ag_doc: Mapping[str, Any]) -> bool:
+    entry = ag_doc.get("aelfrice")
+    return isinstance(entry, dict) and cast(dict[str, Any], entry).get("enabled") is not False
+
+
+def _antigravity_hooks_doc() -> dict[str, Any]:
+    from aelfrice.host_antigravity import AntigravityHomeError, antigravity_hooks_path
+
+    try:
+        return _read_json_file(antigravity_hooks_path())
+    except (AntigravityHomeError, OSError):
+        return {}
+
+
 def _antigravity_row_present(ag_doc: Mapping[str, Any], row: str) -> bool:
     spec = _ANTIGRAVITY_ROW_SPEC.get(row)
     if spec is None or not ag_doc:
         return False
+    if not _antigravity_enabled(ag_doc):
+        return False
     entry = ag_doc.get("aelfrice")
-    if not isinstance(entry, dict):
-        return False
     ed = cast(dict[str, Any], entry)
-    if ed.get("enabled") is False:
-        return False
     event, script = spec
     raw_items = ed.get(event)
     if not isinstance(raw_items, list):
@@ -1055,7 +1067,6 @@ def registration(start: Path | None, home: Path) -> dict[str, bool]:
     entry that host's installer writes for the row is present. With no
     working folder (`start` None), the project settings file and the git
     hook read as not there."""
-    from aelfrice.host_antigravity import AntigravityHomeError, antigravity_hooks_path
     from aelfrice.host_codex import CodexHomeError, codex_hooks_path
 
     claude = [_read_json_file(home / ".claude" / "settings.json")]
@@ -1065,10 +1076,7 @@ def registration(start: Path | None, home: Path) -> dict[str, bool]:
         codex = [_read_json_file(codex_hooks_path())]
     except (CodexHomeError, OSError):
         codex = []
-    try:
-        antigravity = _read_json_file(antigravity_hooks_path())
-    except (AntigravityHomeError, OSError):
-        antigravity = {}
+    antigravity = _antigravity_hooks_doc()
     claude_entries, codex_entries = host_entries()
     out: dict[str, bool] = {}
     for row in HOOK_ROWS:
@@ -1083,11 +1091,11 @@ def registration(start: Path | None, home: Path) -> dict[str, bool]:
     return out
 
 
-def _hosts_installing(row: str) -> frozenset[str]:
+def _hosts_installing(row: str, *, antigravity_active: bool = False) -> frozenset[str]:
     hosts = {_HOST_CLAUDE}
     if row in host_entries()[1]:
         hosts.add(_HOST_CODEX)
-    if row in _ANTIGRAVITY_ROW_SPEC:
+    if antigravity_active and row in _ANTIGRAVITY_ROW_SPEC:
         hosts.add(_HOST_ANTIGRAVITY)
     return frozenset(hosts)
 
@@ -1101,9 +1109,13 @@ def hook_states(start: Path, home: Path, env: Mapping[str, str], *,
     can't be read."""
     names, hosts = _opt_outs(home)
     reg = registration(project, home)
+    ag_active = _antigravity_enabled(_antigravity_hooks_doc())
     out: dict[str, tuple[bool, bool]] = {}
     for row in HOOK_ROWS:
-        listed = OPT_OUT_NAMES.get(row) in names or _hosts_installing(row) <= hosts
+        listed = (
+            OPT_OUT_NAMES.get(row) in names
+            or _hosts_installing(row, antigravity_active=ag_active) <= hosts
+        )
         out[row] = (_hook_set_on(row, start, env) and not listed, reg[row])
     return out
 
