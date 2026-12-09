@@ -34,6 +34,7 @@ from aelfrice.models import (
     Belief,
 )
 from aelfrice.store import MemoryStore
+from tests.core_evidence import record_core_evidence
 
 _BUDGET_RE = re.compile(r'<retrieved-beliefs\b[^>]*\bbudget_used="(\d+)/(\d+)"')
 _BELIEF_ID_RE = re.compile(r'<belief\b[^>]*\bid="([^"]+)"')
@@ -477,6 +478,7 @@ def test_post_compaction_restores_locks_then_core_then_bounded_rebuild(
         store.insert_belief(
             _mk_belief("C000000000000001", "Core architecture note unrelated to turns.", alpha=5.0, beta=1.0)
         )
+        record_core_evidence(store, "C000000000000001")
         store.insert_belief(
             _mk_belief("S000000000000001", "Session note about audit row.", alpha=1.0, beta=1.0, session_id="s1")
         )

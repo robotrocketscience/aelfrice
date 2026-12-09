@@ -6,7 +6,7 @@ Beta(9, 0.5). Both clear the arm's mean (2/3) and mass (4) thresholds on
 insert, so before this change every such row entered `aelf core` with no
 evidence. The arm now also needs `CORE_MIN_POSTERIOR_FEEDBACK_EVENTS`
 feedback rows that moved the posterior: a source outside
-`EXPOSURE_ONLY_FEEDBACK_SOURCES` and a non-zero valence.
+`store._NON_POSTERIOR_FEEDBACK_SOURCES` and a non-zero valence.
 
 The three copies of the rule are pinned together: `aelf core` (cli), the
 SessionStart `<core>` lane (`hook._belief_qualifies_core`), and the
@@ -233,3 +233,42 @@ def test_session_start_core_lane_needs_the_events(
         s.close()
     assert f'id="{_CORRECTION}"' in block
     assert f'id="{_FACTUAL}"' not in block
+
+
+def test_retire_and_restore_do_not_satisfy_core_gate(isolated_db: Path) -> None:
+    """Issue #2135 Bug #3: retire (-1.0) + restore (+1.0) leave alpha/beta
+    unchanged and must not satisfy the 2-event posterior feedback gate."""
+    _seed(isolated_db)
+    assert main(argv=["retire", _FACTUAL], out=io.StringIO()) == 0
+    assert main(argv=["restore", _FACTUAL], out=io.StringIO()) == 0
+    s = MemoryStore(str(isolated_db))
+    try:
+        b = s.get_belief(_FACTUAL)
+        assert b is not None
+        assert (b.alpha, b.beta) == (3.0, 1.0)
+        assert s.posterior_feedback_counts() == {}
+    finally:
+        s.close()
+    assert _core_ids() == []
+
+
+def test_lifecycle_audit_sources_excluded_from_posterior_feedback_counts(
+    isolated_db: Path,
+) -> None:
+    """All _NON_POSTERIOR_FEEDBACK_SOURCES are excluded even at non-zero valence,
+    and the fire-census SQL probe list stays pinned to _NON_POSTERIOR_FEEDBACK_SOURCES."""
+    from aelfrice.store import _NON_POSTERIOR_FEEDBACK_SOURCES  # pyright: ignore[reportPrivateUsage]
+    from benchmarks.real_store_fire_census.probes_locks_core_federation import (
+        _NON_POSTERIOR_SOURCES,
+    )
+
+    assert set(_NON_POSTERIOR_SOURCES) == set(_NON_POSTERIOR_FEEDBACK_SOURCES)
+    _seed(isolated_db)
+    s = MemoryStore(str(isolated_db))
+    try:
+        for source in sorted(_NON_POSTERIOR_FEEDBACK_SOURCES):
+            s.insert_feedback_event(_FACTUAL, 1.0, source, _TS)
+        assert s.posterior_feedback_counts() == {}
+    finally:
+        s.close()
+    assert _core_ids() == []

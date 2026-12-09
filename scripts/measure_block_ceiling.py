@@ -991,7 +991,12 @@ def _cadence_fire() -> str:
             "[phantom_generation]\n"
             "enabled = true\n"
             "[phantom_promotion]\n"
-            "enabled = true\n",
+            "enabled = true\n"
+            # Core evidence rows flip has_confidence_moved() (#2042); keep
+            # exploration off here so cadence_payload measures the four named
+            # writers without changing the published #1560 figures.
+            "[retrieval]\n"
+            "exploration_enabled = false\n",
             encoding="utf-8",
         )
         # The session ring UPS-side cadence reads its `fire_idx` from. `k`

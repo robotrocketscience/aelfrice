@@ -31,6 +31,7 @@ from aelfrice.models import (
     Belief,
 )
 from aelfrice.store import MemoryStore
+from tests.core_evidence import record_core_evidence_for_store
 
 pytestmark = pytest.mark.timeout(60)
 
@@ -97,6 +98,7 @@ def test_session_start_emits_locks_then_trusted_by_posterior(
         store.insert_belief(_mk("T_HIGH", "high confidence fact", alpha=9.0, beta=1.0))
         store.insert_belief(_mk("T_MID", "medium confidence fact", alpha=4.0, beta=1.0))
         store.insert_belief(_mk("LOW", "unconfirmed low posterior fact", alpha=1.0, beta=1.0))
+        record_core_evidence_for_store(store)
     finally:
         store.close()
 
@@ -117,6 +119,7 @@ def test_session_start_emits_trusted_without_locks(
     store = MemoryStore(str(db))
     try:
         store.insert_belief(_mk("T1", "confirmed standalone rule", alpha=5.0, beta=1.0))
+        record_core_evidence_for_store(store)
     finally:
         store.close()
 
@@ -153,6 +156,7 @@ def test_session_start_includes_corroborated_beliefs_and_honors_core_gate(
             batch_id=None,
             labeled_at="2026-08-03T10:00:00+00:00",
         )
+        record_core_evidence_for_store(store)
     finally:
         store.close()
 
@@ -177,6 +181,7 @@ def test_session_start_budget_ceiling_and_audit_exclude_dropped_trusted(
                     beta=1.0,
                 )
             )
+        record_core_evidence_for_store(store)
     finally:
         store.close()
 
@@ -213,6 +218,7 @@ def test_session_start_compact_emits_locks_then_core_section(
     try:
         store.insert_belief(_mk("L1", "locked rule", locked=True))
         store.insert_belief(_mk("T1", "high confidence fact", alpha=9.0, beta=1.0))
+        record_core_evidence_for_store(store)
     finally:
         store.close()
 
@@ -248,6 +254,7 @@ def test_session_start_marks_speculative_trusted_belief(
                 origin=ORIGIN_AGENT_INFERRED,
             )
         )
+        record_core_evidence_for_store(store)
     finally:
         store.close()
 
@@ -273,6 +280,7 @@ def test_session_start_default_core_budget_packs_highest_posterior_first(
                     beta=1.0,
                 )
             )
+        record_core_evidence_for_store(store)
     finally:
         store.close()
 
@@ -327,6 +335,7 @@ def test_session_start_trusted_respects_project_context_and_locks_first_order(
                 project_context="proj-b",
             )
         )
+        record_core_evidence_for_store(store)
     finally:
         store.close()
 
@@ -351,6 +360,7 @@ def test_session_start_trusted_respects_session_exclusions(
         store.insert_belief(_mk("L1", "locked rule", locked=True))
         store.insert_belief(_mk("C_KEEP", "kept trusted memory", alpha=9.0, beta=1.0))
         store.insert_belief(_mk("C_EXCL", "excluded secret memory", alpha=10.0, beta=1.0))
+        record_core_evidence_for_store(store)
     finally:
         store.close()
 

@@ -189,6 +189,7 @@ def _arm(
     recap: bool,
     ceiling: int | None,
     n_locks: int = _LOCKS,
+    session_id: str | None = None,
 ) -> tuple[str, str]:
     """One first-prompt fire against a store seeded for this arm alone.
 
@@ -215,7 +216,7 @@ def _arm(
         _write_recap(work, db)
     sout, serr = io.StringIO(), io.StringIO()
     payload = json.dumps({
-        "session_id": f"resume-{name}",
+        "session_id": session_id or f"resume-{name}",
         "transcript_path": "/dev/null",
         "cwd": str(work),
         "hook_event_name": "UserPromptSubmit",
@@ -433,11 +434,11 @@ def test_the_recap_costs_the_envelope_no_prompt_matched_belief(
     """
     control, _ = _arm(
         tmp_path, monkeypatch, name="control", recap=False, ceiling=None,
-        n_locks=_LOCKS_UNDER_PAYLOAD_BOUND,
+        n_locks=_LOCKS_UNDER_PAYLOAD_BOUND, session_id="resume-same",
     )
     with_recap, err = _arm(
         tmp_path, monkeypatch, name="recap", recap=True, ceiling=None,
-        n_locks=_LOCKS_UNDER_PAYLOAD_BOUND,
+        n_locks=_LOCKS_UNDER_PAYLOAD_BOUND, session_id="resume-same",
     )
     assert _RESUME_OPEN not in control
     assert "dropped" in err, err

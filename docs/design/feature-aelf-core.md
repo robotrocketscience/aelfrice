@@ -43,7 +43,9 @@ Later changes to this definition:
 - The high-posterior arm also needs at least `MIN_FEEDBACK_EVENTS` (default
   2, `models.CORE_MIN_POSTERIOR_FEEDBACK_EVENTS`) feedback events that moved
   the posterior: a `feedback_history` row whose source is outside
-  `EXPOSURE_ONLY_FEEDBACK_SOURCES` and whose valence is non-zero. The
+  `store._NON_POSTERIOR_FEEDBACK_SOURCES` (exposure-only and
+  lifecycle-audit sources such as `user_retired` and `user_restored`)
+  and whose valence is non-zero. The
   defaults below assume every belief starts at Beta(1,1). It doesn't: ingest
   stamps the type prior, and user-sourced rows get it undeflated, so a
   `factual` row starts at Beta(3,1) and a `correction` or `requirement` at

@@ -6016,16 +6016,16 @@ class MemoryStore:
 
         The core posterior arm's evidence count
         (`CORE_MIN_POSTERIOR_FEEDBACK_EVENTS`). A row counts when its
-        source is outside `EXPOSURE_ONLY_FEEDBACK_SOURCES` and its valence
-        is non-zero. A belief with no such row is absent.
+        source is outside `_NON_POSTERIOR_FEEDBACK_SOURCES` and its
+        valence is non-zero. A belief with no such row is absent.
         """
-        exposure_only_json = json.dumps(sorted(EXPOSURE_ONLY_FEEDBACK_SOURCES))
+        non_posterior_json = json.dumps(sorted(_NON_POSTERIOR_FEEDBACK_SOURCES))
         cur = self._conn.execute(
             "SELECT belief_id, COUNT(*) FROM feedback_history "
             "WHERE valence != 0 "
             "AND source NOT IN (SELECT je.value FROM json_each(?) je) "
             "GROUP BY belief_id",
-            (exposure_only_json,),
+            (non_posterior_json,),
         )
         return {str(r[0]): int(r[1]) for r in cur.fetchall()}
 

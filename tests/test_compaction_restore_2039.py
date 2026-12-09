@@ -36,6 +36,7 @@ from aelfrice.models import (
     Belief,
 )
 from aelfrice.store import MemoryStore
+from tests.core_evidence import record_core_evidence_for_store
 
 pytestmark = pytest.mark.timeout(120)
 
@@ -116,6 +117,7 @@ def _seed(db: Path, beliefs: list[Belief]) -> None:
     try:
         for b in beliefs:
             store.insert_belief(b)
+        record_core_evidence_for_store(store)
     finally:
         store.close()
 
@@ -183,6 +185,7 @@ def test_two_compactions_in_one_session_emit_locks_then_core_by_subprocess(
         ).fetchall()
     finally:
         conn.close()
+    _run_cmd(env, "aelf", "confirm", str(core_id))
     _run_cmd(env, "aelf", "confirm", str(core_id))
 
     session = "sess-two-compactions"
@@ -345,6 +348,7 @@ def test_compaction_core_respects_admission_gate(
             batch_id=None,
             labeled_at="2026-10-01T00:00:00Z",
         )
+        record_core_evidence_for_store(store)
     finally:
         store.close()
 

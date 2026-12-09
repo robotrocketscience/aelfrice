@@ -816,9 +816,11 @@ a `factual` row lands at Beta(3, 1) and a `correction` at Beta(9, 0.5),
 both above the posterior arm's mean and mass thresholds on insert. The
 arm therefore counts evidence, not mass: it admits a belief only after
 this many `feedback_history` rows that moved its posterior. A row
-counts when its source is outside `EXPOSURE_ONLY_FEEDBACK_SOURCES` and
-its valence is non-zero (`apply_feedback` rejects zero valence, so a
-zero-valence row is an audit record such as a lock expiry).
+counts when its source is outside `store._NON_POSTERIOR_FEEDBACK_SOURCES`
+(exposure-only and lifecycle-audit rows such as `user_retired`,
+`user_restored`, `user_deleted`, and `clamp_ghosts`) and its valence is
+non-zero (`apply_feedback` rejects zero valence, so a zero-valence row is
+an audit record such as a lock expiry).
 
 Counting events instead of subtracting the ingest prior's mass keeps the
 rule correct when a belief's type changes after ingest, since the prior

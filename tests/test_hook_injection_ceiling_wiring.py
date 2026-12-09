@@ -347,17 +347,21 @@ def test_ups_ceiling_sheds_core_before_the_prompts_own_hits(
     `<core>` lane must be where the bytes came from. A tail-first dropper
     fails the second, a dropper that fires on nothing fails the first.
     """
+    cap_dir = tmp_path / "ceiling"
+    ctl_dir = tmp_path / "control"
+    cap_dir.mkdir()
+    ctl_dir.mkdir()
     _, core_ids, hit_ids = _seed(
-        tmp_path / "ceiling.db",
+        cap_dir / "ceiling.db",
         n_locks=10, lock_chars=150,
         n_core=20, core_chars=200,
         n_hits=20, hit_chars=400,
     )
-    # A second store with identical contents: the control fire writes ring
-    # and exposure rows, and a shared db would let the first arm move the
-    # second arm's ranking.
+    # A second store with identical contents in its own dir so both arms
+    # share the same session_id (keeping #2042 exploration deterministic)
+    # while writing separate session-start state and exposure rows.
     _seed(
-        tmp_path / "control.db",
+        ctl_dir / "control.db",
         n_locks=10, lock_chars=150,
         n_core=20, core_chars=200,
         n_hits=20, hit_chars=400,
@@ -365,12 +369,12 @@ def test_ups_ceiling_sheds_core_before_the_prompts_own_hits(
 
     monkeypatch.setenv(_CEILING_ENV, "0")
     control, control_err = _fire_ups(
-        tmp_path, tmp_path / "control.db", monkeypatch, session_id="s-ctl"
+        ctl_dir, ctl_dir / "control.db", monkeypatch, session_id="s-same"
     )
     assert control_err == "", control_err
     monkeypatch.delenv(_CEILING_ENV, raising=False)
     out, err = _fire_ups(
-        tmp_path, tmp_path / "ceiling.db", monkeypatch, session_id="s-cap"
+        cap_dir, cap_dir / "ceiling.db", monkeypatch, session_id="s-same"
     )
 
     dropped = re.search(r"dropped (\d+) belief element", err)

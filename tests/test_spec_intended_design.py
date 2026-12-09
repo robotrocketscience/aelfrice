@@ -889,6 +889,7 @@ def test_every_compaction_restores_locked_rules_then_core_beliefs(tmp_path: Path
     _ingest(env, tmp_path / "t.jsonl", [("user", core)])
     ((core_id,),) = _rows(env, "SELECT id FROM beliefs WHERE content = ?", (core,))
     _ok(_run(env, "aelf", "confirm", str(core_id)))
+    _ok(_run(env, "aelf", "confirm", str(core_id)))
     listed = _ok(_run(env, "aelf", "core", "--json", "--no-locked")).stdout
     if str(core_id) not in listed:
         raise SetupError(f"{core_id} is not a core belief: {listed}")

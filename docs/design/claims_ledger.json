@@ -518,7 +518,7 @@
       "test": "tests/test_cli_core.py::test_core_default_includes_posterior",
       "mutant": {
         "file": "src/aelfrice/cli.py",
-        "old": "    _emit_core(locked, candidates, args, out, episodes, gate_labels)\n    return 0",
+        "old": "    _emit_core(\n        locked, candidates, args, out, episodes, gate_labels, feedback_counts,\n    )\n    return 0",
         "new": "    return 0"
       }
     },
@@ -1246,6 +1246,28 @@
         "file": "src/aelfrice/commit_triple_cleanup.py",
         "old": "        if b.lock_level == LOCK_USER:\n            kept_locked.append(b.id)\n            continue",
         "new": "        if False:\n            kept_locked.append(b.id)\n            continue"
+      }
+    },
+    {
+      "id": "L27-2006-core-two-feedback-events",
+      "source": "CHANGELOG/unreleased/2006-core-posterior-two-events.md",
+      "claim": "The high-posterior arm of aelf core requires two posterior-moving feedback events (#2006, #2135).",
+      "test": "tests/test_core_feedback_gate.py::test_one_event_is_not_enough",
+      "mutant": {
+        "file": "src/aelfrice/models.py",
+        "old": "CORE_MIN_POSTERIOR_FEEDBACK_EVENTS: Final[int] = 2",
+        "new": "CORE_MIN_POSTERIOR_FEEDBACK_EVENTS: Final[int] = 1"
+      }
+    },
+    {
+      "id": "L28-2006-core-non-posterior-excluded",
+      "source": "CHANGELOG/unreleased/2006-core-posterior-two-events.md",
+      "claim": "CORE_MIN_POSTERIOR_FEEDBACK_EVENTS (2) applies by default to aelf core, SessionStart, and doctor core-gate selection.",
+      "test": "tests/test_core_feedback_gate.py::test_retire_and_restore_do_not_satisfy_core_gate",
+      "mutant": {
+        "file": "src/aelfrice/store.py",
+        "old": "        non_posterior_json = json.dumps(sorted(_NON_POSTERIOR_FEEDBACK_SOURCES))",
+        "new": "        non_posterior_json = json.dumps(sorted(EXPOSURE_ONLY_FEEDBACK_SOURCES))"
       }
     }
   ],

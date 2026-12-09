@@ -49,11 +49,21 @@ CORE_MIN_AB = 4               # hook._CORE_MIN_ALPHA_BETA
 CORE_MIN_FEEDBACK = 2         # models.CORE_MIN_POSTERIOR_FEEDBACK_EVENTS
 # The posterior arm also needs CORE_MIN_FEEDBACK feedback rows that moved the
 # posterior: valence non-zero and source outside
-# models.EXPOSURE_ONLY_FEEDBACK_SOURCES ({'hook'}). Mirrors
+# store._NON_POSTERIOR_FEEDBACK_SOURCES. Mirrors
 # MemoryStore.posterior_feedback_counts; `b` is the beliefs alias.
+_NON_POSTERIOR_SOURCES = (
+    "hook",
+    "clamp_ghosts",
+    "user_deleted",
+    "user_deleted_force",
+    "user_retired",
+    "user_retired_force",
+    "user_restored",
+)
+_NON_POSTERIOR_SQL = "(" + ", ".join(f"'{s}'" for s in _NON_POSTERIOR_SOURCES) + ")"
 _POSTERIOR_EVIDENCE = (
     "(SELECT COUNT(*) FROM feedback_history fh WHERE fh.belief_id = b.id "
-    f"AND fh.valence != 0 AND fh.source != 'hook') >= {CORE_MIN_FEEDBACK}")
+    f"AND fh.valence != 0 AND fh.source NOT IN {_NON_POSTERIOR_SQL}) >= {CORE_MIN_FEEDBACK}")
 B_LIMIT = 2                   # core_gate.B_CORROBORATION_LIMIT
 SELF_CHECK_MIN = 4            # core_gate.SELF_CHECK_MIN_BATCHES
 BUDGET_NEAR_USD = 0.09        # RUNNER_BUDGET_USD is 0.10
