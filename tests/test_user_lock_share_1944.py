@@ -323,7 +323,8 @@ def test_user_locks_that_fit_the_room_still_yield_to_hits_past_the_share(
     repo, user = stores
     long_hits = [
         _plain(f"p{i:02d}", f"widget calibration note {i}: "
-               + "the widget calibration step runs before assembly. " * 7)
+               + "the widget calibration step runs before assembly, " * 7
+               + f"stage {i}.")
         for i in range(20)
     ]
     _seed(repo, long_hits)

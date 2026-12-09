@@ -1269,6 +1269,50 @@
         "old": "        non_posterior_json = json.dumps(sorted(_NON_POSTERIOR_FEEDBACK_SOURCES))",
         "new": "        non_posterior_json = json.dumps(sorted(EXPOSURE_ONLY_FEEDBACK_SOURCES))"
       }
+    },
+    {
+      "id": "L39-user-lock-share-default",
+      "source": "CHANGELOG/unreleased/1944-user-lock-share.md",
+      "claim": "Together, user locks now claim at most [retrieval] user_lock_share of the prompt hook's output room and of the retrieval token budget, 0.35 by default.",
+      "test": "tests/test_user_lock_share_1944.py::test_user_locks_past_the_share_leave_the_hits_their_room",
+      "mutant": {
+        "file": "src/aelfrice/user_locks.py",
+        "old": "DEFAULT_USER_LOCK_SHARE: Final[float] = 0.35",
+        "new": "DEFAULT_USER_LOCK_SHARE: Final[float] = 1.0"
+      }
+    },
+    {
+      "id": "L40-user-lock-past-share-yields",
+      "source": "CHANGELOG/unreleased/1944-user-lock-share.md",
+      "claim": "A user lock past the share appears only in room that the repository's locks and the retrieval hits leave empty, and the block's last line gives the ids of up to 20 that it can't show and counts the rest.",
+      "test": "tests/test_user_lock_share_1944.py::test_user_locks_that_fit_the_room_still_yield_to_hits_past_the_share",
+      "mutant": {
+        "file": "src/aelfrice/hook.py",
+        "old": "            if fits and key[2]:\n                fits = (set(t_step.dropped_ids) <= set(step.dropped_ids)\n                        and t_shed <= frame_shed)",
+        "new": "            if False and key[2]:\n                fits = (set(t_step.dropped_ids) <= set(step.dropped_ids)\n                        and t_shed <= frame_shed)"
+      }
+    },
+    {
+      "id": "L41-user-lock-share-config",
+      "source": "CHANGELOG/unreleased/1944-user-lock-share.md",
+      "claim": "To change it, set AELFRICE_USER_LOCK_SHARE or [retrieval] user_lock_share to a number from 0 to 1; 1 restores the old behavior.",
+      "test": "tests/test_user_lock_share_1944.py::test_share_resolves_env_then_toml_then_default",
+      "mutant": {
+        "file": "src/aelfrice/user_locks.py",
+        "old": "    raw = os.environ.get(ENV_USER_LOCK_SHARE)",
+        "new": "    raw = None"
+      }
+    },
+    {
+      "id": "L42-user-lock-share-doctor",
+      "source": "CHANGELOG/unreleased/1944-user-lock-share.md",
+      "claim": "Running aelf doctor prints a warning when the user store holds more locks than the share can show.",
+      "test": "tests/test_user_lock_share_1944.py::test_doctor_warns_when_the_user_store_outgrows_its_share",
+      "mutant": {
+        "file": "src/aelfrice/doctor.py",
+        "old": "    if st is None or not st.known or st.fit >= st.total:\n        return",
+        "new": "    if True:\n        return"
+      }
     }
   ],
   "non_claims": [
@@ -1306,6 +1350,11 @@
       "source": "CHANGELOG/unreleased/v6-cli-reporting-and-docs.md",
       "text": "Documentation updates README.md for /aelf:onboard writer = \"onboard\" edges (SUPPORTS, RELATES_TO, CONTRADICTS, SUPERSEDES) (#2091), drops the retired and expired statusline caveats from docs/user/INSTALL.md, and discloses in docs/user/LIMITATIONS.md that most beliefs remain on their (type, source) birth prior.",
       "reason": "Summary of documentation edits across README.md, INSTALL.md, and LIMITATIONS.md; underlying behaviors are covered by C36, C50, and L35."
+    },
+    {
+      "source": "CHANGELOG/unreleased/1944-user-lock-share.md",
+      "text": "User-scope locks reach every repository, and on a store of 70 of them they filled the prompt hook's output: 98.5% of the injected rows were locks, and the median block sat at the 9,500-character limit.",
+      "reason": "Pre-change baseline observation motivating the 0.35 user_lock_share default."
     }
   ],
   "pre_ledger_sources": [
