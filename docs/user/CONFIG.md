@@ -1612,3 +1612,9 @@ The guard is deterministic: it uses no embeddings and makes no LLM calls. The
 tokenization strips the conventional-commit prefix, such as `feat(scope):` or `fix:`, then
 lowercases the text, splits it on runs of non-alphanumeric characters, and
 drops a small set of stop words before scoring.
+
+## `[search_tool_hook]`
+
+### `search_first`
+
+Boolean, default `true` (#2135). When enabled, the first `PreToolUse` search-tool or shell-search call in a prompt that finds unshown matching beliefs denies that call once while attaching the matches as `additionalContext` (or `reason` on Antigravity), and remembers the `(tool_name, query)` retry key plus current-prompt shown belief IDs until the next user prompt so the retry succeeds (while prohibitive user locks always continue to block on every retry). Precedence: environment variable `AELFRICE_SEARCH_FIRST` (`1`/`true`/`yes`/`on` vs `0`/`false`/`no`/`off`) > `[search_tool_hook] search_first` in `.aelfrice.toml` > `true`.

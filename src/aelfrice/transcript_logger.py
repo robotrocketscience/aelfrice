@@ -45,13 +45,14 @@ import subprocess  # noqa: F401 — used by _spawn_background_ingest
 import sys
 import time
 import traceback
-from collections.abc import Generator
+from collections.abc import Generator, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import IO, Any, Callable, Final, cast
 
 from aelfrice import feature_sites
 from aelfrice.config_discovery import safe_home
+from aelfrice.hosts import ANTIGRAVITY_HOST, DEFAULT_HOST, resolve_hook_host
 from aelfrice.stream_encoding import ensure_utf8_streams, read_payload_text
 from aelfrice.hook_payload import normalize_hook_payload, payload_prompt_id
 
@@ -235,6 +236,8 @@ _MINTED_TURN_ID_RE: Final[re.Pattern[str]] = re.compile(
 def _read_payload(
     stdin: IO[str],
     stderr: IO[str] | None = None,
+    *,
+    host: str = DEFAULT_HOST,
 ) -> dict[str, object] | None:
     raw = read_payload_text(stdin, stderr)
     if raw is None or not raw.strip():
@@ -245,7 +248,7 @@ def _read_payload(
         return None
     if not isinstance(payload, dict):
         return None
-    return normalize_hook_payload(cast(dict[str, object], payload))
+    return normalize_hook_payload(cast(dict[str, object], payload), host=host)
 
 
 def _turn_context() -> dict[str, str | None]:
@@ -1344,16 +1347,21 @@ _DISPATCH: Final[dict[str, _Handler]] = {
 
 
 def main(
+    argv: Sequence[str] | None = None,
     *,
     stdin: IO[str] | None = None,
+    stdout: IO[str] | None = None,
     stderr: IO[str] | None = None,
+    host: str | None = None,
 ) -> int:
     """Hook entry point. Always returns 0 (non-blocking contract)."""
+    resolved_host = resolve_hook_host(argv, stdin=stdin, host=host)
     sin = stdin if stdin is not None else sys.stdin
+    sout = stdout if stdout is not None else sys.stdout
     serr = stderr if stderr is not None else sys.stderr
     ensure_utf8_streams((serr,))
     try:
-        payload = _read_payload(sin, serr)
+        payload = _read_payload(sin, serr, host=resolved_host)
         if payload is None:
             return 0
         if stdin is None:
@@ -1373,6 +1381,8 @@ def main(
     except Exception:  # non-blocking: surface but never raise
         traceback.print_exc(file=serr)
     finally:
+        if resolved_host == ANTIGRAVITY_HOST:
+            sout.write("{}\n")
         feature_sites.finish()
     return 0
 

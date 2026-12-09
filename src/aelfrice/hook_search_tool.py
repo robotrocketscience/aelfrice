@@ -47,7 +47,6 @@ network boundary.
 """
 from __future__ import annotations
 
-import argparse
 import io
 import json
 import os
@@ -56,7 +55,7 @@ import sys
 import tempfile
 import time
 import traceback
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, IO, Final, cast
@@ -76,7 +75,7 @@ from aelfrice.hook_payload import (
     score_lock_relevance,
 )
 from aelfrice.render_cost import chars_to_tokens
-from aelfrice.hosts import ANTIGRAVITY_HOST, DEFAULT_HOST, SUPPORTED_HOSTS
+from aelfrice.hosts import ANTIGRAVITY_HOST, DEFAULT_HOST, resolve_hook_host
 # Re-exported for the matcher binding test (#1626), which reads the claude
 # names from this module. The `as` form marks the re-export for pyright.
 from aelfrice.search_tool_names import SEARCH_TOOL_NAMES as SEARCH_TOOL_NAMES
@@ -1352,14 +1351,84 @@ def _emit_action_triggers_only(
         _emit(stdout, context)
 
 
-def _emit(stdout: IO[str], context: str) -> None:
-    payload = {
-        "hookSpecificOutput": {
-            "hookEventName": "PreToolUse",
-            "additionalContext": context,
-        }
+def _emit(
+    stdout: IO[str],
+    context: str,
+    *,
+    deny_reason: str | None = None,
+) -> None:
+    hook_specific: dict[str, object] = {
+        "hookEventName": "PreToolUse",
+        "additionalContext": context,
     }
+    if deny_reason:
+        hook_specific["permissionDecision"] = "deny"
+        hook_specific["permissionDecisionReason"] = deny_reason
+    payload = {"hookSpecificOutput": hook_specific}
     stdout.write(json.dumps(payload))
+
+
+ENV_SEARCH_FIRST: Final[str] = "AELFRICE_SEARCH_FIRST"
+_SEARCH_FIRST_SECTION: Final[str] = "search_tool_hook"
+_SEARCH_FIRST_KEY: Final[str] = "search_first"
+_ENV_TRUTHY: Final[frozenset[str]] = frozenset({"1", "true", "yes", "on"})
+_ENV_FALSY: Final[frozenset[str]] = frozenset({"0", "false", "no", "off"})
+
+
+def _read_search_first_toml(start: Path | None) -> bool | None:
+    try:
+        from aelfrice.config_discovery import discover_config  # noqa: PLC0415
+
+        candidate = discover_config(start)
+    except (OSError, ValueError):
+        return None
+    if candidate is None:
+        return None
+    try:
+        import tomllib  # noqa: PLC0415
+
+        parsed = tomllib.loads(
+            candidate.read_bytes().decode("utf-8", errors="replace"),
+        )
+    except (OSError, Exception):
+        return None
+    section = parsed.get(_SEARCH_FIRST_SECTION)
+    if not isinstance(section, dict):
+        return None
+    val = cast(dict[str, object], section).get(_SEARCH_FIRST_KEY)
+    return val if isinstance(val, bool) else None
+
+
+def is_search_first_enabled(
+    *,
+    start: Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> bool:
+    """Whether PreToolUse search tools deny once on unshown memory hits (#2135).
+
+    Env (`AELFRICE_SEARCH_FIRST`) > `.aelfrice.toml`
+    `[search_tool_hook] search_first` > `True`.
+    """
+    env_map = env if env is not None else os.environ
+    raw = env_map.get(ENV_SEARCH_FIRST)
+    if raw is not None:
+        norm = raw.strip().lower()
+        if norm in _ENV_TRUTHY:
+            return True
+        if norm in _ENV_FALSY:
+            return False
+    toml_val = _read_search_first_toml(start)
+    if toml_val is not None:
+        return toml_val
+    return True
+
+
+def _search_first_deny_reason(tool_name: str, shown_count: int) -> str:
+    return (
+        f"aelfrice memory already holds {shown_count} matching belief(s) "
+        f"shown in additionalContext; retry {tool_name} only if the tool "
+        f"result is still needed."
+    )
 
 
 def _do_search(
@@ -1511,10 +1580,13 @@ def _do_search(
     suppressed_recent = 0
     latest_fire_idx = -1
     new_ids: list[str] = []
+    retry_keys: set[str] = set()
     try:
         from aelfrice.session_ring import (  # noqa: PLC0415
             append_ids as _ring_append_ids,
             filter_against_ring as _ring_filter,
+            read_search_first_state as _read_sf_state,
+            record_search_first_retry as _record_sf_retry,
         )
         filter_result = _ring_filter(
             session_id, list(beliefs), locked_ids=locked_ids, stderr=stderr,
@@ -1522,6 +1594,18 @@ def _do_search(
         beliefs = filter_result.new_beliefs
         suppressed_recent = len(filter_result.recent_ids)
         latest_fire_idx = filter_result.latest_fire_idx
+        sf_state = _read_sf_state(session_id)
+        seen_this_prompt = cast("set[str]", sf_state.get("seen_ids", set()))
+        retry_keys = cast("set[str]", sf_state.get("retry_keys", set()))
+        if seen_this_prompt:
+            remaining: list[object] = []
+            for b in beliefs:
+                bid = getattr(b, "id", "")
+                if isinstance(bid, str) and bid in seen_this_prompt:
+                    suppressed_recent += 1
+                else:
+                    remaining.append(b)
+            beliefs = remaining
         new_ids = [
             getattr(b, "id", "") for b in beliefs if getattr(b, "id", None)
         ]
@@ -1538,7 +1622,23 @@ def _do_search(
         suppressed_recent=suppressed_recent,
         latest_fire_idx=latest_fire_idx,
     )
-    _emit(stdout, context)
+    deny_reason: str | None = None
+    tool_label = str(payload.get("tool_name") or "search tool")
+    retry_key = f"{tool_label}:{query}"
+    if (
+        shown_ids
+        and session_id
+        and retry_key not in retry_keys
+        and is_search_first_enabled()
+    ):
+        try:
+            if _record_sf_retry(  # type: ignore[name-defined]
+                session_id, retry_key, shown_ids, stderr=stderr,
+            ):
+                deny_reason = _search_first_deny_reason(tool_label, len(shown_ids))
+        except Exception:
+            pass
+    _emit(stdout, context, deny_reason=deny_reason)
     if bash_source is None and shown_ids:
         # Stage 0, H06 delivered: the call's output carried a belief.
         feature_sites.delivered("H06")
@@ -1675,20 +1775,23 @@ def _check_action_lock_violation(
     return 2
 
 
-def _extract_additional_context(raw_output: str) -> str:
+def _extract_pre_tool_result(raw_output: str) -> tuple[str, str]:
     if not raw_output.strip():
-        return ""
+        return "allow", ""
     try:
         parsed = json.loads(raw_output)
     except json.JSONDecodeError:
-        return raw_output.strip()
+        return "allow", raw_output.strip()
     if isinstance(parsed, dict):
         hs = cast(dict[str, object], parsed).get("hookSpecificOutput")
         if isinstance(hs, dict):
-            ctx = cast(dict[str, object], hs).get("additionalContext")
+            hs_dict = cast(dict[str, object], hs)
+            raw_dec = hs_dict.get("permissionDecision")
+            decision = raw_dec if isinstance(raw_dec, str) and raw_dec else "allow"
+            ctx = hs_dict.get("additionalContext") or hs_dict.get("permissionDecisionReason")
             if isinstance(ctx, str):
-                return ctx
-    return ""
+                return decision, ctx
+    return "allow", ""
 
 
 def _run_antigravity_pre_tool_use(
@@ -1707,31 +1810,11 @@ def _run_antigravity_pre_tool_use(
         return 0
     buf = io.StringIO()
     _do_search(payload, buf, stderr=stderr, host=ANTIGRAVITY_HOST)
-    context = _extract_additional_context(buf.getvalue())
+    decision, context = _extract_pre_tool_result(buf.getvalue())
     stdout.write(
-        json.dumps(format_antigravity_pre_tool_use("allow", context)) + "\n"
+        json.dumps(format_antigravity_pre_tool_use(decision, context)) + "\n"
     )
     return 0
-
-
-def _resolve_hook_host(
-    argv: Sequence[str] | None, *, stdin: IO[str] | None, host: str | None,
-) -> str:
-    if host is not None:
-        if host not in SUPPORTED_HOSTS:
-            raise SystemExit(2)
-        return host
-    raw_argv = (
-        list(argv)
-        if argv is not None
-        else (sys.argv[1:] if stdin is None else [])
-    )
-    if not raw_argv:
-        return DEFAULT_HOST
-    parser = argparse.ArgumentParser(add_help=False)
-    parser.add_argument("--host", choices=SUPPORTED_HOSTS, default=DEFAULT_HOST)
-    ns = parser.parse_args(raw_argv)
-    return cast(str, ns.host)
 
 
 def main(
@@ -1748,7 +1831,7 @@ def main(
     (#1812). When omitted, `--host` is parsed from `argv` (or `sys.argv[1:]`
     on console script runs), defaulting to `DEFAULT_HOST`.
     """
-    host = _resolve_hook_host(argv, stdin=stdin, host=host)
+    host = resolve_hook_host(argv, stdin=stdin, host=host)
     sin = stdin if stdin is not None else sys.stdin
     sout = stdout if stdout is not None else sys.stdout
     serr = stderr if stderr is not None else sys.stderr

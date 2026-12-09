@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import io
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -10,10 +11,13 @@ import pytest
 import aelfrice.auto_install as auto_install
 import aelfrice.cli as cli
 import aelfrice.hook as hook
+import aelfrice.hook_agent_context as agent_context_hook
 import aelfrice.hook_search_tool as search_hook
 import aelfrice.setup as setup_mod
+import aelfrice.transcript_logger as transcript_logger
 from aelfrice.host_antigravity import (
     ANTIGRAVITY_PRE_TOOL_MATCHER,
+    ANTIGRAVITY_SUBAGENT_MATCHER,
     AntigravityHomeError,
     antigravity_hooks_path,
     antigravity_skill_from_slash,
@@ -34,6 +38,15 @@ from aelfrice.hook_payload import (
     format_antigravity_stop,
     normalize_hook_payload,
 )
+from aelfrice.models import (
+    BELIEF_FACTUAL,
+    LOCK_NONE,
+    LOCK_USER,
+    ORIGIN_AGENT_INFERRED,
+    ORIGIN_USER_STATED,
+    Belief,
+)
+from aelfrice.search_tool_names import ANTIGRAVITY_SEARCH_TOOL_NAMES
 from aelfrice.store import MemoryStore
 
 
@@ -141,19 +154,42 @@ def test_desired_hooks_shape_and_events() -> None:
         "PreToolUse",
         "Stop",
     }
+    assert len(desired["SessionStart"]) == 1  # type: ignore[arg-type]
+    assert len(desired["PreInvocation"]) == 2  # type: ignore[arg-type]
+    assert len(desired["Stop"]) == 2  # type: ignore[arg-type]
     for flat_event in ("SessionStart", "PreInvocation", "Stop"):
         handlers = desired[flat_event]
-        assert isinstance(handlers, list) and len(handlers) == 1
-        h = handlers[0]
-        assert h["type"] == "command"
-        assert "--host antigravity" in str(h["command"])
-        assert isinstance(h["timeout"], int) and h["timeout"] > 0
+        assert isinstance(handlers, list) and handlers
+        for h in handlers:
+            assert h["type"] == "command"
+            assert "--host antigravity" in str(h["command"])
+            assert isinstance(h["timeout"], int) and h["timeout"] > 0
+
+    pre_inv_cmds = " ".join(
+        str(h["command"]) for h in desired["PreInvocation"]  # type: ignore[attr-defined]
+    )
+    stop_cmds = " ".join(
+        str(h["command"]) for h in desired["Stop"]  # type: ignore[attr-defined]
+    )
+    assert "aelf-hook" in pre_inv_cmds
+    assert "aelf-transcript-logger" in pre_inv_cmds
+    assert "aelf-stop-hook" in stop_cmds
+    assert "aelf-transcript-logger" in stop_cmds
 
     pre_tool = desired["PreToolUse"]
-    assert isinstance(pre_tool, list) and len(pre_tool) == 1
+    assert isinstance(pre_tool, list) and len(pre_tool) == 2
     assert pre_tool[0]["matcher"] == ANTIGRAVITY_PRE_TOOL_MATCHER
+    assert re.search(str(pre_tool[0]["matcher"]), "search_web") is not None
+    assert "search_web" in ANTIGRAVITY_SEARCH_TOOL_NAMES
     assert len(pre_tool[0]["hooks"]) == 1
     assert "--host antigravity" in str(pre_tool[0]["hooks"][0]["command"])
+    assert "aelf-search-tool-hook" in str(pre_tool[0]["hooks"][0]["command"])
+
+    assert pre_tool[1]["matcher"] == ANTIGRAVITY_SUBAGENT_MATCHER
+    assert pre_tool[1]["matcher"] == "invoke_subagent"
+    assert len(pre_tool[1]["hooks"]) == 1
+    assert "--host antigravity" in str(pre_tool[1]["hooks"][0]["command"])
+    assert "aelf-agent-context-hook" in str(pre_tool[1]["hooks"][0]["command"])
 
 
 def test_install_preserves_other_named_hooks_and_is_idempotent(
@@ -546,4 +582,290 @@ def test_feature_status_detects_antigravity_registration(
     assert reg_after["H01"] is True
     assert reg_after["H02"] is True
     assert reg_after["H03"] is True
+    assert reg_after["H04"] is True
+    assert reg_after["H06"] is True
     assert reg_after["H07"] is True
+    assert reg_after["H10"] is True
+
+
+def _seed_row(
+    st: MemoryStore,
+    bid: str,
+    content: str,
+    *,
+    locked: bool = False,
+) -> None:
+    st.insert_belief(
+        Belief(
+            id=bid,
+            content=content,
+            content_hash=f"h_{bid}",
+            alpha=9.0 if locked else 1.0,
+            beta=0.5 if locked else 1.0,
+            type=BELIEF_FACTUAL,
+            lock_level=LOCK_USER if locked else LOCK_NONE,
+            locked_at="2026-04-27T00:00:00Z" if locked else None,
+            created_at="2026-04-27T00:00:00Z",
+            last_retrieved_at=None,
+            origin=ORIGIN_USER_STATED if locked else ORIGIN_AGENT_INFERRED,
+        )
+    )
+
+
+def test_antigravity_preinvocation_preserves_search_first_retry_key_and_prohibitive_lock_2135(
+    ag_sandbox: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Bug #1 (#2135): PreInvocation before model retry must not wipe search-first retry key,
+    only a new user prompt resets it, and #2041 prohibitive locks still block every retry.
+    """
+    _ = ag_sandbox
+    db = tmp_path / "memory.db"
+    monkeypatch.setenv("AELFRICE_DB", str(db))
+    st = MemoryStore(str(db))
+    _seed_row(st, "SF_ALPHA01", "alpha_ledger uses token bucket rate limiting in gateway.")
+    _seed_row(st, "SF_BETA002", "beta_cache uses TTL eviction every thirty seconds.")
+    _seed_row(
+        st,
+        "LOCK_2041",
+        "Never edit the billing ledger schema without a migration file.",
+        locked=True,
+    )
+    st.close()
+
+    def _fire_preinvocation(prompt: str, inv: int | None = None) -> dict[str, object]:
+        payload: dict[str, object] = {
+            "conversationId": "ag-retry-sess",
+            "lastUserInput": prompt,
+            "workspacePaths": [str(tmp_path)],
+            "hookEventName": "PreInvocation",
+        }
+        if inv is not None:
+            payload["invocationNum"] = inv
+        out = io.StringIO()
+        assert hook.run_user_prompt_submit(
+            stdin=io.StringIO(json.dumps(payload)),
+            stdout=out,
+            stderr=io.StringIO(),
+            host="antigravity",
+        ) == 0
+        return json.loads(out.getvalue())
+
+    def _fire_pretool(tool_name: str, args: dict[str, object]) -> dict[str, object]:
+        out = io.StringIO()
+        assert search_hook.main(
+            argv=["--host", "antigravity"],
+            stdin=io.StringIO(json.dumps({
+                "conversationId": "ag-retry-sess",
+                "hookEventName": "PreToolUse",
+                "toolCall": {"id": "tc-1", "name": tool_name, "args": args},
+            })),
+            stdout=out,
+            stderr=io.StringIO(),
+        ) == 0
+        return json.loads(out.getvalue())
+
+    # 1. Initial user prompt PreInvocation (unrelated topic) -> search_first blocks grep_search once.
+    _fire_preinvocation("Inspect repository layout overview", inv=0)
+    first_grep = _fire_pretool("grep_search", {"Query": "alpha_ledger"})
+    assert first_grep["decision"] == "deny"
+    assert "alpha_ledger uses token bucket rate limiting" in str(first_grep["reason"])
+
+    # 2. Same-prompt PreInvocation fires before the model retries grep_search -> retry passes!
+    _fire_preinvocation("Inspect repository layout overview", inv=1)
+    retry_grep = _fire_pretool("grep_search", {"Query": "alpha_ledger"})
+    assert retry_grep["decision"] == "allow"
+
+    # 3. Same guarantee for search_web even when invocationNum is omitted!
+    first_web = _fire_pretool("search_web", {"Query": "beta_cache"})
+    assert first_web["decision"] == "deny"
+    assert "beta_cache uses TTL eviction" in str(first_web["reason"])
+    _fire_preinvocation("Inspect repository layout overview", inv=None)
+    retry_web = _fire_pretool("search_web", {"Query": "beta_cache"})
+    assert retry_web["decision"] == "allow"
+
+    # 4. #2041 prohibitive lock ALWAYS blocks on every retry, even across PreInvocation,
+    # and same-prompt PreInvocation does not reset the per-turn Bash fire count.
+    from aelfrice.session_ring import (
+        read_bash_fire_state,
+        read_search_first_state,
+        record_bash_fire,
+    )
+
+    assert {"grep_search:alpha_ledger", "search_web:beta_cache"} <= read_search_first_state(
+        "ag-retry-sess"
+    )["retry_keys"]
+    assert record_bash_fire("ag-retry-sess")["fires"] == 1
+
+    lock_try1 = _fire_pretool(
+        "write_to_file",
+        {"TargetFile": "db/billing_ledger_schema.sql", "CodeContent": "-- edit"},
+    )
+    assert lock_try1["decision"] == "deny"
+    assert "billing ledger schema" in str(lock_try1["reason"])
+    _fire_preinvocation("Inspect repository layout overview", inv=2)
+    assert read_bash_fire_state("ag-retry-sess")["fires"] == 1
+    lock_try2 = _fire_pretool(
+        "write_to_file",
+        {"TargetFile": "db/billing_ledger_schema.sql", "CodeContent": "-- edit"},
+    )
+    assert lock_try2["decision"] == "deny"
+    assert "billing ledger schema" in str(lock_try2["reason"])
+
+    # 5. New user prompt resets search-first retry keys, seen_ids, and Bash turn counter.
+    st2 = MemoryStore(str(db))
+    _seed_row(st2, "SF_ALPHA02", "alpha_ledger v2 supports sliding window rate limiting.")
+    st2.close()
+
+    _fire_preinvocation("Switch to another task entirely", inv=0)
+    sf_after_reset = read_search_first_state("ag-retry-sess")
+    assert sf_after_reset["retry_keys"] == set()
+    # SF_ALPHA01 and SF_BETA002 were cleared on the new prompt; only LOCK_2041
+    # (emitted by the new prompt's own PreInvocation) is in seen_ids.
+    assert "SF_ALPHA01" not in sf_after_reset["seen_ids"]
+    assert "SF_BETA002" not in sf_after_reset["seen_ids"]
+    assert read_bash_fire_state("ag-retry-sess")["fires"] == 0
+    reset_grep = _fire_pretool("grep_search", {"Query": "alpha_ledger"})
+    assert reset_grep["decision"] == "deny"
+
+
+def test_antigravity_search_web_invoke_subagent_and_transcript_logger_parity(
+    ag_sandbox: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Parity #3 (#2135): kills mutants dropping search_web or renaming invoke_subagent."""
+    _ = ag_sandbox
+    db = tmp_path / "memory.db"
+    monkeypatch.setenv("AELFRICE_DB", str(db))
+    st = MemoryStore(str(db))
+    _seed_row(st, "LOCK_SUB01", "LOCKED_RULE: always migrate schema safely.", locked=True)
+    _seed_row(
+        st,
+        "L1_SUB0002",
+        "UNLOCKEd_L1_MEMORY: canary note that must stay off subagent spawn.",
+        locked=False,
+    )
+    st.close()
+
+    # Mutant killer 1: search_web in ANTIGRAVITY_SEARCH_TOOL_NAMES & matcher & normalization
+    assert "search_web" in ANTIGRAVITY_SEARCH_TOOL_NAMES
+    norm_web = normalize_hook_payload(
+        {
+            "conversationId": "conv-web",
+            "hookEventName": "PreToolUse",
+            "toolCall": {"name": "search_web", "args": {"Query": "canary"}},
+        },
+        host="antigravity",
+    )
+    assert norm_web["tool_name"] == "search_web"
+    assert norm_web["tool_input"]["query"] == "canary"
+
+    desired = desired_antigravity_hooks()
+    pre_tool_groups = desired["PreToolUse"]
+    assert isinstance(pre_tool_groups, list)
+    search_matcher = str(pre_tool_groups[0]["matcher"])
+    subagent_matcher = str(pre_tool_groups[1]["matcher"])
+    assert re.fullmatch(search_matcher, "search_web") is not None
+    # Mutant killer 2: invoke_subagent matcher must match "invoke_subagent"
+    assert re.fullmatch(subagent_matcher, "invoke_subagent") is not None
+    assert subagent_matcher == "invoke_subagent"
+
+    # Prompt alias ("prompt", ("Prompt",)) + invoke_subagent overwrite & #1949 locks-only
+    norm_sub = normalize_hook_payload(
+        {
+            "conversationId": "conv-sub",
+            "hookEventName": "PreToolUse",
+            "toolCall": {"name": "invoke_subagent", "args": {"Prompt": "Audit canary"}},
+        },
+        host="antigravity",
+    )
+    assert norm_sub["tool_input"]["prompt"] == "Audit canary"
+
+    sub_out = io.StringIO()
+    assert agent_context_hook.main(
+        argv=["--host", "antigravity"],
+        stdin=io.StringIO(json.dumps({
+            "conversationId": "conv-sub",
+            "hookEventName": "PreToolUse",
+            "toolCall": {
+                "id": "tc-sub",
+                "name": "invoke_subagent",
+                "args": {"Prompt": "Audit canary"},
+            },
+        })),
+        stdout=sub_out,
+        stderr=io.StringIO(),
+    ) == 0
+    sub_json = json.loads(sub_out.getvalue())
+    assert sub_json["decision"] == "allow"
+    rewritten_prompt = str(sub_json["overwrite"]["Prompt"])
+    assert "LOCKED_RULE: always migrate schema safely." in rewritten_prompt
+    assert "UNLOCKEd_L1_MEMORY" not in rewritten_prompt
+    assert rewritten_prompt.endswith("\n\nAudit canary")
+
+    # Idempotency + auto skip on invoke_subagent both emit plain allow without overwrite
+    already_out = io.StringIO()
+    assert agent_context_hook.main(
+        argv=["--host", "antigravity"],
+        stdin=io.StringIO(json.dumps({
+            "conversationId": "conv-sub",
+            "hookEventName": "PreToolUse",
+            "toolCall": {
+                "name": "invoke_subagent",
+                "args": {"Prompt": rewritten_prompt},
+            },
+        })),
+        stdout=already_out,
+        stderr=io.StringIO(),
+    ) == 0
+    assert json.loads(already_out.getvalue()) == {"decision": "allow"}
+
+    auto_out = io.StringIO()
+    assert agent_context_hook.main(
+        argv=["--host", "antigravity"],
+        stdin=io.StringIO(json.dumps({
+            "conversationId": "conv-sub",
+            "hookEventName": "PreToolUse",
+            "permission_mode": "auto",
+            "toolCall": {"name": "invoke_subagent", "args": {"Prompt": "Audit"}},
+        })),
+        stdout=auto_out,
+        stderr=io.StringIO(),
+    ) == 0
+    assert json.loads(auto_out.getvalue()) == {"decision": "allow"}
+
+    # Transcript logger --host antigravity works on PreInvocation and Stop with {}\n stdout
+    tl_pre_out = io.StringIO()
+    assert transcript_logger.main(
+        argv=["--host", "antigravity"],
+        stdin=io.StringIO(json.dumps({
+            "conversationId": "conv-tl",
+            "hookEventName": "PreInvocation",
+            "lastUserInput": "Check Antigravity turn logging.",
+        })),
+        stdout=tl_pre_out,
+        stderr=io.StringIO(),
+    ) == 0
+    assert json.loads(tl_pre_out.getvalue()) == {}
+
+    tl_stop_out = io.StringIO()
+    assert transcript_logger.main(
+        argv=["--host", "antigravity"],
+        stdin=io.StringIO(json.dumps({
+            "conversationId": "conv-tl",
+            "hookEventName": "Stop",
+        })),
+        stdout=tl_stop_out,
+        stderr=io.StringIO(),
+    ) == 0
+    assert json.loads(tl_stop_out.getvalue()) == {}
+
+    # Doctor detects missing invoke_subagent / transcript-logger handlers when stripped
+    hooks_file = ag_sandbox / ".gemini" / "config" / "hooks.json"
+    install_antigravity_hooks(hooks_file)
+    assert doctor_antigravity(hooks_file.parent).missing_handlers == []
+    doc = json.loads(hooks_file.read_text(encoding="utf-8"))
+    doc["aelfrice"]["PreToolUse"] = [doc["aelfrice"]["PreToolUse"][0]]
+    doc["aelfrice"]["PreInvocation"] = [doc["aelfrice"]["PreInvocation"][0]]
+    hooks_file.write_text(json.dumps(doc), encoding="utf-8")
+    broken = doctor_antigravity(hooks_file.parent)
+    assert "PreToolUse:aelf-agent-context-hook" in broken.missing_handlers
+    assert "PreInvocation:aelf-transcript-logger" in broken.missing_handlers

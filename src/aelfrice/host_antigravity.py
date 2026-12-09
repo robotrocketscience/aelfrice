@@ -43,13 +43,20 @@ from aelfrice.launcher import (
     program_exists,
     program_token,
 )
+from aelfrice.search_tool_names import (
+    ANTIGRAVITY_SEARCH_TOOL_NAMES,
+    ANTIGRAVITY_SHELL_TOOL_NAME,
+    ANTIGRAVITY_SUBAGENT_TOOL_NAME,
+)
 from aelfrice.setup import (
     SettingsScope,
     bundled_slash_files,
+    resolve_agent_context_command,
     resolve_hook_command,
     resolve_search_tool_command,
     resolve_session_start_hook_command,
     resolve_stop_hook_command,
+    resolve_transcript_logger_command,
 )
 
 ANTIGRAVITY_HOME_ENV: Final[str] = "ANTIGRAVITY_HOME"
@@ -58,16 +65,24 @@ ANTIGRAVITY_HOOKS_FILENAME: Final[str] = "hooks.json"
 ANTIGRAVITY_HOOK_KEY: Final[str] = "aelfrice"
 ANTIGRAVITY_SKILLS_DIRNAME: Final[str] = "skills"
 
-ANTIGRAVITY_PRE_TOOL_MATCHER: Final[str] = (
-    "write_to_file|replace_file_content|multi_replace_file_content|"
-    "edit_file|write_file|run_command"
-)
+ANTIGRAVITY_PRE_TOOL_MATCHER: Final[str] = "|".join((
+    "write_to_file",
+    "replace_file_content",
+    "multi_replace_file_content",
+    "edit_file",
+    "write_file",
+    ANTIGRAVITY_SHELL_TOOL_NAME,
+    *ANTIGRAVITY_SEARCH_TOOL_NAMES,
+))
+ANTIGRAVITY_SUBAGENT_MATCHER: Final[str] = ANTIGRAVITY_SUBAGENT_TOOL_NAME
 
 _OWNED_BASENAMES: Final[frozenset[str]] = frozenset({
     "aelf-hook",
     "aelf-session-start-hook",
     "aelf-stop-hook",
     "aelf-search-tool-hook",
+    "aelf-agent-context-hook",
+    "aelf-transcript-logger",
 })
 
 _FLAT_EVENTS: Final[frozenset[str]] = frozenset({
@@ -193,19 +208,31 @@ def desired_antigravity_hooks(
     """The aelfrice named hook config in Antigravity ``hooks.json`` shape."""
     session_cmd = _with_host_flag(resolve_session_start_hook_command(scope))
     prompt_cmd = _with_host_flag(resolve_hook_command(scope))
+    transcript_cmd = _with_host_flag(resolve_transcript_logger_command(scope))
     pre_tool_cmd = _with_host_flag(resolve_search_tool_command(scope))
+    agent_context_cmd = _with_host_flag(resolve_agent_context_command(scope))
     stop_cmd = _with_host_flag(resolve_stop_hook_command(scope))
     return {
         "enabled": True,
         "SessionStart": [_handler(session_cmd, timeout=15)],
-        "PreInvocation": [_handler(prompt_cmd, timeout=15)],
+        "PreInvocation": [
+            _handler(prompt_cmd, timeout=15),
+            _handler(transcript_cmd, timeout=30),
+        ],
         "PreToolUse": [
             {
                 "matcher": ANTIGRAVITY_PRE_TOOL_MATCHER,
                 "hooks": [_handler(pre_tool_cmd, timeout=15)],
             },
+            {
+                "matcher": ANTIGRAVITY_SUBAGENT_MATCHER,
+                "hooks": [_handler(agent_context_cmd, timeout=15)],
+            },
         ],
-        "Stop": [_handler(stop_cmd, timeout=30)],
+        "Stop": [
+            _handler(stop_cmd, timeout=30),
+            _handler(transcript_cmd, timeout=30),
+        ],
     }
 
 
@@ -876,6 +903,7 @@ __all__ = [
     "ANTIGRAVITY_HOME_ENV",
     "ANTIGRAVITY_PRE_TOOL_MATCHER",
     "ANTIGRAVITY_SKILLS_DIRNAME",
+    "ANTIGRAVITY_SUBAGENT_MATCHER",
     "AntigravityDoctorReport",
     "AntigravityHomeError",
     "AntigravityInstallResult",

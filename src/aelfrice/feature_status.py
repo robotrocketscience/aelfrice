@@ -1008,7 +1008,10 @@ _ANTIGRAVITY_ROW_SPEC: Final[Mapping[str, tuple[str, str]]] = {
     "H01": ("PreInvocation", "aelf-hook"),
     "H02": ("SessionStart", "aelf-session-start-hook"),
     "H03": ("Stop", "aelf-stop-hook"),
+    "H04": ("PreInvocation", "aelf-transcript-logger"),
+    "H06": ("PreToolUse", "aelf-search-tool-hook"),
     "H07": ("PreToolUse", "aelf-search-tool-hook"),
+    "H10": ("PreToolUse", "aelf-agent-context-hook"),
 }
 
 

@@ -1313,6 +1313,39 @@
         "old": "    if st is None or not st.known or st.fit >= st.total:\n        return",
         "new": "    if True:\n        return"
       }
+    },
+    {
+            "id": "L43-antigravity-search-first-default",
+      "source": "CHANGELOG/unreleased/2135-antigravity-search-first.md",
+      "claim": "Search-first ([search_tool_hook] search_first / AELFRICE_SEARCH_FIRST) defaults to true, and aelf setup --host antigravity installs all updated Antigravity matchers and handlers by default.",
+      "test": "tests/test_search_first_2135.py::test_is_search_first_enabled_defaults_true_and_respects_env_and_toml",
+      "mutant": {
+        "file": "src/aelfrice/hook_search_tool.py",
+        "old": "    toml_val = _read_search_first_toml(start)\n    if toml_val is not None:\n        return toml_val\n    return True",
+        "new": "    toml_val = _read_search_first_toml(start)\n    if toml_val is not None:\n        return toml_val\n    return False"
+      }
+    },
+    {
+      "id": "L44-antigravity-preinvocation-retry-precision",
+      "source": "CHANGELOG/unreleased/2135-antigravity-search-first.md",
+      "claim": "Precision: deterministic exact match on #2041 prohibitive locks, session-scoped retry keys, and L0 spawn locks; retrieval ranking reuses existing retrieve().",
+      "test": "tests/test_host_antigravity.py::test_antigravity_preinvocation_preserves_search_first_retry_key_and_prohibitive_lock_2135",
+      "mutant": {
+        "file": "src/aelfrice/hook_search_tool.py",
+        "old": "    if (\n        shown_ids\n        and session_id\n        and retry_key not in retry_keys\n        and is_search_first_enabled()\n    ):",
+        "new": "    if False:"
+      }
+    },
+    {
+      "id": "L45-antigravity-search-first-parity",
+      "source": "CHANGELOG/unreleased/2135-antigravity-search-first.md",
+      "claim": "Fixes three Antigravity and PreToolUse search-first gaps: (1) aelf-hook now preserves per-session search_first retry keys and stamp_bash_turn boundaries across same-prompt Antigravity PreInvocation model calls, resetting them only when a new user prompt starts while keeping #2041 prohibitive user locks active on every retry; (2) adds search_web to ANTIGRAVITY_SEARCH_TOOL_NAMES and ANTIGRAVITY_PRE_TOOL_MATCHER, adds (\"prompt\", (\"Prompt\",)) to _ANTIGRAVITY_ARG_ALIASES, wires PreToolUse on invoke_subagent with #1949 locks-only injection via {\"decision\": \"allow\", \"overwrite\": {\"Prompt\": ...}}, and wires aelf-transcript-logger --host antigravity on PreInvocation and Stop; (3) makes local memory search-first default-ON ([search_tool_hook] search_first = true / AELFRICE_SEARCH_FIRST) across hosts with current-prompt dedup so beliefs already shown in the prompt are not denied redundantly.",
+      "test": "tests/test_host_antigravity.py::test_antigravity_search_web_invoke_subagent_and_transcript_logger_parity",
+      "mutant": {
+        "file": "src/aelfrice/search_tool_names.py",
+        "old": "    \"read_file\",\n    \"search_web\",\n)",
+        "new": "    \"read_file\",\n)"
+      }
     }
   ],
   "non_claims": [

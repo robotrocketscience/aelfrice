@@ -52,11 +52,15 @@ ANTIGRAVITY_SEARCH_TOOL_NAMES: Final[tuple[str, ...]] = (
     "find_by_name",
     "view_file",
     "read_file",
+    "search_web",
 )
 """Antigravity read/search tool names handled by the search-tool lane."""
 
 ANTIGRAVITY_SHELL_TOOL_NAME: Final[str] = "run_command"
 """Antigravity shell tool name."""
+
+ANTIGRAVITY_SUBAGENT_TOOL_NAME: Final[str] = "invoke_subagent"
+"""Antigravity subagent dispatch tool name."""
 
 # #1812: the tool names the search-tool hook acts on, per host. The hook
 # process reads the host from its caller, and the console script passes

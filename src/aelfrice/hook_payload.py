@@ -387,7 +387,7 @@ _FILE_EDIT_TOOLS: Final[frozenset[str]] = frozenset({
 })
 _READ_SEARCH_TOOLS: Final[frozenset[str]] = frozenset({
     "Read", "Grep", "Glob", "WebSearch", "WebFetch",
-    "grep_search", "find_by_name", "view_file", "read_file",
+    "grep_search", "find_by_name", "view_file", "read_file", "search_web",
 })
 _ANTIGRAVITY_READ_TOOLS: Final[frozenset[str]] = frozenset({
     "Read", "view_file", "read_file",
@@ -1023,6 +1023,7 @@ _ANTIGRAVITY_ARG_ALIASES: Final[tuple[tuple[str, tuple[str, ...]], ...]] = (
     ("query", ("Query",)),
     ("pattern", ("Pattern",)),
     ("path", ("SearchPath", "SearchDirectory")),
+    ("prompt", ("Prompt",)),
 )
 
 
@@ -1133,7 +1134,10 @@ def format_antigravity_inject_steps(context: str) -> dict[str, object]:
 
 
 def format_antigravity_pre_tool_use(
-    decision: str, reason: str = "",
+    decision: str,
+    reason: str = "",
+    *,
+    overwrite: Mapping[str, object] | None = None,
 ) -> dict[str, object]:
     """Format a PreToolUse decision dict for Antigravity stdout."""
     norm = decision.strip().lower()
@@ -1146,6 +1150,8 @@ def format_antigravity_pre_tool_use(
     out: dict[str, object] = {"decision": mapped}
     if reason:
         out["reason"] = reason
+    if overwrite:
+        out["overwrite"] = dict(overwrite)
     return out
 
 

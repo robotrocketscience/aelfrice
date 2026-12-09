@@ -51,10 +51,17 @@ import json
 import os
 import sys
 import traceback
+from collections.abc import Sequence
 from typing import IO, Final, cast
 
 from aelfrice import feature_sites
 from aelfrice.env_names import ENV_AGENT_CONTEXT as ENV_AGENT_CONTEXT
+from aelfrice.hook_payload import (
+    format_antigravity_pre_tool_use,
+    normalize_hook_payload,
+)
+from aelfrice.hosts import ANTIGRAVITY_HOST, DEFAULT_HOST, resolve_hook_host
+from aelfrice.search_tool_names import ANTIGRAVITY_SUBAGENT_TOOL_NAME
 from aelfrice.stream_encoding import ensure_utf8_streams, read_payload_text
 
 AGENT_TOOL_NAMES: Final[tuple[str, ...]] = ("Agent", "Task")
@@ -104,6 +111,8 @@ def _skips_payload(payload: dict[str, object]) -> bool:
 def _read_payload(
     stdin: IO[str],
     stderr: IO[str] | None = None,
+    *,
+    host: str = DEFAULT_HOST,
 ) -> dict[str, object] | None:
     raw = read_payload_text(stdin, stderr)
     if raw is None or not raw.strip():
@@ -114,24 +123,36 @@ def _read_payload(
         return None
     if not isinstance(parsed, dict):
         return None
-    return cast(dict[str, object], parsed)
+    return normalize_hook_payload(cast(dict[str, object], parsed), host=host)
 
 
 def _extract_dispatch(
     payload: dict[str, object],
+    *,
+    host: str = DEFAULT_HOST,
 ) -> tuple[dict[str, object], str] | None:
-    """Return ``(tool_input, prompt)`` for an Agent dispatch, else None.
+    """Return ``(tool_input, prompt)`` for a subagent dispatch, else None.
 
     None means "not our tool call / nothing to inject into" — the caller
     passes through silently.
     """
-    if payload.get("tool_name") not in AGENT_TOOL_NAMES:
+    allowed = (
+        (ANTIGRAVITY_SUBAGENT_TOOL_NAME,)
+        if host == ANTIGRAVITY_HOST
+        else AGENT_TOOL_NAMES
+    )
+    if payload.get("tool_name") not in allowed:
         return None
     tool_input = payload.get("tool_input")
     if not isinstance(tool_input, dict):
         return None
     ti = cast(dict[str, object], tool_input)
     prompt = ti.get("prompt")
+    if (
+        (not isinstance(prompt, str) or not prompt.strip())
+        and host == ANTIGRAVITY_HOST
+    ):
+        prompt = ti.get("Prompt")
     if not isinstance(prompt, str) or not prompt.strip():
         return None
     return ti, prompt
@@ -162,14 +183,25 @@ def _build_block(hits: list[object]) -> str:
 
 
 def _emit(
-    stdout: IO[str], tool_input: dict[str, object], new_prompt: str,
+    stdout: IO[str],
+    tool_input: dict[str, object],
+    new_prompt: str,
+    *,
+    host: str = DEFAULT_HOST,
 ) -> None:
-    """Write the updatedInput payload replacing only the prompt field.
+    """Write the host-specific prompt rewrite payload.
 
-    No ``permissionDecision``: the probe confirmed ``updatedInput``
-    applies without one, and this hook must not alter the user's
-    permission flow for the dispatch.
+    On the default host, emits ``updatedInput`` without
+    ``permissionDecision`` so this hook never alters the user's
+    permission flow. On Antigravity, emits
+    ``{"decision": "allow", "overwrite": {"Prompt": ...}}``.
     """
+    if host == ANTIGRAVITY_HOST:
+        ag_out = format_antigravity_pre_tool_use(
+            "allow", overwrite={"Prompt": new_prompt},
+        )
+        stdout.write(json.dumps(ag_out) + "\n")
+        return
     updated: dict[str, object] = dict(tool_input)
     updated["prompt"] = new_prompt
     payload = {
@@ -185,23 +217,25 @@ def _do_inject(
     payload: dict[str, object],
     stdout: IO[str],
     stderr: IO[str] | None = None,
-) -> None:
-    """Core hook body. Returns silently (passthrough) on any miss.
+    *,
+    host: str = DEFAULT_HOST,
+) -> bool:
+    """Core hook body. Returns True when an output payload was written.
 
     Lazy imports keep the cold-start path light: store import cost is
-    paid only on an actual Agent dispatch with a resolvable store.
+    paid only on an actual subagent dispatch with a resolvable store.
     """
     if _is_disabled() or _skips_payload(payload):
-        return
+        return False
     feature_sites.ran("H10")
-    dispatch = _extract_dispatch(payload)
+    dispatch = _extract_dispatch(payload, host=host)
     if dispatch is None:
-        return
+        return False
     tool_input, prompt = dispatch
     if WORKER_CONTEXT_OPEN_TAG in prompt:
         # Already injected (nested dispatch or retried call) — never
         # stack a second block.
-        return
+        return False
 
     session_obj = payload.get("session_id")
     session_id = session_obj if isinstance(session_obj, str) else None
@@ -218,7 +252,7 @@ def _do_inject(
             f"{missing}); skipping",
             file=_sys.stderr,
         )
-        return
+        return False
 
     # The store resolves from the hook process's cwd, which the host sets to
     # the session's directory. Every in-turn consumer resolves the same way
@@ -228,7 +262,7 @@ def _do_inject(
         # No store: passthrough. Unlike the search-tool lane there is no
         # value in a "no beliefs" sentinel — the worker cannot skip its
         # dispatch, so an empty block would be pure noise.
-        return
+        return False
 
     store = MemoryStore(str(p))
     feature_sites.join_store()
@@ -269,7 +303,7 @@ def _do_inject(
         hits = _filter_by_project_context(hits)
         hits = _filter_session_exclusions(hits, session_id)
         if not hits:
-            return
+            return False
         # Close the feedback loop for this lane like the UPS lane does:
         # exposure-valence audit rows, best-effort.
         from aelfrice.hook_search import record_retrieval  # noqa: PLC0415
@@ -278,32 +312,41 @@ def _do_inject(
         store.close()
 
     block = _build_block(list(hits))
-    _emit(stdout, tool_input, f"{block}\n\n{prompt}")
+    _emit(stdout, tool_input, f"{block}\n\n{prompt}", host=host)
     feature_sites.delivered("H10")
+    return True
 
 
 def main(
+    argv: Sequence[str] | None = None,
     *,
     stdin: IO[str] | None = None,
     stdout: IO[str] | None = None,
     stderr: IO[str] | None = None,
+    host: str | None = None,
 ) -> int:
     """Hook entry point. Always returns 0 (non-blocking contract)."""
+    resolved_host = resolve_hook_host(argv, stdin=stdin, host=host)
     sin = stdin if stdin is not None else sys.stdin
     sout = stdout if stdout is not None else sys.stdout
     serr = stderr if stderr is not None else sys.stderr
     ensure_utf8_streams((sout, serr))
+    wrote = False
     try:
-        payload = _read_payload(sin, serr)
+        payload = _read_payload(sin, serr, host=resolved_host)
         if payload is None:
             return 0
         if stdin is None:
             # Stage 0: the console script's run, not an in-process call.
             feature_sites.begin_payload_hook("K06", payload)
-        _do_inject(payload, sout, stderr=serr)
+        wrote = _do_inject(payload, sout, stderr=serr, host=resolved_host)
     except Exception:  # non-blocking: surface but never raise
         traceback.print_exc(file=serr)
     finally:
+        if resolved_host == ANTIGRAVITY_HOST and not wrote:
+            sout.write(
+                json.dumps(format_antigravity_pre_tool_use("allow")) + "\n"
+            )
         feature_sites.finish()
     return 0
 

@@ -72,6 +72,9 @@ CONFIG_RESOLVERS: dict[tuple[str, str], tuple[str, tuple[object, ...]]] = {
     ("core_gate", "session_end"): (
         "hook:_core_gate_session_end_toml_enabled", (None, sys.stderr),
     ),
+    ("search_tool_hook", "search_first"): (
+        "hook_search_tool:is_search_first_enabled", (),
+    ),
 }
 
 

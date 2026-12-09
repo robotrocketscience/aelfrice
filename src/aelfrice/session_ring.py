@@ -38,7 +38,7 @@ import time
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from typing import IO, Any, Final, cast
 
 from aelfrice.db_paths import db_path
@@ -338,6 +338,21 @@ def _normalize_bash_state(raw: Any) -> dict[str, dict[str, int]]:
     return clean
 
 
+def _evict_lru_by_seq(entries: dict[str, Any]) -> None:
+    """Trim a per-session map to :data:`BASH_STATE_MAX_SESSIONS` entries."""
+    for _ in range(len(entries)):
+        if len(entries) <= BASH_STATE_MAX_SESSIONS:
+            return
+        victim = min(
+            entries,
+            key=lambda s: (
+                int(cast("dict[str, Any]", entries[s]).get("seq", 0)),
+                s,
+            ),
+        )
+        del entries[victim]
+
+
 def _evict_bash_state(bash: dict[str, dict[str, int]]) -> None:
     """Trim `bash` to :data:`BASH_STATE_MAX_SESSIONS` entries in place.
 
@@ -345,11 +360,7 @@ def _evict_bash_state(bash: dict[str, dict[str, int]]) -> None:
     session_id so the outcome is deterministic. Bounded by the map size
     rather than looping on the predicate alone.
     """
-    for _ in range(len(bash)):
-        if len(bash) <= BASH_STATE_MAX_SESSIONS:
-            return
-        victim = min(bash, key=lambda s: (bash[s]["seq"], s))
-        del bash[victim]
+    _evict_lru_by_seq(cast("dict[str, Any]", bash))
 
 
 def _touch_bash_entry(
@@ -363,6 +374,73 @@ def _touch_bash_entry(
     entry["seq"] = max((e["seq"] for e in bash.values()), default=0) + 1
     bash[session_id] = entry
     _evict_bash_state(bash)
+
+
+_SEARCH_FIRST_MAX_IDS: Final[int] = 200
+_SEARCH_FIRST_MAX_RETRY_KEYS: Final[int] = 64
+
+
+def _empty_search_first_entry() -> dict[str, Any]:
+    return {
+        "prompt_key": "",
+        "seen_ids": [],
+        "retry_keys": [],
+        "invocation_num": None,
+        "seq": 0,
+    }
+
+
+def _dedup_str_list(raw: Any, cap: int) -> list[str]:
+    if not isinstance(raw, list):
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in cast("list[Any]", raw):
+        if isinstance(item, str) and item and item not in seen:
+            seen.add(item)
+            out.append(item)
+    return out[-cap:] if len(out) > cap else out
+
+
+def _normalize_search_first_state(raw: Any) -> dict[str, dict[str, Any]]:
+    """Return the per-session search-first retry & prompt-dedup map (#2135).
+
+    Keyed by ``session_id`` so co-tenant sessions sharing a ring file do
+    not wipe each other's retry keys or current-prompt seen IDs.
+    """
+    if not isinstance(raw, dict):
+        return {}
+    clean: dict[str, dict[str, Any]] = {}
+    for sid, entry in cast("dict[Any, Any]", raw).items():
+        if not isinstance(sid, str) or not sid or not isinstance(entry, dict):
+            continue
+        fields = cast("dict[Any, Any]", entry)
+        pk = fields.get("prompt_key")
+        inv = fields.get("invocation_num")
+        inv_num = (
+            inv
+            if isinstance(inv, int) and not isinstance(inv, bool) and inv >= 0
+            else None
+        )
+        clean[sid] = {
+            "prompt_key": pk if isinstance(pk, str) else "",
+            "seen_ids": _dedup_str_list(fields.get("seen_ids"), _SEARCH_FIRST_MAX_IDS),
+            "retry_keys": _dedup_str_list(
+                fields.get("retry_keys"), _SEARCH_FIRST_MAX_RETRY_KEYS,
+            ),
+            "invocation_num": inv_num,
+            "seq": _coerce_counter(fields.get("seq")),
+        }
+    _evict_lru_by_seq(cast("dict[str, Any]", clean))
+    return clean
+
+
+def _touch_search_first_entry(
+    state: dict[str, dict[str, Any]], session_id: str, entry: dict[str, Any],
+) -> None:
+    entry["seq"] = max((int(e.get("seq", 0)) for e in state.values()), default=0) + 1
+    state[session_id] = entry
+    _evict_lru_by_seq(cast("dict[str, Any]", state))
 
 
 def _normalize_for_session(
@@ -388,6 +466,7 @@ def _normalize_for_session(
     # neighbouring session whose fire triggers a fresh ring still owns a
     # live per-turn budget.
     bash = _normalize_bash_state(raw.get("bash"))
+    search_first = _normalize_search_first_state(raw.get("search_first"))
     if not isinstance(stored_sid, str) or stored_sid != session_id:
         return {
             "session_id": session_id,
@@ -402,6 +481,7 @@ def _normalize_for_session(
             "phantom_dedup": [],
             "phantom_contradicts": [],
             "phantom_init": False,
+            "search_first": search_first,
             "promotion_fires": 0,
             "promotion_dedup": [],
             "bash": bash,
@@ -503,6 +583,7 @@ def _normalize_for_session(
         "phantom_dedup": phantom_dedup,
         "phantom_contradicts": phantom_contradicts,
         "phantom_init": phantom_init,
+        "search_first": search_first,
         "promotion_fires": promotion_fires,
         "promotion_dedup": promotion_dedup,
         "bash": bash,
@@ -1355,6 +1436,204 @@ def read_ring_file() -> dict[str, Any]:
     if not isinstance(data, dict):
         return {}
     return data
+
+
+def _locked_search_first_mutate(
+    session_id: str,
+    apply_fn: Callable[[dict[str, dict[str, Any]]], None],
+    *,
+    stderr: IO[str] | None,
+) -> bool:
+    """Run ``apply_fn`` against the ring file's ``search_first`` map alone.
+
+    Uses :func:`_complete_ring_record` so co-tenant sessions' dedup rings
+    and counters are preserved unchanged (#2135).
+    """
+    ring_path = _session_ring_path()
+    if ring_path is None:
+        return False
+    lock_path = _session_ring_lock_path(ring_path)
+    try:
+        lock_fd = _open_lock(lock_path)
+    except OSError as exc:
+        _warn(stderr, f"session_ring: lock open failed (non-fatal): {exc}")
+        return False
+    try:
+        try:
+            lock_exclusive(lock_fd)
+        except OSError as exc:
+            _warn(stderr, f"session_ring: flock failed (non-fatal): {exc}")
+            return False
+        try:
+            data = _read_ring_unlocked(ring_path)
+            data = _complete_ring_record(data, session_id)
+            search_first = _normalize_search_first_state(data.get("search_first"))
+            apply_fn(search_first)
+            data["search_first"] = search_first
+            _atomic_write(ring_path, json.dumps(data))
+            return True
+        except Exception as exc:
+            _warn(
+                stderr,
+                f"session_ring: search_first mutate failed (non-fatal): {exc}",
+            )
+            return False
+        finally:
+            try:
+                unlock(lock_fd)
+            except OSError:
+                pass
+    finally:
+        try:
+            os.close(lock_fd)
+        except OSError:
+            pass
+
+
+def begin_prompt_turn(
+    session_id: str | None,
+    *,
+    prompt_key: str = "",
+    explicit_new_prompt: bool | None = None,
+    invocation_num: int | None = None,
+    stderr: IO[str] | None = None,
+) -> bool:
+    """Advance or preserve search-first prompt state for ``session_id``.
+
+    Returns True when a new user prompt starts (resetting ``seen_ids`` and
+    ``retry_keys``), or False when the call continues the same prompt
+    (e.g. an Antigravity ``PreInvocation`` model-call retry) or when the
+    ring cannot be updated (#2135).
+    """
+    if not session_id:
+        return False
+    started_new = False
+
+    def _apply(state: dict[str, dict[str, Any]]) -> None:
+        nonlocal started_new
+        prev = state.get(session_id)
+        if prev is None:
+            is_new = True
+        elif explicit_new_prompt is True:
+            is_new = True
+        elif prompt_key and prev["prompt_key"] and prompt_key != prev["prompt_key"]:
+            is_new = True
+        elif invocation_num == 0:
+            is_new = True
+        elif (
+            invocation_num is not None
+            and prev.get("invocation_num") is not None
+            and invocation_num <= int(prev["invocation_num"])
+        ):
+            is_new = True
+        elif explicit_new_prompt is False:
+            is_new = False
+        elif invocation_num is not None:
+            is_new = False
+        elif not prompt_key:
+            is_new = False
+        else:
+            is_new = prev["prompt_key"] != prompt_key
+
+        if is_new:
+            entry = _empty_search_first_entry()
+            entry["prompt_key"] = prompt_key
+            entry["invocation_num"] = invocation_num
+            started_new = True
+        else:
+            entry = dict(prev) if prev is not None else _empty_search_first_entry()
+            if prompt_key and not entry["prompt_key"]:
+                entry["prompt_key"] = prompt_key
+            if invocation_num is not None:
+                entry["invocation_num"] = invocation_num
+            started_new = False
+        _touch_search_first_entry(state, session_id, entry)
+
+    if not _locked_search_first_mutate(session_id, _apply, stderr=stderr):
+        return False
+    return started_new
+
+
+def read_search_first_state(session_id: str | None) -> dict[str, Any]:
+    """Return current-prompt ``seen_ids`` and ``retry_keys`` for ``session_id``."""
+    empty: dict[str, Any] = {
+        "prompt_key": "",
+        "seen_ids": set[str](),
+        "retry_keys": set[str](),
+    }
+    if not session_id:
+        return empty
+    ring_path = _session_ring_path()
+    if ring_path is None:
+        return empty
+    try:
+        data = _read_ring_unlocked(ring_path)
+    except Exception:
+        return empty
+    entry = _normalize_search_first_state(data.get("search_first")).get(session_id)
+    if entry is None:
+        return empty
+    return {
+        "prompt_key": str(entry.get("prompt_key", "")),
+        "seen_ids": set(cast("list[str]", entry.get("seen_ids", []))),
+        "retry_keys": set(cast("list[str]", entry.get("retry_keys", []))),
+    }
+
+
+def record_prompt_seen_ids(
+    session_id: str | None,
+    belief_ids: Iterable[str],
+    *,
+    stderr: IO[str] | None = None,
+) -> bool:
+    """Append ``belief_ids`` shown in the current prompt to ``seen_ids``."""
+    ids = [bid for bid in belief_ids if bid]
+    if not session_id or not ids:
+        return False
+
+    def _apply(state: dict[str, dict[str, Any]]) -> None:
+        entry = dict(state.get(session_id, _empty_search_first_entry()))
+        seen = list(cast("list[str]", entry.get("seen_ids", [])))
+        seen_set = set(seen)
+        for bid in ids:
+            if bid not in seen_set:
+                seen_set.add(bid)
+                seen.append(bid)
+        entry["seen_ids"] = seen[-_SEARCH_FIRST_MAX_IDS:]
+        _touch_search_first_entry(state, session_id, entry)
+
+    return _locked_search_first_mutate(session_id, _apply, stderr=stderr)
+
+
+def record_search_first_retry(
+    session_id: str | None,
+    retry_key: str,
+    belief_ids: Iterable[str] = (),
+    *,
+    stderr: IO[str] | None = None,
+) -> bool:
+    """Record a search-first retry allowance key and shown belief IDs."""
+    if not session_id or not retry_key:
+        return False
+    ids = [bid for bid in belief_ids if bid]
+
+    def _apply(state: dict[str, dict[str, Any]]) -> None:
+        entry = dict(state.get(session_id, _empty_search_first_entry()))
+        retries = list(cast("list[str]", entry.get("retry_keys", [])))
+        if retry_key not in retries:
+            retries.append(retry_key)
+        entry["retry_keys"] = retries[-_SEARCH_FIRST_MAX_RETRY_KEYS:]
+        if ids:
+            seen = list(cast("list[str]", entry.get("seen_ids", [])))
+            seen_set = set(seen)
+            for bid in ids:
+                if bid not in seen_set:
+                    seen_set.add(bid)
+                    seen.append(bid)
+            entry["seen_ids"] = seen[-_SEARCH_FIRST_MAX_IDS:]
+        _touch_search_first_entry(state, session_id, entry)
+
+    return _locked_search_first_mutate(session_id, _apply, stderr=stderr)
 
 
 def _warn(stderr: IO[str] | None, msg: str) -> None:

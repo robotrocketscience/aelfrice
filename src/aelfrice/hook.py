@@ -66,6 +66,7 @@ from aelfrice.hook_payload import (
     HOOK_PAYLOAD_CHAR_LIMIT,
     format_antigravity_inject_steps,
     format_antigravity_stop,
+    is_antigravity_payload,
     lock_overflow_line,
     normalize_hook_payload,
     payload_prompt_id,
@@ -3322,6 +3323,7 @@ def user_prompt_submit(
     stdout: IO[str] | None = None,
     stderr: IO[str] | None = None,
     token_budget: int | None = None,
+    host: str = "claude",
 ) -> int:
     """Run the UserPromptSubmit hook. Always returns 0.
 
@@ -3495,28 +3497,83 @@ def user_prompt_submit(
                     "</aelfrice-command-failed>\n\n"
                 ))
             payload_used += len(command_block)
+        # #2135: Claude's UserPromptSubmit fires once per user prompt, so every
+        # fire resets per-prompt search-first state and bumps the Bash turn.
+        # Antigravity's PreInvocation fires before every model call inside a
+        # turn (including search-first retries), so turn/retry state resets
+        # only when a new user prompt starts.
+        is_new_prompt = True
+        try:
+            from aelfrice.session_ring import begin_prompt_turn  # noqa: PLC0415
+
+            prompt_id_val: str | None = None
+            invocation_num: int | None = None
+            is_ag_turn = host == "antigravity"
+            try:
+                parsed_raw = json.loads(raw) if raw else {}
+            except json.JSONDecodeError:
+                parsed_raw = {}
+            if isinstance(parsed_raw, dict):
+                parsed_dict = cast(dict[str, object], parsed_raw)
+                prompt_id_val = payload_prompt_id(parsed_dict)
+                raw_inv = parsed_dict.get("invocationNum")
+                if (
+                    isinstance(raw_inv, int)
+                    and not isinstance(raw_inv, bool)
+                    and raw_inv >= 0
+                ):
+                    invocation_num = raw_inv
+                if not is_ag_turn:
+                    is_ag_turn = is_antigravity_payload(parsed_dict, host=host)
+            if prompt_id_val:
+                prompt_key = f"id:{prompt_id_val}"
+            else:
+                raw_bytes = prompt.encode("utf-8", errors="surrogatepass")
+                h1 = 0xCBF29CE484222325
+                for b in raw_bytes:
+                    h1 = ((h1 ^ b) * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+                prompt_key = f"txt:{len(raw_bytes)}:{h1:016x}"
+            if is_ag_turn:
+                is_new_prompt = begin_prompt_turn(
+                    session_id,
+                    prompt_key=prompt_key,
+                    explicit_new_prompt=None,
+                    invocation_num=invocation_num,
+                    stderr=serr,
+                )
+            else:
+                begin_prompt_turn(
+                    session_id,
+                    prompt_key=prompt_key,
+                    explicit_new_prompt=True,
+                    invocation_num=None,
+                    stderr=serr,
+                )
+        except Exception:
+            pass
         # #1522: stamp the turn boundary the PreToolUse search hook's
         # per-turn Bash fire cap resets on. This hook is the only one
         # guaranteed to fire exactly once per turn. Fail-soft.
-        try:
-            from aelfrice.session_ring import stamp_bash_turn  # noqa: PLC0415
+        if is_new_prompt:
+            try:
+                from aelfrice.session_ring import stamp_bash_turn  # noqa: PLC0415
 
-            stamp_bash_turn(session_id, stderr=serr)
-        except Exception:
-            # Swallowed on purpose, and not narrowed past `Exception`.
-            # Two things reach here: an ImportError from the lazy import
-            # on a partial install, and whatever escapes
-            # `stamp_bash_turn`'s own fail-soft net — it returns False
-            # on a failed lock, read or write, but its warning path
-            # prints to the `serr` it was handed, so an unwritable
-            # stderr raises ValueError or OSError straight out of it.
-            #
-            # Swallowing costs one turn of a stale Bash fire cap. Not
-            # swallowing costs the rest of this handler: the only
-            # `except` above it is the function-wide one, so a failed
-            # stamp would take this prompt's whole memory injection with
-            # it. A turn stamp must never be worth that.
-            pass
+                stamp_bash_turn(session_id, stderr=serr)
+            except Exception:
+                # Swallowed on purpose, and not narrowed past `Exception`.
+                # Two things reach here: an ImportError from the lazy import
+                # on a partial install, and whatever escapes
+                # `stamp_bash_turn`'s own fail-soft net — it returns False
+                # on a failed lock, read or write, but its warning path
+                # prints to the `serr` it was handed, so an unwritable
+                # stderr raises ValueError or OSError straight out of it.
+                #
+                # Swallowing costs one turn of a stale Bash fire cap. Not
+                # swallowing costs the rest of this handler: the only
+                # `except` above it is the function-wide one, so a failed
+                # stamp would take this prompt's whole memory injection with
+                # it. A turn stamp must never be worth that.
+                pass
         # #887: thread the UserPromptSubmit payload's cwd through to
         # the session-start builder so the <recent-work> sub-block
         # resolves against the project the user is in, not the hook
@@ -4235,6 +4292,12 @@ def user_prompt_submit(
                     locked_ids=locked_now,
                     stderr=serr,
                 )
+                if emit_memory_block and injected_ids:
+                    from aelfrice.session_ring import (  # noqa: PLC0415
+                        record_prompt_seen_ids,
+                    )
+
+                    record_prompt_seen_ids(session_id, injected_ids, stderr=serr)
             except Exception:  # fail-soft: ring is noise reduction only
                 _next_fire = -1
             # #816 hot-path: record belief_touches alongside the ring
@@ -10095,12 +10158,20 @@ def run_user_prompt_submit(
         sout = stdout if stdout is not None else sys.stdout
         buf = io.StringIO()
         rc = user_prompt_submit(
-            stdin=stdin, stdout=buf, stderr=stderr, token_budget=token_budget,
+            stdin=stdin,
+            stdout=buf,
+            stderr=stderr,
+            token_budget=token_budget,
+            host=host,
         )
         sout.write(json.dumps(format_antigravity_inject_steps(buf.getvalue())) + "\n")
         return rc
     return user_prompt_submit(
-        stdin=stdin, stdout=stdout, stderr=stderr, token_budget=token_budget,
+        stdin=stdin,
+        stdout=stdout,
+        stderr=stderr,
+        token_budget=token_budget,
+        host=host,
     )
 
 

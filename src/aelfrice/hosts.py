@@ -12,7 +12,8 @@ points can read it without loading the installer or the store.
 """
 from __future__ import annotations
 
-from typing import Final, cast
+from collections.abc import Sequence
+from typing import IO, Final, cast
 
 CLAUDE_HOST: Final[str] = "claude"
 CODEX_HOST: Final[str] = "codex"
@@ -28,6 +29,34 @@ SUPPORTED_HOSTS: Final[tuple[str, ...]] = (
     ANTIGRAVITY_HOST,
 )
 """Every value `--host` accepts, in the order help text lists them."""
+
+
+def resolve_hook_host(
+    argv: Sequence[str] | None = None,
+    *,
+    stdin: IO[str] | None = None,
+    host: str | None = None,
+) -> str:
+    """Resolve ``--host`` from an explicit override, *argv*, or ``sys.argv[1:]``."""
+    if host is not None:
+        if host not in SUPPORTED_HOSTS:
+            raise SystemExit(2)
+        return host
+    import sys  # noqa: PLC0415
+
+    raw_argv = (
+        list(argv)
+        if argv is not None
+        else (sys.argv[1:] if stdin is None else [])
+    )
+    if not raw_argv:
+        return DEFAULT_HOST
+    import argparse  # noqa: PLC0415
+
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--host", choices=SUPPORTED_HOSTS, default=DEFAULT_HOST)
+    ns = parser.parse_args(raw_argv)
+    return cast(str, ns.host)
 
 
 def host_of(args: object) -> str:
