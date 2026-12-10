@@ -178,7 +178,7 @@ def test_the_macos_steps_are_the_suites_but_for_the_python_the_artifact_and_one_
     capped = _step("suite-macos", "Run the suite")
     for ours, theirs in zip(suite, macos, strict=True):
         if theirs == capped:
-            ours = ours.replace("timeout-minutes: 25", "timeout-minutes: 40")
+            ours = ours.replace("timeout-minutes: 35", "timeout-minutes: 40")
         assert _as_the_macos_leg(ours) == theirs
 
 
@@ -475,7 +475,7 @@ def _key_is(step: str, key: str, value: str) -> bool:
 @pytest.mark.parametrize(
     ("job", "name", "minutes"),
     [
-        ("suite", "Run the suite", 25),
+        ("suite", "Run the suite", 35),
         ("suite", "Rerun the failed tests once", 5),
         ("suite-macos", "Run the suite", 40),
         ("suite-macos", "Rerun the failed tests once", 5),

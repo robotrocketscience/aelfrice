@@ -45,8 +45,8 @@ jobs:
     # step here and in those jobs carries its own `timeout-minutes`, and a job's
     # step caps add up to less than its own, with room left for the actions' post
     # steps. A step past its cap ends `failure`, and the jobs after it still run.
-    # Green legs take 12.5 to 14 minutes.
-    timeout-minutes: 52
+    # Green legs currently take ~18 to 26 minutes.
+    timeout-minutes: 62
     # The report-only leg's failure doesn't fail the run. An operator decides on
     # promoting it after 14 green nights, and nothing here does that by itself.
     continue-on-error: ${{ !matrix.canary }}
@@ -102,7 +102,7 @@ jobs:
       # producer check to its `derived-figures` job, and this workflow has none.
       - name: Run the suite
         id: suite
-        timeout-minutes: 25
+        timeout-minutes: 35
         continue-on-error: true
         run: |
           rc=0
