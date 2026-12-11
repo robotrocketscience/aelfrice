@@ -1467,6 +1467,39 @@
         "old": "                    if not routed:\n                        out[p] = date_utc\n                        pending.discard(p)\n            if pending:\n                p0 = parents[0]\n                if p0 in active:\n                    active[p0].update(pending)\n                else:\n                    active[p0] = pending",
         "new": "                    if not routed:\n                        out[p] = date_utc\n                        pending.discard(p)\n            if pending:\n                for p_all in parents:\n                    active.setdefault(p_all, set()).update(pending)"
       }
+    },
+    {
+      "id": "L57-v6-logger-large-turn-dedup",
+      "source": "CHANGELOG/unreleased/v6-transcript-logger-dedup-and-markers.md",
+      "claim": "Aelfrice transcript_logger._read_tail_records sizes its tail window to _TAIL_READ_BYTES plus the serialized candidate record length so final records larger than 64 KB remain visible to the duplicate guard while small turns retain the 64 KB bound (#1999).",
+      "test": "tests/test_transcript_logger_dedup_and_markers_1998_2000.py::test_large_turn_over_tail_read_bytes_logged_once_1999",
+      "mutant": {
+        "file": "src/aelfrice/transcript_logger.py",
+        "old": "    window = _TAIL_READ_BYTES + max(0, extra_bytes)",
+        "new": "    window = _TAIL_READ_BYTES"
+      }
+    },
+    {
+      "id": "L58-v6-logger-prompt-id-dedup",
+      "source": "CHANGELOG/unreleased/v6-transcript-logger-dedup-and-markers.md",
+      "claim": "Aelfrice transcript_logger._append_unless_duplicate deduplicates host prompts sharing (turn_id, role) across intervening records, PreCompact log rotations, and multi-second delays while keeping text-and-time matching for rows without a host prompt_id (#2000).",
+      "test": "tests/test_transcript_logger_dedup_and_markers_1998_2000.py::test_prompt_id_dedup_across_intervening_session_rotation_and_delay_2000",
+      "mutant": {
+        "file": "src/aelfrice/transcript_logger.py",
+        "old": "    if (\n        _is_host_prompt_id(cand_id)\n        and isinstance(cand_id, str)\n        and isinstance(cand_role, str)\n    ):",
+        "new": "    if False:"
+      }
+    },
+    {
+      "id": "L59-v6-logger-skipped-prompt-marker",
+      "source": "CHANGELOG/unreleased/v6-transcript-logger-dedup-and-markers.md",
+      "claim": "Aelfrice transcript_logger records a text-free prompt_skipped event marker carrying turn_id and reason when dropping a prompt with a host prompt_id for scheduling, relay-only content, scaffolding, or noise so injection_events rows remain joinable without polluting recent turns (#1998).",
+      "test": "tests/test_transcript_logger_dedup_and_markers_1998_2000.py::test_dropped_prompt_writes_joinable_marker_without_polluting_rebuilder_1998",
+      "mutant": {
+        "file": "src/aelfrice/transcript_logger.py",
+        "old": "    prompt_id = payload_prompt_id(payload)\n    if prompt_id is None:\n        return",
+        "new": "    return"
+      }
     }
   ],
   "non_claims": [

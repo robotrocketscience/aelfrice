@@ -281,49 +281,83 @@ def _parse_iso(value: object) -> datetime | None:
         return None
 
 
-def _read_last_turn_line(path: Path) -> dict[str, object] | None:
-    """Return the last turn record in `path`, or None.
+def _read_tail_records(
+    path: Path, *, extra_bytes: int = 0,
+) -> list[dict[str, object]]:
+    """Return parsed JSON object records in the bounded tail of `path`.
 
-    Records without a `role`, such as compaction markers, are skipped, so
-    a marker that lands between two copies of one turn doesn't hide the
-    first copy from the guard (#1967 review).
-
-    Bounded tail read: only the final `_TAIL_READ_BYTES` are scanned, so
-    the cost is O(1) in file size. A record whose serialized form is the
-    sole line in the window but begins before it (truncated) fails to
-    parse and yields None — the guard then fails open to append, never
-    dropping a turn it cannot positively confirm as a duplicate.
+    Reads `_TAIL_READ_BYTES + max(0, extra_bytes)` bytes so records larger
+    than `_TAIL_READ_BYTES` remain visible to the duplicate guard while
+    small records stay near the 64 KB window (#1999). Drops a partial
+    first segment when reading from mid-file and skips non-dict lines.
     """
+    window = _TAIL_READ_BYTES + max(0, extra_bytes)
     try:
         with path.open("rb") as f:
             f.seek(0, os.SEEK_END)
             size = f.tell()
-            start = max(0, size - _TAIL_READ_BYTES)
+            start = max(0, size - window)
             _ = f.seek(start)
             chunk = f.read()
     except OSError:
-        return None
+        return []
     if not chunk:
-        return None
+        return []
     segments = chunk.split(b"\n")
     # When the window starts mid-file the first segment is a partial line;
     # drop it so a truncated record is never mistaken for a complete one.
     if start > 0 and len(segments) > 1:
         segments = segments[1:]
-    for raw in reversed(segments):
+    records: list[dict[str, object]] = []
+    for raw in segments:
         if not raw.strip():
             continue
         try:
             obj = json.loads(raw.decode("utf-8"))  # pyright: ignore[reportAny]
         except (json.JSONDecodeError, UnicodeDecodeError):
-            return None
-        if not isinstance(obj, dict):
-            return None
-        record = cast(dict[str, object], obj)
-        if "role" not in record:
             continue
-        return record
+        if isinstance(obj, dict):
+            records.append(cast(dict[str, object], obj))
+    return records
+
+
+def _read_last_turn_line(
+    path: Path, *, extra_bytes: int = 0,
+) -> dict[str, object] | None:
+    """Return the last turn record in `path`, or None.
+
+    Records without a `role`, such as compaction markers, are skipped, so
+    a marker that lands between two copies of one turn doesn't hide the
+    first copy from the guard (#1967 review).
+    """
+    records = _read_tail_records(path, extra_bytes=extra_bytes)
+    for record in reversed(records):
+        if "role" in record:
+            return record
     return None
+
+
+def _newest_archive_path(live_path: Path) -> Path | None:
+    """Return the newest rotated `turns-*.jsonl` beside `live_path`, if any."""
+    archive_dir = live_path.parent / ARCHIVE_DIRNAME
+    try:
+        candidates = sorted(
+            p for p in archive_dir.iterdir()
+            if p.is_file() and p.name.startswith("turns-") and p.suffix == ".jsonl"
+        )
+    except OSError:
+        return None
+    return candidates[-1] if candidates else None
+
+
+def _has_matching_prompt_id_turn(
+    records: list[dict[str, object]], *, turn_id: str, role: str,
+) -> bool:
+    """True when `records` already hold a turn line with `(turn_id, role)` (#2000)."""
+    return any(
+        rec.get("turn_id") == turn_id and rec.get("role") == role
+        for rec in records
+    )
 
 
 def _is_host_prompt_id(value: object) -> bool:
@@ -491,9 +525,45 @@ def _turn_lock(path: Path) -> Generator[None, None, None]:
 
 
 def _append_unless_duplicate(path: Path, line: dict[str, object]) -> None:
-    last = _read_last_turn_line(path)
-    if _is_consecutive_duplicate(last, line):
-        role = line.get("role")
+    try:
+        serialized_len = len((json.dumps(line) + "\n").encode("utf-8"))
+    except (TypeError, ValueError):
+        serialized_len = 0
+    live_records = _read_tail_records(path, extra_bytes=serialized_len)
+    cand_id = line.get("turn_id")
+    cand_role = line.get("role")
+    is_dup = False
+    if (
+        _is_host_prompt_id(cand_id)
+        and isinstance(cand_id, str)
+        and isinstance(cand_role, str)
+    ):
+        is_dup = _has_matching_prompt_id_turn(
+            live_records, turn_id=cand_id, role=cand_role,
+        )
+        if not is_dup and not any("role" in rec for rec in live_records):
+            archive = _newest_archive_path(path)
+            if archive is not None:
+                arch_records = _read_tail_records(
+                    archive, extra_bytes=serialized_len,
+                )
+                is_dup = _has_matching_prompt_id_turn(
+                    arch_records, turn_id=cand_id, role=cand_role,
+                )
+        if not is_dup:
+            last = next(
+                (rec for rec in reversed(live_records) if "role" in rec), None,
+            )
+            is_dup = _is_consecutive_duplicate(last, line)
+    else:
+        if serialized_len <= _TAIL_READ_BYTES // 2:
+            last = _read_last_turn_line(path)
+        else:
+            tail = _read_tail_records(path, extra_bytes=serialized_len)
+            last = next((rec for rec in reversed(tail) if "role" in rec), None)
+        is_dup = _is_consecutive_duplicate(last, line)
+    if is_dup:
+        role = cand_role
         sid = line.get("session_id")
         _record_skipped_duplicate(
             role=role if isinstance(role, str) else "",
@@ -504,6 +574,45 @@ def _append_unless_duplicate(path: Path, line: dict[str, object]) -> None:
     if _headless_captured:
         # Stage 0, W04 delivered: this run recorded a headless turn.
         feature_sites.delivered("W04", once=True)
+
+
+def _append_skipped_prompt_marker(
+    payload: dict[str, object], *, reason: str,
+) -> None:
+    """Record a text-free `prompt_skipped` marker when a valid host `prompt_id`
+    is dropped so `injection_events.turn_id` remains joinable without putting
+    dropped prompt text into `turns.jsonl` (#1998)."""
+    prompt_id = payload_prompt_id(payload)
+    if prompt_id is None:
+        return
+    session_id = payload.get("session_id")
+    sid = session_id if isinstance(session_id, str) else None
+    path = turns_path()
+    marker: dict[str, object] = {
+        "schema_version": SCHEMA_VERSION,
+        "ts": _now_iso(),
+        "event": "prompt_skipped",
+        "turn_id": prompt_id,
+        "reason": reason,
+        "session_id": sid,
+    }
+    with _turn_lock(path):
+        live_records = _read_tail_records(path)
+        already = any(
+            rec.get("event") == "prompt_skipped" and rec.get("turn_id") == prompt_id
+            for rec in live_records
+        )
+        if not already and not any("role" in rec for rec in live_records):
+            archive = _newest_archive_path(path)
+            if archive is not None:
+                arch_records = _read_tail_records(archive)
+                already = any(
+                    rec.get("event") == "prompt_skipped"
+                    and rec.get("turn_id") == prompt_id
+                    for rec in arch_records
+                )
+        if not already:
+            _append_jsonl(path, marker)
 
 
 _headless_captured: bool = False
@@ -976,6 +1085,7 @@ def _handle_user_prompt_submit(
     # #1780: a scheduled continuation prompt is the model's own text, replayed
     # as a user turn. The host marks it only in its transcript.
     if _prompt_is_scheduled(payload.get("transcript_path"), prompt):
+        _append_skipped_prompt_marker(payload, reason="scheduled")
         return
     # #747: harness-wrapper prompts (<task-notification>, <summary>Monitor,
     # <tool-result>, etc.) carry no user intent and crowd real turns out of
@@ -998,6 +1108,7 @@ def _handle_user_prompt_submit(
         # row.
         cut = cut_relay(prompt)
         if not cut.strip():
+            _append_skipped_prompt_marker(payload, reason="relay_only")
             return
         # #1371 §1. Two different questions, and conflating them dropped
         # real turns. A *structural* marker — a harness tag, a glyph, a
@@ -1012,8 +1123,10 @@ def _handle_user_prompt_submit(
         # `<task-notification>` blocks, because their prose lines are not
         # individually noise. That is precisely the flooding #747 added
         # this gate to stop.
+        drop_reason = "noise"
         for prompt in dict.fromkeys((cut, prompt)):
             if is_transcript_scaffolding(prompt):
+                drop_reason = "scaffolding"
                 continue
             if is_transcript_noise(prompt):
                 from aelfrice.extraction import extract_sentences  # noqa: PLC0415
@@ -1025,9 +1138,11 @@ def _handle_user_prompt_submit(
                 # test drives, so no test could tell `all` from `any`.
                 parts = [s for s in extract_sentences(prompt) if s.strip()]
                 if all(is_transcript_noise(s) for s in parts):
+                    drop_reason = "noise"
                     continue
             break
         else:
+            _append_skipped_prompt_marker(payload, reason=drop_reason)
             return
     except Exception:
         # Fail-soft: any noise_filter regression falls through to the
