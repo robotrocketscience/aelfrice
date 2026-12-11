@@ -1558,17 +1558,18 @@ def _row_to_session(row: sqlite3.Row) -> Session:
     )
 
 
-def _row_to_edge(row: sqlite3.Row) -> Edge:
+def _row_to_edge(row: sqlite3.Row, *, has_writer: bool = True) -> Edge:
     # row["anchor_text"] safe: v1.2 migration guarantees the column on
-    # any store this code instantiates. Legacy rows return None. A peer
-    # store opened read-only may predate `writer`, so that one is probed.
+    # any store this code instantiates. Legacy rows return None. Caller
+    # probes `edges` once per connection so `_row_to_edge` avoids per-row
+    # `row.keys()` allocations (#2089).
     return Edge(
         src=row["src"],
         dst=row["dst"],
         type=row["type"],
         weight=row["weight"],
         anchor_text=row["anchor_text"],
-        writer=row["writer"] if "writer" in row.keys() else None,
+        writer=row["writer"] if has_writer else None,
     )
 
 
@@ -1579,20 +1580,21 @@ def _row_to_edge(row: sqlite3.Row) -> Edge:
 _EDGE_IN_USE: Final[str] = f"writer IS NOT '{EDGE_WRITER_ONBOARD}'"
 
 
-def shadow_edges_without_writer(conn: sqlite3.Connection) -> None:
+def shadow_edges_without_writer(conn: sqlite3.Connection) -> bool:
     """Let edge reads run on a read-only store from before `edges.writer`.
 
     A read-only connection runs no migration, and edge readers select or
     filter on `writer`. A temporary view named `edges` takes precedence
     over `main.edges` for this connection and reads every row as
     unmarked. It lives in the connection's temp schema, so the file is
-    not written.
+    not written. Returns whether an `edges` table (now with `writer`) exists.
     """
     cols = {r[1] for r in conn.execute("PRAGMA main.table_info(edges)")}
     if cols and "writer" not in cols:
         conn.execute(
             "CREATE TEMP VIEW edges AS SELECT *, NULL AS writer FROM main.edges"
         )
+    return bool(cols)
 _E_EDGE_IN_USE: Final[str] = f"e.{_EDGE_IN_USE}"
 
 
@@ -2077,11 +2079,12 @@ class MemoryStore:
             # is a write, and a diagnostic has no business minting the
             # federation identity of the store it is inspecting.
             self._local_scope_id = self._read_only_scope_id()
-            self._shadow_edges_without_writer()
+            self._edges_has_writer: bool = self._shadow_edges_without_writer()
         else:
             self._local_scope_id: str = _retry_on_schema_change(
                 self._apply_open_schema
             )
+            self._edges_has_writer = True
         # #1161: every one-shot below runs through `_run_guarded_migration`
         # so a raising pass cannot make the store unopenable. Ordering is
         # unchanged and the guard does not alter the success path — see
@@ -2595,8 +2598,8 @@ class MemoryStore:
         """
         return self._local_scope_id
 
-    def _shadow_edges_without_writer(self) -> None:
-        shadow_edges_without_writer(self._conn)
+    def _shadow_edges_without_writer(self) -> bool:
+        return shadow_edges_without_writer(self._conn)
 
     def _read_only_scope_id(self) -> str:
         """The persisted scope id, or `""` if the store has none (#1328).
@@ -8742,7 +8745,7 @@ class MemoryStore:
             (src, dst, type_),
         )
         row = cur.fetchone()
-        return _row_to_edge(row) if row else None
+        return _row_to_edge(row, has_writer=self._edges_has_writer) if row else None
 
     def update_edge(self, e: Edge) -> None:
         self._conn.execute(
@@ -8832,7 +8835,7 @@ class MemoryStore:
             "ORDER BY dst, type",
             (src,),
         )
-        return [_row_to_edge(r) for r in cur.fetchall()]
+        return [_row_to_edge(r, has_writer=self._edges_has_writer) for r in cur.fetchall()]
 
     def session_predecessor_id(self, belief_id: str) -> str | None:
         """Id of the belief immediately before `belief_id` in its session.
@@ -9027,7 +9030,7 @@ class MemoryStore:
             cur = conn.execute(
                 "SELECT * FROM edges WHERE src = ? ORDER BY dst, type", (src,)
             )
-            return _in_use([_row_to_edge(r) for r in cur.fetchall()])
+            return _in_use([_row_to_edge(r, has_writer=self._edges_has_writer) for r in cur.fetchall()])
         except sqlite3.OperationalError:
             return []
 
@@ -9087,7 +9090,7 @@ class MemoryStore:
             f"AND {_EDGE_IN_USE}",
             params,
         )
-        return [_row_to_edge(r) for r in cur.fetchall()]
+        return [_row_to_edge(r, has_writer=self._edges_has_writer) for r in cur.fetchall()]
 
     def superseded_belief_ids(self, belief_ids: list[str]) -> set[str]:
         """Which of `belief_ids` a SUPERSEDES edge points *at* (#1187).
@@ -9267,7 +9270,7 @@ class MemoryStore:
             "ORDER BY src, type",
             (dst,),
         )
-        return [_row_to_edge(r) for r in cur.fetchall()]
+        return [_row_to_edge(r, has_writer=self._edges_has_writer) for r in cur.fetchall()]
 
     def edges_to_in_scope(
         self, dst: str, owning_scope: str | None
@@ -9287,7 +9290,7 @@ class MemoryStore:
             cur = conn.execute(
                 "SELECT * FROM edges WHERE dst = ? ORDER BY src, type", (dst,)
             )
-            return _in_use([_row_to_edge(r) for r in cur.fetchall()])
+            return _in_use([_row_to_edge(r, has_writer=self._edges_has_writer) for r in cur.fetchall()])
         except sqlite3.OperationalError:
             return []
 
@@ -9297,7 +9300,7 @@ class MemoryStore:
         Laplacian eigenbasis (#149)."""
         cur = self._conn.execute(f"SELECT * FROM edges WHERE {_EDGE_IN_USE}")
         for r in cur:
-            yield _row_to_edge(r)
+            yield _row_to_edge(r, has_writer=self._edges_has_writer)
 
     def iter_incoming_anchor_text(self) -> Iterable[tuple[str, str]]:
         """Yield `(dst_belief_id, anchor_text)` for every edge whose
@@ -10340,7 +10343,7 @@ class MemoryStore:
         cur = self._conn.execute(
             "SELECT * FROM edges ORDER BY src ASC, dst ASC, type ASC"
         )
-        return [_row_to_edge(r) for r in cur.fetchall()]
+        return [_row_to_edge(r, has_writer=self._edges_has_writer) for r in cur.fetchall()]
 
     def list_ingest_log_belief_sources(self) -> dict[str, set[str]]:
         """Map each derived belief_id to the set of ingest_log source_kinds."""
