@@ -30,10 +30,12 @@ import json
 import math
 import os
 import re
+import textwrap
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
+from importlib import resources as importlib_resources
 from pathlib import Path
-from typing import TYPE_CHECKING, Final, cast
+from typing import TYPE_CHECKING, Any, Final, cast
 
 from aelfrice.classification_core import (
     INGEST_CLASSIFIER_VERSION,
@@ -84,8 +86,28 @@ __all__ = [
     "accept_classifications",
     "check_onboard_candidates",
     "onboard_estimate",
+    "onboard_typing_prompt_hash",
     "select_candidate_pairs",
 ]
+
+_ONBOARD_PROMPT_MARKER: Final[str] = (
+    "You are classifying candidate sentences extracted from a code repo"
+)
+
+
+def onboard_typing_prompt_hash() -> str:
+    """SHA-256 hex digest of the shipped step-4 host typing prompt (#2094)."""
+    md_text = (
+        importlib_resources.files("aelfrice")
+        .joinpath("slash_commands", "onboard.md")
+        .read_text(encoding="utf-8")
+    )
+    target = md_text
+    for block in re.findall(r"```[^\n]*\n(.*?)```", md_text, flags=re.DOTALL):
+        if _ONBOARD_PROMPT_MARKER in block:
+            target = textwrap.dedent(block).strip()
+            break
+    return hashlib.sha256(target.encode("utf-8")).hexdigest()
 
 
 # --- Polymorphic onboard handshake (v0.6.0) -----------------------------
@@ -252,6 +274,8 @@ class HostClassification:
     index: int
     belief_type: str
     persist: bool
+    model: str | None = None
+    prompt: str | None = None
 
 
 @dataclass
@@ -568,12 +592,172 @@ def _pool_pairs(store: "MemoryStore", pool: _Pool) -> list[OnboardPair]:
     return select_candidate_pairs(items, store.list_onboard_pair_label_keys())
 
 
+ONBOARD_PLAN_VERSION: Final[int] = 1
+
+
+def _write_onboard_plan(
+    plan_out: Path,
+    *,
+    recorded_root: str,
+    force: bool,
+    store: "MemoryStore",
+    pool: _Pool,
+    pairs: list[OnboardPair],
+) -> None:
+    payload = {
+        "version": ONBOARD_PLAN_VERSION,
+        "repo_path": recorded_root,
+        "force": bool(force),
+        "store_fingerprint": store.onboard_plan_fingerprint(),
+        "n_already_present": pool.n_already_present,
+        "n_already_rejected": pool.n_already_rejected,
+        "sentences": [
+            {
+                "index": s.index,
+                "text": s.text,
+                "source": s.source,
+                "commit_date": s.commit_date,
+            }
+            for s in pool.pending
+        ],
+        "pairs": [
+            {
+                "src": p.src,
+                "dst": p.dst,
+                "src_text": p.src_text,
+                "dst_text": p.dst_text,
+                "src_source": p.src_source,
+                "dst_source": p.dst_source,
+                "src_date": p.src_date,
+                "dst_date": p.dst_date,
+            }
+            for p in pairs
+        ],
+    }
+    plan_out.parent.mkdir(parents=True, exist_ok=True)
+    plan_out.write_text(json.dumps(payload), encoding="utf-8")
+
+
+def _parse_opt_str(value: Any) -> tuple[bool, str | None]:
+    if value is None or isinstance(value, str):
+        return True, value
+    return False, None
+
+
+def _load_valid_onboard_plan(
+    plan_file: Path,
+    *,
+    store: "MemoryStore",
+    recorded_root: str,
+    force: bool,
+) -> tuple[list[OnboardSentence], list[OnboardPair], int, int] | None:
+    try:
+        raw = json.loads(plan_file.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(raw, dict):
+        return None
+    data = cast(dict[str, Any], raw)
+    version = data.get("version")
+    if isinstance(version, bool) or version != ONBOARD_PLAN_VERSION:
+        return None
+    if data.get("repo_path") != recorded_root:
+        return None
+    plan_force = data.get("force")
+    if not isinstance(plan_force, bool) or plan_force != bool(force):
+        return None
+    if data.get("store_fingerprint") != store.onboard_plan_fingerprint():
+        return None
+    n_present = data.get("n_already_present")
+    n_rejected = data.get("n_already_rejected")
+    if (
+        isinstance(n_present, bool)
+        or not isinstance(n_present, int)
+        or n_present < 0
+        or isinstance(n_rejected, bool)
+        or not isinstance(n_rejected, int)
+        or n_rejected < 0
+    ):
+        return None
+    raw_sentences = data.get("sentences")
+    raw_pairs = data.get("pairs")
+    if not isinstance(raw_sentences, list) or not isinstance(raw_pairs, list):
+        return None
+
+    sentences: list[OnboardSentence] = []
+    for item in cast(list[Any], raw_sentences):
+        if not isinstance(item, dict):
+            return None
+        row = cast(dict[str, Any], item)
+        idx = row.get("index")
+        text = row.get("text")
+        source = row.get("source")
+        ok_date, commit_date = _parse_opt_str(row.get("commit_date"))
+        if (
+            isinstance(idx, bool)
+            or not isinstance(idx, int)
+            or idx < 0
+            or not isinstance(text, str)
+            or not isinstance(source, str)
+            or not ok_date
+        ):
+            return None
+        sentences.append(
+            OnboardSentence(
+                index=idx,
+                text=text,
+                source=source,
+                commit_date=commit_date,
+            )
+        )
+
+    pairs: list[OnboardPair] = []
+    for item in cast(list[Any], raw_pairs):
+        if not isinstance(item, dict):
+            return None
+        row = cast(dict[str, Any], item)
+        src = row.get("src")
+        dst = row.get("dst")
+        src_text = row.get("src_text")
+        dst_text = row.get("dst_text")
+        if (
+            isinstance(src, bool)
+            or not isinstance(src, (int, str))
+            or isinstance(dst, bool)
+            or not isinstance(dst, (int, str))
+            or not isinstance(src_text, str)
+            or not isinstance(dst_text, str)
+        ):
+            return None
+        ok_ss, src_source = _parse_opt_str(row.get("src_source"))
+        ok_ds, dst_source = _parse_opt_str(row.get("dst_source"))
+        ok_sd, src_date = _parse_opt_str(row.get("src_date"))
+        ok_dd, dst_date = _parse_opt_str(row.get("dst_date"))
+        if not (ok_ss and ok_ds and ok_sd and ok_dd):
+            return None
+        pairs.append(
+            OnboardPair(
+                src=src,
+                dst=dst,
+                src_text=src_text,
+                dst_text=dst_text,
+                src_source=src_source,
+                dst_source=dst_source,
+                src_date=src_date,
+                dst_date=dst_date,
+            )
+        )
+
+    return sentences, pairs, n_present, n_rejected
+
+
 def start_onboard_session(
     store: "MemoryStore",
     repo_path: Path,
     *,
     now: str | None = None,
     force: bool = False,
+    plan_file: Path | None = None,
 ) -> StartOnboardResult:
     """Run the three scanner extractors against `repo_path`, filter out
     candidates the store already holds, by id or by content and retired
@@ -605,8 +789,24 @@ def start_onboard_session(
     # can't be searched, so that run records no session.
     recorded_root = os.path.realpath(repo_path)
     timestamp = now if now is not None else _utc_now_iso()
-    pool = _scan_pool(store, repo_path, force=force, with_recency=True)
-    pairs = _pool_pairs(store, pool)
+    loaded_plan = (
+        _load_valid_onboard_plan(
+            plan_file,
+            store=store,
+            recorded_root=recorded_root,
+            force=force,
+        )
+        if plan_file is not None
+        else None
+    )
+    if loaded_plan is not None:
+        pending_sentences, pairs, n_already_present, n_already_rejected = loaded_plan
+    else:
+        pool = _scan_pool(store, repo_path, force=force, with_recency=True)
+        pairs = _pool_pairs(store, pool)
+        pending_sentences = pool.pending
+        n_already_present = pool.n_already_present
+        n_already_rejected = pool.n_already_rejected
 
     candidates_json = json.dumps(
         [
@@ -616,7 +816,7 @@ def start_onboard_session(
                 "source": s.source,
                 "commit_date": s.commit_date,
             }
-            for s in pool.pending
+            for s in pending_sentences
         ]
     )
     pairs_json = json.dumps([[p.src, p.dst] for p in pairs])
@@ -640,9 +840,9 @@ def start_onboard_session(
     )
     return StartOnboardResult(
         session_id=session_id,
-        sentences=pool.pending,
-        n_already_present=pool.n_already_present,
-        n_already_rejected=pool.n_already_rejected,
+        sentences=pending_sentences,
+        n_already_present=n_already_present,
+        n_already_rejected=n_already_rejected,
         pairs=pairs,
     )
 
@@ -652,6 +852,7 @@ def check_onboard_candidates(
     repo_path: Path,
     *,
     force: bool = False,
+    plan_out: Path | None = None,
 ) -> OnboardCheckResult:
     """Pre-scan a repo without persisting a session or inserting beliefs.
 
@@ -667,14 +868,34 @@ def check_onboard_candidates(
 
     `n_already_rejected` (#801) reports candidates currently in the
     rejection ledger; they are excluded from `n_new` unless `force=True`.
+
+    When `plan_out` is supplied (#2090), also writes the validated JSON
+    candidate/pair snapshot for reuse by `--emit-candidates --yes --plan-file`
+    while leaving the store untouched.
     """
-    pool = _scan_pool(store, repo_path, force=force, with_recency=False)
+    recorded_root = os.path.realpath(repo_path) if plan_out is not None else ""
+    pool = _scan_pool(
+        store,
+        repo_path,
+        force=force,
+        with_recency=plan_out is not None,
+    )
+    pairs = _pool_pairs(store, pool)
+    if plan_out is not None:
+        _write_onboard_plan(
+            plan_out,
+            recorded_root=recorded_root,
+            force=force,
+            store=store,
+            pool=pool,
+            pairs=pairs,
+        )
     return OnboardCheckResult(
         n_already_present=pool.n_already_present,
         n_new=len(pool.pending),
         repo_path=str(repo_path),
         n_already_rejected=pool.n_already_rejected,
-        n_candidate_pairs=len(_pool_pairs(store, pool)),
+        n_candidate_pairs=len(pairs),
     )
 
 
@@ -848,6 +1069,10 @@ def accept_classifications(
             raise ValueError(f"duplicate classification index: {idx_obj}")
         if idx_obj not in handed_indices:
             raise ValueError(f"unknown classification index: {idx_obj}")
+        if c.model is not None and not isinstance(cast(object, c.model), str):
+            raise ValueError(f"invalid classification model: {c.model!r}")
+        if c.prompt is not None and not isinstance(cast(object, c.prompt), str):
+            raise ValueError(f"invalid classification prompt: {c.prompt!r}")
         by_index[idx_obj] = c
 
     timestamp = now if now is not None else _utc_now_iso()
@@ -871,6 +1096,7 @@ def accept_classifications(
     ids_before: set[str] = set(store.list_belief_ids())
     persisting_log_ids: list[tuple[int, str]] = []
     text_of_index: dict[int, str] = {}
+    default_prompt_hash: str | None = None
 
     for sd in sentences_data:
         idx = int(sd["index"])
@@ -898,16 +1124,26 @@ def accept_classifications(
         # and surfaced again via --force. Drop the stale ledger entry so
         # the ledger only carries currently-rejected candidates.
         store.delete_onboard_rejection(_derive_belief_id(text, source))
+        if c.prompt is not None and c.prompt.strip():
+            prompt_hash = hashlib.sha256(c.prompt.encode("utf-8")).hexdigest()
+        else:
+            if default_prompt_hash is None:
+                default_prompt_hash = onboard_typing_prompt_hash()
+            prompt_hash = default_prompt_hash
+        ingest_meta: dict[str, Any] = {
+            "call_site": CORROBORATION_SOURCE_FILESYSTEM_INGEST,
+            "override_belief_type": c.belief_type,
+            "host_prompt_hash": prompt_hash,
+        }
+        if c.model is not None and c.model.strip():
+            ingest_meta["host_model"] = c.model.strip()
         log_id = store.record_ingest(
             source_kind=INGEST_SOURCE_FILESYSTEM,
             source_path=source,
             raw_text=text,
             session_id=session_id,
             ts=created_at,
-            raw_meta={
-                "call_site": CORROBORATION_SOURCE_FILESYSTEM_INGEST,
-                "override_belief_type": c.belief_type,
-            },
+            raw_meta=ingest_meta,
             classifier_version=INGEST_CLASSIFIER_VERSION,
             rule_set_hash=rule_set_hash(),
         )

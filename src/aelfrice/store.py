@@ -9723,6 +9723,44 @@ class MemoryStore:
         row = cur.fetchone()
         return int(row["n"]) if row else 0
 
+    def onboard_plan_fingerprint(self) -> str:
+        """Read-only digest of store state that affects onboard candidate
+        filtering and pair selection (#2090)."""
+        b_row = self._conn.execute(
+            """
+            SELECT
+                COUNT(*),
+                COALESCE(MAX(rowid), 0),
+                COALESCE(SUM(CASE WHEN valid_to IS NULL THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN lock_level = 'none' THEN 0 ELSE 1 END), 0),
+                COALESCE(MAX(valid_to), ''),
+                COALESCE(MAX(locked_at), ''),
+                COALESCE(MAX(created_at), '')
+            FROM beliefs
+            """
+        ).fetchone()
+        r_row = self._conn.execute(
+            """
+            SELECT COUNT(*), COALESCE(MAX(rowid), 0), COALESCE(MAX(rejected_at), '')
+            FROM onboard_rejections
+            """
+        ).fetchone()
+        p_row = self._conn.execute(
+            """
+            SELECT COUNT(*), COALESCE(MAX(rowid), 0), COALESCE(MAX(labeled_at), '')
+            FROM onboard_pair_labels
+            """
+        ).fetchone()
+        payload = json.dumps(
+            {
+                "beliefs": list(b_row) if b_row is not None else [],
+                "rejections": list(r_row) if r_row is not None else [],
+                "pairs": list(p_row) if p_row is not None else [],
+            },
+            separators=(",", ":"),
+        )
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
     def list_pending_onboard_sessions(self) -> list[OnboardSession]:
         """All sessions in `pending` state, oldest first.
 

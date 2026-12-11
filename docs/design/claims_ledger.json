@@ -1412,6 +1412,28 @@
         "old": "                        src_date=src_item.commit_date,\n                        dst_date=dst_item.commit_date,",
         "new": "                        src_date=None,\n                        dst_date=None,"
       }
+    },
+    {
+      "id": "L52-v6-onboard-host-provenance",
+      "source": "CHANGELOG/unreleased/v6-onboard-provenance-and-scan-reuse.md",
+      "claim": "Aelfrice accept_classifications records optional host_model and SHA-256 host_prompt_hash (defaulting to onboard_typing_prompt_hash() for the shipped step-4 onboard prompt) in ingest_log.raw_meta without altering classification_core.rule_set_hash() (#2094).",
+      "test": "tests/test_onboard_provenance_and_plan_2094_2090.py::test_accept_classifications_records_host_provenance_with_unchanged_rule_set_hash",
+      "mutant": {
+        "file": "src/aelfrice/classification.py",
+        "old": "            \"host_prompt_hash\": prompt_hash,\n        }\n        if c.model is not None and c.model.strip():\n            ingest_meta[\"host_model\"] = c.model.strip()",
+        "new": "        }"
+      }
+    },
+    {
+      "id": "L53-v6-onboard-plan-reuse",
+      "source": "CHANGELOG/unreleased/v6-onboard-provenance-and-scan-reuse.md",
+      "claim": "Aelf onboard --check (check_onboard_candidates(..., plan_out=...)) writes a read-only candidate/pair snapshot keyed by MemoryStore.onboard_plan_fingerprint(), repo_path, and force that aelf onboard --emit-candidates --yes (start_onboard_session(..., plan_file=...)) validates and reuses without re-scanning while falling back cleanly on mismatch or corruption (#2090).",
+      "test": "tests/test_onboard_provenance_and_plan_2094_2090.py::test_check_plan_out_reused_once_by_start_onboard_session",
+      "mutant": {
+        "file": "src/aelfrice/classification.py",
+        "old": "    loaded_plan = (\n        _load_valid_onboard_plan(\n            plan_file,\n            store=store,\n            recorded_root=recorded_root,\n            force=force,\n        )\n        if plan_file is not None\n        else None\n    )",
+        "new": "    loaded_plan = None"
+      }
     }
   ],
   "non_claims": [

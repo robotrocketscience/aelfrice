@@ -20,23 +20,25 @@ user's existing session. Falls back to the regex classifier on
    edges) and display the output verbatim. Stop. Otherwise extract
    `<path>` (everything that isn't `--no-subagents`).
 
-2. **Show the estimate and ask for confirmation.** Run the read-only
-   pre-scan:
-   `aelf onboard "<path>" --check`
+2. **Show the estimate and ask for confirmation.** Create a temp path
+   `PLAN_FILE=$(mktemp)` and run the read-only pre-scan:
+   `aelf onboard "<path>" --check --plan-out "$PLAN_FILE"`
    Print the output verbatim. It ends with three estimate lines:
    `beliefs to label: <N>`, `candidate pairs: <M>`, and
    `estimated subagent calls: <K> (belief typing <T>, edge labeling <E>)`.
    Belief typing is one call per batch of up to 50 sentences. Edge
    labeling is one call per batch of up to 25 candidate pairs.
-   If `N` and `M` are both 0, stop: there is nothing to label.
+   If `N` and `M` are both 0, remove `"$PLAN_FILE"` and stop: there is
+   nothing to label.
 
    Ask the user, through the host's question mechanism, to confirm the
    run at that estimate. Dispatch nothing until the user confirms. If
-   the user declines, or nobody answers, stop with no session opened.
+   the user declines, or nobody answers, remove `"$PLAN_FILE"` and stop
+   with no session opened.
 
 3. **Emit the work.** Only after the user confirms, run:
-   `aelf onboard "<path>" --emit-candidates --yes`
-   Parse the JSON. Capture `session_id`, `n_already_present`,
+   `aelf onboard "<path>" --emit-candidates --yes --plan-file "$PLAN_FILE"`
+   and remove `"$PLAN_FILE"`. Parse the JSON. Capture `session_id`, `n_already_present`,
    `sentences` (a list of `{index, text, source}`), and `pairs` (a list
    of `{src, dst, src_text, dst_text, src_source, dst_source, src_date, dst_date}`). A pair end is a sentence
    `index` (a number) or the id of a belief already in the store (a

@@ -1,0 +1,8 @@
+### Added
+
+- **Record onboard host model and prompt provenance and reuse `--check` scan plans ([#2094](https://github.com/robotrocketscience/aelfrice/issues/2094), [#2090](https://github.com/robotrocketscience/aelfrice/issues/2090)).** Aelfrice `accept_classifications` records optional `host_model` and SHA-256 `host_prompt_hash` (defaulting to `onboard_typing_prompt_hash()` for the shipped step-4 onboard prompt) in `ingest_log.raw_meta` without altering `classification_core.rule_set_hash()` ([#2094](https://github.com/robotrocketscience/aelfrice/issues/2094)). Aelf `onboard --check` (`check_onboard_candidates(..., plan_out=...)`) writes a read-only candidate/pair snapshot keyed by `MemoryStore.onboard_plan_fingerprint()`, `repo_path`, and `force` that `aelf onboard --emit-candidates --yes` (`start_onboard_session(..., plan_file=...)`) validates and reuses without re-scanning while falling back cleanly on mismatch or corruption ([#2090](https://github.com/robotrocketscience/aelfrice/issues/2090)).
+
+  - On by default: yes (`host_prompt_hash` records on host-typed ingest rows; slash-command runs wire temp plan snapshots while bare invocations stay unchanged unless flags are given).
+  - Reached from the hook path: no (onboard pre-scans, candidate emission, and classification acceptance run via CLI handshakes rather than prompt or turn hooks).
+  - Measured on: new regression suite `tests/test_onboard_provenance_and_plan_2094_2090.py` plus existing onboard, readonly-store, derived-figures, claims-ledger, and docs-truth suites on `archon-ts`.
+  - Precision: not a labeling feature.

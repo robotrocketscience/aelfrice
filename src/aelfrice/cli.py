@@ -458,10 +458,14 @@ def _cmd_onboard_emit_candidates(args: argparse.Namespace, out: object) -> int:
         return 2
     repo_path = Path(args.path)
     force = bool(getattr(args, "force", False))
+    raw_plan_out = getattr(args, "plan_out", None)
+    plan_out = Path(raw_plan_out) if raw_plan_out else None
     if not getattr(args, "yes", False):
         store = _open_store_for_report("onboard")
         try:
-            check = check_onboard_candidates(store, repo_path, force=force)
+            check = check_onboard_candidates(
+                store, repo_path, force=force, plan_out=plan_out,
+            )
         finally:
             store.close()
         print(
@@ -471,7 +475,29 @@ def _cmd_onboard_emit_candidates(args: argparse.Namespace, out: object) -> int:
             file=out,  # type: ignore[arg-type]
         )
         return 0
+    raw_plan_file = getattr(args, "plan_file", None)
+    plan_file = Path(raw_plan_file) if raw_plan_file else None
     store = _open_store()
+    if plan_file is not None:
+        try:
+            result = start_onboard_session(
+                store, repo_path, force=force, plan_file=plan_file,
+            )
+        finally:
+            store.close()
+        payload = {
+            "session_id": result.session_id,
+            "n_already_present": result.n_already_present,
+            "n_already_rejected": result.n_already_rejected,
+            "estimate": result.estimate.as_dict(),
+            "sentences": [
+                {"index": s.index, "text": s.text, "source": s.source}
+                for s in result.sentences
+            ],
+            "pairs": [dataclasses.asdict(p) for p in result.pairs],
+        }
+        print(json.dumps(payload), file=out)  # type: ignore[arg-type]
+        return 0
     try:
         result = start_onboard_session(store, repo_path, force=force)
     finally:
@@ -596,9 +622,27 @@ def _cmd_onboard_accept_classifications(
         )
         return 1
     raw_edges: Any = []
+    default_model: Any = None
+    default_prompt: Any = None
     if isinstance(data, dict):
         data_obj = cast(dict[str, Any], data)
         raw_edges = data_obj.get("edges", [])
+        default_model = data_obj.get("model")
+        default_prompt = data_obj.get("prompt")
+        if default_model is not None and not isinstance(default_model, str):
+            print(
+                "aelf onboard --accept-classifications: 'model' must be a "
+                f"string or null, got {default_model!r}",
+                file=sys.stderr,
+            )
+            return 1
+        if default_prompt is not None and not isinstance(default_prompt, str):
+            print(
+                "aelf onboard --accept-classifications: 'prompt' must be a "
+                f"string or null, got {default_prompt!r}",
+                file=sys.stderr,
+            )
+            return 1
         data = data_obj.get("classifications")
     if not isinstance(data, list) or not isinstance(raw_edges, list):
         print(
@@ -657,12 +701,30 @@ def _cmd_onboard_accept_classifications(
                 file=sys.stderr,
             )
             return 1
+        raw_model = entry["model"] if "model" in entry else default_model
+        raw_prompt = entry["prompt"] if "prompt" in entry else default_prompt
+        if raw_model is not None and not isinstance(raw_model, str):
+            print(
+                f"aelf onboard --accept-classifications: bad entry {d}: "
+                f"model must be a string or null, got {raw_model!r}",
+                file=sys.stderr,
+            )
+            return 1
+        if raw_prompt is not None and not isinstance(raw_prompt, str):
+            print(
+                f"aelf onboard --accept-classifications: bad entry {d}: "
+                f"prompt must be a string or null, got {raw_prompt!r}",
+                file=sys.stderr,
+            )
+            return 1
         seen_indices.add(raw_index)
         classifications.append(
             HostClassification(
                 index=raw_index,
                 belief_type=raw_type,
                 persist=raw_persist,
+                model=raw_model,
+                prompt=raw_prompt,
             )
         )
     # After the classifications check, so no edge warning precedes an exit 1.
@@ -722,8 +784,12 @@ def _cmd_onboard_check(args: argparse.Namespace, out: object) -> int:
     repo_path = Path(args.path)
     force = bool(getattr(args, "force", False))
     store = _open_store_for_report("onboard")
+    raw_plan_out = getattr(args, "plan_out", None)
+    plan_out = Path(raw_plan_out) if raw_plan_out else None
     try:
-        result = check_onboard_candidates(store, repo_path, force=force)
+        result = check_onboard_candidates(
+            store, repo_path, force=force, plan_out=plan_out,
+        )
     finally:
         store.close()
     total = (
@@ -11769,6 +11835,27 @@ def build_parser(*, show_advanced: bool = False) -> argparse.ArgumentParser:
             "pass can re-roll them. Has no effect on candidates already "
             "stored as beliefs — those stay filtered. Apply on the "
             "--emit-candidates or --check entry; default is ledger-on (#801)."
+        ),
+    )
+    p_onboard.add_argument(
+        "--plan-out",
+        dest="plan_out",
+        default=None,
+        help=(
+            "with --check (or --emit-candidates without --yes): write the "
+            "computed candidate/pair snapshot JSON to this file while leaving "
+            "the store read-only, so --emit-candidates --yes --plan-file "
+            "can reuse it without re-scanning (#2090)."
+        ),
+    )
+    p_onboard.add_argument(
+        "--plan-file",
+        dest="plan_file",
+        default=None,
+        help=(
+            "with --emit-candidates --yes: reuse a plan JSON previously "
+            "written by --plan-out instead of re-running the repo scan "
+            "when repo_path, --force, and store state still match (#2090)."
         ),
     )
     p_onboard.set_defaults(func=_cmd_onboard)
