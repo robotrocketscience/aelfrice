@@ -36,6 +36,36 @@ from typing import NamedTuple
 CODE_FENCE_RE: re.Pattern[str] = re.compile(
     r"(?m)^[ \t]{0,3}```[^\n]*\n[\s\S]*?^[ \t]{0,3}```[ \t]*\r?$"
 )
+_FENCE_LINE_RE: re.Pattern[str] = re.compile(
+    r"(?m)^[ \t]{0,3}```([^\r\n]*)\r?$"
+)
+
+
+def strip_code_fences(text: str, repl: str = " ") -> str:
+    """Replace fenced code blocks in `text` with `repl` in linear O(n) time (#1994).
+
+    Matches the exact semantics of `CODE_FENCE_RE`: a line starting with
+    0-3 spaces/tabs and ```` ``` ```` followed by a newline opens a block,
+    which closes at the next line starting with 0-3 spaces/tabs and
+    ```` ``` ```` followed only by horizontal whitespace. Unterminated
+    openers never rescan the tail.
+    """
+    parts: list[str] = []
+    cursor = 0
+    open_start: int | None = None
+    for m in _FENCE_LINE_RE.finditer(text):
+        if open_start is None:
+            if m.end() < len(text) and text[m.end()] == "\n":
+                open_start = m.start()
+        elif m.group(1).strip(" \t") == "":
+            parts.append(text[cursor:open_start])
+            parts.append(repl)
+            cursor = m.end()
+            open_start = None
+    if cursor == 0:
+        return text
+    parts.append(text[cursor:])
+    return "".join(parts)
 
 # Minimum character length for a sentence fragment to be kept.
 _MIN_LEN: int = 10
@@ -174,7 +204,7 @@ def sentence_forms(text: str) -> list[SentenceForms]:
     A U+001F in the input reads as a space, because that's the stand-in.
     """
     # Step 1: strip code blocks (triple-backtick regions, including language tag)
-    cleaned: str = CODE_FENCE_RE.sub(" ", text).replace(_HOLD, " ")
+    cleaned: str = strip_code_fences(text, " ").replace(_HOLD, " ")
 
     # Step 2: hold inline code spans and URLs out of the later passes. Backticks
     # pair first, across the whole text, and a URL ends at the hole a span leaves.
@@ -225,9 +255,9 @@ def sentence_forms(text: str) -> list[SentenceForms]:
     cleaned = re.sub(
         r"(?<![A-Za-z0-9])_([^_]+)_(?![A-Za-z0-9])", r"\1", cleaned,
     )
-    # Markdown table rows: lines containing | characters
+    # Markdown table rows: lines containing | characters (#1987: non-newline whitespace only)
     cleaned = re.sub(
-        r"^\s*\|.*\|\s*$",
+        r"^[^\S\n]*\|.*\|[^\S\n]*$",
         lambda m: " " + _spans_only(m),
         cleaned,
         flags=re.MULTILINE,

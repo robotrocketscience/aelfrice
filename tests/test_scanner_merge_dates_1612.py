@@ -159,11 +159,6 @@ def test_a_conflict_resolved_to_new_content_is_dated_to_the_merge(
     assert rec == {p: d.replace("+00:00", "Z") for p, d in _per_path(repo).items()}
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="#2044: known limit: a side edit the merge discarded is still seen, "
-    "because only a pathspec lets git prune it (see the docstring)",
-)
 @pytest.mark.timeout(60)
 def test_a_side_edit_the_merge_discarded_does_not_date_the_file(
     tmp_path: Path,

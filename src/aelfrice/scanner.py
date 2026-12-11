@@ -28,7 +28,7 @@ from typing import Any, Final
 
 from aelfrice.classification_core import INGEST_CLASSIFIER_VERSION, rule_set_hash
 from aelfrice.derivation_worker import run_worker
-from aelfrice.extraction import CODE_FENCE_RE
+from aelfrice.extraction import CODE_FENCE_RE as CODE_FENCE_RE, strip_code_fences
 from aelfrice.inedible import is_inedible
 from aelfrice.ingest import ingest_jsonl_with_counts, iter_jsonl_user_turns
 from aelfrice.models import (
@@ -447,7 +447,7 @@ def _split_paragraphs(text: str) -> list[str]:
     is left alone — also matching the transcript path, so the two agree
     on the malformed case rather than only the well-formed one.
     """
-    raw_paragraphs = [p.strip() for p in CODE_FENCE_RE.sub(" ", text).split("\n\n")]
+    raw_paragraphs = [p.strip() for p in strip_code_fences(text, " ").split("\n\n")]
     return [p for p in raw_paragraphs if len(p) >= _MIN_PARAGRAPH_CHARS]
 
 
@@ -503,47 +503,67 @@ def _git_date_to_utc(iso: str) -> str:
     return parsed.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _git_diff_tree_paths(
+    root: Path, parent_sha: str, commit_sha: str,
+) -> set[str] | None:
+    """Paths differing between `parent_sha` and `commit_sha`, or None on error."""
+    try:
+        res = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(root),
+                "diff-tree",
+                "-r",
+                "--no-renames",
+                "--name-only",
+                "-z",
+                parent_sha,
+                commit_sha,
+            ],
+            capture_output=True,
+            timeout=_GIT_LOG_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return None
+    if res.returncode != 0:
+        return None
+    return {os.fsdecode(tok) for tok in res.stdout.split(b"\x00") if tok}
+
+
 def _build_file_recency_map(root: Path) -> dict[str, str]:
     """Return `{relative-path: most-recent-author-date-iso}` for every
-    file in the git work-tree.
+    file in `HEAD`.
 
-    Walks `git log --name-only --cc -z --pretty=format:%x00%aI` once.
-    Newer commits come first; we record the first date seen for each
-    file (which is the most recent).
+    Walks `git ls-tree -r --name-only -z HEAD` once and `git log
+    --topo-order --no-renames --name-only -z` once, using lazy
+    `git diff-tree` per parent on merge commits actually reached by
+    tracked paths so a side-branch edit that a merge discarded is
+    pruned by TREESAME parent routing (#1612, #2044).
 
-    `--cc` makes a merge commit list the paths it changed relative to
-    every parent (#1612). Without it git lists no paths for a merge, so a
-    file that arrived only through a merge, such as a history import,
-    had no date, and a conflict resolved to new content was dated to the
-    last edit before the merge. A merge that took a path unchanged from
-    one parent does not list it, so that path keeps the date of the
-    commit that made the change, not of the merge. It is the same test
-    git's default history simplification applies to a merge in
-    `git log -1 -- <path>`. One case still differs from that per-path
-    answer: a side-branch edit that a merge discarded is still seen by
-    this walk, because only a pathspec lets git prune it.
-
-    The parse reads framing git emits, never the content of a line
-    (#1629, #1621). With `-z`, paths are NUL-terminated and printed raw,
-    so git does not C-quote non-ASCII names, quotes, or backslashes.
-    Split on NUL, a commit is `<date>` or `<date>\\n<first path>`,
-    followed by its remaining paths. git never emits an empty path, so
-    an empty token only ever comes from the commit separator or the
-    leading `%x00`, and the token after one is always a commit header.
-    A path whose text looks like a date is therefore read as a path.
-
-    Returns an empty dict when:
-    - `root` is not a directory
-    - `root` is not a git work-tree
-    - `git` binary is missing or rev-parse fails or times out
-
-    Pure stdlib subprocess. One fork per `scan_repo` call regardless of
-    file count.
+    Pure stdlib subprocess. Fail-soft to `{}` when `root` is missing, not
+    a git work-tree, has no commits, or git fails/times out.
     """
     if not root.exists() or not root.is_dir():
         return {}
     if not (root / ".git").exists():
         return {}
+    try:
+        ls_res = subprocess.run(
+            ["git", "-C", str(root), "ls-tree", "-r", "--name-only", "-z", "HEAD"],
+            capture_output=True,
+            timeout=_GIT_LOG_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return {}
+    if ls_res.returncode != 0:
+        return {}
+    tracked = {os.fsdecode(tok) for tok in ls_res.stdout.split(b"\x00") if tok}
+    if not tracked:
+        return {}
+
     try:
         result = subprocess.run(
             [
@@ -551,10 +571,11 @@ def _build_file_recency_map(root: Path) -> dict[str, str]:
                 "-C",
                 str(root),
                 "log",
+                "--topo-order",
+                "--no-renames",
                 "--name-only",
-                "--cc",
                 "-z",
-                "--pretty=format:%x00%aI",
+                "--pretty=format:%x00%H%x01%P%x01%aI",
             ],
             capture_output=True,
             timeout=_GIT_LOG_TIMEOUT_SECONDS,
@@ -565,8 +586,7 @@ def _build_file_recency_map(root: Path) -> dict[str, str]:
     if result.returncode != 0:
         return {}
 
-    out: dict[str, str] = {}
-    current_date: str | None = None
+    commits: list[tuple[str, list[str], str, set[str]]] = []
     at_header = False
     for token in result.stdout.split(b"\x00"):
         if not token:
@@ -574,19 +594,75 @@ def _build_file_recency_map(root: Path) -> dict[str, str]:
             continue
         if at_header:
             at_header = False
-            date, _, first_path = token.partition(b"\n")
-            current_date = _git_date_to_utc(date.decode("ascii", errors="replace"))
-            if not first_path:
-                continue
-            token = first_path
-        if current_date is None:
+            header, _, first_path = token.partition(b"\n")
+            parts = header.decode("ascii", errors="replace").split("\x01")
+            if len(parts) != 3:
+                return {}
+            sha, parents_str, raw_date = parts
+            changed: set[str] = set()
+            if first_path:
+                changed.add(os.fsdecode(first_path))
+            commits.append((sha, parents_str.split(), _git_date_to_utc(raw_date), changed))
             continue
-        # Decode as the filesystem does, so the key equals the
-        # `relative_to(root).as_posix()` string every lookup computes.
-        path = os.fsdecode(token)
-        # First-seen wins (newer commits come first). Don't overwrite.
-        if path not in out:
-            out[path] = current_date
+        if commits:
+            commits[-1][3].add(os.fsdecode(token))
+
+    if not commits:
+        return {}
+
+    out: dict[str, str] = {}
+    active: dict[str, set[str]] = {commits[0][0]: set(tracked)}
+
+    for sha, parents, date_utc, changed in commits:
+        pending = active.pop(sha, None)
+        if not pending:
+            continue
+        if not parents:
+            for p in pending & changed:
+                out[p] = date_utc
+        elif len(parents) == 1:
+            matched = pending & changed
+            for p in matched:
+                out[p] = date_utc
+            pending.difference_update(matched)
+            if pending:
+                p0 = parents[0]
+                if p0 in active:
+                    active[p0].update(pending)
+                else:
+                    active[p0] = pending
+        else:
+            diff_0 = _git_diff_tree_paths(root, parents[0], sha)
+            if diff_0 is None:
+                return {}
+            changed_vs_p0 = pending & diff_0
+            if changed_vs_p0:
+                other_diffs: list[set[str] | None] = [None] * (len(parents) - 1)
+                for p in list(changed_vs_p0):
+                    routed = False
+                    for idx in range(1, len(parents)):
+                        od = other_diffs[idx - 1]
+                        if od is None:
+                            od = _git_diff_tree_paths(root, parents[idx], sha)
+                            if od is None:
+                                return {}
+                            other_diffs[idx - 1] = od
+                        if p not in od:
+                            pending.discard(p)
+                            active.setdefault(parents[idx], set()).add(p)
+                            routed = True
+                            break
+                    if not routed:
+                        out[p] = date_utc
+                        pending.discard(p)
+            if pending:
+                p0 = parents[0]
+                if p0 in active:
+                    active[p0].update(pending)
+                else:
+                    active[p0] = pending
+        if len(out) == len(tracked):
+            break
     return out
 
 

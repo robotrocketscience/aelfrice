@@ -1434,6 +1434,39 @@
         "old": "    loaded_plan = (\n        _load_valid_onboard_plan(\n            plan_file,\n            store=store,\n            recorded_root=recorded_root,\n            force=force,\n        )\n        if plan_file is not None\n        else None\n    )",
         "new": "    loaded_plan = None"
       }
+    },
+    {
+      "id": "L54-v6-extraction-linear-fences",
+      "source": "CHANGELOG/unreleased/v6-extraction-linear-and-scanner-merge.md",
+      "claim": "Aelfrice strip_code_fences (extraction.py and scanner.extract_filesystem) removes triple-backtick blocks in a single linear pass so repeated unclosed fence openers finish in linear time while keeping CODE_FENCE_RE behavior (#1994).",
+      "test": "tests/test_extraction_linear_1987_1994.py::test_unclosed_code_fences_linear_time_1994",
+      "mutant": {
+        "file": "src/aelfrice/extraction.py",
+        "old": "    cleaned: str = strip_code_fences(text, \" \").replace(_HOLD, \" \")",
+        "new": "    cleaned: str = CODE_FENCE_RE.sub(\" \", text).replace(_HOLD, \" \")"
+      }
+    },
+    {
+      "id": "L55-v6-extraction-linear-tables",
+      "source": "CHANGELOG/unreleased/v6-extraction-linear-and-scanner-merge.md",
+      "claim": "Aelfrice sentence_forms restricts its table-row multiline pattern to non-newline whitespace ([^\\S\\n]) so blank-line runs never backtrack or merge across newlines (#1987).",
+      "test": "tests/test_extraction_linear_1987_1994.py::test_blank_line_runs_linear_time_1987",
+      "mutant": {
+        "file": "src/aelfrice/extraction.py",
+        "old": "        r\"^[^\\S\\n]*\\|.*\\|[^\\S\\n]*$\",",
+        "new": "        r\"^\\s*\\|.*\\|\\s*$\","
+      }
+    },
+    {
+      "id": "L56-v6-scanner-merge-treesame",
+      "source": "CHANGELOG/unreleased/v6-extraction-linear-and-scanner-merge.md",
+      "claim": "Aelfrice scanner._build_file_recency_map walks tracked HEAD files in --topo-order with per-parent merge diffs (git diff-tree) so a side-branch edit discarded by a merge no longer dates the file (#2044).",
+      "test": "tests/test_scanner_merge_dates_1612.py::test_a_side_edit_the_merge_discarded_does_not_date_the_file",
+      "mutant": {
+        "file": "src/aelfrice/scanner.py",
+        "old": "                    if not routed:\n                        out[p] = date_utc\n                        pending.discard(p)\n            if pending:\n                p0 = parents[0]\n                if p0 in active:\n                    active[p0].update(pending)\n                else:\n                    active[p0] = pending",
+        "new": "                    if not routed:\n                        out[p] = date_utc\n                        pending.discard(p)\n            if pending:\n                for p_all in parents:\n                    active.setdefault(p_all, set()).update(pending)"
+      }
     }
   ],
   "non_claims": [

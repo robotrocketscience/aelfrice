@@ -1,0 +1,8 @@
+### Fixed
+
+- **Eliminate quadratic regex backtracking in sentence extraction and prune discarded side-branch edits in scanner git recency ([#1994](https://github.com/robotrocketscience/aelfrice/issues/1994), [#1987](https://github.com/robotrocketscience/aelfrice/issues/1987), [#2044](https://github.com/robotrocketscience/aelfrice/issues/2044)).** Aelfrice `strip_code_fences` (`extraction.py` and `scanner.extract_filesystem`) removes triple-backtick blocks in a single linear pass so repeated unclosed fence openers finish in linear time while keeping `CODE_FENCE_RE` behavior ([#1994](https://github.com/robotrocketscience/aelfrice/issues/1994)). Aelfrice `sentence_forms` restricts its table-row multiline pattern to non-newline whitespace (`[^\S\n]`) so blank-line runs never backtrack or merge across newlines ([#1987](https://github.com/robotrocketscience/aelfrice/issues/1987)). Aelfrice `scanner._build_file_recency_map` walks tracked `HEAD` files in `--topo-order` with per-parent merge diffs (`git diff-tree`) so a side-branch edit discarded by a merge no longer dates the file ([#2044](https://github.com/robotrocketscience/aelfrice/issues/2044)).
+
+  - On by default: yes (all fixes apply to default extraction, filesystem onboarding scan, and git-recency paths).
+  - Reached from the hook path: yes (`sentence_forms` runs during transcript and prompt ingestion).
+  - Measured on: new regression suite `tests/test_extraction_linear_1987_1994.py`, un-xfailed `tests/test_scanner_merge_dates_1612.py::test_a_side_edit_the_merge_discarded_does_not_date_the_file`, plus existing extraction and scanner suites on `archon-ts`.
+  - Precision: not a labeling feature.
