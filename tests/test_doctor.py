@@ -246,7 +246,7 @@ def test_doctor_cli_exit_1_when_broken(tmp_path: Path) -> None:
     _write_settings(user_path, {
         "hooks": {
             "UserPromptSubmit": [{
-                "hooks": [{"type": "command", "command": "/no/such"}],
+                "hooks": [{"type": "command", "command": "/no/such/aelf-hook"}],
             }],
         },
     })
@@ -357,6 +357,19 @@ def _default_on_basenames() -> list[str]:
     return out
 
 
+def _default_on_expected_labels() -> list[str]:
+    """Per-row labels `diagnose()` reports for default-on manifest hooks (#1988)."""
+    from collections import Counter
+    from aelfrice.auto_install import load_manifest
+
+    rows = [h for h in load_manifest().hooks if h.default_on]
+    counts = Counter(h.basename for h in rows)
+    return [
+        f"{h.name} ({h.basename})" if counts[h.basename] > 1 else h.basename
+        for h in rows
+    ]
+
+
 @pytest.fixture
 def _no_opt_outs(monkeypatch: pytest.MonkeyPatch) -> None:
     """Pin the opt-out set empty so ambient `~/.aelfrice` state cannot leak."""
@@ -388,7 +401,9 @@ def test_diagnose_flags_missing_auto_capture_hooks_when_pre_v21(
     report = diagnose(
         user_settings=user_path, project_root=tmp_path / "noproj"
     )
-    expected = [b for b in _default_on_basenames() if b != "aelf-hook"]
+    expected = [
+        lbl for lbl in _default_on_expected_labels() if lbl != "aelf-hook"
+    ]
     assert report.missing_auto_capture_hooks == expected
     rendered = format_report(report)
     assert "default-on hooks not installed" in rendered
@@ -399,23 +414,25 @@ def test_diagnose_flags_missing_auto_capture_hooks_when_pre_v21(
 def test_diagnose_quiet_when_all_auto_capture_hooks_present(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Fresh full install: every default-on hook present, no nag line.
+    """Fresh full install: every default-on hook present on its event & matcher."""
+    from aelfrice.auto_install import load_manifest
+    from aelfrice.doctor import _MANIFEST_EVENT_MATCHERS
 
-    The fixture is built *from the manifest* rather than hand-listed, so
-    adding a default-on hook cannot leave this test asserting quiet over
-    a partial install — which is how the #1161 gap survived: the old
-    version of this test hand-listed five hooks and passed while four
-    others went unchecked.
-    """
     bin_dir = tmp_path / "bin"
-    # One event per basename is enough — the presence check is a
-    # substring match over every scanned command, not an event map.
-    entries = [
-        {"hooks": [{"type": "command", "command": str(_exec(bin_dir / name))}]}
-        for name in _default_on_basenames()
-    ]
+    hooks_cfg: dict[str, list[dict[str, object]]] = {}
+    for row in load_manifest().hooks:
+        if not row.default_on:
+            continue
+        events, matcher = _MANIFEST_EVENT_MATCHERS[row.name]
+        cmd = str(_exec(bin_dir / row.basename))
+        block: dict[str, object] = {
+            "hooks": [{"type": "command", "command": cmd}]
+        }
+        if matcher is not None:
+            block["matcher"] = matcher
+        hooks_cfg.setdefault(events[0], []).append(block)
     user_path = tmp_path / "settings.json"
-    _write_settings(user_path, {"hooks": {"UserPromptSubmit": entries}})
+    _write_settings(user_path, {"hooks": hooks_cfg})
     monkeypatch.setenv("PATH", str(bin_dir))
     report = diagnose(
         user_settings=user_path, project_root=tmp_path / "noproj"
@@ -445,7 +462,9 @@ def test_diagnose_partial_auto_capture_lists_only_missing(
         user_settings=user_path, project_root=tmp_path / "noproj"
     )
     expected = [
-        b for b in _default_on_basenames() if b != "aelf-transcript-logger"
+        lbl
+        for lbl in _default_on_expected_labels()
+        if lbl != "aelf-transcript-logger"
     ]
     assert report.missing_auto_capture_hooks == expected
 

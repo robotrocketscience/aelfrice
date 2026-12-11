@@ -9862,7 +9862,7 @@ def _cmd_doctor(args: argparse.Namespace, out: object) -> int:
         )
         print(format_report(report), file=out)  # type: ignore[arg-type]
         _print_doctor_store_check(out)
-        if report.broken:
+        if report.aelf_broken:
             exit_code = 1
         if getattr(args, "fix", False):
             _cmd_doctor_fix_hooks(args, report, out)

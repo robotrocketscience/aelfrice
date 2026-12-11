@@ -1048,10 +1048,26 @@ class DoctorReport:
     # memory to mirror, but nothing has turned the mirror on (no env, no
     # TOML, no consent sentinel), so it never writes. A warning only.
     mirror_consent_missing: bool = False
+    # #1989: manifest / opt-outs load state so fallback usage and unreadable
+    # config files are surfaced honestly in `format_report()`.
+    manifest_error: str | None = None
+    opt_outs_error: str | None = None
+    used_manifest_fallback: bool = False
+    superseded_auto_capture_hooks: list[str] = field(
+        default_factory=lambda: cast(list[str], [])
+    )
 
     @property
     def broken(self) -> list[CommandFinding]:
         return [f for f in self.findings if f.status == "broken"]
+
+    @property
+    def aelf_broken(self) -> list[CommandFinding]:
+        return [f for f in self.broken if _is_aelf_finding(f)]
+
+    @property
+    def third_party_broken(self) -> list[CommandFinding]:
+        return [f for f in self.broken if not _is_aelf_finding(f)]
 
     @property
     def ok_count(self) -> int:
@@ -1118,16 +1134,19 @@ def diagnose(
     project_path = (
         project_root if project_root is not None else Path.cwd()
     ) / PROJECT_SETTINGS_RELPATH
+    user_hooks: list[tuple[str, str | None, str]] = []
     report = DoctorReport()
     if user_path.exists():
         report.scopes_scanned.append(("user", user_path))
         report.findings.extend(_scan_settings(user_path))
+        user_hooks.extend(_scan_hook_entries(user_path))
         report.duplicate_hook_entries.extend(
             find_duplicate_hook_entries(user_path)
         )
     if project_path.exists():
         report.scopes_scanned.append(("project", project_path))
         report.findings.extend(_scan_settings(project_path))
+        user_hooks.extend(_scan_hook_entries(project_path))
         report.duplicate_hook_entries.extend(
             find_duplicate_hook_entries(project_path)
         )
@@ -1140,7 +1159,18 @@ def diagnose(
     report.hook_failures_log = log_path
     report.hook_failures_tail = _tail_log(log_path, _HOOK_FAILURES_TAIL)
     report.missing_runtime_deps = _check_runtime_deps()
-    report.missing_auto_capture_hooks = _check_auto_capture_hooks(report.findings)
+    (
+        missing_hooks,
+        superseded_hooks,
+        manifest_err,
+        opt_outs_err,
+        used_fallback,
+    ) = _check_auto_capture_hooks_detailed(report.findings, user_hooks)
+    report.missing_auto_capture_hooks = missing_hooks
+    report.superseded_auto_capture_hooks = superseded_hooks
+    report.manifest_error = manifest_err
+    report.opt_outs_error = opt_outs_err
+    report.used_manifest_fallback = used_fallback
     # #589: scan per-project DBs for pre-v1.x schema (no `origin` column).
     _proj_dir = (
         aelfrice_projects_dir
@@ -1526,6 +1556,67 @@ def _scan_statusline(
     return [_inspect_command(path, _STATUSLINE_KEY, cmd)]
 
 
+_ENV_ASSIGN_RE: Final[re.Pattern[str]] = re.compile(
+    r"^[A-Za-z_][A-Za-z0-9_]*="
+)
+
+
+def _expand_shell_token(token: str) -> str:
+    """Expand leading ``~`` and ``$VAR`` / ``${VAR}`` in a command token."""
+    return os.path.expandvars(os.path.expanduser(token))
+
+
+def _scan_hook_entries(path: Path) -> list[tuple[str, str | None, str]]:
+    """Return ``(event, matcher, command)`` tuples from ``hooks`` in `path`."""
+    try:
+        data = _load_settings_json(path)
+    except (ValueError, OSError):
+        return []
+    hooks_obj = data.get(_HOOKS_KEY)
+    if not isinstance(hooks_obj, dict):
+        return []
+    out: list[tuple[str, str | None, str]] = []
+    for event_name, event_list in cast(dict[str, object], hooks_obj).items():
+        if not isinstance(event_list, list):
+            continue
+        for entry in cast(list[object], event_list):
+            if not isinstance(entry, dict):
+                continue
+            entry_dict = cast(dict[str, object], entry)
+            raw_matcher = entry_dict.get("matcher")
+            matcher = raw_matcher if isinstance(raw_matcher, str) else None
+            inner = entry_dict.get(_INNER_HOOKS_KEY)
+            if not isinstance(inner, list):
+                continue
+            for hook in cast(list[object], inner):
+                if not isinstance(hook, dict):
+                    continue
+                hook_dict = cast(dict[str, object], hook)
+                if hook_dict.get(_TYPE_KEY) != _HOOK_TYPE_COMMAND:
+                    continue
+                cmd = hook_dict.get(_COMMAND_KEY)
+                if isinstance(cmd, str):
+                    out.append((str(event_name), matcher, cmd))
+    return out
+
+
+def _is_aelf_finding(finding: CommandFinding) -> bool:
+    """True iff `finding` is an aelfrice hook/settings defect (#1914)."""
+    if finding.location == "<root>":
+        return True
+    keys = launcher.command_program_keys(finding.command)
+    if any(k == "aelf" or k.startswith(_AELF_HOOK_BASENAME_PREFIX) for k in keys):
+        return True
+    if finding.program:
+        prog_keys = launcher.command_program_keys(finding.program)
+        if any(
+            k == "aelf" or k.startswith(_AELF_HOOK_BASENAME_PREFIX)
+            for k in prog_keys
+        ):
+            return True
+    return False
+
+
 def _inspect_command(
     settings_path: Path, location: str, command: str
 ) -> CommandFinding:
@@ -1558,7 +1649,10 @@ def _inspect_command(
             detail="command is not parseable as shell tokens",
             silent_failure=silent,
         )
-    if not tokens:
+    idx = 0
+    while idx < len(tokens) and _ENV_ASSIGN_RE.match(tokens[idx]):
+        idx += 1
+    if idx >= len(tokens):
         return CommandFinding(
             settings_path=settings_path, location=location,
             command=command, program="",
@@ -1566,7 +1660,8 @@ def _inspect_command(
             detail="no program token",
             silent_failure=silent,
         )
-    program = tokens[0]
+    raw_program = tokens[idx]
+    program = _expand_shell_token(raw_program)
     interpreter_basename = Path(program).name
     has_shell_meta = any(tok in stripped for tok in _SHELL_INDICATORS)
     if interpreter_basename in _SCRIPT_INTERPRETERS:
@@ -1574,12 +1669,13 @@ def _inspect_command(
         # path even when shell metas appear later. The script vanishing
         # is the failure mode we care about (issue #113); the wrapper
         # is just noise around it.
-        for tok in tokens[1:]:
+        for tok in tokens[idx + 1:]:
             if tok.startswith("-"):
                 continue
-            if "/" in tok and not _is_shell_meta_token(tok):
+            expanded_tok = _expand_shell_token(tok)
+            if ("/" in expanded_tok or "\\" in expanded_tok) and not _is_shell_meta_token(expanded_tok):
                 finding = _check_path(
-                    settings_path, location, command, tok
+                    settings_path, location, command, expanded_tok
                 )
                 if silent:
                     finding = _with_silent_failure(finding)
@@ -1609,8 +1705,11 @@ def _inspect_command(
         # recognise a spaced path as `aelf-*` at all, and a deletion the
         # moment it could. Check the reading that names a real file, and
         # keep reporting the raw token when none does.
-        resolved = launcher.existing_program_path(stripped)
-        target = program if resolved is None else str(resolved)
+        if idx == 0 and program == raw_program:
+            resolved = launcher.existing_program_path(stripped)
+            target = program if resolved is None else str(resolved)
+        else:
+            target = program
         finding = _check_path(settings_path, location, command, target)
         return _with_silent_failure(finding) if silent else finding
     # Bare name -- $PATH lookup. Explicit `path=` (see launcher) keeps the
@@ -2122,6 +2221,7 @@ def format_report(report: DoctorReport) -> str:
         # #236: render the missing-dep block too — the install-broken
         # case is exactly when settings.json may be absent.
         _format_missing_runtime_deps_section(report, lines)
+        _format_manifest_status_section(report, lines)
         # #696: HRR block is independent of settings.json scan.
         _format_hrr_section(report, lines)
         # #1161: so is the store's migration state, and an install with
@@ -2153,10 +2253,10 @@ def format_report(report: DoctorReport) -> str:
         f"summary: {report.ok_count} ok, "
         f"{len(report.broken)} broken, {report.skipped_count} skipped"
     )
-    if report.broken:
+    if report.aelf_broken:
         lines.append("")
         lines.append("broken commands:")
-        for f in report.broken:
+        for f in report.aelf_broken:
             lines.append(
                 f"  - {f.settings_path}:{f.location}"
             )
@@ -2168,6 +2268,16 @@ def format_report(report: DoctorReport) -> str:
             "fix: run 'aelf setup' from the project venv to rewrite the "
             "hook command, or edit the affected settings.json by hand."
         )
+    if report.third_party_broken:
+        lines.append("")
+        lines.append("warning: non-aelfrice broken hook command(s) (leaving exit code 0):")
+        for f in report.third_party_broken:
+            lines.append(
+                f"  - {f.settings_path}:{f.location}"
+            )
+            lines.append(f"      command:  {f.command}")
+            lines.append(f"      program:  {f.program or '(empty)'}")
+            lines.append(f"      issue:    {f.detail}")
     if report.silent_failure:
         lines.append("")
         lines.append(
@@ -2206,6 +2316,7 @@ def format_report(report: DoctorReport) -> str:
     _format_telemetry_section(report, lines)
     _format_user_prompt_submit_telemetry_section(report, lines)
     _format_missing_runtime_deps_section(report, lines)
+    _format_manifest_status_section(report, lines)
     _format_missing_auto_capture_section(report, lines)
     _format_duplicate_hook_entries_section(report, lines)
     _format_cross_scope_logger_section(report, lines)
@@ -2263,78 +2374,185 @@ def _format_ignored_home_config_section(
     )
 
 
-# Last-resort basenames if the bundled manifest cannot be read. Kept
-# deliberately short — this is a floor, not a mirror. The live set comes
-# from `_default_on_hook_basenames()` below.
-_AUTO_CAPTURE_HOOK_BASENAMES_FALLBACK: Final[tuple[str, ...]] = (
-    "aelf-hook",
-    "aelf-transcript-logger",
-    "aelf-commit-ingest",
-    "aelf-session-start-hook",
-    "aelf-stop-hook",
+# Last-resort default-on manifest rows if `hook_manifest.json` cannot be
+# read (#1989). Contains zero default-off rows (such as `aelf-commit-ingest`).
+_FALLBACK_DEFAULT_ON_ROWS: Final[tuple[tuple[str, str], ...]] = (
+    ("user_prompt_submit_retrieval", "aelf-hook"),
+    ("transcript_ingest", "aelf-transcript-logger"),
+    ("session_start", "aelf-session-start-hook"),
+    ("stop_lock_prompt", "aelf-stop-hook"),
+    ("search_tool", "aelf-search-tool-hook"),
+    ("search_tool_bash", "aelf-search-tool-hook"),
+    ("lock_guard_edit", "aelf-search-tool-hook"),
+    ("pre_issue_guard", "aelf-pre-issue-hook"),
+    ("claude_memory_mirror", "aelf-claude-memory-mirror"),
+    ("agent_context", "aelf-agent-context-hook"),
 )
+
+_AUTO_CAPTURE_HOOK_BASENAMES_FALLBACK: Final[tuple[str, ...]] = tuple(
+    dict.fromkeys(base for _name, base in _FALLBACK_DEFAULT_ON_ROWS)
+)
+
+# Single-source event + matcher spec per manifest row, reading the same
+# constants `aelf setup` installs with (#1988).
+_MANIFEST_EVENT_MATCHERS: Final[
+    dict[str, tuple[tuple[str, ...], str | None]]
+] = {
+    "user_prompt_submit_retrieval": ((_setup._EVENT_KEY,), None),
+    "transcript_ingest": (_setup.TRANSCRIPT_INGEST_EVENTS, None),
+    "commit_ingest": (
+        (_setup.COMMIT_INGEST_EVENT,),
+        _setup.COMMIT_INGEST_MATCHER,
+    ),
+    "session_start": ((_setup.SESSION_START_EVENT_KEY,), None),
+    "stop_lock_prompt": ((_setup.STOP_EVENT_KEY,), None),
+    "search_tool": ((_setup.SEARCH_TOOL_EVENT,), _setup.SEARCH_TOOL_MATCHER),
+    "search_tool_bash": (
+        (_setup.SEARCH_TOOL_EVENT,),
+        _setup.SEARCH_TOOL_BASH_MATCHER,
+    ),
+    "lock_guard_edit": (
+        (_setup.LOCK_GUARD_EDIT_EVENT,),
+        _setup.LOCK_GUARD_EDIT_MATCHER,
+    ),
+    "pre_issue_guard": (
+        (_setup.PRE_ISSUE_GUARD_EVENT,),
+        _setup.PRE_ISSUE_GUARD_MATCHER,
+    ),
+    "claude_memory_mirror": (
+        (_setup.CLAUDE_MEMORY_MIRROR_EVENT,),
+        _setup.CLAUDE_MEMORY_MIRROR_MATCHER,
+    ),
+    "agent_context": (
+        (_setup.AGENT_CONTEXT_EVENT,),
+        _setup.AGENT_CONTEXT_MATCHER,
+    ),
+}
+
+
+def _read_opt_outs_safe() -> tuple[frozenset[str], str | None]:
+    """Return ``(opted_out_names, error_text)`` without discarding manifest."""
+    try:
+        from aelfrice.auto_install import read_opt_outs  # noqa: PLC0415
+
+        return frozenset(read_opt_outs()), None
+    except Exception as exc:  # noqa: BLE001 — doctor must never fail to report
+        return frozenset(), f"{type(exc).__name__}: {exc}"
+
+
+def _active_manifest_rows() -> (
+    tuple[list[tuple[str, str]], str | None, str | None, bool]
+):
+    """Return ``(active_rows, manifest_error, opt_outs_error, used_fallback)``."""
+    opted_out, opt_outs_err = _read_opt_outs_safe()
+    try:
+        from aelfrice.auto_install import load_manifest  # noqa: PLC0415
+
+        manifest = load_manifest()
+    except Exception as exc:  # noqa: BLE001 — fail soft with announced fallback
+        active = [
+            (name, base)
+            for name, base in _FALLBACK_DEFAULT_ON_ROWS
+            if name not in opted_out
+        ]
+        return active, f"{type(exc).__name__}: {exc}", opt_outs_err, True
+    active = [
+        (hook.name, hook.basename)
+        for hook in manifest.hooks
+        if hook.default_on and hook.name not in opted_out
+    ]
+    return active, None, opt_outs_err, False
 
 
 def _default_on_hook_basenames() -> tuple[str, ...]:
-    """Basenames of every default-on manifest hook the user has not opted out of.
-
-    #1161: this used to be a hand-maintained 4-tuple covering the v2.1
-    auto-capture hooks, while the manifest had grown to ten default-on
-    entries. The six it omitted included `aelf-hook` itself — the
-    UserPromptSubmit retrieval hook, which is the entire product — so a
-    settings.json that had lost it reported clean. The drift test was a
-    tautology: it compared the tuple against the same `setup.*_SCRIPT_NAME`
-    constants the tuple was copied from, never against the manifest.
-
-    Reading `load_manifest()` makes the installer the single authority:
-    a hook added to the manifest is covered by doctor the same release it
-    ships, with no second list to remember. Opted-out hooks are excluded
-    so a deliberate `--no-*` choice does not read as breakage.
-
-    Returns basenames in manifest order, deduplicated: `search_tool`,
-    `search_tool_bash`, and `lock_guard_edit` are distinct manifest rows that
-    install the same program under different matchers, so basename presence
-    cannot distinguish them. That granularity limit is why this reports
-    "installed at all" rather than "installed for every matcher";
-    `_find_duplicate_hook_entries` is the matcher-aware half.
-
-    Fail-soft to `_AUTO_CAPTURE_HOOK_BASENAMES_FALLBACK` if the manifest
-    is unreadable — `aelf doctor` must still run on a broken install.
-    """
-    try:
-        from aelfrice.auto_install import (  # noqa: PLC0415
-            load_manifest,
-            read_opt_outs,
-        )
-
-        manifest = load_manifest()
-        opted_out = read_opt_outs()
-    except Exception:  # noqa: BLE001 — doctor must never fail to report
-        return _AUTO_CAPTURE_HOOK_BASENAMES_FALLBACK
-    basenames: list[str] = []
-    for hook in manifest.hooks:
-        if not hook.default_on or hook.name in opted_out:
-            continue
-        if hook.basename not in basenames:
-            basenames.append(hook.basename)
-    return tuple(basenames)
+    """Basenames of every default-on manifest hook the user has not opted out of."""
+    active_rows, _, _, _ = _active_manifest_rows()
+    return tuple(dict.fromkeys(base for _name, base in active_rows))
 
 
 def _check_auto_capture_hooks(
     findings: list[CommandFinding],
 ) -> list[str]:
-    """Return basenames of default-on manifest hooks absent from all scopes.
-
-    A hook is "present" if any finding's command string contains the
-    basename. Substring match is intentional: the command may be a bare
-    basename (PATH-resolved install) or an absolute path (project venv);
-    both should count as installed (#557).
-    """
+    """Return basenames of default-on manifest hooks absent from all scopes."""
     missing: list[str] = []
     for basename in _default_on_hook_basenames():
         if not any(basename in f.command for f in findings):
             missing.append(basename)
     return missing
+
+
+def _check_auto_capture_hooks_detailed(
+    findings: list[CommandFinding],
+    hook_entries: list[tuple[str, str | None, str]],
+) -> tuple[list[str], list[str], str | None, str | None, bool]:
+    """Per-row event/matcher presence check with separated manifest/opt-out errors."""
+    active_rows, manifest_err, opt_outs_err, used_fallback = _active_manifest_rows()
+    missing, superseded = _eval_manifest_rows(active_rows, findings, hook_entries)
+    return missing, superseded, manifest_err, opt_outs_err, used_fallback
+
+
+def _eval_manifest_rows(
+    active_rows: list[tuple[str, str]],
+    findings: list[CommandFinding],
+    hook_entries: list[tuple[str, str | None, str]],
+) -> tuple[list[str], list[str]]:
+    """Evaluate active manifest rows by event and matcher (#1988)."""
+    from collections import Counter  # noqa: PLC0415
+
+    basename_counts = Counter(base for _name, base in active_rows)
+    missing: list[str] = []
+    superseded: list[str] = []
+    for name, basename in active_rows:
+        shared = basename_counts[basename] > 1
+        label = f"{name} ({basename})" if shared else basename
+        spec = _MANIFEST_EVENT_MATCHERS.get(name)
+        if spec is None or not hook_entries:
+            if not any(basename in f.command for f in findings):
+                missing.append(label)
+            continue
+        expected_events, expected_matcher = spec
+        matched = any(
+            event in expected_events
+            and basename in cmd
+            and (
+                expected_matcher is None
+                or matcher == expected_matcher
+            )
+            for event, matcher, cmd in hook_entries
+        )
+        if matched:
+            continue
+        missing.append(label)
+        if name == "search_tool" and any(
+            event in expected_events
+            and basename in cmd
+            and matcher in _setup.SUPERSEDED_SEARCH_TOOL_MATCHERS
+            for event, matcher, cmd in hook_entries
+        ):
+            superseded.append(label)
+    return missing, superseded
+
+
+def _format_manifest_status_section(
+    report: DoctorReport, lines: list[str],
+) -> None:
+    """Announce manifest or opt-out read failures in `format_report()` (#1989)."""
+    if report.manifest_error:
+        lines.append("")
+        lines.append(
+            f"warning: bundled hook manifest could not be read ({report.manifest_error}); "
+            "auto-install and `aelf setup` also depend on this file."
+        )
+        if report.used_manifest_fallback:
+            lines.append(
+                "note: missing-hook check used the built-in default-on fallback list."
+            )
+    if report.opt_outs_error:
+        lines.append("")
+        lines.append(
+            f"warning: hook opt-outs file could not be read ({report.opt_outs_error}); "
+            "checked all default-on manifest hooks without opt-out filtering."
+        )
 
 
 def _format_missing_auto_capture_section(
@@ -2355,6 +2573,12 @@ def _format_missing_auto_capture_section(
         "default-on hooks not installed (#529, #1161). missing: "
         + ", ".join(report.missing_auto_capture_hooks)
     )
+    if report.superseded_auto_capture_hooks:
+        lines.append(
+            "note: superseded PreToolUse matcher detected for "
+            + ", ".join(report.superseded_auto_capture_hooks)
+            + " — re-run `aelf setup` to upgrade it."
+        )
     lines.append(
         "fix: re-run 'aelf setup' to wire every default-on hook. to opt "
         "out per-hook, use the matching `aelf setup --no-*` flag (an "

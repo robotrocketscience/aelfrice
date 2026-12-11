@@ -881,8 +881,8 @@
       "test": "tests/test_supersedes_current_2050.py::test_doctor_cli_prints_cycle_count_and_keeps_exit_code",
       "mutant": {
         "file": "src/aelfrice/cli.py",
-        "old": "        print(format_report(report), file=out)  # type: ignore[arg-type]\n        _print_doctor_store_check(out)\n        if report.broken:\n            exit_code = 1",
-        "new": "        print(format_report(report), file=out)  # type: ignore[arg-type]\n        _print_doctor_store_check(out)\n        if report.broken or (report.supersession is not None and report.supersession.cycle_beliefs > 0):\n            exit_code = 1"
+        "old": "        print(format_report(report), file=out)  # type: ignore[arg-type]\n        _print_doctor_store_check(out)\n        if report.aelf_broken:\n            exit_code = 1",
+        "new": "        print(format_report(report), file=out)  # type: ignore[arg-type]\n        _print_doctor_store_check(out)\n        if report.aelf_broken or (report.supersession is not None and report.supersession.cycle_beliefs > 0):\n            exit_code = 1"
       }
     },
     {
@@ -1565,6 +1565,39 @@
         "file": "src/aelfrice/hook.py",
         "old": "        banner = _pending_update_banner(host=\"codex\")",
         "new": "        banner = \"\""
+      }
+    },
+    {
+      "id": "L66-v6-doctor-manifest-fallback-and-opt-outs",
+      "source": "CHANGELOG/unreleased/v6-doctor-manifest-matchers-and-shell-eval.md",
+      "claim": "Aelfrice doctor emits warnings for unreadable hook manifests and opt-out files independently while matching fallback basenames to default-on manifest hooks without default-off entries (#1989).",
+      "test": "tests/test_doctor_manifest_matchers_and_shell_1989_1988_1914.py::test_manifest_fallback_exact_and_announced_1989",
+      "mutant": {
+        "file": "src/aelfrice/doctor.py",
+        "old": "            lines.append(\n                \"note: missing-hook check used the built-in default-on fallback list.\"\n            )",
+        "new": "            lines.append(\"note: quiet\")"
+      }
+    },
+    {
+      "id": "L67-v6-doctor-per-row-event-matcher-check",
+      "source": "CHANGELOG/unreleased/v6-doctor-manifest-matchers-and-shell-eval.md",
+      "claim": "Aelfrice doctor checks each default-on manifest row by its event and matcher so missing shared-program entries like search_tool_bash are named individually (#1988).",
+      "test": "tests/test_doctor_manifest_matchers_and_shell_1989_1988_1914.py::test_per_row_search_tool_and_superseded_matchers_1988",
+      "mutant": {
+        "file": "src/aelfrice/doctor.py",
+        "old": "        expected_events, expected_matcher = spec",
+        "new": "        expected_events, expected_matcher = (spec[0], None)"
+      }
+    },
+    {
+      "id": "L68-v6-doctor-shell-expansion-and-third-party-warning",
+      "source": "CHANGELOG/unreleased/v6-doctor-manifest-matchers-and-shell-eval.md",
+      "claim": "Aelfrice doctor expands tilde, environment variables, and leading assignments in hook commands and exits zero when only non-aelfrice hooks are broken (#1914).",
+      "test": "tests/test_doctor_manifest_matchers_and_shell_1989_1988_1914.py::test_shell_expansion_third_party_warning_and_telemetry_store_1914",
+      "mutant": {
+        "file": "src/aelfrice/cli.py",
+        "old": "        if report.aelf_broken:",
+        "new": "        if report.broken:"
       }
     }
   ],
