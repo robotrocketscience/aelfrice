@@ -110,7 +110,7 @@ def _ci_suite_tokens() -> list[str]:
 
 
 def test_the_jobs_and_their_needs_are_only_the_ones_that_exist() -> None:
-    assert set(_jobs(_text())) == {"suite", "suite-macos", "stage0", "stage0-macos", "triage", "publish", "report"}
+    assert set(_jobs(_text())) == {"suite", "suite-macos", "stage0", "stage0-macos", "perf", "triage", "publish", "report"}
     assert _key("triage", "needs") == "[suite, suite-macos, stage0, stage0-macos]"
     assert _key("publish", "needs") == "[suite, suite-macos, stage0, stage0-macos, triage]"
     assert _key("report", "needs") == "[suite-macos, stage0-macos, publish]"
@@ -208,7 +208,7 @@ def _cap(step: str) -> int | None:
     return None
 
 
-@pytest.mark.parametrize("job", ["suite", "suite-macos", "stage0", "stage0-macos", "triage", "publish", "report"])
+@pytest.mark.parametrize("job", ["suite", "suite-macos", "stage0", "stage0-macos", "perf", "triage", "publish", "report"])
 def test_every_step_has_a_cap_and_the_caps_fit_under_the_job(job: str) -> None:
     """A job past its cap ends `cancelled`, and so does the run, which hides whether
     the night was red, and the job's bundle is lost. The jobs after it still run, as
@@ -238,6 +238,7 @@ def test_only_main_reaches_each_job() -> None:
     assert _key("suite-macos", "if") == _key("suite", "if")
     assert _key("stage0", "if") == _key("suite", "if")
     assert _key("stage0-macos", "if") == _key("suite", "if")
+    assert _key("perf", "if") == _key("suite", "if")
     assert _key("triage", "if") == _MAIN_ONLY
     assert _key("publish", "if") == _MAIN_ONLY
     assert _key("report", "if") == _MAIN_ONLY
@@ -581,8 +582,16 @@ def test_report_holds_only_the_permissions_it_uses() -> None:
 def test_no_other_job_and_not_the_workflow_can_write_issues() -> None:
     """The jobs that run repository tests must not get this token."""
     assert "issues" not in (_permissions_block(_text().splitlines(), 0) or "")
-    for job in ("suite", "suite-macos", "stage0", "stage0-macos", "triage", "publish"):
+    for job in ("suite", "suite-macos", "stage0", "stage0-macos", "perf", "triage", "publish"):
         assert "issues:" not in (_permissions_block(_job(job), 4) or ""), job
+
+
+def test_suite_holds_full_history_and_perf_runs_scheduled() -> None:
+    for job in ("suite", "suite-macos"):
+        assert _with_input(_checkout(job), "fetch-depth") == "0", job
+    assert _key("perf", "continue-on-error") == "true"
+    assert _key("perf", "runs-on") == _ci_key("runs-on")
+    assert "--run-perf" in _step("perf", "Run the perf tests")
 
 
 def test_report_is_hardened_keeps_no_token_and_installs_nothing() -> None:

@@ -163,7 +163,7 @@ class UnreadableRange(RuntimeError):
 
 
 def tracked_files() -> list[str]:
-    return [f for f in _git("ls-files").splitlines() if f]
+    return [f for f in _git("ls-files", "-z").split("\0") if f]
 
 
 def exempt_globs() -> list[str]:

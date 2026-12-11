@@ -78,8 +78,7 @@ def test_append_swallows_unserialisable_field(
         pass
 
     feed_log.append("belief.locked", id="x", weird=_NoSerialize())
-    # File may or may not exist (no row was written) — what matters
-    # is that the call returned None instead of raising.
+    assert not isolated_feed.exists() or isolated_feed.read_text(encoding="utf-8") == ""
 
 
 def test_append_swallows_missing_parent_dir(
@@ -96,7 +95,8 @@ def test_append_swallows_missing_parent_dir(
         lambda db_dir=None: blocker / "feed.jsonl",
     )
     feed_log.append("belief.locked", id="x")
-    # No exception is the assertion.
+    assert blocker.is_file()
+    assert blocker.read_text(encoding="utf-8") == "blocker"
 
 
 def test_rotation_renames_oversized_log(

@@ -366,5 +366,8 @@ def test_record_touches_fail_soft_on_missing_db(
     # Path that doesn't exist and won't be created.
     bogus = tmp_path / "nonexistent" / "memory.db"
     monkeypatch.setattr(hook, "db_path", lambda: bogus)
-    # No raise.
     hook._record_touches(session_id="S", belief_ids=["b1"], fire_idx=1)
+    assert not bogus.exists()
+    assert not bogus.parent.exists()
+    err = capsys.readouterr().err
+    assert "UPS belief_touches emit failed" in err

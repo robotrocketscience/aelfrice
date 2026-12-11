@@ -349,3 +349,22 @@ def test_self_test_fails_when_the_pattern_stops_matching(
 
     monkeypatch.setattr(chk, "HOME_PATH_RE", _re.compile(r"(?!x)x"))
     assert chk.self_test() == 1, "self_test passed a pattern that matches nothing"
+
+
+@pytest.mark.timeout(60)
+def test_scan_tracked_catches_non_ascii_filename_with_quotepath_on(
+    tmp_path: Path,
+) -> None:
+    """#2056: default `core.quotepath=true` must not drop non-ASCII filenames."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    _git(repo, "config", "core.quotepath", "true")
+    (repo / "plain.md").write_text(f"see {_LEAK}\n", encoding="utf-8")
+    (repo / "café.md").write_text(f"see {_LEAK}\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    r = _run(cwd=repo)
+    assert r.returncode == 1, (r.returncode, r.stdout, r.stderr)
+    assert "plain.md" in r.stdout
+    assert "café.md" in r.stdout
+

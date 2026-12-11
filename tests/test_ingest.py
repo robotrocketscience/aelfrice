@@ -155,9 +155,19 @@ def test_create_session_returns_handle_with_id(store: MemoryStore) -> None:
 
 def test_complete_session_is_no_op(store: MemoryStore) -> None:
     """Public v1.0.x complete_session is a terminator with no schema effect."""
+    ingest_turn(
+        store,
+        "The test suite uses pytest with temporary SQLite databases.",
+        source="user",
+        created_at="2026-04-27T08:00:00+00:00",
+    )
+    hits = store.search_beliefs("pytest", limit=10)
+    assert len(hits) == 1
+    before = hits[0]
     session = store.create_session()
-    # Should not raise even though the session is not in any table.
     store.complete_session(session.id)
+    assert store.count_beliefs() == 1
+    assert store.get_belief(before.id) == before
 
 
 # --- Transcript-noise filter integration -----------------------------------

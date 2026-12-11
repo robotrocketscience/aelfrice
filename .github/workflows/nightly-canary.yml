@@ -64,6 +64,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         timeout-minutes: 2
         with:
+          fetch-depth: 0
           persist-credentials: false
       - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
         timeout-minutes: 3
@@ -171,6 +172,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         timeout-minutes: 2
         with:
+          fetch-depth: 0
           persist-credentials: false
       - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
         timeout-minutes: 3
@@ -261,6 +263,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         timeout-minutes: 2
         with:
+          fetch-depth: 0
           persist-credentials: false
       - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
         timeout-minutes: 3
@@ -349,6 +352,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         timeout-minutes: 2
         with:
+          fetch-depth: 0
           persist-credentials: false
       - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
         timeout-minutes: 3
@@ -426,6 +430,37 @@ jobs:
           name: nightly-stage0-macos-3.13-${{ github.sha }}-a${{ github.run_attempt }}
           path: bundle/
           retention-days: 30
+
+  perf:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 2
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
+        timeout-minutes: 3
+        with:
+          python-version: '3.12'
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+      - run: uv sync --frozen --group dev --extra archive
+        timeout-minutes: 5
+      - name: Run the perf tests
+        timeout-minutes: 10
+        run: >
+          uv run pytest
+          tests/test_bm25_index.py
+          tests/test_graph_spectral.py
+          tests/test_heat_kernel.py
+          tests/test_hrr_struct_index.py
+          tests/test_ingest_pasted_output_1691.py
+          tests/test_phantom_auto_promotion_path_1650.py
+          -k "test_score_latency_under_5ms_n50k or test_eigsolve_under_budget_n10k or test_heat_kernel_latency_at_n_50k_under_10ms or test_build_latency_at_n_10k or test_probe_latency_at_n_50k or test_a_long_line_is_judged_in_linear_time or test_a_flood_of_unclosed_tags_is_scanned_in_linear_time or test_the_lookup_stays_fast_on_a_large_store"
+          --run-perf -q -rfEsxX --durations=25
 
   triage:
     needs: [suite, suite-macos, stage0, stage0-macos]

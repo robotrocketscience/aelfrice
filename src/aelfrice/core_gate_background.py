@@ -465,31 +465,70 @@ def _stops_the_caller(signum: int) -> BaseException:
     return SystemExit(128 + signum)
 
 
+class _SignalArm:
+    """Callable arm handle yielded by :func:`_signals_end_the_run` (#2088).
+
+    Existing callers invoke ``arm()`` with no arguments. Callers that hold a
+    child process can pass ``on_signal`` so the signal handler kills the child
+    process tree before raising, and call ``raise_if_signaled()`` after
+    ``communicate()`` returns in case a finalizer (``__del__``) swallowed the
+    exception raised inside the signal handler.
+    """
+
+    def __init__(self, held: list[int], armed: list[bool]) -> None:
+        self._held = held
+        self._armed = armed
+        self._on_signal: Callable[[], None] | None = None
+
+    def run_callback(self) -> None:
+        cb = self._on_signal
+        if cb is None:
+            return
+        try:
+            cb()
+        except Exception:
+            pass
+
+    def __call__(self, on_signal: Callable[[], None] | None = None) -> None:
+        self._on_signal = on_signal
+        self._armed[0] = True
+        if self._held:
+            self.run_callback()
+            raise _stops_the_caller(self._held[0])
+
+    def raise_if_signaled(self) -> None:
+        if self._held:
+            self.run_callback()
+            raise _stops_the_caller(self._held[0])
+
+
 @contextmanager
-def _signals_end_the_run() -> Generator[Callable[[], None]]:
+def _signals_end_the_run() -> Generator[_SignalArm]:
     """For the block, an `ending_signals` signal raises once armed.
 
     SIGINT raises `KeyboardInterrupt`, the rest `SystemExit(128 + signum)`.
     Before the caller calls the yielded `arm`, a signal is held, so one that
     lands inside `Popen`, before there is a process to kill, isn't lost:
-    `arm` raises it. A held signal the block never armed for, because `Popen`
-    failed, is sent again once the old handlers are back. Only on the main
-    thread, the one Python delivers signals to, and only for a signal whose
-    handler is still Python's own default, so a handler the program set,
-    such as pytest-timeout's SIGALRM, stays, and so does one Python ignores.
+    `arm` raises it. Even after `arm` runs, every delivered signal is
+    recorded in `held`, and `on_signal` runs before raising so a child group
+    is killed immediately even if Python discards an exception raised inside a
+    `__del__` finalizer; `arm.raise_if_signaled()` then re-raises once
+    `communicate` unwinds (#2088). A held signal the block never armed for,
+    because `Popen` failed, is sent again once the old handlers are back. Only
+    on the main thread, the one Python delivers signals to, and only for a
+    signal whose handler is still Python's own default, so a handler the
+    program set, such as pytest-timeout's SIGALRM, stays, and so does one
+    Python ignores.
     """
     held: list[int] = []
     armed = [False]
+    arm_handle = _SignalArm(held, armed)
 
     def handle(signum: int, _frame: object) -> None:
-        if armed[0]:
-            raise _stops_the_caller(signum)
         held.append(signum)
-
-    def arm() -> None:
-        armed[0] = True
-        if held:
-            raise _stops_the_caller(held[0])
+        if armed[0]:
+            arm_handle.run_callback()
+            raise _stops_the_caller(signum)
 
     saved: dict[int, Any] = {}
     if threading.current_thread() is threading.main_thread():
@@ -501,7 +540,7 @@ def _signals_end_the_run() -> Generator[Callable[[], None]]:
             if current is signal.SIG_DFL or current is signal.default_int_handler:
                 saved[num] = signal.signal(num, handle)
     try:
-        yield arm
+        yield arm_handle
     finally:
         for num, handler in saved.items():
             signal.signal(num, handler)
@@ -568,10 +607,11 @@ def run_bounded(
             argv, stdin=subprocess.PIPE, **kwargs,
         )
         try:
-            arm()
+            arm(lambda: _kill_tree(proc))
             stdin, proc.stdin = proc.stdin, None
             threading.Thread(target=_feed_stdin, args=(stdin, input), daemon=True).start()
             out, err = proc.communicate(timeout=timeout)
+            arm.raise_if_signaled()
         except subprocess.TimeoutExpired:
             _kill_tree(proc)
             try:

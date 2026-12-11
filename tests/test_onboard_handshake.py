@@ -226,8 +226,7 @@ def test_accept_skips_non_persisting_classifications(
 ) -> None:
     _populate_repo(tmp_path)
     result = start_onboard_session(store, tmp_path, now="2026-04-26T00:00:00Z")
-    if not result.sentences:
-        pytest.skip("fixture produced no sentences")
+    assert result.sentences, "fixture produced no sentences"
     cls = [HostClassification(
         index=result.sentences[0].index, belief_type=BELIEF_FACTUAL, persist=False
     )]
@@ -243,8 +242,7 @@ def test_accept_counts_unclassified_sentences(
 ) -> None:
     _populate_repo(tmp_path)
     result = start_onboard_session(store, tmp_path, now="2026-04-26T00:00:00Z")
-    if len(result.sentences) < 2:
-        pytest.skip("fixture produced < 2 sentences")
+    assert len(result.sentences) >= 2, "fixture produced < 2 sentences"
     # Classify only the first sentence; everything else is "unclassified".
     cls = [HostClassification(
         index=result.sentences[0].index, belief_type=BELIEF_FACTUAL, persist=True
@@ -260,8 +258,7 @@ def test_accept_assigns_host_provided_belief_type(
 ) -> None:
     _populate_repo(tmp_path)
     result = start_onboard_session(store, tmp_path, now="2026-04-26T00:00:00Z")
-    if not result.sentences:
-        pytest.skip("fixture produced no sentences")
+    assert result.sentences, "fixture produced no sentences"
     s0 = result.sentences[0]
     cls = [HostClassification(
         index=s0.index, belief_type=BELIEF_REQUIREMENT, persist=True
@@ -280,8 +277,7 @@ def test_accept_skips_existing_beliefs_inserted_after_session_started(
 ) -> None:
     _populate_repo(tmp_path)
     result = start_onboard_session(store, tmp_path, now="2026-04-26T00:00:00Z")
-    if not result.sentences:
-        pytest.skip("fixture produced no sentences")
+    assert result.sentences, "fixture produced no sentences"
     s0 = result.sentences[0]
     # Pre-insert a belief with the deterministic id that the session
     # would derive for sentence 0. Race we are protecting against:

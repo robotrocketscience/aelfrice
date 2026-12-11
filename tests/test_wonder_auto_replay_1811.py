@@ -2746,3 +2746,58 @@ def test_replay_output_goes_through_blind_grading_to_a_score(
     assert report["H1"]["runs_with_claim"] == 2
     assert report["decision"] in (rp.DECISION_KILL, rp.DECISION_OPEN, rp.DECISION_PASS)
     assert MARK not in text
+
+
+_FINALIZER_SIGNAL_SCRIPT = """
+import os
+import signal
+import subprocess
+import sys
+import aelfrice.core_gate_background as bg
+
+sig = getattr(signal, sys.argv[1])
+pid_file = sys.argv[2]
+
+class _SendInDel:
+    def __del__(self) -> None:
+        os.kill(os.getpid(), sig)
+
+orig_comm = subprocess.Popen.communicate
+
+def wrapped_comm(self, input=None, timeout=None):
+    with open(pid_file, "w", encoding="utf-8") as fh:
+        fh.write(str(self.pid))
+    holder = _SendInDel()
+    del holder
+    return orig_comm(self, input=input, timeout=timeout)
+
+subprocess.Popen.communicate = wrapped_comm
+try:
+    bg.run_bounded([sys.executable, "-c", "import time; time.sleep(60)"], input="", timeout=60.0)
+except KeyboardInterrupt:
+    sys.exit(70)
+except SystemExit as exc:
+    sys.exit(exc.code)
+sys.exit(99)
+"""
+
+
+@pytest.mark.timeout(30)
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals")
+@pytest.mark.parametrize("sig", [signal.SIGINT, signal.SIGTERM])
+def test_signal_inside_finalizer_kills_child_and_returns_promptly(
+    tmp_path: Path, sig: signal.Signals,
+) -> None:
+    """#2088: a signal arriving inside a `__del__` finalizer must kill the child
+    tree and end `run_bounded` promptly instead of waiting out the child."""
+    pid_file = tmp_path / "child.pid"
+    done = subprocess.run(  # noqa: S603 - current interpreter on synthetic harness
+        [sys.executable, "-c", _FINALIZER_SIGNAL_SCRIPT, sig.name, str(pid_file)],
+        capture_output=True, text=True, timeout=15, check=False,
+    )
+    expected = 70 if sig is signal.SIGINT else 128 + int(sig)
+    assert done.returncode == expected, (done.returncode, done.stdout, done.stderr[-400:])
+    assert pid_file.is_file()
+    child_pid = int(pid_file.read_text(encoding="utf-8").strip())
+    _wait_for(lambda: not _alive(child_pid), f"child {child_pid} to be killed")
+
