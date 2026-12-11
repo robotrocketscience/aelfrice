@@ -1599,6 +1599,28 @@
         "old": "        if report.aelf_broken:",
         "new": "        if report.broken:"
       }
+    },
+    {
+      "id": "L69-v6-setup-optout-malformed-uninstall-1915",
+      "source": "CHANGELOG/unreleased/v6-setup-optout-malformed-uninstall-1915.md",
+      "claim": "Aelfrice setup persists --no-claude-memory-mirror in opt-out-hooks.json across auto-install upgrades, rejects malformed or array-shaped settings.json with a single-line error before creating lock files or dotdir state, and preserves settings.json permissions; aelf uninstall prunes empty hook arrays and removes settings.json.lock (#1915).",
+      "test": "tests/test_setup_optout_malformed_uninstall_1915.py::test_no_claude_memory_mirror_optout_persists_across_auto_install_1915",
+      "mutant": {
+        "file": "src/aelfrice/cli.py",
+        "old": "    \"pre_issue_guard\": \"pre_issue_guard\",\n    \"claude_memory_mirror\": \"claude_memory_mirror\",\n    \"agent_context\": \"agent_context\",",
+        "new": "    \"pre_issue_guard\": \"pre_issue_guard\",\n    \"agent_context\": \"agent_context\","
+      }
+    },
+    {
+      "id": "L70-readme-first-command-auto-install",
+      "source": "README.md",
+      "claim": "On a uv tool install for Claude, the first aelf command (other than setup, unsetup, uninstall, or doctor) also merges the default hooks at user scope automatically unless AELFRICE_NO_AUTO_INSTALL=1 is set.",
+      "test": "tests/test_cli_auto_install.py::test_main_invokes_auto_install_for_status",
+      "mutant": {
+        "file": "src/aelfrice/cli.py",
+        "old": "    if cmd not in _AUTO_INSTALL_SKIP_CMDS:\n        # Idempotent post-upgrade hook installer (#623). Gated on a",
+        "new": "    if False:\n        # Idempotent post-upgrade hook installer (#623). Gated on a"
+      }
     }
   ],
   "non_claims": [

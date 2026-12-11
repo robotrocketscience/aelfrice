@@ -72,7 +72,8 @@ def test_uninstall_session_start_removes_entry(tmp_path: Path) -> None:
     result = uninstall_session_start_hook(p, command=_SS_CMD)
     assert result.removed == 1
     data = _read(p)
-    assert data["hooks"]["SessionStart"] == []  # type: ignore[index]
+    hooks = data.get("hooks", {})
+    assert isinstance(hooks, dict) and "SessionStart" not in hooks
 
 
 def test_uninstall_session_start_no_match(tmp_path: Path) -> None:
@@ -128,4 +129,5 @@ def test_uninstall_session_start_by_basename(tmp_path: Path) -> None:
     )
     assert result.removed == 2
     data = _read(p)
-    assert data["hooks"]["SessionStart"] == []  # type: ignore[index]
+    hooks = data.get("hooks", {})
+    assert isinstance(hooks, dict) and "SessionStart" not in hooks

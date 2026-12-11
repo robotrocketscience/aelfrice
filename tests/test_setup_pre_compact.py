@@ -72,7 +72,8 @@ def test_uninstall_pre_compact_removes_entry(tmp_path: Path) -> None:
     result = uninstall_pre_compact_hook(p, command=_PC_CMD)
     assert result.removed == 1
     data = _read(p)
-    assert data["hooks"]["PreCompact"] == []  # type: ignore[index]
+    hooks = data.get("hooks", {})
+    assert isinstance(hooks, dict) and "PreCompact" not in hooks
 
 
 def test_uninstall_pre_compact_no_match(tmp_path: Path) -> None:
@@ -130,4 +131,5 @@ def test_uninstall_pre_compact_by_basename(tmp_path: Path) -> None:
     )
     assert result.removed == 2
     data = _read(p)
-    assert data["hooks"]["PreCompact"] == []  # type: ignore[index]
+    hooks = data.get("hooks", {})
+    assert isinstance(hooks, dict) and "PreCompact" not in hooks

@@ -67,7 +67,7 @@ Run these commands in a terminal, from any folder:
    aelf setup
    ```
 
-   This adds the hooks and `/aelf:` commands for every project on the machine. On Antigravity, run `aelf setup --host antigravity` instead; on Codex, run `aelf setup --host codex`, then trust the hooks with `/hooks`. Codex uses `$aelf-*` in place of `/aelf:`.
+   This adds the hooks and `/aelf:` commands for every project on the machine. On a `uv tool` install for Claude, the first `aelf` command (other than `setup`, `unsetup`, `uninstall`, or `doctor`) also merges the default hooks at user scope automatically unless `AELFRICE_NO_AUTO_INSTALL=1` is set. On Antigravity, run `aelf setup --host antigravity` instead; on Codex, run `aelf setup --host codex`, then trust the hooks with `/hooks`. Codex uses `$aelf-*` in place of `/aelf:`.
 
 To have your agent run these steps, paste this prompt into it, then exit and start a new session:
 

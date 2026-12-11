@@ -94,7 +94,8 @@ def test_uninstall_stop_hook_removes_entry(tmp_path: Path) -> None:
     result = uninstall_stop_hook(p, command=_STOP_CMD)
     assert result.removed == 1
     data = _read(p)
-    assert data["hooks"]["Stop"] == []  # type: ignore[index]
+    hooks = data.get("hooks", {})
+    assert isinstance(hooks, dict) and "Stop" not in hooks
 
 
 def test_uninstall_stop_hook_no_match(tmp_path: Path) -> None:
@@ -154,4 +155,5 @@ def test_uninstall_stop_hook_by_basename(tmp_path: Path) -> None:
     )
     assert result.removed == 2
     data = _read(p)
-    assert data["hooks"]["Stop"] == []  # type: ignore[index]
+    hooks = data.get("hooks", {})
+    assert isinstance(hooks, dict) and "Stop" not in hooks

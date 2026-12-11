@@ -491,7 +491,7 @@ def test_setup_installs_the_git_hook_and_drops_old_entries_in_both_scopes(
     cli_module._setup_commit_ingest_git_hook("project", project, buf)  # pyright: ignore[reportPrivateUsage]
     for sp in (user, project):
         data = json.loads(sp.read_text(encoding="utf-8"))
-        assert not data["hooks"].get("PostToolUse"), sp
+        assert not data.get("hooks", {}).get("PostToolUse"), sp
     assert GIT_HOOK_BEGIN in _hook(repo).read_text()
     assert "installed the commit-ingest git hook" in buf.getvalue()
 

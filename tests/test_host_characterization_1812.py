@@ -351,10 +351,8 @@ _CLAUDE_UNSETUP_LINES = [
     "<slash commands>",
 ]
 
-# Removal empties each event's list and keeps the key.
-_CLAUDE_SETTINGS_AFTER_REMOVAL = {
-    "hooks": {event: [] for event in _CLAUDE_SETTINGS["hooks"]},
-}
+# Removal prunes emptied event arrays and the empty hooks object (#1915).
+_CLAUDE_SETTINGS_AFTER_REMOVAL: dict[str, object] = {}
 
 
 @pytest.mark.timeout(120)

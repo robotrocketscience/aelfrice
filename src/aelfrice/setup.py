@@ -512,6 +512,8 @@ def _uninstall_event_hook(
     if removed == 0:
         return UninstallResult(path=settings_path, removed=0)
     entries[:] = kept
+    if not kept:
+        _prune_empty_event_key(data, event_key)
     _atomic_write(settings_path, data)
     return UninstallResult(path=settings_path, removed=removed)
 
@@ -636,6 +638,8 @@ def uninstall_transcript_ingest_hooks(
         n_removed = before - len(kept)
         if n_removed:
             entries[:] = kept
+            if not kept:
+                _prune_empty_event_key(data, event)
             removed[event] = n_removed
             any_removed = True
     if any_removed:
@@ -719,6 +723,8 @@ def uninstall_commit_ingest_hook(
     if removed == 0:
         return UninstallResult(path=settings_path, removed=0)
     entries[:] = kept
+    if not kept:
+        _prune_empty_event_key(data, COMMIT_INGEST_EVENT)
     _atomic_write(settings_path, data)
     return UninstallResult(path=settings_path, removed=removed)
 
@@ -1046,6 +1052,8 @@ def uninstall_claude_memory_mirror_hook(
     if removed == 0:
         return UninstallResult(path=settings_path, removed=0)
     entries[:] = kept
+    if not kept:
+        _prune_empty_event_key(data, CLAUDE_MEMORY_MIRROR_EVENT)
     _atomic_write(settings_path, data)
     return UninstallResult(path=settings_path, removed=removed)
 
@@ -1265,6 +1273,8 @@ def uninstall_search_tool_hook(
     if removed == 0:
         return UninstallResult(path=settings_path, removed=0)
     entries[:] = kept
+    if not kept:
+        _prune_empty_event_key(data, SEARCH_TOOL_EVENT)
     _atomic_write(settings_path, data)
     return UninstallResult(path=settings_path, removed=removed)
 
@@ -1364,6 +1374,8 @@ def uninstall_search_tool_bash_hook(
     if removed == 0:
         return UninstallResult(path=settings_path, removed=0)
     entries[:] = kept
+    if not kept:
+        _prune_empty_event_key(data, SEARCH_TOOL_EVENT)
     _atomic_write(settings_path, data)
     return UninstallResult(path=settings_path, removed=removed)
 
@@ -1493,6 +1505,8 @@ def uninstall_agent_context_hook(
     if removed == 0:
         return UninstallResult(path=settings_path, removed=0)
     entries[:] = kept
+    if not kept:
+        _prune_empty_event_key(data, AGENT_CONTEXT_EVENT)
     _atomic_write(settings_path, data)
     return UninstallResult(path=settings_path, removed=removed)
 
@@ -1585,6 +1599,8 @@ def uninstall_session_start_hook(
     if removed == 0:
         return UninstallResult(path=settings_path, removed=0)
     entries[:] = kept
+    if not kept:
+        _prune_empty_event_key(data, SESSION_START_EVENT_KEY)
     _atomic_write(settings_path, data)
     return UninstallResult(path=settings_path, removed=removed)
 
@@ -1678,6 +1694,8 @@ def uninstall_stop_hook(
     if removed == 0:
         return UninstallResult(path=settings_path, removed=0)
     entries[:] = kept
+    if not kept:
+        _prune_empty_event_key(data, STOP_EVENT_KEY)
     _atomic_write(settings_path, data)
     return UninstallResult(path=settings_path, removed=removed)
 
@@ -1773,6 +1791,8 @@ def uninstall_pre_issue_guard_hook(
     if removed == 0:
         return UninstallResult(path=settings_path, removed=0)
     entries[:] = kept
+    if not kept:
+        _prune_empty_event_key(data, PRE_ISSUE_GUARD_EVENT)
     _atomic_write(settings_path, data)
     return UninstallResult(path=settings_path, removed=removed)
 
@@ -2296,6 +2316,18 @@ def _get_event_list(
     if not isinstance(event_list, list):
         raise ValueError(f"'{_HOOKS_KEY}.{event}' must be a list")
     return cast(list[dict[str, object]], event_list)
+
+
+def _prune_empty_event_key(data: dict[str, object], event: str) -> None:
+    """Remove empty ``hooks[event]`` lists and empty ``hooks`` objects (#1915)."""
+    hooks_obj = data.get(_HOOKS_KEY)
+    if not isinstance(hooks_obj, dict):
+        return
+    hooks_dict = cast(dict[str, object], hooks_obj)
+    if hooks_dict.get(event) == []:
+        del hooks_dict[event]
+    if not hooks_dict:
+        del data[_HOOKS_KEY]
 
 
 

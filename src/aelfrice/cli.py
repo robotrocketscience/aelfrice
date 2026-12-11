@@ -178,6 +178,7 @@ from aelfrice.setup import (
     install_user_prompt_submit_hook,
     LOCK_GUARD_EDIT_SCRIPT_NAME,
     PRE_ISSUE_GUARD_SCRIPT_NAME,
+    read_settings,
     resolve_agent_context_command,
     resolve_claude_memory_mirror_command,
     resolve_commit_ingest_command,
@@ -6316,10 +6317,12 @@ def _effective_scope(args: argparse.Namespace) -> SettingsScope:
 
 
 def _resolve_settings_path(args: argparse.Namespace) -> Path:
-    if args.settings_path is not None:
-        return Path(args.settings_path)
+    settings_path = getattr(args, "settings_path", None)
+    if settings_path is not None:
+        return Path(settings_path)
+    project_root_arg = getattr(args, "project_root", None)
     project_root = (
-        Path(args.project_root) if args.project_root is not None else None
+        Path(project_root_arg) if project_root_arg is not None else None
     )
     return default_settings_path(_effective_scope(args), project_root=project_root)
 
@@ -6487,6 +6490,15 @@ def _cmd_setup(args: argparse.Namespace, out: object) -> int:
     except SettingsChangedDuringTransaction as exc:
         print(f"setup aborted: {exc}", file=out)  # type: ignore[arg-type]
         return 1
+    except (
+        json.JSONDecodeError,
+        UnicodeDecodeError,
+        ValueError,
+        OSError,
+        RecursionError,
+    ) as exc:
+        print(f"setup failed: {exc}", file=sys.stderr)
+        return 1
 
 
 def _cmd_setup_locked(args: argparse.Namespace, out: object) -> int:
@@ -6495,6 +6507,21 @@ def _cmd_setup_locked(args: argparse.Namespace, out: object) -> int:
 
 def _cmd_setup_claude(args: argparse.Namespace, out: object) -> int:
     """`aelf setup` for the claude host: settings.json and slash commands."""
+    # #1915: validate the target settings file before mutating ~/.aelfrice
+    # markers, creating settings.json.lock, or running migrations.
+    path = _resolve_settings_path(args)
+    try:
+        read_settings(path)
+    except (
+        json.JSONDecodeError,
+        UnicodeDecodeError,
+        ValueError,
+        OSError,
+        RecursionError,
+    ) as exc:
+        msg = str(exc)
+        raise ValueError(msg if str(path) in msg else f"{path}: {msg}") from exc
+
     # #1053: an explicit claude-host setup is explicit re-consent —
     # clear any persistent claude auto-install opt-out.
     from aelfrice.auto_install import remove_host_opt_out
@@ -6898,6 +6925,7 @@ _SETUP_FLAG_TO_HOOK_NAME: Final[dict[str, str]] = {
     "search_tool_bash": "search_tool_bash",
     "lock_guard_edit": "lock_guard_edit",
     "pre_issue_guard": "pre_issue_guard",
+    "claude_memory_mirror": "claude_memory_mirror",
     "agent_context": "agent_context",
 }
 
@@ -8442,6 +8470,13 @@ def _cmd_uninstall(args: argparse.Namespace, out: object) -> int:
                 rc = _cmd_unsetup(unsetup_args, out)
                 if rc == 0:
                     cleaned.append(target)
+                    # #1915: remove the sibling lock file left by
+                    # `settings_transaction(target)` during full teardown.
+                    try:
+                        target.with_name(target.name + ".lock").unlink(missing_ok=True)
+                    except OSError:
+                        # Best-effort lock cleanup during teardown; never fail uninstall.
+                        pass
                 else:
                     failed_targets.append(target)
                     if unsetup_code == 0:

@@ -78,10 +78,14 @@ _OPT_OUT_AUTO_CAPTURE = (
 
 def _hook_commands(settings_path: Path) -> list[str]:
     data = _read_settings(settings_path)
-    hooks = data["hooks"]
+    hooks = data.get("hooks")
+    if hooks is None:
+        return []
     assert isinstance(hooks, dict)
     hooks_typed = cast(dict[str, object], hooks)
-    entries = hooks_typed["UserPromptSubmit"]
+    entries = hooks_typed.get("UserPromptSubmit")
+    if entries is None:
+        return []
     assert isinstance(entries, list)
     out: list[str] = []
     for entry in cast(list[dict[str, object]], entries):
