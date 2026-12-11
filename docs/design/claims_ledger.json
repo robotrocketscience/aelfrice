@@ -1500,6 +1500,39 @@
         "old": "    prompt_id = payload_prompt_id(payload)\n    if prompt_id is None:\n        return",
         "new": "    return"
       }
+    },
+    {
+      "id": "L60-v6-upgrade-cmd-off-path-uv",
+      "source": "CHANGELOG/unreleased/v6-upgrade-uv-symlink-and-opt-in-migrate.md",
+      "claim": "Aelfrice lifecycle.find_uv_executable resolves off-PATH uv binaries (quoting paths with spaces and converting Windows backslashes for Git Bash) so aelf upgrade-cmd emits a runnable command and exits non-zero when no uv exists (#1986).",
+      "test": "tests/test_upgrade_symlink_and_migrate_1986_1906_1910.py::test_upgrade_cmd_finds_uv_off_path_quotes_spaces_and_errors_when_missing_1986",
+      "mutant": {
+        "file": "src/aelfrice/lifecycle.py",
+        "old": "        return _format_uv_command_token(candidate), False",
+        "new": "        return None, False"
+      }
+    },
+    {
+      "id": "L61-v6-setup-preserve-symlink-settings",
+      "source": "CHANGELOG/unreleased/v6-upgrade-uv-symlink-and-opt-in-migrate.md",
+      "claim": "Aelfrice setup._write_settings_file resolves symlinks via os.path.realpath and preserves existing file permissions so aelf setup and aelf unsetup update a symlinked ~/.claude/settings.json target in place without replacing the symlink (#1906).",
+      "test": "tests/test_upgrade_symlink_and_migrate_1986_1906_1910.py::test_setup_preserves_symlinked_settings_and_mode_1906",
+      "mutant": {
+        "file": "src/aelfrice/setup.py",
+        "old": "    target = Path(os.path.realpath(path))",
+        "new": "    target = path"
+      }
+    },
+    {
+      "id": "L62-v6-setup-opt-in-uv-migrate",
+      "source": "CHANGELOG/unreleased/v6-upgrade-uv-symlink-and-opt-in-migrate.md",
+      "claim": "Aelfrice cli._cmd_setup_claude runs maybe_migrate_to_uv only when --migrate-to-uv is explicitly passed, leaving plain aelf setup free of unsolicited uv tool install calls (#1910).",
+      "test": "tests/test_upgrade_symlink_and_migrate_1986_1906_1910.py::test_setup_does_not_migrate_to_uv_unless_flag_passed_1910",
+      "mutant": {
+        "file": "src/aelfrice/cli.py",
+        "old": "    if bool(getattr(args, \"migrate_to_uv\", False)):\n        migration = maybe_migrate_to_uv()",
+        "new": "    if True:\n        migration = maybe_migrate_to_uv()"
+      }
     }
   ],
   "non_claims": [

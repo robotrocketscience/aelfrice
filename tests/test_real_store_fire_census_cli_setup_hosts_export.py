@@ -262,7 +262,7 @@ def test_setup_fires_the_setup_traces(ps: PlantedStore, monkeypatch: pytest.Monk
             ts="2026-01-01T00:00:00Z",
             derived_belief_ids=[bid],
         )
-    assert ps.cli("setup", "--scope", "user", "--no-commit-ingest") == 0
+    assert ps.cli("setup", "--scope", "user", "--no-commit-ingest", "--migrate-to-uv") == 0
     assert run(ps, "A064").status == "fired"
     assert run(ps, "A075").status == "fired"
     a071 = run(ps, "A071")

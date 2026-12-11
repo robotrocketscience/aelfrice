@@ -21,8 +21,10 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import shutil
 import subprocess
+import sys
 import time
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -395,6 +397,7 @@ class UpgradeAdvice:
 
     command: str
     context: str  # 'uv_tool' | 'non_uv'
+    uv_available: bool = True
 
 
 UV_RECEIPT_FILENAME: Final[str] = "uv-receipt.toml"
@@ -569,6 +572,70 @@ def _is_venv() -> bool:
     return getattr(sys, "base_prefix", sys.prefix) != sys.prefix
 
 
+def _uv_candidate_paths() -> list[Path]:
+    """Standard install locations checked when `uv` is not on `PATH` (#1986)."""
+    windows = _is_windows()
+    uv_name = "uv.exe" if windows else "uv"
+    home = safe_home()
+    candidates: list[Path] = [
+        Path(sys.executable).parent / uv_name,
+        home / ".local" / "bin" / uv_name,
+        home / ".cargo" / "bin" / uv_name,
+    ]
+    if windows:
+        appdata = os.environ.get("APPDATA", "")
+        if appdata:
+            py_dir = Path(appdata) / "Python"
+            if py_dir.is_dir():
+                for scripts_uv in sorted(
+                    py_dir.glob(f"Python*/Scripts/{uv_name}"),
+                    reverse=True,
+                ):
+                    candidates.append(scripts_uv)
+        localappdata = os.environ.get("LOCALAPPDATA", "")
+        if localappdata:
+            candidates.append(
+                Path(localappdata) / "Programs" / "uv" / uv_name
+            )
+    else:
+        candidates.extend(
+            [
+                Path("/opt/homebrew/bin/uv"),
+                Path("/usr/local/bin/uv"),
+            ]
+        )
+    return candidates
+
+
+def _format_uv_command_token(path: Path) -> str:
+    """Format an off-PATH `uv` executable for a shell command (#1986).
+
+    Windows Claude hosts execute commands under Git Bash, so backslashes are
+    converted to forward slashes before quoting.
+    """
+    raw = str(path)
+    if _is_windows():
+        raw = raw.replace("\\", "/")
+    return shlex.quote(raw)
+
+
+def find_uv_executable() -> tuple[str | None, bool]:
+    """Return `(command_token, on_path)` for a runnable `uv` binary (#1986)."""
+    if shutil.which("uv") is not None:
+        return "uv", True
+    windows = _is_windows()
+    for candidate in _uv_candidate_paths():
+        try:
+            if not candidate.is_file():
+                continue
+            if not windows and not os.access(candidate, os.X_OK):
+                continue
+        except OSError:
+            continue
+        return _format_uv_command_token(candidate), False
+    return None, False
+
+
 def upgrade_advice() -> UpgradeAdvice:
     """Return the upgrade command for the running install context.
 
@@ -583,15 +650,20 @@ def upgrade_advice() -> UpgradeAdvice:
     to tell the user to uninstall before the uv install — but they all
     collapse to `context="non_uv"` at the API surface.
     """
-    if _is_uv_tool_install():
+    uv_cmd, _ = find_uv_executable()
+    is_uv = _is_uv_tool_install()
+    context = "uv_tool" if is_uv else "non_uv"
+    if uv_cmd is None:
+        return UpgradeAdvice(command="", context=context, uv_available=False)
+    if is_uv:
         return UpgradeAdvice(
-            command=f"uv tool upgrade {PACKAGE_NAME}",
+            command=f"{uv_cmd} tool upgrade {PACKAGE_NAME}",
             context="uv_tool",
         )
     if _is_pipx_install():
         migrate = (
             f"pipx uninstall {PACKAGE_NAME} "
-            f"&& uv tool install {PACKAGE_NAME}"
+            f"&& {uv_cmd} tool install {PACKAGE_NAME}"
         )
     else:
         # venv and system installs: pip uninstall, then uv tool install.
@@ -600,7 +672,7 @@ def upgrade_advice() -> UpgradeAdvice:
         # in ~/.local/bin so no further PATH plumbing is needed.
         migrate = (
             f"pip uninstall -y {PACKAGE_NAME} "
-            f"&& uv tool install {PACKAGE_NAME}"
+            f"&& {uv_cmd} tool install {PACKAGE_NAME}"
         )
     return UpgradeAdvice(command=migrate, context="non_uv")
 

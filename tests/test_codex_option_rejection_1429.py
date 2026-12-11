@@ -43,7 +43,7 @@ from aelfrice.host_codex import _bundled_codex_skills
 # added to either parser is covered by the gate the moment it is
 # registered; these two numbers exist so that a *silent* change in the
 # population is visible in a diff.
-_EXPECTED_INAPPLICABLE_COUNTS: dict[str, int] = {"setup": 19, "unsetup": 15}
+_EXPECTED_INAPPLICABLE_COUNTS: dict[str, int] = {"setup": 20, "unsetup": 15}
 
 
 def _sample_value(action: argparse.Action) -> str | None:

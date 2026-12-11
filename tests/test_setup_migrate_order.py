@@ -119,6 +119,7 @@ def test_migration_runs_before_hook_install(
         statusline_command=None,
         statusline_global=False,
         no_auto_install=True,
+        migrate_to_uv=True,
     )
     buf = io.StringIO()
     # _cmd_setup may bail or print to stderr; we only care about ordering.

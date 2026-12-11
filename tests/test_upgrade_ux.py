@@ -317,6 +317,7 @@ def _patch_detection(
     monkeypatch.setattr(lifecycle, "_is_uv_tool_install", lambda: uv_tool)
     monkeypatch.setattr(lifecycle, "_is_pipx_install", lambda: pipx)
     monkeypatch.setattr(lifecycle, "_is_venv", lambda: venv)
+    monkeypatch.setattr(lifecycle, "find_uv_executable", lambda: ("uv", True))
 
 
 @pytest.mark.parametrize(

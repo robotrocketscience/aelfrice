@@ -6504,24 +6504,23 @@ def _cmd_setup_claude(args: argparse.Namespace, out: object) -> int:
             "cleared claude host auto-install opt-out (#1053)",
             file=out,  # type: ignore[arg-type]
         )
-    # #733: auto-migrate non-uv aelfrice installs to uv tool on first
-    # post-upgrade setup. Gated on a one-shot sentinel inside
-    # maybe_migrate_to_uv so re-running setup for unrelated reasons
-    # (config change, scope flip) does not re-trigger the migration.
+    # #733 / #1910: opt-in migration of non-uv aelfrice installs to uv tool
+    # when the user passes `--migrate-to-uv`. Off by default so plain `aelf
+    # setup` never invokes `uv tool install --force aelfrice` unasked.
     # Runs BEFORE hook reconciliation so `resolve_hook_command` resolves
-    # the `aelf-hook` shim through the freshly-installed uv-tool path
-    # rather than the now-orphaned pipx shim.
-    migration = maybe_migrate_to_uv()
-    if migration.attempted or migration.reason != "already migrated (sentinel exists)":
-        # Surface a single stderr line in every case except the
-        # post-migration steady state, so the operator knows why
-        # `~/.local/bin/aelf` may have moved underneath them.
-        if migration.reason != "already on uv tool":
-            verb = "migrated" if migration.succeeded else "migration skipped"
-            print(
-                f"aelfrice: {verb} — {migration.reason}",
-                file=sys.stderr,
-            )
+    # the `aelf-hook` shim through the freshly-installed uv-tool path.
+    if bool(getattr(args, "migrate_to_uv", False)):
+        migration = maybe_migrate_to_uv()
+        if (
+            migration.attempted
+            or migration.reason != "already migrated (sentinel exists)"
+        ):
+            if migration.reason != "already on uv tool":
+                verb = "migrated" if migration.succeeded else "migration skipped"
+                print(
+                    f"aelfrice: {verb} — {migration.reason}",
+                    file=sys.stderr,
+                )
     # #1422: one-shot report of what the removed MCP surface left behind —
     # a `[mcp]` extra in the uv environment, a host registration pointing at
     # the deleted `aelf mcp`. Report-only by design: aelfrice never wrote
@@ -8655,6 +8654,14 @@ def _cmd_upgrade(args: argparse.Namespace, out: object) -> int:
     code is unchanged: 0 either way.
     """
     advice = upgrade_advice()
+    if not advice.uv_available:
+        print(
+            "aelf upgrade-cmd: no runnable `uv` executable found on PATH or "
+            "in standard install directories; install uv first "
+            "(https://docs.astral.sh/uv/).",
+            file=sys.stderr,
+        )
+        return 1
     multi_warning = _format_multi_install_warning(
         detect_reachable_installs(), advice.context
     )
@@ -14081,6 +14088,15 @@ def build_parser(*, show_advanced: bool = False) -> argparse.ArgumentParser:
             "mode and nested agent calls pass unchanged. Default: ON. Pass "
             "--no-agent-context to skip. Disable at runtime with "
             "AELFRICE_AGENT_CONTEXT=0."
+        ),
+    )
+    p_setup.add_argument(
+        "--migrate-to-uv", dest="migrate_to_uv",
+        action="store_true", default=False,
+        help=(
+            "explicitly migrate a non-uv (pip/pipx/venv) aelfrice install to "
+            "`uv tool install --force aelfrice` before writing hooks. Default: "
+            "OFF (#1910)."
         ),
     )
     p_setup.set_defaults(func=_cmd_setup)

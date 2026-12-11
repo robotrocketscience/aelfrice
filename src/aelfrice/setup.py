@@ -48,6 +48,7 @@ import importlib.resources
 import json
 import os
 import shutil
+import stat
 import sys
 import tempfile
 import threading
@@ -2477,10 +2478,18 @@ def _atomic_write(path: Path, data: dict[str, object]) -> None:
 
 
 def _write_settings_file(path: Path, data: dict[str, object]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+    # #1906: resolve symlinks so atomic replace updates the link target rather
+    # than replacing a symlinked settings.json with a regular file.
+    target = Path(os.path.realpath(path))
+    target.parent.mkdir(parents=True, exist_ok=True)
+    existing_mode: int | None = None
+    try:
+        existing_mode = stat.S_IMODE(target.stat().st_mode)
+    except OSError:
+        pass
     serialized = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
     fd, tmp_name = tempfile.mkstemp(
-        prefix=path.name + ".", suffix=".tmp", dir=str(path.parent)
+        prefix=target.name + ".", suffix=".tmp", dir=str(target.parent)
     )
     tmp_path = Path(tmp_name)
     try:
@@ -2488,7 +2497,9 @@ def _write_settings_file(path: Path, data: dict[str, object]) -> None:
             f.write(serialized)
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp_path, path)
+        if existing_mode is not None:
+            os.chmod(tmp_path, existing_mode)
+        os.replace(tmp_path, target)
     except Exception:
         if tmp_path.exists():
             tmp_path.unlink()
