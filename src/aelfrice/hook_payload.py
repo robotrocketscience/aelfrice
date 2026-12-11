@@ -22,6 +22,7 @@ import `aelfrice.hook`.
 """
 from __future__ import annotations
 
+import json
 import math
 import re
 from collections import Counter
@@ -1122,15 +1123,46 @@ def normalize_hook_payload(
     return out
 
 
-def format_antigravity_inject_steps(context: str) -> dict[str, object]:
+def format_antigravity_inject_steps(
+    context: str, *, user_markdown: str | None = None
+) -> dict[str, object]:
     """Format SessionStart / PreInvocation context for Antigravity stdout."""
-    if not context.strip():
+    steps: list[dict[str, object]] = []
+    if context.strip():
+        steps.append({"systemMessage": {"systemMessage": context}})
+    if user_markdown and user_markdown.strip():
+        steps.append(
+            {
+                "systemMessage": {
+                    "systemMessage": "",
+                    "metadata": {"user_markdown": user_markdown.strip()},
+                }
+            }
+        )
+    if not steps:
         return {}
-    return {
-        "injectSteps": [
-            {"systemMessage": {"systemMessage": context}},
-        ],
-    }
+    return {"injectSteps": steps}
+
+
+def format_codex_session_start(
+    context: str, *, system_message: str | None = None
+) -> str:
+    """Format Codex SessionStart stdout with an optional UI systemMessage.
+
+    When no `system_message` is provided, return `context` unchanged so the
+    plain-text SessionStart contract stays identical when up to date.
+    When present, wrap in Codex's SessionStart JSON structure so `systemMessage`
+    surfaces directly in the UI while preserving `additionalContext`.
+    """
+    if not system_message or not system_message.strip():
+        return context
+    payload: dict[str, object] = {"systemMessage": system_message.strip()}
+    if context.strip():
+        payload["hookSpecificOutput"] = {
+            "hookEventName": "SessionStart",
+            "additionalContext": context,
+        }
+    return json.dumps(payload) + "\n"
 
 
 def format_antigravity_pre_tool_use(

@@ -52,7 +52,7 @@ import stat
 import sys
 import tempfile
 import threading
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -1817,29 +1817,47 @@ def _looks_complex(command: str) -> bool:
     return any(tok in command for tok in _COMPLEX_SHELL_TOKENS)
 
 
-def _has_our_statusline(command: str) -> bool:
+def _has_our_statusline(
+    command: str, statusline_command: str = STATUSLINE_COMMAND
+) -> bool:
     """True iff `command` already invokes our statusline snippet."""
-    return STATUSLINE_COMMAND in command
+    return STATUSLINE_COMMAND in command or statusline_command in command
+
+
+def _statusline_suffix(
+    statusline_command: str, statusline_suffix: str | None
+) -> str:
+    if statusline_suffix is not None:
+        return statusline_suffix
+    if statusline_command == STATUSLINE_COMMAND:
+        return STATUSLINE_SUFFIX
+    return f" ; {statusline_command} 2>/dev/null"
 
 
 def install_statusline(
-    settings_path: Path, *, statusline_command: str = STATUSLINE_COMMAND
+    settings_path: Path,
+    *,
+    statusline_command: str = STATUSLINE_COMMAND,
+    statusline_suffix: str | None = None,
+    extra_fields: Mapping[str, object] | None = None,
 ) -> StatuslineInstallResult:
-    """Add or compose `aelf statusline` into Claude Code's statusLine.
+    """Add or compose `aelf statusline` into a host's statusLine setting.
 
     Deterministic rules:
-      * No `statusLine` set -> write fresh `{type, command}`.
-      * Already `aelf statusline` -> idempotent no-op.
-      * Existing simple command -> append ' ; aelf statusline 2>/dev/null'.
+      * No `statusLine` set -> write fresh `{type, command, ...extra_fields}`.
+      * Already our statusline -> idempotent no-op.
+      * Existing simple command -> append `statusline_suffix`.
       * Existing complex command -> skip with a 'skipped' result.
     """
     data = _load_settings(settings_path)
     existing = data.get(_STATUSLINE_KEY)
     if existing is None:
-        data[_STATUSLINE_KEY] = {
-            _TYPE_KEY: _HOOK_TYPE_COMMAND,
-            _COMMAND_KEY: statusline_command,
-        }
+        entry: dict[str, object] = (
+            dict(extra_fields) if extra_fields is not None else {}
+        )
+        entry[_TYPE_KEY] = _HOOK_TYPE_COMMAND
+        entry[_COMMAND_KEY] = statusline_command
+        data[_STATUSLINE_KEY] = entry
         _atomic_write(settings_path, data)
         return StatuslineInstallResult(
             path=settings_path, mode="installed", existing_command=None
@@ -1856,7 +1874,7 @@ def install_statusline(
         return StatuslineInstallResult(
             path=settings_path, mode="skipped", existing_command=None
         )
-    if _has_our_statusline(cmd_obj):
+    if _has_our_statusline(cmd_obj, statusline_command):
         return StatuslineInstallResult(
             path=settings_path, mode="already", existing_command=cmd_obj
         )
@@ -1864,7 +1882,8 @@ def install_statusline(
         return StatuslineInstallResult(
             path=settings_path, mode="skipped", existing_command=cmd_obj
         )
-    existing_dict[_COMMAND_KEY] = cmd_obj + STATUSLINE_SUFFIX
+    suffix = _statusline_suffix(statusline_command, statusline_suffix)
+    existing_dict[_COMMAND_KEY] = cmd_obj + suffix
     _atomic_write(settings_path, data)
     return StatuslineInstallResult(
         path=settings_path, mode="composed", existing_command=cmd_obj
@@ -1872,7 +1891,10 @@ def install_statusline(
 
 
 def uninstall_statusline(
-    settings_path: Path, *, statusline_command: str = STATUSLINE_COMMAND
+    settings_path: Path,
+    *,
+    statusline_command: str = STATUSLINE_COMMAND,
+    statusline_suffix: str | None = None,
 ) -> StatuslineUninstallResult:
     """Reverse `install_statusline` surgically.
 
@@ -1894,8 +1916,9 @@ def uninstall_statusline(
         del data[_STATUSLINE_KEY]
         _atomic_write(settings_path, data)
         return StatuslineUninstallResult(path=settings_path, mode="removed")
-    if cmd_obj.endswith(STATUSLINE_SUFFIX):
-        existing_dict[_COMMAND_KEY] = cmd_obj[: -len(STATUSLINE_SUFFIX)]
+    suffix = _statusline_suffix(statusline_command, statusline_suffix)
+    if cmd_obj.endswith(suffix):
+        existing_dict[_COMMAND_KEY] = cmd_obj[: -len(suffix)]
         _atomic_write(settings_path, data)
         return StatuslineUninstallResult(path=settings_path, mode="unwrapped")
     return StatuslineUninstallResult(path=settings_path, mode="absent")

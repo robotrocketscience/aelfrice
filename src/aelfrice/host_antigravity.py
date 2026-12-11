@@ -26,6 +26,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Final, cast
 
+from aelfrice.config_discovery import safe_home
 from aelfrice.host_codex import (
     ABSENT_SENTINEL,
     UNPARSEABLE_SENTINEL,
@@ -61,6 +62,16 @@ from aelfrice.setup import (
 
 ANTIGRAVITY_HOME_ENV: Final[str] = "ANTIGRAVITY_HOME"
 ANTIGRAVITY_DEFAULT_PARTS: Final[tuple[str, str]] = (".gemini", "config")
+ANTIGRAVITY_CLI_SETTINGS_ENV: Final[str] = "ANTIGRAVITY_CLI_SETTINGS"
+ANTIGRAVITY_CLI_SETTINGS_PARTS: Final[tuple[str, str, str]] = (
+    ".gemini",
+    "antigravity-cli",
+    "settings.json",
+)
+ANTIGRAVITY_STATUSLINE_COMMAND: Final[str] = "aelf statusline --host antigravity"
+ANTIGRAVITY_STATUSLINE_SUFFIX: Final[str] = (
+    " ; aelf statusline --host antigravity 2>/dev/null"
+)
 ANTIGRAVITY_HOOKS_FILENAME: Final[str] = "hooks.json"
 ANTIGRAVITY_HOOK_KEY: Final[str] = "aelfrice"
 ANTIGRAVITY_SKILLS_DIRNAME: Final[str] = "skills"
@@ -181,6 +192,23 @@ def antigravity_hooks_path(ag_dir: Path | None = None) -> Path:
     """Return ``<antigravity_home>/hooks.json``."""
     adir = ag_dir if ag_dir is not None else resolve_antigravity_home()
     return adir / ANTIGRAVITY_HOOKS_FILENAME
+
+
+def antigravity_cli_settings_path() -> Path:
+    """Return the Antigravity CLI settings file path.
+
+    Honors ``$ANTIGRAVITY_CLI_SETTINGS`` when non-empty (expanding ``~``);
+    otherwise returns ``~/.gemini/antigravity-cli/settings.json``.
+    """
+    raw = os.environ.get(ANTIGRAVITY_CLI_SETTINGS_ENV)
+    if raw:
+        return Path(raw).expanduser()
+    return (
+        safe_home()
+        / ANTIGRAVITY_CLI_SETTINGS_PARTS[0]
+        / ANTIGRAVITY_CLI_SETTINGS_PARTS[1]
+        / ANTIGRAVITY_CLI_SETTINGS_PARTS[2]
+    )
 
 
 def resolve_antigravity_skills_dir(ag_dir: Path | None = None) -> Path:
@@ -897,17 +925,22 @@ def doctor_antigravity(
 
 
 __all__ = [
+    "ANTIGRAVITY_CLI_SETTINGS_ENV",
+    "ANTIGRAVITY_CLI_SETTINGS_PARTS",
     "ANTIGRAVITY_DEFAULT_PARTS",
     "ANTIGRAVITY_HOOKS_FILENAME",
     "ANTIGRAVITY_HOOK_KEY",
     "ANTIGRAVITY_HOME_ENV",
     "ANTIGRAVITY_PRE_TOOL_MATCHER",
     "ANTIGRAVITY_SKILLS_DIRNAME",
+    "ANTIGRAVITY_STATUSLINE_COMMAND",
+    "ANTIGRAVITY_STATUSLINE_SUFFIX",
     "ANTIGRAVITY_SUBAGENT_MATCHER",
     "AntigravityDoctorReport",
     "AntigravityHomeError",
     "AntigravityInstallResult",
     "AntigravitySkillsResult",
+    "antigravity_cli_settings_path",
     "antigravity_hooks_path",
     "antigravity_skill_from_slash",
     "claude_host_has_aelfrice_hooks",

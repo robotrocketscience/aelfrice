@@ -41,6 +41,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shlex
 import tempfile
 import tomllib
 from collections.abc import Callable
@@ -187,6 +188,15 @@ def _handler(command: str, *, timeout: int | None = None) -> dict[str, object]:
     return entry
 
 
+def _with_codex_host_flag(command: str) -> str:
+    """Append ``--host codex`` to a resolved console script path."""
+    if os.name == "nt":
+        quoted = f'"{command}"' if any(c.isspace() for c in command) else command
+    else:
+        quoted = shlex.quote(command)
+    return f"{quoted} --host codex"
+
+
 def desired_codex_hooks(scope: SettingsScope = "user") -> dict[str, list[dict[str, object]]]:
     """The aelfrice hook set in Codex hooks.json shape, keyed by event.
 
@@ -195,7 +205,7 @@ def desired_codex_hooks(scope: SettingsScope = "user") -> dict[str, list[dict[st
     """
     hook_cmd = resolve_hook_command(scope)
     logger_cmd = resolve_transcript_logger_command(scope)
-    session_cmd = resolve_session_start_hook_command(scope)
+    session_cmd = _with_codex_host_flag(resolve_session_start_hook_command(scope))
     stop_cmd = resolve_stop_hook_command(scope)
     search_bash_cmd = resolve_search_tool_bash_command(scope)
     pre_issue_cmd = resolve_pre_issue_guard_command(scope)

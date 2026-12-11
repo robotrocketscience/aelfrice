@@ -75,15 +75,15 @@ def format_snippet(
     *,
     env: dict[str, str] | None = None,
     installed: str | None = None,
+    host: str = "claude",
 ) -> str:
     """Return the statusline snippet for the given cache status.
 
     Empty when no update is pending. When an update is pending,
-    returns 'COLOR_ON⬆ aelfrice X.Y.Z — run: <install-aware-cmd>
-    COLOR_OFF │ '. The trailing ' │ ' is the GSD-style separator
-    so the snippet composes naturally as a leading badge. The
-    embedded shell command is `upgrade_advice().command` — see
-    `lifecycle.format_update_banner` for the single source of truth.
+    returns 'COLOR_ON⬆ aelfrice X.Y.Z — run ...COLOR_OFF │ '. The trailing
+    ' │ ' is the GSD-style separator so the snippet composes naturally
+    as a leading badge. See `lifecycle.format_update_banner` for the
+    single source of truth on wording per host.
     """
     if not status.update_available or not status.latest:
         return ""
@@ -92,7 +92,7 @@ def format_snippet(
         return ""
     color_on = _pick_color(env)
     color_off = ANSI_RESET if color_on else ""
-    body = format_update_banner(status.latest)
+    body = format_update_banner(status.latest, host=host)
     return f"{color_on}{body}{color_off}{SEPARATOR}"
 
 
@@ -207,7 +207,7 @@ def _count_badges(
     return f"aelf {' '.join(parts)}"
 
 
-def render() -> str:
+def render(*, host: str = "claude") -> str:
     """Read the cache and return the statusline snippet.
 
     Composition: `[upgrade-snippet-with-separator][count-badges]`.
@@ -215,6 +215,6 @@ def render() -> str:
     it carries its own trailing ' │ '; when only counts are present
     the output has no leading separator.
     """
-    upgrade = format_snippet(read_cache())
+    upgrade = format_snippet(read_cache(), host=host)
     counts = _count_badges()
     return upgrade + counts

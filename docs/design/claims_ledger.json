@@ -1533,6 +1533,39 @@
         "old": "    if bool(getattr(args, \"migrate_to_uv\", False)):\n        migration = maybe_migrate_to_uv()",
         "new": "    if True:\n        migration = maybe_migrate_to_uv()"
       }
+    },
+    {
+      "id": "L63-v6-upgrade-banner-host-format",
+      "source": "CHANGELOG/unreleased/feat-upgrade-banner-antigravity-codex.md",
+      "claim": "Aelfrice lifecycle.format_update_banner returns host-specific upgrade banner text (/aelf-upgrade for antigravity, $aelf-upgrade for codex, /aelf:upgrade for claude).",
+      "test": "tests/test_upgrade_banner_host_parity.py::test_format_update_banner_by_host",
+      "mutant": {
+        "file": "src/aelfrice/lifecycle.py",
+        "old": "        slash_cmd = _UPGRADE_COMMAND_BY_HOST.get(host, \"/aelf:upgrade\")\n        return f\"⬆ aelfrice {latest} — run {slash_cmd}\"",
+        "new": "        return f\"⬆ aelfrice {latest} — run /aelf:upgrade\""
+      }
+    },
+    {
+      "id": "L64-v6-antigravity-setup-statusline",
+      "source": "CHANGELOG/unreleased/feat-upgrade-banner-antigravity-codex.md",
+      "claim": "Aelfrice setup --host antigravity installs or composes aelf statusline --host antigravity into ANTIGRAVITY_CLI_SETTINGS when present (respecting --no-statusline), and unsetup removes or unwraps it cleanly.",
+      "test": "tests/test_upgrade_banner_host_parity.py::test_setup_and_unsetup_antigravity_statusline",
+      "mutant": {
+        "file": "src/aelfrice/cli.py",
+        "old": "    if not getattr(args, \"no_statusline\", False):",
+        "new": "    if False:"
+      }
+    },
+    {
+      "id": "L65-v6-session-start-host-upgrade-banner",
+      "source": "CHANGELOG/unreleased/feat-upgrade-banner-antigravity-codex.md",
+      "claim": "Aelfrice SessionStart hook emits cached host-formatted update banners for Antigravity (injectSteps metadata.user_markdown) and Codex (systemMessage JSON) with zero network I/O.",
+      "test": "tests/test_upgrade_banner_host_parity.py::test_session_start_emits_host_banners_from_cache_only",
+      "mutant": {
+        "file": "src/aelfrice/hook.py",
+        "old": "        banner = _pending_update_banner(host=\"codex\")",
+        "new": "        banner = \"\""
+      }
     }
   ],
   "non_claims": [

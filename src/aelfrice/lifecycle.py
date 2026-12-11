@@ -358,8 +358,15 @@ def maybe_check_for_update_async(
 # --- Banner helper -------------------------------------------------------
 
 
+_UPGRADE_COMMAND_BY_HOST: Final[dict[str, str]] = {
+    "claude": "/aelf:upgrade",
+    "antigravity": "/aelf-upgrade",
+    "codex": "$aelf-upgrade",
+}
+
+
 def format_update_banner(
-    latest: str, *, command: str | None = None
+    latest: str, *, command: str | None = None, host: str = "claude"
 ) -> str:
     """Return the plain (no ANSI) body text for an update-available banner.
 
@@ -368,17 +375,21 @@ def format_update_banner(
     function so the wording never drifts between the two surfaces.
 
     `command` is the install-method-aware shell line the user could
-    run directly. When unset the banner points at the `/aelf:upgrade`
-    slash command (imperative orchestrator); when set, the banner
-    embeds the literal command for hosts that don't support slash
-    commands. Tests inject a stable value.
+    run directly. When unset the banner points at the host's upgrade
+    command (`/aelf:upgrade` on Claude, `/aelf-upgrade` on Antigravity,
+    `$aelf-upgrade` on Codex); when set, the banner embeds the literal
+    command for hosts that don't support slash commands. Tests inject a
+    stable value.
 
     Examples:
       '⬆ aelfrice 2.1.0 — run /aelf:upgrade'
+      '⬆ aelfrice 2.1.0 — run /aelf-upgrade'
+      '⬆ aelfrice 2.1.0 — run $aelf-upgrade'
       '⬆ aelfrice 2.1.0 — run: uv tool upgrade aelfrice'  (command set)
     """
     if command is None:
-        return f"⬆ aelfrice {latest} — run /aelf:upgrade"
+        slash_cmd = _UPGRADE_COMMAND_BY_HOST.get(host, "/aelf:upgrade")
+        return f"⬆ aelfrice {latest} — run {slash_cmd}"
     return f"⬆ aelfrice {latest} — run: {command}"
 
 

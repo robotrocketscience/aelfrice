@@ -456,7 +456,7 @@ _CODEX_HOOKS = {
         "SessionStart": [
             {
                 "matcher": "startup|resume|clear|compact",
-                "hooks": [_codex_handler("aelf-session-start-hook")],
+                "hooks": [_codex_handler("aelf-session-start-hook --host codex")],
             },
         ],
         "PreToolUse": [

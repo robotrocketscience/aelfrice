@@ -66,6 +66,7 @@ from aelfrice.hook_payload import (
     HOOK_PAYLOAD_CHAR_LIMIT,
     format_antigravity_inject_steps,
     format_antigravity_stop,
+    format_codex_session_start,
     is_antigravity_payload,
     lock_overflow_line,
     normalize_hook_payload,
@@ -7690,6 +7691,30 @@ def _spawn_sidecar_warm() -> bool:
         return False
 
 
+def _pending_update_banner(*, host: str) -> str:
+    """Return the cache-only update banner for `host`, or empty string.
+
+    Reads the local update cache only — never makes network requests on hook paths.
+    """
+    try:
+        from aelfrice.lifecycle import (  # noqa: PLC0415
+            format_update_banner,
+            installed_version,
+            is_newer,
+            read_cache,
+        )
+
+        status = read_cache()
+        if not status.update_available or not status.latest:
+            return ""
+        running = installed_version()
+        if running and not is_newer(status.latest, running):
+            return ""
+        return format_update_banner(status.latest, host=host)
+    except Exception:
+        return ""
+
+
 def session_start(
     *,
     stdin: IO[str] | None = None,
@@ -7704,13 +7729,30 @@ def session_start(
     cross-reference, and `source`/`cwd`/`transcript_path` control
     non-compaction vs compaction handling) and emits `<aelfrice-baseline>`
     to stdout (wrapped in Antigravity `injectSteps` JSON when
-    `host == "antigravity"`). Fires once per session, before any user message.
+    `host == "antigravity"`, or Codex `systemMessage` JSON when
+    `host == "codex"` and a cached update banner is pending). Fires once per
+    session, before any user message.
     """
     if host == "antigravity":
         sout = stdout if stdout is not None else sys.stdout
         buf = io.StringIO()
         rc = _session_start_impl(stdin=stdin, stdout=buf, stderr=stderr)
-        sout.write(json.dumps(format_antigravity_inject_steps(buf.getvalue())) + "\n")
+        banner = _pending_update_banner(host="antigravity")
+        payload = format_antigravity_inject_steps(
+            buf.getvalue(), user_markdown=banner or None
+        )
+        sout.write(json.dumps(payload) + "\n")
+        return rc
+    if host == "codex":
+        sout = stdout if stdout is not None else sys.stdout
+        buf = io.StringIO()
+        rc = _session_start_impl(stdin=stdin, stdout=buf, stderr=stderr)
+        banner = _pending_update_banner(host="codex")
+        sout.write(
+            format_codex_session_start(
+                buf.getvalue(), system_message=banner or None
+            )
+        )
         return rc
     return _session_start_impl(stdin=stdin, stdout=stdout, stderr=stderr)
 

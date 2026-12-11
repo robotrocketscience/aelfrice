@@ -7384,10 +7384,14 @@ def _cmd_setup_antigravity(
     *,
     hooks_path: Path | None = None,
     skills_dest: Path | None = None,
+    cli_settings_path: Path | None = None,
 ) -> int:
     """`aelf setup --host antigravity`: write `$ANTIGRAVITY_HOME/hooks.json` and skills."""
     from aelfrice.host_antigravity import (
+        ANTIGRAVITY_STATUSLINE_COMMAND,
+        ANTIGRAVITY_STATUSLINE_SUFFIX,
         AntigravityHomeError,
+        antigravity_cli_settings_path,
         antigravity_hooks_path,
         install_antigravity_hooks,
         install_antigravity_skills,
@@ -7477,6 +7481,45 @@ def _cmd_setup_antigravity(
             "`aelf setup` (default claude host).",
             file=out,  # type: ignore[arg-type]
         )
+    if not getattr(args, "no_statusline", False):
+        ag_settings = (
+            cli_settings_path
+            if cli_settings_path is not None
+            else antigravity_cli_settings_path()
+        )
+        if (
+            cli_settings_path is not None
+            or ag_settings.exists()
+            or ag_settings.parent.is_dir()
+        ):
+            sl = install_statusline(
+                ag_settings,
+                statusline_command=ANTIGRAVITY_STATUSLINE_COMMAND,
+                statusline_suffix=ANTIGRAVITY_STATUSLINE_SUFFIX,
+                extra_fields={"enabled": True},
+            )
+            if sl.mode == "installed":
+                print(
+                    f"installed statusline in {sl.path} "
+                    f"(command={ANTIGRAVITY_STATUSLINE_COMMAND!r})",
+                    file=out,  # type: ignore[arg-type]
+                )
+            elif sl.mode == "composed":
+                print(
+                    f"composed statusline into existing command in {sl.path}",
+                    file=out,  # type: ignore[arg-type]
+                )
+            elif sl.mode == "already":
+                pass  # silent: already wired
+            elif sl.mode == "skipped":
+                print(
+                    f"statusline NOT installed in {sl.path}: existing "
+                    f"statusLine looks complex (shell metacharacters). "
+                    f"To enable update notifications append "
+                    f"'{ANTIGRAVITY_STATUSLINE_SUFFIX}' to your existing "
+                    f"statusLine command manually.",
+                    file=out,  # type: ignore[arg-type]
+                )
     _print_setup_next_step(
         out,
         _ONBOARD_IN_ANTIGRAVITY
@@ -7492,10 +7535,14 @@ def _cmd_unsetup_antigravity(
     *,
     hooks_path: Path | None = None,
     skills_dest: Path | None = None,
+    cli_settings_path: Path | None = None,
 ) -> int:
     """`aelf unsetup --host antigravity`: remove aelfrice hooks.json & skills."""
     from aelfrice.host_antigravity import (
+        ANTIGRAVITY_STATUSLINE_COMMAND,
+        ANTIGRAVITY_STATUSLINE_SUFFIX,
         AntigravityHomeError,
+        antigravity_cli_settings_path,
         antigravity_hooks_path,
         remove_antigravity_hooks,
         remove_antigravity_skills,
@@ -7550,6 +7597,26 @@ def _cmd_unsetup_antigravity(
         )
     for msg in sk.failed:
         print(f"[warn] antigravity skill: {msg}", file=out)  # type: ignore[arg-type]
+    ag_settings = (
+        cli_settings_path
+        if cli_settings_path is not None
+        else antigravity_cli_settings_path()
+    )
+    sl = uninstall_statusline(
+        ag_settings,
+        statusline_command=ANTIGRAVITY_STATUSLINE_COMMAND,
+        statusline_suffix=ANTIGRAVITY_STATUSLINE_SUFFIX,
+    )
+    if sl.mode == "removed":
+        print(
+            f"removed statusline from {sl.path}",
+            file=out,  # type: ignore[arg-type]
+        )
+    elif sl.mode == "unwrapped":
+        print(
+            f"restored prior statusline command in {sl.path}",
+            file=out,  # type: ignore[arg-type]
+        )
     return 0
 
 
@@ -8566,10 +8633,9 @@ def _cmd_statusline(args: argparse.Namespace, out: object) -> int:
     never networks. End-of-line is intentionally absent so the snippet
     sits inline with whatever else is on the bar.
     """
-    _ = args
     from aelfrice.statusline import render
 
-    snippet = render()
+    snippet = render(host=host_of(args))
     if snippet:
         # Use write rather than print so we don't append a newline that
         # would force a line break in the host's statusline.
@@ -14161,6 +14227,12 @@ def build_parser(*, show_advanced: bool = False) -> argparse.ArgumentParser:
 
     # Hidden: statusline command target in settings.json. Not a verb humans invoke.
     p_statusline = sub.add_parser("statusline", help=argparse.SUPPRESS)
+    p_statusline.add_argument(
+        "--host",
+        choices=SUPPORTED_HOSTS,
+        default=DEFAULT_HOST,
+        help="target agent host for upgrade command formatting",
+    )
     p_statusline.set_defaults(func=_cmd_statusline)
 
     # Hidden: the orange statusline banner already prompts users when an
@@ -14711,7 +14783,7 @@ _CODEX_APPLICABLE_DESTS: Final[dict[str, frozenset[str]]] = {
 }
 
 _ANTIGRAVITY_APPLICABLE_DESTS: Final[dict[str, frozenset[str]]] = {
-    "setup": frozenset({"host", "force"}),
+    "setup": frozenset({"host", "force", "no_statusline"}),
     "unsetup": frozenset({"host"}),
 }
 
