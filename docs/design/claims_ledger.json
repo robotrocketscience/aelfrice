@@ -1786,6 +1786,17 @@
         "old": "    store_path = None if store.db_path == \":memory:\" else store.db_path",
         "new": "    store_path = None"
       }
+    },
+    {
+      "id": "L84-fix-setup-recap-optout-and-sentiment-relay-1891-1880",
+      "source": "CHANGELOG/unreleased/fix-setup-recap-optout-and-sentiment-relay-1891-1880.md",
+      "claim": "Aelfrice persists --no-sessionstart-recap in opt-out-hooks.json so SessionStart omits the recap line in fresh processes and updates detect_sentiment to strip leading relay blocks through the shared cut_relay filter in noise_filter before classifying user reactions.",
+      "test": "tests/test_hook_sessionstart_recap.py::test_setup_no_sessionstart_recap_persists_opt_out_in_fresh_process",
+      "mutant": {
+        "file": "src/aelfrice/hook.py",
+        "old": "    from aelfrice.auto_install import (  # noqa: PLC0415 - see above\n        read_opt_outs,\n    )\n\n    return _SESSIONSTART_RECAP_OPT_OUT not in read_opt_outs()",
+        "new": "    return True"
+      }
     }
   ],
   "non_claims": [

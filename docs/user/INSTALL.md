@@ -332,7 +332,7 @@ aelf setup --no-claude-memory-mirror   # skip the claude-memory → belief-graph
 aelf setup --no-agent-context          # skip the PreToolUse:Agent worker-context injection
 ```
 
-The SessionStart recap line ("N beliefs written since last session", v3.5+, #934) has no manifest entry of its own. The SessionStart hook prints the recap line. `aelf setup --no-sessionstart-recap` suppresses the recap line at install time, and `opt-out-hooks.json` doesn't persist that choice.
+The SessionStart recap line ("N beliefs written since last session", v3.5+, #934) has no manifest entry of its own. The SessionStart hook prints the recap line unless opted out. `aelf setup --no-sessionstart-recap` persists `"sessionstart_recap"` in `~/.aelfrice/opt-out-hooks.json`, so subsequent SessionStart fires omit the recap line across shells and upgrades; re-run `aelf setup` (or `aelf setup --sessionstart-recap`) to re-enable, or override per-shell with `AELFRICE_SESSIONSTART_RECAP=0` / `1`.
 
 To add the `PreCompact` bookkeeping entry for the rebuilder's trigger mode, which is off by default, use this command:
 

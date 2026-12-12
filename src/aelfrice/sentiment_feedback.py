@@ -80,7 +80,7 @@ from __future__ import annotations
 import os
 import re
 from dataclasses import dataclass
-from typing import Final, Sequence
+from typing import Final, Iterable, Mapping, Sequence
 
 from aelfrice.feedback import FeedbackResult, apply_feedback
 from aelfrice.models import LOCK_USER
@@ -101,11 +101,18 @@ CONFIG_SENTIMENT_NEGATIVE_KEY: Final[str] = "sentiment_negative"
 ENV_SENTIMENT_NEGATIVE: Final[str] = "AELFRICE_FEEDBACK_SENTIMENT_NEGATIVE"
 
 # Openings of the harness records a prompt hook can receive (#1647).
+# Relay blocks (`<teammate-message>`, `<agent-message>`,
+# `<cross-session-message>`, `[Cross-session ... notice]`) share their
+# single definition in `aelfrice.noise_filter` (`cut_relay` +
+# `starts_with_relay_prefix`) with `ingest.py` (#1880).
 _HARNESS_PROMPT_PREFIXES: Final[tuple[str, ...]] = (
     "<task-notification", "<command-", "<local-command-", "<bash-",
     "<system-reminder", "<user-prompt-submit-hook", "<tool-result",
     "<cross-session-message", "[SYSTEM NOTIFICATION",
 )
+# Fast pre-check so normal prompts ("ok", "yes", ...) never import noise_filter
+# on the UserPromptSubmit skipped path (#1527).
+_MAYBE_SCAFFOLDING_RE: Final[re.Pattern[str]] = re.compile(r"^[\s\ufeff]*[<[]")
 
 POSITIVE: Final[str] = "positive"
 NEGATIVE: Final[str] = "negative"
@@ -261,18 +268,31 @@ def detect_sentiment(prompt: str) -> SentimentSignal | None:
     prompt exceeds the length guard.
 
     Detection order:
-      1. Length guard. > MAX_PROMPT_CHARS -> None (assumed task content).
+      1. Strip leading relay blocks via `noise_filter.cut_relay` (#1880),
+         falling back to `noise_filter.starts_with_relay_prefix` so any
+         relay shape moves no posterior while a typed reaction after a
+         stripped relay block still classifies normally.
+      2. Length guard. > MAX_PROMPT_CHARS -> None (assumed task content).
          A harness record (`_HARNESS_PROMPT_PREFIXES`) -> None too.
-      2. Strong negatives, then strong positives. Strong wins over base
+      3. Strong negatives, then strong positives. Strong wins over base
          when both match because the higher-confidence interpretation
          is the safer one to act on.
-      3. Base negatives, then base positives. Negatives are checked
+      4. Base negatives, then base positives. Negatives are checked
          first within each tier on the asymmetric-cost principle: a
          missed correction silently entrenches a wrong belief, while
          a missed positive only delays a small posterior gain.
     """
     if not prompt:
         return None
+    if _MAYBE_SCAFFOLDING_RE.match(prompt):
+        from aelfrice.noise_filter import (  # noqa: PLC0415
+            cut_relay,
+            starts_with_relay_prefix,
+        )
+
+        prompt = cut_relay(prompt)
+        if not prompt.strip() or starts_with_relay_prefix(prompt):
+            return None
     if len(prompt) > MAX_PROMPT_CHARS:
         return None
     # #1647: a harness record the hook receives as a prompt (a background
@@ -370,6 +390,53 @@ def detect_correction_frequency(
         1 for s in recent_signals if s is not None and s.sentiment == NEGATIVE
     )
     return (negatives / len(recent_signals)) >= threshold
+
+
+@dataclass(frozen=True)
+class RelaySentimentAuditCount:
+    """Aggregate count of past sentiment_feedback audit rows from relay text (#1880)."""
+
+    events: int
+    applied_events: int
+    belief_updates: int
+
+
+def count_relay_sentiment_audit_events(
+    records: Iterable[Mapping[str, object]],
+) -> RelaySentimentAuditCount:
+    """Count past ``sentiment_feedback`` audit records whose ``prompt_prefix``
+    opens with a relay shape, returning aggregates only (#1880).
+
+    Designed for read-only store/audit censuses deciding whether historical
+    posteriors need repair; never inspects or returns prompt text.
+    """
+    from aelfrice.noise_filter import (  # noqa: PLC0415
+        cut_relay,
+        starts_with_relay_prefix,
+    )
+
+    events = 0
+    applied_events = 0
+    belief_updates = 0
+    for row in records:
+        if row.get("hook") != "sentiment_feedback":
+            continue
+        prefix = row.get("prompt_prefix")
+        if not isinstance(prefix, str) or not prefix:
+            continue
+        if not (starts_with_relay_prefix(prefix) or cut_relay(prefix) != prefix):
+            continue
+        events += 1
+        raw_n = row.get("n_beliefs", 0)
+        n_beliefs = raw_n if isinstance(raw_n, int) and not isinstance(raw_n, bool) else 0
+        if n_beliefs > 0:
+            applied_events += 1
+            belief_updates += n_beliefs
+    return RelaySentimentAuditCount(
+        events=events,
+        applied_events=applied_events,
+        belief_updates=belief_updates,
+    )
 
 
 # --- Application --------------------------------------------------------

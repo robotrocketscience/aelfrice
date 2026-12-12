@@ -7,6 +7,9 @@ from __future__ import annotations
 
 import io
 import json
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -308,3 +311,147 @@ def test_session_start_integration_recap_below_threshold(
     assert rc == 0
     output = sout.getvalue()
     assert "beliefs written since last session" not in output
+
+
+def test_recap_enabled_respects_opt_out_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_recap_enabled() honours sessionstart_recap in opt-out-hooks.json (#1891)."""
+    import aelfrice.auto_install as auto_install
+    from aelfrice.hook import _recap_enabled
+
+    opt_out_path = tmp_path / "opt-out-hooks.json"
+    monkeypatch.setattr(auto_install, "OPT_OUT_PATH", opt_out_path)
+    assert _recap_enabled({}) is True
+
+    auto_install.add_opt_out("sessionstart_recap", opt_out_path)
+    assert _recap_enabled({}) is False
+    # Explicit env override still re-enables for one shell.
+    assert _recap_enabled({ENV_SESSIONSTART_RECAP: "1"}) is True
+
+    auto_install.remove_opt_out("sessionstart_recap", opt_out_path)
+    assert _recap_enabled({}) is True
+
+
+def _sandbox_clean_env(tmp_path: Path, home: Path, db_file: Path) -> dict[str, str]:
+    """Build a clean environment pinned to a sandboxed HOME with all AELF* vars stripped."""
+    env = {
+        k: v for k, v in os.environ.items()
+        if not k.startswith(("AELFRICE_", "AELF_"))
+    }
+    env["HOME"] = str(home)
+    env["USERPROFILE"] = str(home)
+    env["XDG_CONFIG_HOME"] = str(tmp_path / "xdg_config")
+    env["XDG_DATA_HOME"] = str(tmp_path / "xdg_data")
+    env["XDG_CACHE_HOME"] = str(tmp_path / "xdg_cache")
+    env["AELFRICE_DB"] = str(db_file)
+    env["AELFRICE_USER_DB"] = str(tmp_path / "user.db")
+    env["AELF_NO_UPDATE_CHECK"] = "1"
+    env["AELF_NO_SIDECAR_WARM"] = "1"
+    return env
+
+
+@pytest.mark.timeout(120)
+def test_setup_no_sessionstart_recap_persists_opt_out_in_fresh_process(
+    tmp_path: Path,
+) -> None:
+    """aelf setup --no-sessionstart-recap persists opt-out across fresh processes (#1891)."""
+    home = tmp_path / "home"
+    home.mkdir()
+    project = tmp_path / "project"
+    project.mkdir()
+    db_dir = tmp_path / "store"
+    db_dir.mkdir()
+    db_file = db_dir / "memory.db"
+    _write_feed_jsonl(
+        db_dir,
+        [{"ts": f"2026-06-04T10:0{i}:00Z", "event": "belief.locked"} for i in range(5)],
+    )
+    env = _sandbox_clean_env(tmp_path, home, db_file)
+
+    cli_runner = (
+        "import sys; from aelfrice.cli import main; "
+        "raise SystemExit(main(sys.argv[1:]))"
+    )
+    setup_off = subprocess.run(
+        [
+            sys.executable, "-c", cli_runner, "setup",
+            "--scope", "user",
+            "--no-sessionstart-recap",
+            "--no-commit-ingest",
+            "--no-statusline",
+        ],
+        cwd=str(project),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert setup_off.returncode == 0, setup_off.stderr
+    assert "SessionStart recap disabled" in setup_off.stdout
+    assert "shell profile" not in setup_off.stdout
+
+    opt_out_file = home / ".aelfrice" / "opt-out-hooks.json"
+    assert opt_out_file.is_file()
+    opt_data = json.loads(opt_out_file.read_text(encoding="utf-8"))
+    assert "sessionstart_recap" in opt_data.get("opt_out", [])
+
+    probe_script = (
+        "import io, json\n"
+        "from aelfrice import hook\n"
+        "sout = io.StringIO()\n"
+        "rc = hook.session_start(\n"
+        "    stdin=io.StringIO(json.dumps({'session_id': 's1'})),\n"
+        "    stdout=sout,\n"
+        "    stderr=io.StringIO(),\n"
+        ")\n"
+        "print(json.dumps({'enabled': hook._recap_enabled(), 'rc': rc, 'out': sout.getvalue()}))\n"
+    )
+    off_probe = subprocess.run(
+        [sys.executable, "-c", probe_script],
+        cwd=str(project),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert off_probe.returncode == 0, off_probe.stderr
+    off_res = json.loads(off_probe.stdout)
+    assert off_res["enabled"] is False
+    assert off_res["rc"] == 0
+    assert "beliefs written since last session" not in off_res["out"]
+
+    # Re-running setup with --sessionstart-recap rescinds the opt-out.
+    setup_on = subprocess.run(
+        [
+            sys.executable, "-c", cli_runner, "setup",
+            "--scope", "user",
+            "--sessionstart-recap",
+            "--no-commit-ingest",
+            "--no-statusline",
+        ],
+        cwd=str(project),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert setup_on.returncode == 0, setup_on.stderr
+    if opt_out_file.exists():
+        assert "sessionstart_recap" not in json.loads(
+            opt_out_file.read_text(encoding="utf-8")
+        ).get("opt_out", [])
+
+    on_probe = subprocess.run(
+        [sys.executable, "-c", probe_script],
+        cwd=str(project),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert on_probe.returncode == 0, on_probe.stderr
+    on_res = json.loads(on_probe.stdout)
+    assert on_res["enabled"] is True
+    assert on_res["rc"] == 0
+    assert "5 beliefs written since last session" in on_res["out"]

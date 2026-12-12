@@ -10170,6 +10170,7 @@ ENV_SESSIONSTART_RECAP_THRESHOLD: Final[str] = (
 
 _DEFAULT_RECAP_THRESHOLD: Final[int] = 3
 _RECAP_LAST_TS_FILENAME: Final[str] = "sessionstart_last.txt"
+_SESSIONSTART_RECAP_OPT_OUT: Final[str] = "sessionstart_recap"
 
 
 def _recap_threshold(env: dict[str, str] | None = None) -> int:
@@ -10184,13 +10185,20 @@ def _recap_threshold(env: dict[str, str] | None = None) -> int:
 
 
 def _recap_enabled(env: dict[str, str] | None = None) -> bool:
-    """Return True unless AELFRICE_SESSIONSTART_RECAP=0."""
+    """Return True unless AELFRICE_SESSIONSTART_RECAP=0 or opted out via setup."""
     src = os.environ if env is None else env
     from aelfrice.env_names import (  # noqa: PLC0415 - see above
         ENV_SESSIONSTART_RECAP,
     )
 
-    return src.get(ENV_SESSIONSTART_RECAP) != "0"
+    raw = src.get(ENV_SESSIONSTART_RECAP)
+    if raw is not None and raw.strip():
+        return raw.strip() != "0"
+    from aelfrice.auto_install import (  # noqa: PLC0415 - see above
+        read_opt_outs,
+    )
+
+    return _SESSIONSTART_RECAP_OPT_OUT not in read_opt_outs()
 
 
 # ---------------------------------------------------------------------------

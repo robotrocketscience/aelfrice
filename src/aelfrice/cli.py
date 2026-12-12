@@ -7390,10 +7390,9 @@ def _cmd_setup_claude(args: argparse.Namespace, out: object) -> int:
             file=out,  # type: ignore[arg-type]
         )
     if not getattr(args, "sessionstart_recap", True):
-        from aelfrice.env_names import ENV_SESSIONSTART_RECAP
         print(
-            f"SessionStart recap disabled. To persist across shells, add "
-            f"{ENV_SESSIONSTART_RECAP}=0 to your shell profile.",
+            f"SessionStart recap disabled (saved in {_auto_install.OPT_OUT_PATH}; "
+            "re-run `aelf setup` or `aelf setup --sessionstart-recap` to re-enable).",
             file=out,  # type: ignore[arg-type]
         )
     _sync_setup_opt_outs_and_stamp(args)
@@ -7407,13 +7406,16 @@ def _cmd_setup_claude(args: argparse.Namespace, out: object) -> int:
     return 0
 
 
-# Map argparse dest -> manifest hook `name`. A `False` value on the
-# arg means the user passed --no-X, so the corresponding manifest
-# hook is opted out (and stays opted out across upgrades, per #623).
+# Map argparse dest -> opt-out ledger entry name in `opt-out-hooks.json`.
+# Most entries match a manifest hook `name`; `sessionstart_recap` is an
+# in-hook feature toggle read by `hook._recap_enabled` (#1891). A `False`
+# value on the arg means the user passed --no-X, so the corresponding
+# entry is opted out (and stays opted out across upgrades, per #623).
 _SETUP_FLAG_TO_HOOK_NAME: Final[dict[str, str]] = {
     "transcript_ingest": "transcript_ingest",
     "commit_ingest": "commit_ingest",
     "session_start": "session_start",
+    "sessionstart_recap": "sessionstart_recap",
     "stop_hook": "stop_lock_prompt",
     "search_tool": "search_tool",
     "search_tool_bash": "search_tool_bash",
@@ -14763,8 +14765,9 @@ def build_parser(*, show_advanced: bool = False) -> argparse.ArgumentParser:
             "occurred since the last session and K >= threshold (default 3), "
             "inject one `aelfrice: N beliefs written since last session` line "
             "into context. Default: ON. Pass --no-sessionstart-recap to "
-            "disable (sets AELFRICE_SESSIONSTART_RECAP=0). Threshold "
-            "configurable via AELFRICE_SESSIONSTART_RECAP_THRESHOLD."
+            "disable (persisted in ~/.aelfrice/opt-out-hooks.json; "
+            "AELFRICE_SESSIONSTART_RECAP=0 also disables per-shell). "
+            "Threshold configurable via AELFRICE_SESSIONSTART_RECAP_THRESHOLD."
         ),
     )
     p_setup.add_argument(

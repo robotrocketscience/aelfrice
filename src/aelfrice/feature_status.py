@@ -717,7 +717,8 @@ def _on(value: bool) -> str:
 
 
 def feature_states(start: Path, env: Mapping[str, str],
-                   settings: Mapping[str, bool], *, project: Path | None) -> dict[str, str]:
+                   settings: Mapping[str, bool], *, project: Path | None,
+                   home: Path | None = None) -> dict[str, str]:
     """The State text of every row but H01 to H11, read through each row's
     own resolver, in the precedence its code gives env, TOML, and default.
     `start` is where TOML discovery starts; `project` is the working folder
@@ -774,6 +775,14 @@ def feature_states(start: Path, env: Mapping[str, str],
         flush_turns = int(env.get(transcript_logger.STOP_FLUSH_TURNS_ENV, ""))
     except ValueError:
         flush_turns = transcript_logger.DEFAULT_STOP_FLUSH_TURNS
+    raw_recap = env.get(ENV_SESSIONSTART_RECAP)
+    if raw_recap is not None and raw_recap.strip():
+        recap_on = raw_recap.strip() != "0"
+    elif home is not None:
+        names, _ = _opt_outs(home)
+        recap_on = "sessionstart_recap" not in names
+    else:
+        recap_on = True
     states: dict[str, bool | str] = {
         "L01": r.is_entity_index_enabled(start=start),
         "L02": r.resolve_use_bm25f_anchors(start=start),
@@ -832,7 +841,7 @@ def feature_states(start: Path, env: Mapping[str, str],
         "B04": env.get(AUTOLOCK_ENV_VAR, "").strip().lower() in _TRUTHY,
         "B05": not sidecar_warm.warm_disabled(dict(env)),
         "B06": env.get(ENV_WONDER_AUTOGC, "").strip().lower() not in _FALSY,
-        "B07": env.get(ENV_SESSIONSTART_RECAP) != "0",
+        "B07": recap_on,
         "B08": not lifecycle.is_disabled(dict(env)),
         "G01": hook_audit.load_hook_audit_config(start, env=dict(env), stderr=sink).enabled,
         "G02": (env.get(rebuild_log.REBUILD_LOG_ENV, "").strip() != "0"
@@ -1521,7 +1530,7 @@ def build_context(start: Path | None, env: Mapping[str, str], now: float,
     settings = _counters().settings_state(toml_start, env=env)
     return Context(
         clock=Clock(now_s=math.floor(now)),
-        states=feature_states(toml_start, env, settings, project=start),
+        states=feature_states(toml_start, env, settings, project=start, home=home),
         hooks=hook_states(toml_start, home, env, project=start),
         settings=settings,
         mirror_setting=_mirror_setting(toml_start, env),

@@ -302,7 +302,19 @@ HOST_MARKER_LINE_RE: Final[re.Pattern[str]] = re.compile(
 # `cut_relay` for when one counts. Names match by ASCII case only: a case-blind
 # match also takes the long s (U+017F) for `s`, and a name spelled that way
 # doesn't compare equal to its closer's.
-_RELAY_TAG_ALT: Final[str] = "(?a:teammate-message|agent-message|cross-session-message)"
+RELAY_TAG_NAMES: Final[tuple[str, ...]] = (
+    "teammate-message",
+    "agent-message",
+    "cross-session-message",
+)
+RELAY_NOTICE_PREFIX: Final[str] = "[Cross-session "
+RELAY_PROMPT_PREFIXES: Final[tuple[str, ...]] = (
+    *(f"<{tag}" for tag in RELAY_TAG_NAMES),
+    RELAY_NOTICE_PREFIX,
+)
+_RELAY_TAG_ALT: Final[str] = (
+    "(?a:" + "|".join(re.escape(tag) for tag in RELAY_TAG_NAMES) + ")"
+)
 # The tag name ends at whitespace or `>`. Attributes stay on the tag's line, and
 # a `>` inside a quoted value doesn't end the tag. The repeat is possessive, so
 # it can't back up: a long run of attributes with no `>` costs one pass.
@@ -313,6 +325,7 @@ _RELAY_TAG: Final[str] = (
     r"[^\S\n\r]*>"
 )
 _RELAY_LEAD: Final[str] = r"[\s\ufeff]*"
+_RELAY_LEAD_RE: Final[re.Pattern[str]] = re.compile(_RELAY_LEAD)
 # After whitespace, an opening tag with nothing else on its line.
 _RELAY_OPENER_RE: Final[re.Pattern[str]] = re.compile(
     _RELAY_LEAD + _RELAY_TAG + r"[^\S\n\r]*(?:\r\n|\n|\r|\Z)", re.IGNORECASE,
@@ -325,7 +338,8 @@ _RELAY_CLOSER_RE: Final[re.Pattern[str]] = re.compile(
 # start, so a cut never moves the next tag to the start of a line.
 _LINE_END_RE: Final[re.Pattern[str]] = re.compile(r"[^\S\n\r]*(?:\r?\n|\Z)")
 _RELAY_HINT_RE: Final[re.Pattern[str]] = re.compile(
-    _RELAY_LEAD + r"(?:<(?:" + _RELAY_TAG_ALT + r")|\[Cross-session )", re.IGNORECASE,
+    _RELAY_LEAD + r"(?:<(?:" + _RELAY_TAG_ALT + r")|" + re.escape(RELAY_NOTICE_PREFIX) + r")",
+    re.IGNORECASE,
 )
 # The host's cross-session notices, by the words its templates fix, after
 # whitespace. A notice is one line ending in LF, CRLF, or the record, and the
@@ -787,6 +801,16 @@ def cut_relay(text: str) -> str:
     if pos == 0 or not _reads_the_same(text, pos):
         return text
     return text[pos:]
+
+
+def starts_with_relay_prefix(text: str) -> bool:
+    """True when `text` (after leading whitespace/BOM) opens with a relay prefix."""
+    lead = _RELAY_LEAD_RE.match(text)
+    rest = text[lead.end():] if lead is not None else text
+    if not rest:
+        return False
+    lowered = rest.lower()
+    return any(lowered.startswith(prefix.lower()) for prefix in RELAY_PROMPT_PREFIXES)
 
 
 RELAY_ROW_OPENER: Final[str] = "opener"

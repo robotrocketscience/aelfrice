@@ -26,6 +26,7 @@ from aelfrice.sentiment_feedback import (
     SentimentSignal,
     apply_sentiment_to_pending,
     classify,
+    count_relay_sentiment_audit_events,
     detect_correction_frequency,
     detect_sentiment,
     is_enabled,
@@ -732,3 +733,178 @@ def test_a_harness_record_is_not_the_user_reacting() -> None:
     # Without the gate, "broken" fires anywhere in a prompt; with it, a
     # harness record never reaches the patterns.
     assert detect_sentiment(notice) is None
+
+
+_RELAY_SHAPES_WITH_SENTIMENT: list[tuple[str, str]] = [
+    (
+        "teammate-attrs",
+        '<teammate-message teammate_id="team-lead">\n'
+        "the build is broken, no that's wrong, thanks!\n</teammate-message>",
+    ),
+    (
+        "teammate-bare",
+        "<teammate-message>\nthe deploy is still failing, perfect!\n</teammate-message>",
+    ),
+    (
+        "agent-attrs",
+        '<agent-message from="worker-7">\n'
+        "this is broken, undo that, looks good!\n</agent-message>",
+    ),
+    (
+        "cross-session-attrs",
+        '<cross-session-message from="uds:/tmp/s.sock" from-name="peer">\n'
+        "the build is broken, thanks!\n</cross-session-message>",
+    ),
+    (
+        "delivery-notice",
+        "[Cross-session delivery notice] Your message to another session was refused "
+        "— the build is broken, thanks!",
+    ),
+    (
+        "idle-notice",
+        '[Cross-session idle notice] "peer", which you asked to be notified about, '
+        "is idle now",
+    ),
+    (
+        "teammate-bom-and-whitespace",
+        '\ufeff  <teammate-message teammate_id="lead">\n'
+        "yes, that's correct and thanks!\n</teammate-message>",
+    ),
+    (
+        "teammate-single-line-prefix",
+        '  <teammate-message> the build is broken',
+    ),
+    (
+        "agent-single-line-prefix",
+        '  <agent-message> the build is broken',
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    ("shape_name", "relay_text"),
+    _RELAY_SHAPES_WITH_SENTIMENT,
+    ids=[name for name, _ in _RELAY_SHAPES_WITH_SENTIMENT],
+)
+def test_relay_shapes_move_no_posterior(
+    store: MemoryStore, shape_name: str, relay_text: str,
+) -> None:
+    """#1880: no relay block shape triggers sentiment detection or moves a posterior."""
+    _ = shape_name
+    assert detect_sentiment(relay_text) is None
+    b = _mk("relay-b1", alpha=0.6, beta=1.0)
+    store.insert_belief(b)
+    signal = detect_sentiment(relay_text)
+    if signal is not None:
+        apply_sentiment_to_pending(store, signal, ["relay-b1"])
+    after = store.get_belief("relay-b1")
+    assert after is not None
+    assert after.alpha == pytest.approx(0.6)
+    assert after.beta == pytest.approx(1.0)
+
+
+@pytest.mark.parametrize(
+    ("relay_block", "user_tail", "expected_sentiment"),
+    [
+        (
+            '<teammate-message teammate_id="team-lead">\n'
+            + ("background context line. " * 12)
+            + "\nthe build is broken\n</teammate-message>",
+            "thanks, looks good",
+            POSITIVE,
+        ),
+        (
+            '<agent-message from="worker-7">\n'
+            + ("status report line. " * 12)
+            + "\nperfect, thanks!\n</agent-message>",
+            "no, that's wrong",
+            NEGATIVE,
+        ),
+        (
+            '<cross-session-message from="uds:/tmp/s.sock" from-name="peer">\n'
+            "the build is broken\n</cross-session-message>",
+            "yes, that's correct",
+            POSITIVE,
+        ),
+        (
+            "[Cross-session delivery notice] Your message to another session was "
+            "held by that session",
+            "no, that's wrong",
+            NEGATIVE,
+        ),
+    ],
+    ids=["teammate-long-pos", "agent-long-neg", "cross-session-pos", "delivery-notice-neg"],
+)
+def test_typed_reaction_after_relay_still_moves_posterior(
+    store: MemoryStore,
+    relay_block: str,
+    user_tail: str,
+    expected_sentiment: str,
+) -> None:
+    """#1880: stripping the leading relay leaves a typed user reaction able to move posteriors."""
+    prompt = f"{relay_block}\n{user_tail}"
+    signal = detect_sentiment(prompt)
+    assert signal is not None
+    assert signal.sentiment == expected_sentiment
+
+    b = _mk("mixed-b1", alpha=1.0, beta=1.0)
+    store.insert_belief(b)
+    apply_sentiment_to_pending(store, signal, ["mixed-b1"])
+    after = store.get_belief("mixed-b1")
+    assert after is not None
+    if expected_sentiment == POSITIVE:
+        assert after.alpha > 1.0
+        assert after.beta == pytest.approx(1.0)
+    else:
+        assert after.beta > 1.0
+        assert after.alpha == pytest.approx(1.0)
+
+
+def test_relay_positive_words_with_neutral_user_tail_stay_neutral() -> None:
+    """Positive words inside a stripped relay block must not bleed into a neutral user tail."""
+    prompt = (
+        '<teammate-message teammate_id="team-lead">\n'
+        "perfect, thanks, looks good!\n</teammate-message>\n"
+        "check the deploy logs please"
+    )
+    assert detect_sentiment(prompt) is None
+
+
+def test_sentiment_and_ingest_share_relay_tag_definition() -> None:
+    """#1880: every relay tag name in noise_filter is skipped by detect_sentiment."""
+    from aelfrice.noise_filter import RELAY_TAG_NAMES
+
+    for tag in RELAY_TAG_NAMES:
+        prompt = f"<{tag}>\nthe build is broken, thanks!\n</{tag}>"
+        assert detect_sentiment(prompt) is None, tag
+
+
+def test_count_relay_sentiment_audit_events_aggregates_only() -> None:
+    """#1880: read-only aggregate census counter over sentiment_feedback audit rows."""
+    rows: list[dict[str, object]] = [
+        {
+            "hook": "sentiment_feedback",
+            "prompt_prefix": '<teammate-message teammate_id="lead">\nbroken',
+            "n_beliefs": 2,
+        },
+        {
+            "hook": "sentiment_feedback",
+            "prompt_prefix": "[Cross-session delivery notice] Your message to another session was refused",
+            "n_beliefs": 0,
+            "abstained": "negative_disabled",
+        },
+        {
+            "hook": "sentiment_feedback",
+            "prompt_prefix": "thanks for fixing that",
+            "n_beliefs": 1,
+        },
+        {
+            "hook": "user_prompt_submit",
+            "prompt_prefix": '<teammate-message teammate_id="lead">\nbroken',
+            "n_beliefs": 3,
+        },
+    ]
+    counts = count_relay_sentiment_audit_events(rows)
+    assert counts.events == 2
+    assert counts.applied_events == 1
+    assert counts.belief_updates == 2
