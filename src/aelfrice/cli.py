@@ -6522,18 +6522,82 @@ def _claude_settings_would_change(
     return txn.dirty
 
 
+def _settings_programs_by_basename(path: Path) -> dict[str, str]:
+    """Map each `aelf-*` hook basename in `path` to the command program
+    string currently stored there (#1957)."""
+    from aelfrice import launcher
+    from aelfrice.setup import read_settings
+
+    if not path.is_file():
+        return {}
+    try:
+        data = read_settings(path)
+    except (OSError, ValueError):
+        return {}
+    hooks = data.get("hooks")
+    if not isinstance(hooks, dict):
+        return {}
+    programs: dict[str, str] = {}
+    for entries in cast(dict[str, object], hooks).values():
+        if not isinstance(entries, list):
+            continue
+        for entry in cast(list[object], entries):
+            if not isinstance(entry, dict):
+                continue
+            inner = cast(dict[str, object], entry).get("hooks")
+            if not isinstance(inner, list):
+                continue
+            for hook in cast(list[object], inner):
+                if not isinstance(hook, dict):
+                    continue
+                hook_dict = cast(dict[str, object], hook)
+                if hook_dict.get("type") != "command":
+                    continue
+                cmd = hook_dict.get("command")
+                if not isinstance(cmd, str):
+                    continue
+                stripped = cmd.strip()
+                if not stripped:
+                    continue
+                keys = launcher.command_program_keys(stripped)
+                if not keys:
+                    continue
+                base = keys[-1]
+                if base in programs:
+                    continue
+                try:
+                    tokens = launcher.command_tokens(stripped)
+                except ValueError:
+                    continue
+                if not tokens:
+                    continue
+                if launcher.is_unquoted_spaced_command(stripped):
+                    resolved = launcher.existing_program_path(stripped)
+                    prog = str(resolved) if resolved is not None else tokens[0]
+                else:
+                    prog = launcher.quote_command_path(tokens[0])
+                programs[base] = prog
+    return programs
+
+
 def _claude_settings_change_after_install(
     args: argparse.Namespace, path: Path, programs_folder: Path,
 ) -> tuple[bool, dict[str, tuple[str, str]]]:
     """Whether `aelf setup` would write the settings file at `path` once
     a uv migration has installed the hook programs in `programs_folder`,
-    and each hook command that install changes, as its command now and
-    after (#1812). It writes nothing."""
+    and each hook command in `path` that install changes, as its command
+    in the file now and after (#1812). It writes nothing."""
     from aelfrice.setup import programs_installed_in
 
+    existing_programs = _settings_programs_by_basename(path)
     with programs_installed_in(programs_folder) as prediction:
         dirty = _claude_settings_would_change(args, path)
-    return dirty, prediction.moved
+    moved: dict[str, tuple[str, str]] = {}
+    for script_name, (_resolved_old, new) in prediction.moved.items():
+        in_file = existing_programs.get(script_name)
+        if in_file is not None and in_file != new:
+            moved[script_name] = (in_file, new)
+    return dirty, moved
 
 
 class _UvMigrationSkipped(Exception):
@@ -6548,7 +6612,9 @@ class _UvMigrationSkipped(Exception):
         self.notice = notice
 
 
-def _uv_migration_programs_folder() -> UvToolBinDir | None:
+def _uv_migration_programs_folder(
+    args: argparse.Namespace | None = None,
+) -> UvToolBinDir | None:
     """Where a uv migration that `aelf setup` would run now installs the
     hook programs, or None when no migration is pending
     (`lifecycle.pending_uv_migration`) (#1812).
@@ -6564,6 +6630,10 @@ def _uv_migration_programs_folder() -> UvToolBinDir | None:
     from aelfrice import lifecycle
     from aelfrice.setup import SetupInputError, unreadable_cause
 
+    cache = getattr(args, "_uv_bin_dir_cache", None) if args is not None else None
+    if isinstance(cache, dict) and "answer" in cache:
+        return cast("UvToolBinDir | None", cache["answer"])
+
     try:
         uv_bin = lifecycle.pending_uv_migration()
     except OSError as exc:
@@ -6573,12 +6643,16 @@ def _uv_migration_programs_folder() -> UvToolBinDir | None:
         )
         raise SetupInputError(unreadable_cause(marker, exc)) from exc
     if uv_bin is None:
-        return None
-    if not _setup_predicts_path_search():
-        return lifecycle.UvToolBinDir(
+        answer: UvToolBinDir | None = None
+    elif not _setup_predicts_path_search():
+        answer = lifecycle.UvToolBinDir(
             None, "setup doesn't predict a program search on Windows",
         )
-    return lifecycle.uv_tool_bin_dir(uv_bin)
+    else:
+        answer = lifecycle.uv_tool_bin_dir(uv_bin)
+    if isinstance(cache, dict):
+        cache["answer"] = answer
+    return answer
 
 
 def _setup_predicts_path_search() -> bool:
@@ -6610,7 +6684,7 @@ def _check_claude_settings_folder(
         check_can_write_in(folder)
         return None
     answer = (
-        _uv_migration_programs_folder()
+        _uv_migration_programs_folder(args)
         if bool(getattr(args, "migrate_to_uv", False))
         else None
     )
@@ -6636,6 +6710,12 @@ def _check_claude_settings_folder(
     if not moved:
         check_can_write_in(folder)
         return None
+    other_changes = _claude_settings_would_change(args, settings_path)
+    also = (
+        f" (in addition to other edits setup would make to {settings_path})"
+        if other_changes
+        else ""
+    )
     old, new = next(iter(moved.values()))
     others = len(moved) - 1
     tail = (
@@ -6647,7 +6727,7 @@ def _check_claude_settings_folder(
         f"{folder} can't be written to (Permission denied), and the uv "
         "migration setup runs first (`uv tool install --force aelfrice`) "
         f"would install the hook programs in {programs_folder}, so setup "
-        f"would change {settings_path}: {old} to {new}{tail}",
+        f"would change {settings_path}{also}: {old} to {new}{tail}",
         "Fix its permissions, and run setup again",
     )
 
@@ -6678,11 +6758,16 @@ def _settings_change_after_migration(
         return None
     if not _claude_settings_would_change(args, path):
         return None
+    when = (
+        "after the uv migration it just ran"
+        if migration.succeeded
+        else "after the failed uv migration"
+    )
     return (
         f"setup failed: aelf setup: {folder} can't be written to (Permission denied), "
-        "and with the hook programs on PATH after the uv migration it "
-        f"just ran, setup would change {path}; the settings weren't "
-        "changed. Fix its permissions, and run setup again"
+        f"and with the hook programs on PATH {when}, setup would change "
+        f"{path}; the settings weren't changed. Fix its permissions, and run "
+        "setup again"
     )
 
 
@@ -7163,6 +7248,7 @@ def _cmd_setup_claude(args: argparse.Namespace, out: object) -> int:
     # Runs BEFORE hook reconciliation so `resolve_hook_command` resolves
     # the `aelf-hook` shim through the freshly-installed uv-tool path.
     migration: MigrationResult | None = None
+    migration_notice: str | None = None
     if bool(getattr(args, "migrate_to_uv", False)):
         migration = maybe_migrate_to_uv()
         if (
@@ -7170,14 +7256,19 @@ def _cmd_setup_claude(args: argparse.Namespace, out: object) -> int:
             or migration.reason != "already migrated (sentinel exists)"
         ):
             if migration.reason != "already on uv tool":
-                verb = "migrated" if migration.succeeded else "migration skipped"
-                print(
-                    f"aelfrice: {verb} — {migration.reason}",
-                    file=sys.stderr,
+                verb = (
+                    "migrated"
+                    if migration.succeeded
+                    else "migration failed"
+                    if migration.attempted
+                    else "migration skipped"
                 )
+                migration_notice = f"aelfrice: {verb}: {migration.reason}"
     # #1812: the preflight read the hook programs before the migration.
     refusal = _settings_change_after_migration(args, migration)
     if refusal is not None:
+        if migration_notice is not None:
+            print(migration_notice, file=sys.stderr)
         print(_doctor_text(refusal), file=sys.stderr)
         return 1
     # #1053: an explicit claude-host setup is explicit re-consent —
@@ -7190,6 +7281,8 @@ def _cmd_setup_claude(args: argparse.Namespace, out: object) -> int:
             "cleared claude host auto-install opt-out (#1053)",
             file=out,  # type: ignore[arg-type]
         )
+    if migration_notice is not None:
+        print(migration_notice, file=sys.stderr)
     # #1422: one-shot report of what the removed MCP surface left behind —
     # a `[mcp]` extra in the uv environment, a host registration pointing at
     # the deleted `aelf mcp`. Report-only by design: aelfrice never wrote
@@ -15651,6 +15744,8 @@ def main(argv: Sequence[str] | None = None, out: object = None) -> int:
     if cmd == "setup":
         # #1812: ahead of the update check and every host's executor, so
         # setup writes nothing under a home folder it refuses.
+        # #1957: share one uv tool dir probe across preflight and executor.
+        args._uv_bin_dir_cache = {}  # noqa: SLF001
         home_refusal = _setup_home_refusal()
         if home_refusal is not None:
             print(_doctor_text(home_refusal), file=sys.stderr)
@@ -15692,6 +15787,9 @@ def main(argv: Sequence[str] | None = None, out: object = None) -> int:
         # #2087: git rev-parse timed out and could not safely resolve repo.
         print(f"aelf {cmd}: {exc}", file=sys.stderr)
         code = 1
+    finally:
+        if hasattr(args, "_uv_bin_dir_cache"):
+            delattr(args, "_uv_bin_dir_cache")
     # Emitted on the failure path too: a store this binary cannot open is
     # one of the likelier moments for "a newer aelfrice is available" to
     # be the actionable next step, and suppressing the banner exactly

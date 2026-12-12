@@ -351,6 +351,22 @@ PACKAGE_PROGRAM_NAMES: Final[frozenset[str]] = frozenset({
 })
 
 
+_PACKAGE_PROGRAM_NAMES_FOLDED: Final[frozenset[str]] = frozenset(
+    name.casefold() for name in PACKAGE_PROGRAM_NAMES
+)
+
+
+def _is_predicted_program_name(name: str, folder: Path) -> bool:
+    """Whether `name` matches a declared package program in `folder`,
+    case-insensitively on a case-insensitive filesystem (#1957)."""
+    if name in PACKAGE_PROGRAM_NAMES:
+        return True
+    return (
+        launcher.is_case_insensitive_dir(folder)
+        and name.casefold() in _PACKAGE_PROGRAM_NAMES_FOLDED
+    )
+
+
 def predicted_install_folder(name: str) -> Path | None:
     """The folder `programs_installed_in` predicts holds the program
     `name`, or None (#1812).
@@ -361,7 +377,7 @@ def predicted_install_folder(name: str) -> Path | None:
     there after it.
     """
     prediction = _active_programs_prediction()
-    if prediction is None or name not in PACKAGE_PROGRAM_NAMES:
+    if prediction is None or not _is_predicted_program_name(name, prediction.folder):
         return None
     return prediction.folder
 
@@ -371,9 +387,9 @@ def predicted_program_at(path: Path) -> bool:
     name is in `PACKAGE_PROGRAM_NAMES` and its folder resolves to the
     predicted one (#1812)."""
     prediction = _active_programs_prediction()
-    if prediction is None or path.name not in PACKAGE_PROGRAM_NAMES:
+    if prediction is None or not _is_predicted_program_name(path.name, prediction.folder):
         return False
-    return os.path.realpath(path.parent) == os.path.realpath(prediction.folder)
+    return launcher.same_path_location(path.parent, prediction.folder)
 
 
 def detect_default_scope(cwd: Path | None = None) -> SettingsScope:
@@ -2525,8 +2541,10 @@ def load_setup_json(text: str) -> object:
     return json.loads(text)
 
 
-def json_unreadable_cause(exc: RecursionError | ValueError) -> str:
-    """Why setup doesn't read a document that may be JSON, from the error
+def json_unreadable_cause(
+    exc: RecursionError | ValueError, *, actor: str = "setup",
+) -> str:
+    """Why `actor` doesn't read a document that may be JSON, from the error
     `load_setup_json` raised for it other than `JSONDecodeError` (#1812).
 
     That is `JSONTooDeepError` for arrays or objects nested more than
@@ -2537,11 +2555,11 @@ def json_unreadable_cause(exc: RecursionError | ValueError) -> str:
     if isinstance(exc, (JSONTooDeepError, RecursionError)):
         return (
             f"nests arrays or objects more than {SETUP_JSON_MAX_DEPTH} "
-            "levels deep, which setup can't read"
+            f"levels deep, which {actor} can't read"
         )
     return (
         f"holds an integer of more than {sys.get_int_max_str_digits()} "
-        "digits, which setup can't read"
+        f"digits, which {actor} can't read"
     )
 
 
@@ -2597,6 +2615,18 @@ def _lone_surrogate_place(doc: object) -> str | None:
     return None
 
 
+def lone_surrogate_cause(doc: object, *, actor: str = "setup") -> str | None:
+    """Why `doc` cannot be written back as UTF-8 text if it holds a lone
+    UTF-16 surrogate, or None (#1957)."""
+    place = _lone_surrogate_place(doc)
+    if place is None:
+        return None
+    return (
+        f"holds a lone UTF-16 surrogate escape in {place}, which "
+        f"{actor} can't write back as UTF-8 text"
+    )
+
+
 def parse_setup_json(path: Path, text: str) -> object:
     """`text`, the contents of `path`, read as JSON, or `SetupInputError`
     naming `path` and the cause (#1812).
@@ -2612,12 +2642,9 @@ def parse_setup_json(path: Path, text: str) -> object:
         raise SetupJSONSyntaxError(f"{path} isn't valid JSON ({exc})") from exc
     except (RecursionError, ValueError) as exc:
         raise SetupInputError(f"{path} {json_unreadable_cause(exc)}") from exc
-    place = _lone_surrogate_place(parsed)
-    if place is not None:
-        raise SetupInputError(
-            f"{path} holds a lone UTF-16 surrogate escape in {place}, which "
-            "setup can't write back as UTF-8 text",
-        )
+    surrogate = lone_surrogate_cause(parsed)
+    if surrogate is not None:
+        raise SetupInputError(f"{path} {surrogate}") from None
     return parsed
 
 
@@ -2661,6 +2688,40 @@ def check_can_create(folder: Path) -> None:
         )
 
 
+def _dangling_link_cause(link: Path) -> str:
+    """Describe why symlink `link` cannot reach an existing target (#1957)."""
+    cur = link
+    seen: set[str] = set()
+    first_raw: str | None = None
+    for hop in range(40):
+        key = os.path.abspath(os.fspath(cur))
+        if key in seen:
+            return f"{link} is a symbolic link loop (Too many levels of symbolic links)"
+        seen.add(key)
+        try:
+            raw_target = os.readlink(cur)
+        except OSError as exc:
+            if hop == 0:
+                return f"{link} is a symbolic link that can't be read ({exc.strerror or exc})"
+            return f"{link} can't be followed to {cur} ({exc.strerror or exc})"
+        if first_raw is None:
+            first_raw = raw_target
+        nxt = Path(raw_target) if os.path.isabs(raw_target) else cur.parent / raw_target
+        try:
+            nxt_is_link = os.path.islink(nxt)
+        except OSError as exc:
+            return f"{link} can't be followed to {nxt} ({exc.strerror or exc})"
+        if not nxt_is_link:
+            if hop == 0:
+                return f"{link} is a symbolic link to {first_raw}, which doesn't exist"
+            return (
+                f"{link} is a symbolic link chain ending at {nxt}, "
+                "which doesn't exist"
+            )
+        cur = nxt
+    return f"{link} is a symbolic link loop (Too many levels of symbolic links)"
+
+
 def check_can_write_in(folder: Path) -> None:
     """Raise `SetupInputError` unless setup can write a file in `folder`,
     creating the folder when it doesn't exist (#1812).
@@ -2674,10 +2735,7 @@ def check_can_write_in(folder: Path) -> None:
         return
     if not os.path.isdir(folder):
         if os.path.islink(folder) and not os.path.exists(folder):
-            raise SetupInputError(
-                f"{folder} is a symbolic link to {os.readlink(folder)}, "
-                "which doesn't exist",
-            )
+            raise SetupInputError(_dangling_link_cause(folder))
         raise SetupInputError(f"{folder} isn't a folder")
     if not os.access(folder, os.W_OK | os.X_OK):
         raise SetupInputError(
@@ -2826,10 +2884,7 @@ def check_settings_for_setup(path: Path) -> dict[str, object] | None:
     if raw is None:
         link = _dangling_folder_link(path)
         if link is not None:
-            raise SetupInputError(
-                f"{link} is a symbolic link to {os.readlink(link)}, "
-                "which doesn't exist",
-            )
+            raise SetupInputError(_dangling_link_cause(link))
         return None
     if raw.startswith(_UTF8_BOM):
         raise SetupInputError(

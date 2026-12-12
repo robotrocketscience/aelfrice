@@ -78,6 +78,7 @@ from aelfrice.setup import (
     json_type_name as _json_type_name,
     json_unreadable_cause,
     load_setup_json,
+    lone_surrogate_cause,
     resolve_commit_ingest_command,
     resolve_hook_command,
     resolve_pre_issue_guard_command,
@@ -943,6 +944,28 @@ def _plan_install(
                     f"existing hooks.json {json_unreadable_cause(exc)}; "
                     "re-run with --force to replace it"
                 )
+        if parsed is not _UNPARSEABLE:
+            surrogate = lone_surrogate_cause(parsed)
+            if surrogate is not None:
+                if not force:
+                    return refuse(
+                        f"existing hooks.json {surrogate}; "
+                        "re-run with --force to replace it"
+                    )
+                parsed = _UNPARSEABLE
+        if parsed is not _UNPARSEABLE:
+            scan = _scan_json_depth(text)
+            if scan.too_deep is not None:
+                if not force:
+                    path_str = _render_path(scan.too_deep[:6])
+                    ellipsis = "..." if len(scan.too_deep) > 6 else ""
+                    return refuse(
+                        f"existing hooks.json nests arrays or objects "
+                        f"{_JSON_DEPTH_LIMIT} levels deep at "
+                        f"`{path_str}{ellipsis}`, which Codex rejects; "
+                        "re-run with --force to replace it"
+                    )
+                parsed = _UNPARSEABLE
         if isinstance(parsed, dict):
             existing = cast(dict[str, object], parsed)
         elif parsed is not _UNPARSEABLE and not force:
@@ -1053,7 +1076,10 @@ def _plan_remove(
         # #1812: left as it is, as a file that isn't JSON is.
         return None, CodexInstallResult(
             path=hooks_path, changed=False,
-            error=f"hooks.json {json_unreadable_cause(exc)}; not modified",
+            error=(
+                f"hooks.json {json_unreadable_cause(exc, actor='unsetup')}; "
+                "not modified"
+            ),
         )
     if not isinstance(parsed, dict):
         return None, CodexInstallResult(

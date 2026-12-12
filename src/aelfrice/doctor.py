@@ -1772,9 +1772,20 @@ def _check_path(
     as an executable file (`_setup.predicted_program_at`, #1812).
     """
     prog_path = Path(program)
-    if _setup.predicted_program_at(prog_path) or (
-        prog_path.is_file() and os.access(prog_path, os.X_OK)
-    ):
+    if _setup.predicted_program_at(prog_path):
+        return CommandFinding(
+            settings_path=settings_path, location=location,
+            command=command, program=program, status="ok",
+        )
+    try:
+        is_file = prog_path.is_file()
+        executable = is_file and os.access(prog_path, os.X_OK)
+        exists = is_file or prog_path.exists()
+    except OSError:
+        # e.g. ENAMETOOLONG for a >255-byte path component (#1957).
+        executable = False
+        exists = False
+    if executable:
         return CommandFinding(
             settings_path=settings_path, location=location,
             command=command, program=program, status="ok",
@@ -1784,7 +1795,7 @@ def _check_path(
         command=command, program=program, status="broken",
         detail=(
             "path does not exist"
-            if not prog_path.exists()
+            if not exists
             else "exists but is not executable"
         ),
     )

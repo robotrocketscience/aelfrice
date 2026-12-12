@@ -1731,6 +1731,17 @@
         "old": "            edge_cur = self._conn.execute(\n                f\"SELECT dst FROM edges WHERE src = ? AND type = ? \"\n                f\"AND {_EDGE_IN_USE} ORDER BY dst ASC\",",
         "new": "            edge_cur = self._conn.execute(\n                \"SELECT dst FROM edges WHERE src = ? AND type = ? \"\n                \"ORDER BY dst ASC\","
       }
+    },
+    {
+      "id": "L79-codex-parity-nits-1957",
+      "source": "CHANGELOG/unreleased/1957-codex-parity-nits.md",
+      "claim": "Aelfrice setup handles >255-byte hook command path components in prune_broken_aelf_hooks without crashing on OSError, refuses hooks.json files holding lone UTF-16 surrogates or Codex-rejected nesting depths (128-256 levels) unless --force is passed, skips lone-surrogate ledger refusals when it writes no ledger, matches PATH directories and predicted program names case-insensitively on case-insensitive filesystems, caches uv tool dir --bin across preflight and execution, and clarifies pre-migration, dangling link-chain, failed-migration, unsetup, and opt-out ordering diagnostics.",
+      "test": "tests/test_codex_parity_nits_1957.py::test_setup_codex_refuses_foreign_handler_with_lone_surrogate",
+      "mutant": {
+        "file": "src/aelfrice/host_codex.py",
+        "old": "        if parsed is not _UNPARSEABLE:\n            surrogate = lone_surrogate_cause(parsed)\n            if surrogate is not None:",
+        "new": "        if False:\n            surrogate = lone_surrogate_cause(parsed)\n            if surrogate is not None:"
+      }
     }
   ],
   "non_claims": [

@@ -460,15 +460,25 @@ def check_opt_out_ledger(
     if opt_out_path is None:
         opt_out_path = _opt_out_path()
     raw = _setup.read_setup_input(opt_out_path)
+    surrogate: str | None = None
     if raw is not None:
         text = _setup.decode_setup_input(opt_out_path, raw)
         if text.strip():
             try:
-                _setup.parse_setup_json(opt_out_path, text)
-            except _setup.SetupJSONSyntaxError:
+                parsed: object = _setup.load_setup_json(text)
+            except json.JSONDecodeError:
                 # A ledger that isn't JSON reads as empty, as the readers
                 # read it; only the other refusals stop setup here.
                 pass
+            except (RecursionError, ValueError) as exc:
+                raise _setup.SetupInputError(
+                    f"{opt_out_path} {_setup.json_unreadable_cause(exc)}"
+                ) from exc
+            else:
+                # Defer lone-surrogate refusal until we know setup will
+                # rewrite the ledger (#1957): `json.loads` succeeded so the
+                # opt-out sets below are still authoritative.
+                surrogate = _setup.lone_surrogate_cause(parsed)
     hosts = read_host_opt_outs(opt_out_path)
     hooks = read_opt_outs(opt_out_path)
     if not (
@@ -478,6 +488,8 @@ def check_opt_out_ledger(
         or any(name in hooks for name in remove_hooks)
     ):
         return
+    if surrogate is not None:
+        raise _setup.SetupInputError(f"{opt_out_path} {surrogate}")
     _setup.check_can_write_in(opt_out_path.parent)
 
 

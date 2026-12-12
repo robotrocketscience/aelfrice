@@ -444,6 +444,84 @@ def is_unquoted_spaced_command(
     return resolved is not None and str(resolved) != tokens[0]
 
 
+def is_case_insensitive_dir(folder: Path) -> bool:
+    """Whether `folder` (or the filesystem holding its nearest existing
+    ancestor) matches names case-insensitively (#1957)."""
+    try:
+        probe = Path(os.path.realpath(folder))
+    except OSError:
+        probe = folder
+    while not os.path.isdir(probe) and probe.parent != probe:
+        probe = probe.parent
+    if not os.path.isdir(probe):
+        return False
+    try:
+        entries = [e.name for e in os.scandir(probe)]
+    except OSError:
+        entries = []
+    entry_set = set(entries)
+    for name in entries:
+        swapped = name.swapcase()
+        if swapped == name or swapped in entry_set:
+            continue
+        try:
+            return os.path.samefile(probe / name, probe / swapped)
+        except OSError:
+            return False
+    # Empty or unreadable folder: probe the folder's own name (or ancestor).
+    anchor = probe
+    while anchor.parent != anchor:
+        swapped = anchor.name.swapcase()
+        if swapped != anchor.name:
+            try:
+                return os.path.samefile(anchor, anchor.parent / swapped)
+            except OSError:
+                return False
+        anchor = anchor.parent
+    return False
+
+
+def _existing_dir_and_tail(path: Path) -> tuple[Path, tuple[str, ...]]:
+    """Return `(deepest_existing_dir, remaining_parts)` for resolved `path`."""
+    try:
+        cur = Path(os.path.realpath(path))
+    except OSError:
+        cur = path
+    tail: list[str] = []
+    while not os.path.isdir(cur) and cur.parent != cur:
+        tail.append(cur.name)
+        cur = cur.parent
+    tail.reverse()
+    return cur, tuple(tail)
+
+
+def same_path_location(a: Path, b: Path) -> bool:
+    """Whether `a` and `b` name the same directory or path, accounting for
+    symlinks and case-insensitive filesystems (#1957)."""
+    try:
+        if os.path.realpath(a) == os.path.realpath(b):
+            return True
+    except OSError:
+        # Unresolvable or inaccessible path falls through to samefile / anchor check.
+        pass
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        # Missing targets fall through to existing-anchor case-sensitivity check.
+        pass
+    anchor_a, tail_a = _existing_dir_and_tail(a)
+    anchor_b, tail_b = _existing_dir_and_tail(b)
+    if len(tail_a) != len(tail_b) or not tail_a:
+        return False
+    try:
+        same_anchor = anchor_a == anchor_b or os.path.samefile(anchor_a, anchor_b)
+    except OSError:
+        return False
+    if not same_anchor or not is_case_insensitive_dir(anchor_a):
+        return False
+    return tuple(p.casefold() for p in tail_a) == tuple(p.casefold() for p in tail_b)
+
+
 def _which_with_program_in(name: str, raw: str, folder: Path) -> str | None:
     """`shutil.which(name, path=raw)` as it will answer once `folder`
     holds a program `name` (#1812).
@@ -453,9 +531,8 @@ def _which_with_program_in(name: str, raw: str, folder: Path) -> str | None:
     only: `aelf setup` asks for no prediction on Windows, where the file
     name would also need a `PATHEXT` suffix.
     """
-    target = os.path.realpath(folder)
     for entry in raw.split(os.pathsep):
-        if os.path.realpath(entry) == target:
+        if same_path_location(Path(entry or os.curdir), folder):
             return os.path.join(entry, name)
         found = shutil.which(name, path=entry or os.curdir)
         if found is not None:

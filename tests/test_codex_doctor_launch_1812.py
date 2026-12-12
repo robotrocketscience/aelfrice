@@ -2600,6 +2600,11 @@ _LEDGER_JSON: Final[dict[str, tuple[bytes, str]]] = {
         "holds a lone UTF-16 surrogate escape in the string at `opt_out[0]`, "
         "which setup can't write back as UTF-8 text",
     ),
+    "ledger surrogate, claude opted out": (
+        b'{"opt_out": ["\\ud800"], "opt_out_hosts": ["claude"]}',
+        "holds a lone UTF-16 surrogate escape in the string at `opt_out[0]`, "
+        "which setup can't write back as UTF-8 text",
+    ),
 }
 
 
@@ -3413,7 +3418,7 @@ _CLAUDE_STATES: Final[tuple[str, ...]] = (
     "settings loop", "claude link to fifo", "settings link to fifo", "deep",
     "deep 257", "deep 2000", "deep 9000", "long integer", "lone surrogate",
     "surrogate key", "ledger deep", "ledger deep 2000", "ledger deep 9000",
-    "ledger long integer", "ledger surrogate",
+    "ledger long integer", "ledger surrogate, claude opted out",
 )
 
 
@@ -3772,10 +3777,11 @@ def test_setup_and_unsetup_treat_a_hooks_json_python_can_not_read_as_invalid(
     assert _cmd_unsetup_codex(
         args, io.StringIO(), hooks_path=hooks, skills_dest=tmp_path / "s",
     ) == 1
+    unsetup_cause = cause.replace("which setup can't read", "which unsetup can't read")
     assert capsys.readouterr().err == (
         f"setup --host codex: existing hooks.json {cause}; re-run with "
         "--force to replace it\n"
-        f"unsetup --host codex: hooks.json {cause}; not modified\n"
+        f"unsetup --host codex: hooks.json {unsetup_cause}; not modified\n"
     )
     assert hooks.read_bytes() == data
     args.force = True
@@ -3823,20 +3829,20 @@ def test_both_halves_write_files_nested_as_deep_as_setup_reads(
     assert _depth(doc["x"]) == 255
     assert "UserPromptSubmit" in doc["hooks"], doc["hooks"]
     hooks = p["codex"] / "hooks.json"
-    hooks.write_bytes(_nested(256))
+    hooks.write_bytes(b'{"hooks": {"x": ' + b"[" * 254 + b"]" * 254 + b"}}")
     codex = argparse.Namespace(
         host="codex", force=False, status_message=None, codex_skills=False,
     )
     assert _cmd_setup_codex(codex, io.StringIO(), hooks_path=hooks) == 0
     doc = json.loads(hooks.read_bytes())
-    assert _depth(doc["x"]) == 255
+    assert _depth(doc["hooks"]["x"]) == 254
     assert "SessionStart" in doc["hooks"], doc["hooks"]
     assert _cmd_unsetup_codex(
         codex, io.StringIO(), hooks_path=hooks, skills_dest=tmp_path / "s",
     ) == 0
     doc = json.loads(hooks.read_bytes())
-    assert _depth(doc["x"]) == 255
-    assert doc["hooks"] == {}, doc["hooks"]
+    assert _depth(doc["hooks"]["x"]) == 254
+    assert sorted(doc["hooks"]) == ["x"], doc["hooks"]
 
 
 @pytest.mark.timeout(60)
@@ -4720,11 +4726,23 @@ def test_setup_claude_clears_the_opt_out_only_after_the_migration_check(
         ), out.getvalue()
         return
     assert rc == 1, err
+    when = (
+        "after the failed uv migration"
+        if state == "install fails"
+        else "after the uv migration it just ran"
+    )
+    expected_prefix = (
+        "aelfrice: migration failed:"
+        if state == "install fails"
+        else "aelfrice: migrated:"
+    )
+    assert expected_prefix in err, err
+    if state == "install fails":
+        assert "\u2014" not in err.splitlines()[0], err
     assert err.endswith(
         f"setup failed: aelf setup: {p['claude']} can't be written to (Permission "
-        "denied), and with the hook programs on PATH after the uv "
-        f"migration it just ran, setup would change {p['settings']}; the "
-        f"settings weren't changed. {_FIX_PERMS}\n"
+        f"denied), and with the hook programs on PATH {when}, setup would "
+        f"change {p['settings']}; the settings weren't changed. {_FIX_PERMS}\n"
     ), err
     assert p["ledger"].read_bytes() == ledger
     assert "cleared claude" not in out.getvalue(), out.getvalue()
