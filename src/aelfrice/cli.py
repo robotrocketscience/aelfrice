@@ -201,6 +201,7 @@ from aelfrice.setup import (
     settings_transaction,
     SettingsChangedDuringTransaction,
     SettingsScope,
+    stale_onboard_slash_files,
     STOP_HOOK_SCRIPT_NAME,
     TRANSCRIPT_LOGGER_SCRIPT_NAME,
     uninstall_agent_context_hook,
@@ -9276,6 +9277,13 @@ def _cmd_upgrade(args: argparse.Namespace, out: object) -> int:
     )
     for line in multi_warning:
         print(line, file=out)  # type: ignore[arg-type]
+    for _host, slash_path, fix_cmd in stale_onboard_slash_files():
+        print(
+            f"warning: stale /aelf:onboard file at {slash_path} uses removed "
+            f"pre-v6 flags (--llm-classify or --emit-candidates without --yes); "
+            f"refresh it with `{fix_cmd}`.",
+            file=out,  # type: ignore[arg-type]
+        )
     # Force a fresh sync check unless explicitly disabled. This is the
     # one CLI surface where the user has explicitly asked about updates,
     # so we ignore the cache TTL.

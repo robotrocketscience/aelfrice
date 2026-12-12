@@ -1564,6 +1564,7 @@ _BACKFILL_STATEMENTS: tuple[str, ...] = (
 
 
 _SUPPORT_EVIDENCE_MISSING: Final[str] = "no such table: belief_support_evidence"
+_ONBOARD_PAIR_LABELS_MISSING: Final[str] = "no such table: onboard_pair_labels"
 """The error a store without the #1650 table raises on a read of it."""
 
 _FTS5_RAREST_TERMS: Final[int] = 3
@@ -3821,8 +3822,8 @@ class MemoryStore:
         rewritten = 0
         for belief_id, old_hash in candidates:
             edge_cur = self._conn.execute(
-                "SELECT dst FROM edges WHERE src = ? AND type = ? "
-                "ORDER BY dst ASC",
+                f"SELECT dst FROM edges WHERE src = ? AND type = ? "
+                f"AND {_EDGE_IN_USE} ORDER BY dst ASC",
                 (belief_id, EDGE_RELATES_TO),
             )
             constituent_ids = [str(r["dst"]) for r in edge_cur.fetchall()]
@@ -10452,12 +10453,22 @@ class MemoryStore:
 
     def list_onboard_pair_label_keys(self) -> set[str]:
         """Every labeled pair key, to filter candidate pairs in bulk."""
-        cur = self._conn.execute("SELECT DISTINCT pair_key FROM onboard_pair_labels")
+        try:
+            cur = self._conn.execute("SELECT DISTINCT pair_key FROM onboard_pair_labels")
+        except sqlite3.OperationalError as exc:
+            if _ONBOARD_PAIR_LABELS_MISSING in str(exc):
+                return set()
+            raise
         return {str(row["pair_key"]) for row in cur.fetchall()}
 
     def list_onboard_pair_labels(self) -> set[tuple[str, str]]:
         """Every `(pair_key, kind)` label in the ledger."""
-        cur = self._conn.execute("SELECT pair_key, kind FROM onboard_pair_labels")
+        try:
+            cur = self._conn.execute("SELECT pair_key, kind FROM onboard_pair_labels")
+        except sqlite3.OperationalError as exc:
+            if _ONBOARD_PAIR_LABELS_MISSING in str(exc):
+                return set()
+            raise
         return {(str(row["pair_key"]), str(row["kind"])) for row in cur.fetchall()}
 
     def count_onboard_rejections(self) -> int:

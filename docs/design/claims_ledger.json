@@ -1720,6 +1720,17 @@
         "old": "        credal_gap = store.count_credal_gap()",
         "new": "        credal_gap = sum(1 for a, b in pairs if a + b <= 3.5)"
       }
+    },
+    {
+      "id": "L78-v6-onboard-typing-followups-2065",
+      "source": "CHANGELOG/unreleased/fix-onboard-typing-followups-2065.md",
+      "claim": "Aelfrice detects stale pre-#2064 /aelf:onboard slash/skill files in doctor, upgrade-cmd, and SessionStart, serializes start_onboard_session under BEGIN IMMEDIATE, copies onboard_pair_labels in store split, filters onboarding RELATES_TO edges in _maybe_rehash_speculative_v2, and exports PoolItem publicly (#2065).",
+      "test": "tests/test_onboard_typing_followups_2065.py::test_maybe_rehash_speculative_v2_skips_onboard_relates_to_edges",
+      "mutant": {
+        "file": "src/aelfrice/store.py",
+        "old": "            edge_cur = self._conn.execute(\n                f\"SELECT dst FROM edges WHERE src = ? AND type = ? \"\n                f\"AND {_EDGE_IN_USE} ORDER BY dst ASC\",",
+        "new": "            edge_cur = self._conn.execute(\n                \"SELECT dst FROM edges WHERE src = ? AND type = ? \"\n                \"ORDER BY dst ASC\","
+      }
     }
   ],
   "non_claims": [

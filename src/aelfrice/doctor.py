@@ -923,6 +923,9 @@ class DoctorReport:
     orphan_slash_commands: list[str] = field(
         default_factory=lambda: cast(list[str], [])
     )
+    stale_slash_commands: list[str] = field(
+        default_factory=lambda: cast(list[str], [])
+    )
     # v1.5.0 #155 AC8: search_tool_hook telemetry stats.
     # None  → telemetry section not requested or telemetry file absent.
     # SearchToolTelemetryStats → computed stats from the ring buffer.
@@ -1251,6 +1254,7 @@ def diagnose(
         report.orphan_slash_commands = _scan_orphan_slash_commands(
             slash_dir, known_cli_subcommands,
         )
+        report.stale_slash_commands = _setup.scan_stale_slash_commands(slash_dir)
     # v1.5.0 #155 AC8: populate search_tool_hook telemetry section.
     # #2055: each telemetry file sits beside the store in use, found with
     # the function its hook writes through.
@@ -2231,6 +2235,23 @@ def _atomic_rewrite_settings(path: Path, data: dict[str, object]) -> None:
         raise
 
 
+def _format_stale_slash_commands_section(
+    report: DoctorReport, lines: list[str],
+) -> None:
+    if not report.stale_slash_commands:
+        return
+    lines.append("")
+    lines.append(
+        "slash commands installed do not match this build "
+        "(edited, or left stale by an upgrade):"
+    )
+    for sub in report.stale_slash_commands:
+        lines.append(f"  - /aelf:{sub}")
+    lines.append(
+        "fix: re-run `aelf setup` to refresh installed slash commands."
+    )
+
+
 def format_report(report: DoctorReport) -> str:
     """Render a DoctorReport as a human-readable string for the CLI."""
     lines: list[str] = []
@@ -2268,6 +2289,7 @@ def format_report(report: DoctorReport) -> str:
         _format_user_lock_share_section(report, lines)
         # #1652: config-derived, independent of settings.json.
         _format_ignored_home_config_section(report, lines)
+        _format_stale_slash_commands_section(report, lines)
         return "\n".join(lines)
     for scope, path in report.scopes_scanned:
         lines.append(f"scanned {scope}: {path}")
@@ -2336,6 +2358,7 @@ def format_report(report: DoctorReport) -> str:
             "fix: upgrade aelfrice (`aelf upgrade`) so the slash file's "
             "feature is available, or remove the stale slash file."
         )
+    _format_stale_slash_commands_section(report, lines)
     _format_telemetry_section(report, lines)
     _format_user_prompt_submit_telemetry_section(report, lines)
     _format_missing_runtime_deps_section(report, lines)

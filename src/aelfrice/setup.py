@@ -44,6 +44,7 @@ write to a sibling tempfile and `os.replace` it into place.
 from __future__ import annotations
 
 import hashlib
+import importlib
 import importlib.resources
 import json
 import os
@@ -53,7 +54,7 @@ import stat
 import sys
 import tempfile
 import threading
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -2278,6 +2279,108 @@ def uninstall_slash_commands(
         already=(),
         pruned=tuple(pruned),
     )
+
+
+_ONBOARD_EMIT_WITHOUT_YES_RE: Final[re.Pattern[str]] = re.compile(
+    r"aelf\s+onboard\b[^\n]*--emit-candidates(?![^\n]*--yes)"
+)
+
+
+def is_stale_onboard_slash_text(text: str) -> bool:
+    """Return True when an onboard slash/skill text uses pre-#2064 flags.
+
+    Detects the removed `--llm-classify` option and `--emit-candidates`
+    invocations without `--yes` (which now print only an estimate).
+    """
+    return "--llm-classify" in text or bool(
+        _ONBOARD_EMIT_WITHOUT_YES_RE.search(text)
+    )
+
+
+def scan_stale_slash_commands(slash_dir: Path | None = None) -> list[str]:
+    """Return installed Claude slash-command stems whose content differs
+    from the current bundled file (#2065).
+    """
+    target = slash_dir if slash_dir is not None else _slash_commands_dir_default()
+    if target.is_symlink() or not target.is_dir():
+        return []
+    bundle = _bundled_slash_files()
+    stale: list[str] = []
+    for name, expected in sorted(bundle.items()):
+        dest = target / name
+        if dest.is_symlink() or not dest.is_file():
+            continue
+        try:
+            actual = dest.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            stale.append(dest.stem)
+            continue
+        if actual != expected:
+            stale.append(dest.stem)
+    return stale
+
+
+def stale_onboard_slash_files(
+    *, host: str | None = None,
+) -> list[tuple[str, Path, str]]:
+    """Return ``(host, path, fix_command)`` for installed pre-#2064
+    `/aelf:onboard` slash or skill files.
+
+    Read-only and fail-soft: missing, unreadable, or symlinked paths are
+    ignored. When ``host`` is given (``claude``, ``antigravity``, or
+    ``codex``), checks only that host.
+    """
+    findings: list[tuple[str, Path, str]] = []
+
+    def _check_file(host_name: str, path: Path, fix_cmd: str) -> None:
+        try:
+            if path.parent.is_symlink() or path.is_symlink() or not path.is_file():
+                return
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            return
+        if is_stale_onboard_slash_text(text):
+            findings.append((host_name, path, fix_cmd))
+
+    if host in (None, "claude"):
+        _check_file(
+            "claude",
+            _slash_commands_dir_default() / "onboard.md",
+            "aelf setup",
+        )
+
+    host_specs: tuple[tuple[str, str, str, str, str], ...] = (
+        (
+            "antigravity",
+            "aelfrice.host_antigravity",
+            "resolve_antigravity_skills_dir",
+            "AntigravityHomeError",
+            "aelf setup --host antigravity",
+        ),
+        (
+            "codex",
+            "aelfrice.host_codex",
+            "resolve_agents_skills_dir",
+            "CodexHomeError",
+            "aelf setup --host codex",
+        ),
+    )
+    for host_name, mod_name, resolver_name, error_name, fix_cmd in host_specs:
+        if host not in (None, host_name):
+            continue
+        # Dynamic import avoids a setup <-> host_* static import cycle while
+        # keeping host path resolution single-sourced in the host modules.
+        host_mod = importlib.import_module(mod_name)
+        resolver = cast(Callable[[], Path], getattr(host_mod, resolver_name))
+        home_error = cast(type[Exception], getattr(host_mod, error_name))
+        try:
+            skills_dir = resolver()
+        except (home_error, OSError, ValueError):
+            # Unconfigured or inaccessible host home is reported by doctor.
+            continue
+        _check_file(host_name, skills_dir / "aelf-onboard" / "SKILL.md", fix_cmd)
+
+    return findings
 
 
 # --- internal helpers ---------------------------------------------------

@@ -7787,7 +7787,9 @@ def session_start(
     if host == "antigravity":
         sout = stdout if stdout is not None else sys.stdout
         buf = io.StringIO()
-        rc = _session_start_impl(stdin=stdin, stdout=buf, stderr=stderr)
+        rc = _session_start_impl(
+            stdin=stdin, stdout=buf, stderr=stderr, host="antigravity",
+        )
         banner = _pending_update_banner(host="antigravity")
         payload = format_antigravity_inject_steps(
             buf.getvalue(), user_markdown=banner or None
@@ -7800,7 +7802,7 @@ def session_start(
         buf = io.StringIO()
         tally = _SessionStartTally()
         rc = _session_start_impl(
-            stdin=stdin, stdout=buf, stderr=serr, tally=tally,
+            stdin=stdin, stdout=buf, stderr=serr, tally=tally, host="codex",
         )
         context = buf.getvalue()
         banner = _pending_update_banner(host="codex")
@@ -7837,7 +7839,9 @@ def session_start(
             )
         sout.write(codex_output)
         return rc
-    return _session_start_impl(stdin=stdin, stdout=stdout, stderr=stderr)
+    return _session_start_impl(
+        stdin=stdin, stdout=stdout, stderr=stderr, host=host,
+    )
 
 
 def _session_start_impl(
@@ -7846,6 +7850,7 @@ def _session_start_impl(
     stdout: IO[str] | None = None,
     stderr: IO[str] | None = None,
     tally: _SessionStartTally | None = None,
+    host: str | None = None,
 ) -> int:
     """Core SessionStart implementation writing raw context to `stdout`."""
     sin = stdin if stdin is not None else sys.stdin
@@ -7893,6 +7898,7 @@ def _session_start_impl(
         len(recap_line) + 1 if recap_line else 0
     ) - (len(lock_gap_line) + 1 if lock_gap_line else 0)
     home_config_line: str | None = None
+    stale_onboard_line: str | None = None
     try:
         # Drain stdin so the hook protocol is honored. We read the
         # session_id (audit cross-reference) and, on a post-compaction
@@ -7923,6 +7929,9 @@ def _session_start_impl(
             home_config_line = _ignored_home_config_line(payload.get(_CWD_KEY))
             if home_config_line:
                 payload_room -= len(home_config_line) + 1
+            stale_onboard_line = _stale_onboard_slash_line(host=host)
+            if stale_onboard_line:
+                payload_room = max(0, payload_room - (len(stale_onboard_line) + 1))
         # #1382: this fire is the epoch boundary — the event after which
         # earlier verbatim text can no longer be assumed present in the window.
         #
@@ -8071,6 +8080,12 @@ def _session_start_impl(
         except Exception:
             # never break SessionStart on a notice
             pass
+    if stale_onboard_line:
+        try:
+            print(stale_onboard_line, file=sout)
+        except Exception:
+            # never break SessionStart on a notice
+            pass
     if recap_enabled:
         try:
             if recap_line:
@@ -8096,6 +8111,26 @@ def _ignored_home_config_line(cwd: object) -> str | None:
 
         start = Path(cwd) if isinstance(cwd, str) and cwd else None
         return ignored_home_config_notice(start)
+    except Exception:  # noqa: BLE001 - non-blocking hook contract
+        return None
+
+
+def _stale_onboard_slash_line(host: str | None = None) -> str | None:
+    """One-line notice when the active host's /aelf:onboard file uses
+    pre-#2064 flags (#2065). Never raises."""
+    try:
+        from aelfrice.setup import stale_onboard_slash_files  # noqa: PLC0415
+
+        target_host = host if host in ("claude", "antigravity", "codex") else "claude"
+        stale = stale_onboard_slash_files(host=target_host)
+        if not stale:
+            return None
+        _, path, fix_cmd = stale[0]
+        return (
+            f"aelf-hook: stale /aelf:onboard file at {path} uses removed "
+            f"pre-v6 flags (--llm-classify or --emit-candidates without --yes); "
+            f"refresh with `{fix_cmd}`."
+        )
     except Exception:  # noqa: BLE001 - non-blocking hook contract
         return None
 

@@ -50,6 +50,7 @@ superseded, so the belief keeps that state only when the edge comes along.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -135,6 +136,7 @@ COPIED_KINDS: Final[tuple[str, ...]] = (
     "corroborations",
     "edges",
     "support_evidence",
+    "pair_labels",
 )
 
 # The scanner's file sources (`scanner.extract_filesystem`, `extract_ast`).
@@ -205,6 +207,13 @@ class _CorroborationRow:
 
 
 @dataclass(frozen=True)
+class _PairLabelRow:
+    pair_key: str
+    kind: str
+    labeled_at: str
+
+
+@dataclass(frozen=True)
 class _SourceRows:
     """The rows of the candidate beliefs, read once from the source."""
 
@@ -214,6 +223,7 @@ class _SourceRows:
     corroborations: list[_CorroborationRow]
     edges: list[Edge]
     evidence: list[SupportEvidence]
+    pair_labels: list[_PairLabelRow]
     superseders: dict[str, set[str]]
 
 
@@ -225,6 +235,7 @@ class _Plan:
     corroborations: list[_CorroborationRow]
     edges: list[Edge]
     evidence: list[SupportEvidence]
+    pair_labels: list[_PairLabelRow]
     skipped: dict[str, int]
 
     def counts(self) -> dict[str, int]:
@@ -235,6 +246,7 @@ class _Plan:
             "corroborations": len(self.corroborations),
             "edges": len(self.edges),
             "support_evidence": len(self.evidence),
+            "pair_labels": len(self.pair_labels),
         }
 
 
@@ -878,6 +890,29 @@ def _read_rows(conn: sqlite3.Connection, ids: set[str]) -> _SourceRows:
             (cand, cand),
         ).fetchall()
     ]
+    # Older stores created before #2064 lack `onboard_pair_labels`.
+    has_pair_labels = (
+        conn.execute(
+            "SELECT 1 FROM sqlite_master "
+            "WHERE type = 'table' AND name = 'onboard_pair_labels'"
+        ).fetchone()
+        is not None
+    )
+    wanted_hashes = {b.content_hash for b in beliefs.values()} | {
+        hashlib.sha256(b.content.encode("utf-8")).hexdigest()
+        for b in beliefs.values()
+    }
+    if has_pair_labels and wanted_hashes:
+        pair_labels = [
+            _PairLabelRow(str(r[0]), str(r[1]), str(r[2]))
+            for r in conn.execute(
+                "SELECT pair_key, kind, labeled_at FROM onboard_pair_labels "
+                "ORDER BY pair_key, kind",
+            ).fetchall()
+            if any(part in wanted_hashes for part in str(r[0]).split(":", 1))
+        ]
+    else:
+        pair_labels = []
     # Onboarding's edges are copied but not used, so they decide nothing.
     superseders: dict[str, set[str]] = {}
     for e in edges:
@@ -888,7 +923,7 @@ def _read_rows(conn: sqlite3.Connection, ids: set[str]) -> _SourceRows:
             superseders.setdefault(e.dst, set()).add(e.src)
     return _SourceRows(
         beliefs, documents, feedback, corroborations, edges, evidence,
-        superseders,
+        pair_labels, superseders,
     )
 
 
@@ -915,11 +950,17 @@ def _plan(
         endpoints.update((e.src, e.dst))
     for v in rows.evidence:
         endpoints.update((v.supporter_id, v.target_id))
+    pair_parts: set[str] = set()
+    for pl in rows.pair_labels:
+        lo, sep, hi = pl.pair_key.partition(":")
+        if sep:
+            pair_parts.add(lo)
+            pair_parts.add(hi)
     present_ids: set[str] = set()
     present_hashes: set[str] = set()
     if target is not None:
         present_ids, present_hashes = target.existing_belief_keys(
-            sorted(endpoints), [b.content_hash for b in beliefs],
+            sorted(endpoints), sorted({b.content_hash for b in beliefs} | pair_parts),
         )
     skipped = {reason: 0 for reason in TARGET_REASONS}
     copy: dict[str, Belief] = {}
@@ -951,6 +992,31 @@ def _plan(
     def lands(a: str, b: str) -> bool:
         return a != b and a in landed and b in landed and (a in copy or b in copy)
 
+    target_hashes = {b.content_hash for b in beliefs} | {
+        hashlib.sha256(b.content.encode("utf-8")).hexdigest()
+        for b in beliefs
+    }
+    copy_hashes = {b.content_hash for b in copy.values()} | {
+        hashlib.sha256(b.content.encode("utf-8")).hexdigest()
+        for b in copy.values()
+    }
+    landed_hashes = copy_hashes | present_hashes
+    existing_labels: set[tuple[str, str]] = (
+        target.list_onboard_pair_labels() if target is not None else set()
+    )
+
+    def pair_lands(pl: _PairLabelRow) -> bool:
+        lo, sep, hi = pl.pair_key.partition(":")
+        if not sep:
+            return False
+        return (
+            lo != hi
+            and lo in landed_hashes
+            and hi in landed_hashes
+            and (lo in target_hashes or hi in target_hashes)
+            and (pl.pair_key, pl.kind) not in existing_labels
+        )
+
     return _Plan(
         beliefs=[copy[bid] for bid in sorted(copy)],
         documents=[d for d in rows.documents if d.belief_id in copy],
@@ -966,6 +1032,7 @@ def _plan(
             if lands(v.supporter_id, v.target_id)
             and not _evidence_present(target, v)
         ],
+        pair_labels=[pl for pl in rows.pair_labels if pair_lands(pl)],
         skipped=skipped,
     )
 
@@ -1008,6 +1075,12 @@ def _write(target: MemoryStore, plan: _Plan) -> dict[str, int]:
             matched_span=v.matched_span, applied=v.applied, ts=v.created_at,
         )
     )
+    if plan.pair_labels:
+        by_ts: dict[str, list[tuple[str, str]]] = {}
+        for pl in plan.pair_labels:
+            by_ts.setdefault(pl.labeled_at, []).append((pl.pair_key, pl.kind))
+        for ts, items in sorted(by_ts.items()):
+            target.record_onboard_pair_labels(items, ts)
     counts = plan.counts()
     counts["edges"] = edges
     counts["support_evidence"] = evidence
@@ -1233,6 +1306,7 @@ _LABELS: Final[dict[str, str]] = {
     SKIP_RETIRED: "retired",
     SKIP_SUPERSEDED: "superseded",
     "support_evidence": "support evidence",
+    "pair_labels": "pair labels",
 }
 
 

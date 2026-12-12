@@ -79,6 +79,7 @@ __all__ = [
     "OnboardEstimate",
     "OnboardPair",
     "OnboardSentence",
+    "PoolItem",
     "StartOnboardResult",
     "AcceptOnboardResult",
     "OnboardCheckResult",
@@ -418,7 +419,7 @@ def _parse_iso_timestamp(ts: str | None) -> datetime | None:
 
 
 @dataclass(frozen=True)
-class _PoolItem:
+class PoolItem:
     """One pair end: a pending sentence (`ref` is its index) or a stored,
     unlocked, active belief from the same corpus (`ref` is its id)."""
 
@@ -431,7 +432,7 @@ class _PoolItem:
 @dataclass
 class _Pool:
     pending: list[OnboardSentence]
-    stored: list[_PoolItem]
+    stored: list[PoolItem]
     n_already_present: int
     n_already_rejected: int
 
@@ -485,7 +486,7 @@ def _scan_pool(
             ):
                 seen_stored.add(present.id)
                 pool.stored.append(
-                    _PoolItem(
+                    PoolItem(
                         present.id,
                         present.content,
                         c.source,
@@ -519,7 +520,7 @@ def _source_key(source: str) -> str:
 
 
 def select_candidate_pairs(
-    items: list[_PoolItem], labeled: set[str]
+    items: list[PoolItem], labeled: set[str]
 ) -> list[OnboardPair]:
     """The pairs to hand out for edge labeling, by the rule above.
 
@@ -586,7 +587,7 @@ def select_candidate_pairs(
 
 def _pool_pairs(store: "MemoryStore", pool: _Pool) -> list[OnboardPair]:
     items = [
-        _PoolItem(s.index, s.text, s.source, commit_date=s.commit_date)
+        PoolItem(s.index, s.text, s.source, commit_date=s.commit_date)
         for s in pool.pending
     ] + pool.stored
     return select_candidate_pairs(items, store.list_onboard_pair_label_keys())
@@ -820,24 +821,26 @@ def start_onboard_session(
         ]
     )
     pairs_json = json.dumps([[p.src, p.dst] for p in pairs])
-    # The count only grows unless a session row was deleted; step past
-    # an id that is taken, which keeps the choice deterministic.
-    n = store.count_onboard_sessions()
-    session_id = _session_id_for(recorded_root, candidates_json, pairs_json, n)
-    while store.get_onboard_session(session_id) is not None:
-        n += 1
+    # Count and insert inside BEGIN IMMEDIATE so concurrent --emit-candidates
+    # runs on one store cannot read the same session count and collide on
+    # session_id (#2065).
+    with store.transaction(immediate=True):
+        n = store.count_onboard_sessions()
         session_id = _session_id_for(recorded_root, candidates_json, pairs_json, n)
-    store.insert_onboard_session(
-        OnboardSession(
-            session_id=session_id,
-            repo_path=recorded_root,
-            state=ONBOARD_STATE_PENDING,
-            candidates_json=candidates_json,
-            created_at=timestamp,
-            completed_at=None,
-            pairs_json=pairs_json,
+        while store.get_onboard_session(session_id) is not None:
+            n += 1
+            session_id = _session_id_for(recorded_root, candidates_json, pairs_json, n)
+        store.insert_onboard_session(
+            OnboardSession(
+                session_id=session_id,
+                repo_path=recorded_root,
+                state=ONBOARD_STATE_PENDING,
+                candidates_json=candidates_json,
+                created_at=timestamp,
+                completed_at=None,
+                pairs_json=pairs_json,
+            )
         )
-    )
     return StartOnboardResult(
         session_id=session_id,
         sentences=pending_sentences,

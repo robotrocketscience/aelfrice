@@ -571,19 +571,19 @@ def test_select_candidate_pairs_orients_by_chronology_and_emits_metadata() -> No
     """#2096: strict timestamp difference orients newer->older and emits dates/sources;
     tied or missing timestamps preserve deterministic order without inventing order."""
     from aelfrice.classification import (
-        _PoolItem,  # pyright: ignore[reportPrivateUsage]
+        PoolItem,
         select_candidate_pairs,
     )
 
     # Chronological difference: item at index 1 is strictly newer than item at index 0,
     # regardless of content_hash order.
-    older = _PoolItem(
+    older = PoolItem(
         ref=0,
         text="Frobnicator persistence originally used sqlite storage engine.",
         source="transcript:session.jsonl",
         commit_date="2026-01-01T00:00:00Z",
     )
-    newer = _PoolItem(
+    newer = PoolItem(
         ref=1,
         text="Frobnicator persistence later migrated to postgres storage engine.",
         source="transcript:session.jsonl",
@@ -600,13 +600,13 @@ def test_select_candidate_pairs_orients_by_chronology_and_emits_metadata() -> No
         assert p.dst_source == "transcript:session.jsonl"
 
     # Tied timestamps: emitted metadata exposes the tie (src_date == dst_date).
-    tie_a = _PoolItem(
+    tie_a = PoolItem(
         ref=0,
         text="Frobnicator persistence originally used sqlite storage engine.",
         source="doc:README.md:p0",
         commit_date="2026-03-01T00:00:00Z",
     )
-    tie_b = _PoolItem(
+    tie_b = PoolItem(
         ref=1,
         text="Frobnicator persistence later migrated to postgres storage engine.",
         source="doc:README.md:p1",
@@ -619,7 +619,7 @@ def test_select_candidate_pairs_orients_by_chronology_and_emits_metadata() -> No
     assert {tp.src_source, tp.dst_source} == {"doc:README.md:p0", "doc:README.md:p1"}
 
     # Missing timestamp on one or both ends: emitted metadata exposes None.
-    undated = _PoolItem(
+    undated = PoolItem(
         ref=2,
         text="Frobnicator persistence also supports memory storage engine.",
         source="doc:README.md:p2",

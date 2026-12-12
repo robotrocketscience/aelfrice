@@ -1316,7 +1316,7 @@ def test_apply_copies_beliefs_with_their_rows_and_both_end_edges(
     target = _only_target(report)
     assert target["copied"] == {
         "beliefs": 2, "documents": 2, "feedback": 1, "corroborations": 1,
-        "edges": 2, "support_evidence": 1,
+        "edges": 2, "support_evidence": 1, "pair_labels": 0,
     }
     got = _rows(_target_path(repo))
     assert {r[0] for r in got["beliefs"]} == {a1, a2, "present00000001"}
