@@ -52,7 +52,10 @@ import os
 import sys
 import traceback
 from collections.abc import Sequence
-from typing import IO, Final, cast
+from typing import IO, TYPE_CHECKING, Final, cast
+
+if TYPE_CHECKING:
+    from aelfrice.models import Belief
 
 from aelfrice import feature_sites
 from aelfrice.env_names import ENV_AGENT_CONTEXT as ENV_AGENT_CONTEXT
@@ -180,6 +183,21 @@ def _build_block(hits: list[object]) -> str:
     lines.extend(_manifest_block_lines(manifest_lines))
     lines.append(WORKER_CONTEXT_CLOSE_TAG)
     return "\n".join(lines)
+
+
+def agent_context_belief_cost(b: Belief) -> int:
+    """Pack cost of one belief in the worker-context line shape (#1547).
+
+    ``_build_block`` renders each belief through ``hook._split_belief_lines``
+    (``<belief ...>`` lines capped at ``BELIEF_CONTENT_CHAR_CAP`` and
+    ``lock_manifest_line`` entries for reference-tier locks), which is the
+    same line currency ``hook._ups_belief_line_cost`` prices. Exposed for
+    callers and tests passing ``belief_cost_fn`` for this renderer;
+    ``_do_inject`` itself became locks-only in #1949 via ``l0_lock_set``.
+    """
+    from aelfrice.hook import _ups_belief_line_cost  # noqa: PLC0415  # pyright: ignore[reportPrivateUsage]
+
+    return _ups_belief_line_cost(b)
 
 
 def _emit(

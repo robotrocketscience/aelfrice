@@ -43,6 +43,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import (
     IO,
+    TYPE_CHECKING,
     Any,
     Callable,
     Final,
@@ -53,6 +54,9 @@ from typing import (
     Sequence,
     cast,
 )
+
+if TYPE_CHECKING:
+    from aelfrice.working_state import WorkingState
 
 # Deliberately outside the guarded block below: `config_discovery` is
 # stdlib-only and imports nothing from `aelfrice`, so it cannot be the
@@ -7590,6 +7594,7 @@ def _rebuild_and_format(
     bound_locks: bool = False,
     exclude_lock_ids: Iterable[str] = (),
     room_chars: int | None = None,
+    working_state: WorkingState | None = None,
 ) -> str:
     """Open the store and run the v1.4 rebuild.
 
@@ -7620,6 +7625,8 @@ def _rebuild_and_format(
         extra_kwargs["exclude_lock_ids"] = excluded
     if room_chars is not None:
         extra_kwargs["room_chars"] = max(0, room_chars)
+    if working_state is not None:
+        extra_kwargs["working_state"] = working_state
     try:
         return cast("str", _lazy("rebuild_v14")(
             recent,
@@ -7674,6 +7681,15 @@ def _build_rebuild_block_from_payload(
         if exclude_lock_ids is not None
         else (ctx_excluded if ctx_excluded is not None else ())
     )
+    from aelfrice.working_state import (  # noqa: PLC0415
+        WorkingState,
+        project_working_state,
+    )
+
+    try:
+        working_state = project_working_state(cwd, recent)
+    except Exception:  # noqa: BLE001 -- hook contract: never raise
+        working_state = WorkingState()
     return _rebuild_and_format(
         recent,
         config.token_budget,
@@ -7684,6 +7700,7 @@ def _build_rebuild_block_from_payload(
         rendered_line_budget=True,
         bound_locks=True,
         exclude_lock_ids=excluded,
+        working_state=working_state,
     )
 
 

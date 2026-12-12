@@ -2347,9 +2347,21 @@ def _cmd_rebuild(args: argparse.Namespace, out: object) -> int:
         else:
             recent = []
 
+    from aelfrice.working_state import (  # noqa: PLC0415
+        WorkingState,
+        project_working_state,
+    )
+
+    try:
+        working_state = project_working_state(Path.cwd(), recent)
+    except Exception:  # noqa: BLE001 -- fail-soft matching hook contract
+        working_state = WorkingState()
+
     store = _open_store()
     try:
-        block = rebuild_v14(recent, store, token_budget=budget)
+        block = rebuild_v14(
+            recent, store, token_budget=budget, working_state=working_state,
+        )
     finally:
         store.close()
     print(block, file=out, end="")  # type: ignore[arg-type]

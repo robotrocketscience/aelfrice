@@ -324,3 +324,112 @@ def test_session_scoped_belief_floored_increments_count(tmp_path: Path) -> None:
     assert s1_candidate["decision"] == "dropped"
     assert isinstance(s1_candidate["reason"], str)
     assert s1_candidate["reason"].startswith("below_floor_session")
+
+
+def test_four_token_query_floors_common_widget_hits_same_as_single_token(
+    tmp_path: Path,
+) -> None:
+    """#1890 regression: a >3-token query whose common term falls outside the
+    rarest-3 FTS5 trim must still floor L1 keyword hits identically to the
+    1-token query instead of assigning bm25_normalized=1.0."""
+    texts = ["the widget config lives in the toml file"]
+    texts += [f"widget note number {i} about assorted things" for i in range(1, 31)]
+    texts += [
+        "quokka habitat survey results",
+        "narwhal tusk measurement log",
+        "axolotl tank temperature record",
+    ]
+    store = _seed(
+        tmp_path / "m.db",
+        [_mk(f"b{i:03d}", t) for i, t in enumerate(texts)],
+    )
+    try:
+        results: dict[str, list[dict[str, object]]] = {}
+        for q in ("widget quokka narwhal axolotl", "widget"):
+            log = tmp_path / f"rebuild_{len(q.split())}.jsonl"
+            rebuild_v14(
+                [RecentTurn(role="user", text=q, session_id=None)],
+                store,
+                floor_l1=DEFAULT_FLOOR_L1,
+                rebuild_log_path=log,
+                rebuild_log_enabled=True,
+                user_locks=(),
+            )
+            cands = json.loads(log.read_text(encoding="utf-8").splitlines()[-1])[
+                "candidates"
+            ]
+            results[q] = cands
+    finally:
+        store.close()
+
+    rare_ids = {"b031", "b032", "b033"}
+    widget_4 = [
+        c for c in results["widget quokka narwhal axolotl"]
+        if c["belief_id"] not in rare_ids
+    ]
+    widget_1 = [
+        c for c in results["widget"]
+        if c["belief_id"] not in rare_ids
+    ]
+    assert len(widget_1) == 31
+    assert len(widget_4) == 31
+    for label, group in (("4-token", widget_4), ("1-token", widget_1)):
+        assert sum(
+            1 for c in group if c["scores"]["bm25"] is not None  # type: ignore[index]
+        ) == 31, label
+        assert sum(
+            1 for c in group
+            if isinstance(c.get("reason"), str)
+            and c["reason"].startswith("below_floor_l1")
+        ) == 31, label
+        assert sum(1 for c in group if c["decision"] == "packed") == 0, label
+
+    b000_4 = next(c for c in widget_4 if c["belief_id"] == "b000")
+    b000_1 = next(c for c in widget_1 if c["belief_id"] == "b000")
+    assert b000_4["scores"]["final"] == b000_1["scores"]["final"]  # type: ignore[index]
+    assert float(b000_4["scores"]["final"]) < 1e-4  # type: ignore[arg-type,index]
+
+    rare_4 = [
+        c for c in results["widget quokka narwhal axolotl"]
+        if c["belief_id"] in rare_ids
+    ]
+    assert {c["belief_id"] for c in rare_4 if c["decision"] == "packed"} == rare_ids
+
+
+def test_four_token_query_keeps_off_fts5_session_candidate_at_unit_bm25(
+    tmp_path: Path,
+) -> None:
+    """Off-FTS5 session-scoped candidates still receive `bm25=None` ->
+    `bm25_normalized=1.0` even when the query has >3 tokens (#1890)."""
+    sid = "sess-off-fts5"
+    store = MemoryStore(str(tmp_path / "m.db"))
+    try:
+        for i in range(4):
+            store.insert_belief(_mk(f"b{i:03d}", f"rare{i} vocabulary anchor"))
+        store.insert_belief(_mk("S1", "completely unrelated session memory"))
+        store._conn.execute(  # pyright: ignore[reportPrivateUsage]
+            "UPDATE beliefs SET session_id = ? WHERE id = ?",
+            (sid, "S1"),
+        )
+        store._conn.commit()  # pyright: ignore[reportPrivateUsage]
+        log = tmp_path / "rebuild.jsonl"
+        block = rebuild_v14(
+            [RecentTurn(
+                role="user",
+                text="rare0 rare1 rare2 rare3",
+                session_id=sid,
+            )],
+            store,
+            floor_session=DEFAULT_FLOOR_SESSION,
+            floor_l1=DEFAULT_FLOOR_L1,
+            rebuild_log_path=log,
+            rebuild_log_enabled=True,
+            user_locks=(),
+        )
+    finally:
+        store.close()
+    assert 'id="S1"' in block
+    cands = json.loads(log.read_text(encoding="utf-8").splitlines()[-1])["candidates"]
+    s1 = next(c for c in cands if c["belief_id"] == "S1")
+    assert s1["scores"]["bm25"] is None
+    assert s1["decision"] == "packed"

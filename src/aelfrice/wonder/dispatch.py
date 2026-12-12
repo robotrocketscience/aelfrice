@@ -20,6 +20,7 @@ LLM calls, no randomness, no filesystem writes.
 """
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass, field
 
@@ -29,6 +30,7 @@ from aelfrice.models import (
     ORIGIN_AGENT_REMEMBERED,
     Belief,
 )
+from aelfrice.render_cost import chars_to_tokens
 from aelfrice.retrieval import retrieve
 from aelfrice.store import MemoryStore
 
@@ -168,6 +170,17 @@ def _belief_summary(b: Belief) -> dict[str, object]:
     }
 
 
+def _belief_summary_cost(b: Belief) -> int:
+    """Pack cost of one belief in the JSON summary shape this lane emits (#1547).
+
+    Passed to :func:`aelfrice.retrieval.retrieve` as ``belief_cost_fn`` so
+    ``analyze_gaps`` charges the full verbatim ``_belief_summary(b)``
+    payload serialized by :meth:`GapAnalysis.to_dict` rather than a
+    compressed headline that this path never emits.
+    """
+    return chars_to_tokens(len(json.dumps(_belief_summary(b))))
+
+
 def _unresolved_contradicts(
     store: MemoryStore, candidate_ids: list[str]
 ) -> list[tuple[str, str]]:
@@ -229,6 +242,7 @@ def analyze_gaps(
                 # #1681: gap analysis reads this store's graph, and a
                 # user lock has no node in it.
                 user_locks=(),
+                belief_cost_fn=_belief_summary_cost,
             )
         )
 

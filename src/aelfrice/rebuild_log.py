@@ -698,6 +698,7 @@ def _build_rebuild_log_record(
     candidates: list[dict[str, object]],
     pack_summary: dict[str, int],
     scored_query: str | None = None,
+    working_state_built: bool | None = None,
 ) -> dict[str, object]:
     """Build one Layer-1 rebuild-log row.
 
@@ -736,6 +737,7 @@ def _build_rebuild_log_record(
         },
         "candidates": candidates,
         "pack_summary": pack_summary,
+        "working_state_built": working_state_built,
     }
 
 

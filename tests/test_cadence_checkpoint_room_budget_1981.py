@@ -497,6 +497,8 @@ def test_stop_side_and_post_compaction_keep_unbounded_behavior(
     assert "turn 00 " in compact_body
     assert "turn 49 " in compact_body
 
+    from aelfrice.working_state import project_working_state
+
     recent = [RecentTurn(role=t["role"], text=t["text"], session_id=sid) for t in turns]
     store2 = MemoryStore(str(db))
     try:
@@ -512,6 +514,7 @@ def test_stop_side_and_post_compaction_keep_unbounded_behavior(
             token_budget=DEFAULT_REBUILDER_TOKEN_BUDGET,
             rendered_line_budget=True,
             bound_locks=True,
+            working_state=project_working_state(cwd, recent),
         )
     finally:
         store2.close()

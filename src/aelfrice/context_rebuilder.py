@@ -348,6 +348,11 @@ def rebuild_v14(
         else locked
     )
 
+    session_hits: list[Belief] = _session_scoped_hits(
+        store, sid, exclude_ids=locked_ids,
+    )
+    session_ids: set[str] = {b.id for b in session_hits}
+
     # retrieve() returns L0 + L2.5 + L1 in that order. We already
     # have L0 from list_locked_beliefs(); we'll rebuild the
     # composite ourselves so we can interleave session-scoped
@@ -355,7 +360,7 @@ def rebuild_v14(
     def _belief_cost(b: Belief) -> int:
         if b.id in excluded_locks:
             return 0
-        return _rendered_belief_tokens(b, session_scoped=False)
+        return _rendered_belief_tokens(b, session_scoped=(b.id in session_ids))
 
     belief_cost_fn: Callable[[Belief], int] | None = (
         _belief_cost if rendered_line_budget else None
@@ -378,16 +383,17 @@ def rebuild_v14(
         b for b in retrieved if b.id not in locked_ids
     ]
 
-    session_hits: list[Belief] = _session_scoped_hits(
-        store, sid, exclude_ids=locked_ids,
-    )
-    session_ids: set[str] = {b.id for b in session_hits}
-
     # v1.7 (#289 / #364): per-lane composite-score floor. Pull bm25_raw
-    # for every candidate via one extra FTS5 call; off-FTS5 candidates
-    # (entity-only, BFS, session-only) score with bm25_normalized=1.0
-    # so the floor decision rests on posterior_mean alone for them.
-    bm25_lookup: dict[str, float] = _bm25_lookup_for_query(store, query)
+    # for every candidate via FTS5, including a full-OR fallback for
+    # candidates missed by the rarest-3 trim or FLOOR_SCORED_QUERY_LIMIT
+    # (#1890). Off-FTS5 candidates (entity-only, BFS, session-only) still
+    # score with bm25_normalized=1.0 so the floor decision rests on
+    # posterior_mean alone for them.
+    bm25_lookup: dict[str, float] = _bm25_lookup_for_query(
+        store,
+        query,
+        candidate_ids=[b.id for b in (*session_hits, *non_locked_hits)],
+    )
 
     def _score_for(b: Belief) -> tuple[float, float | None]:
         bm25_raw = bm25_lookup.get(b.id)
@@ -660,11 +666,12 @@ def rebuild_v14(
             }
         )
 
+    has_working_state = working_state is not None and not working_state.is_empty()
     if (
         rebuild_log_enabled
         and not _rebuild_log_disabled_via_env()
         and rebuild_log_path is not None
-        and log_candidates
+        and (log_candidates or has_working_state)
     ):
         n_packed = sum(
             1 for c in log_candidates if c["decision"] == "packed"
@@ -686,6 +693,7 @@ def rebuild_v14(
             # The post-transform string handed to retrieve() above, not a
             # re-derivation (#1405).
             scored_query=query,
+            working_state_built=has_working_state,
         )
         _append_rebuild_log_record(rebuild_log_path, record)
 
@@ -700,7 +708,6 @@ def rebuild_v14(
     # signal (state-of-work, not retrieval). When there are no belief
     # hits but working-state has content, still emit — the rebuild
     # block becomes "no beliefs to surface, here's where you were."
-    has_working_state = working_state is not None and not working_state.is_empty()
     if (
         not out
         and not omitted_lock_ids
@@ -897,15 +904,20 @@ def floor_composite_score(
 
 
 def _bm25_lookup_for_query(
-    store: MemoryStore, query: str,
+    store: MemoryStore,
+    query: str,
+    *,
+    candidate_ids: Sequence[str] | None = None,
 ) -> dict[str, float]:
     """Return `{belief_id: bm25_raw}` for the query.
 
     Used to score floor candidates against the same BM25 raw values
-    SQLite would return inside `retrieve()`. Off-FTS5 candidates
-    (entity index, BFS expansion, session-scoped) are absent from
-    the dict — callers should treat absence as "no FTS5 signal" and
-    pass `None` to `floor_composite_score`.
+    SQLite would return inside `retrieve()`. For candidates missed by
+    the rarest-3 FTS5 lookup or `FLOOR_SCORED_QUERY_LIMIT`, runs a
+    full-OR FTS5 rescore restricted to those candidate ids (#1890).
+    Off-FTS5 candidates (entity index, BFS expansion, session-scoped)
+    remain absent from the dict — callers treat absence as "no FTS5
+    signal" and pass `None` to `floor_composite_score`.
 
     Empty / whitespace-only query: returns `{}`.
     """
@@ -918,7 +930,20 @@ def _bm25_lookup_for_query(
     except Exception:  # pyright: ignore[reportBroadException]
         # Floor must never block rebuild on a transient store error.
         return {}
-    return {b.id: bm25_raw for b, bm25_raw in scored}
+    lookup = {b.id: bm25_raw for b, bm25_raw in scored}
+    if candidate_ids:
+        missing = [bid for bid in candidate_ids if bid not in lookup]
+        if missing:
+            unique_tokens = list(dict.fromkeys(t for t in query.split() if t))
+            if len(unique_tokens) > 3 or len(scored) >= FLOOR_SCORED_QUERY_LIMIT:
+                try:
+                    lookup.update(
+                        store.score_beliefs_fts5_for_ids(query, missing),
+                    )
+                except Exception:  # pyright: ignore[reportBroadException]
+                    # Floor must never block rebuild on a transient store error.
+                    return lookup
+    return lookup
 
 
 

@@ -1764,6 +1764,17 @@
         "old": "        if is_noise(c.text, noise_cfg):\n            continue",
         "new": "        if False:\n            continue"
       }
+    },
+    {
+      "id": "L82-fix-rebuilder-working-state-floor-and-cost-1889-1890-1547",
+      "source": "CHANGELOG/unreleased/fix-rebuilder-working-state-floor-and-cost-1889-1890-1547.md",
+      "claim": "The context rebuilder now receives project_working_state(cwd, recent) on both SessionStart (source == \"compact\", behind trigger-mode gating) and aelf rebuild and records working_state_built in rebuild_log (#1889), rescores L1 candidates missed by the rarest-3 FTS5 lookup via MemoryStore.score_beliefs_fts5_for_ids while leaving off-FTS5 candidates at unit BM25 (#1890), and aligns belief_cost_fn across context_rebuilder.rebuild_v14 (including session_scoped=\"true\"), wonder.dispatch.analyze_gaps (_belief_summary_cost), and hook_agent_context.agent_context_belief_cost with each path's emitted tokens (#1547).",
+      "test": "tests/test_rebuilder_working_state_and_cost_1889_1547.py::test_session_start_compact_emits_working_state_and_logs_flag",
+      "mutant": {
+        "file": "src/aelfrice/hook.py",
+        "old": "    if working_state is not None:\n        extra_kwargs[\"working_state\"] = working_state",
+        "new": "    if False and working_state is not None:\n        extra_kwargs[\"working_state\"] = working_state"
+      }
     }
   ],
   "non_claims": [

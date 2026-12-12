@@ -5641,6 +5641,44 @@ class MemoryStore:
             out.append((_row_to_belief(r), score))
         return out
 
+    def score_beliefs_fts5_for_ids(
+        self, query: str, belief_ids: Sequence[str],
+    ) -> dict[str, float]:
+        """Return `{belief_id: bm25_score}` over the full disjunctive query (#1890).
+
+        Unlike `search_beliefs_scored`, which trims the MATCH expression to the
+        rarest `_FTS5_RAREST_TERMS` tokens, this probes every unique query token
+        restricted to `belief_ids`. Used by the context rebuilder's floor so
+        L1 keyword hits on common terms receive the same FTS5 BM25 score as
+        1-token queries instead of falling back to `None -> 1.0`. Off-FTS5
+        candidates remain absent from the returned dict.
+        """
+        unique_ids = list(dict.fromkeys(bid for bid in belief_ids if bid))
+        if not unique_ids:
+            return {}
+        tokens = list(dict.fromkeys(t for t in query.split() if t))
+        if not tokens:
+            return {}
+        escaped = " OR ".join(_quote_fts5_token(t) for t in tokens)
+        out: dict[str, float] = {}
+        chunk_size = 500
+        for start in range(0, len(unique_ids), chunk_size):
+            chunk = unique_ids[start : start + chunk_size]
+            placeholders = ",".join("?" for _ in chunk)
+            cur = self._conn.execute(
+                "SELECT b.id, bm25(beliefs_fts) AS bm25_score "
+                "FROM beliefs b JOIN beliefs_fts f ON f.id = b.id "
+                f"WHERE beliefs_fts MATCH ? AND b.id IN ({placeholders}) "
+                "AND b.valid_to IS NULL",
+                (escaped, *chunk),
+            )
+            for r in cur.fetchall():
+                score_obj = r["bm25_score"]
+                out[str(r["id"])] = (
+                    float(score_obj) if score_obj is not None else 0.0
+                )
+        return out
+
     # --- #1176 exploration slots -----------------------------------------
 
     def _exploration_project_context_sql(
