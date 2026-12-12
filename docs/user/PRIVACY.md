@@ -177,9 +177,9 @@ Inline code and URLs that aelfrice keeps are part of the belief. You can search 
 
 The rule covers sentences from your prompts and nothing else. The commit hook stores nothing now. A store from an earlier release can hold beliefs and edges that its commit hook stored from commit messages without the rule, and each such edge keeps about 80 characters of the message as written. The transcript log, `turns.jsonl`, holds each prompt as you typed it, and an edge between two turns of a session keeps the start of the earlier prompt as you typed it.
 
-To remove a stored secret, run `aelf delete <id>`, or `aelf delete --user <id>` for a user lock. The confirmation prompt shows the id, the origin, and the creation date, never the text ([#1946](https://github.com/robotrocketscience/aelfrice/issues/1946)). The delete removes the belief and clears the text of its own ingest log rows, each row once no belief that row derived exists. A cleared row keeps the text's sha256 and the time the text was cleared. A row that also derived a belief that still exists keeps its text. `aelf retire` keeps the text, so that `aelf restore` can bring the belief back; for a user lock, `aelf retire --user` and `aelf restore --user` do the same in the user store.
+To remove a stored secret, run `aelf delete <id>`, or `aelf delete --user <id>` for a user lock. The confirmation prompt shows the id, the origin, and the creation date, never the text ([#1946](https://github.com/robotrocketscience/aelfrice/issues/1946)). The delete removes the belief and clears the text of its own ingest log rows, each row once no belief that row derived exists. A cleared row keeps the text's sha256 and the time the text was cleared. A row that also derived a belief that still exists keeps its text. When no remaining belief still contains the text (including as part of a longer belief), the delete also removes copies from neighbor log rows (`derived_from.prior_text`, dropping the deleted edge from `derived_edge_ids`) and from edge `anchor_text`, invalidates the `memory.db.bm25f` search sidecar ([#1984](https://github.com/robotrocketscience/aelfrice/issues/1984)), enables `PRAGMA secure_delete = ON`, rebuilds the FTS5 index, vacuums freed pages, and checkpoints the WAL so no copy stays in the store file bytes ([#1961](https://github.com/robotrocketscience/aelfrice/issues/1961)). On writable open, a one-time pass clears log rows left by deletes made before #1946 and scrubs their copies the same way, while leaving rows whose ids were merged away by #219 content-hash deduplication intact. `aelf retire` keeps the text, so that `aelf restore` can bring the belief back; for a user lock, `aelf retire --user` and `aelf restore --user` do the same in the user store.
 
-A delete changes only the store file in place. A backup or other copy of the store file made before the delete keeps the text, and so does any terminal or transcript that showed it. These logs keep it too, and a delete doesn't touch them:
+A delete changes only the store file (and invalidates its `.bm25f` sidecar) in place. A backup or other copy of the store file made before the delete keeps the text, and so does any terminal or transcript that showed it. These logs keep it too, and a delete doesn't touch them:
 
 - `turns.jsonl` holds each prompt as you typed it.
 - `feed.jsonl` holds the first 120 characters of each lock.
@@ -188,13 +188,7 @@ A delete changes only the store file in place. A backup or other copy of the sto
 
 These logs sit next to the repository store that wrote them. For a user lock, they sit next to each repository store that locked or injected it, not in the user store's folder.
 
-Inside the store, a delete can also leave the text in these places:
-
-- A copy in the next sentence's log row, as `derived_from.prior_text`. Ingest writes that copy only when short fragments that aren't stored as beliefs sit between the two sentences.
-- Anchor text on edges. The edge from a later turn keeps the start of the earlier turn as its anchor, even when the deleted sentence's belief is neither end of that edge.
-- Log rows from deletes made before this release. Those rows keep their text, and `aelf doctor --replay` can print it in its drift examples.
-- The full-text search index and unused space inside the store file's pages, until SQLite reuses that space ([#1961](https://github.com/robotrocketscience/aelfrice/issues/1961)).
-- The search sidecar `memory.db.bm25f`, which keeps the text's search terms until a command or hook that can write the store rebuilds it.
+Inside the store, a delete keeps the text only when a remaining active or retired belief still holds or contains it (a shared log row that also derived a remaining belief, or text contained in a remaining belief, including as part of a longer belief). When no remaining belief contains the text, no copy stays in `ingest_log`, `edges.anchor_text`, `beliefs_fts_data`, `memory.db.bm25f`, or freed store pages.
 
 ## Batch ingest of historical sessions
 

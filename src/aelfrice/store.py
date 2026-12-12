@@ -21,6 +21,7 @@ import sqlite3
 from collections import deque
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import (
     TYPE_CHECKING,
     Callable,
@@ -43,6 +44,7 @@ if TYPE_CHECKING:
     from aelfrice.doc_linker_types import DocAnchor
 
 from aelfrice.models import (
+    ANCHOR_TEXT_MAX_LEN,
     AUTO_WONDER_GENERATOR_FAMILY,
     BELIEF_SCOPE_PROJECT,
     BELIEF_SPECULATIVE,
@@ -74,6 +76,7 @@ from aelfrice.models import (
     FEEDBACK_SOURCE_REASSERT_REVIVE,
     ORIGIN_SPECULATIVE,
     ORIGIN_USER_TRANSCRIPT,
+    INGEST_SOURCE_GIT,
     INGEST_SOURCE_KINDS,
     INGEST_SOURCE_LEGACY_UNKNOWN,
     INGEST_SOURCE_TRANSCRIPT,
@@ -297,6 +300,179 @@ def analyze_supersession_graph(
 # key as a literal, which a test pins to this one.
 INGEST_META_PURGED_AT: Final[str] = "purged_at"
 INGEST_META_PURGED_SHA256: Final[str] = "raw_text_sha256"
+
+_SCRUBBER_AUTOMATON_THRESHOLD: Final[int] = 8
+
+
+class _StringScrubber:
+    """Linear-time multi-pattern substring matcher and redactor (#1984)."""
+
+    def __init__(self, patterns: Sequence[str]) -> None:
+        unique: list[str] = []
+        seen: set[str] = set()
+        for pat in patterns:
+            if pat and pat not in seen:
+                seen.add(pat)
+                unique.append(pat)
+        self._patterns: tuple[str, ...] = tuple(unique)
+        self._long_patterns: tuple[str, ...] = tuple(
+            p for p in unique if len(p) > ANCHOR_TEXT_MAX_LEN
+        )
+        self._use_automaton: bool = len(unique) > _SCRUBBER_AUTOMATON_THRESHOLD
+        self._goto: list[dict[str, int]] = []
+        self._fail: list[int] = []
+        self._out: list[list[int]] = []
+        if self._use_automaton:
+            self._build_automaton()
+
+    def _build_automaton(self) -> None:
+        goto: list[dict[str, int]] = [{}]
+        fail: list[int] = [0]
+        out: list[list[int]] = [[]]
+        for idx, pat in enumerate(self._patterns):
+            state = 0
+            for ch in pat:
+                nxt = goto[state].get(ch)
+                if nxt is None:
+                    nxt = len(goto)
+                    goto[state][ch] = nxt
+                    goto.append({})
+                    fail.append(0)
+                    out.append([])
+                state = nxt
+            out[state].append(idx)
+
+        q: deque[int] = deque()
+        for nxt in goto[0].values():
+            fail[nxt] = 0
+            q.append(nxt)
+        while q:
+            u = q.popleft()
+            for ch, v in goto[u].items():
+                f = fail[u]
+                while f != 0 and ch not in goto[f]:
+                    f = fail[f]
+                fail[v] = goto[f].get(ch, 0)
+                if out[fail[v]]:
+                    out[v].extend(out[fail[v]])
+                q.append(v)
+
+        self._goto = goto
+        self._fail = fail
+        self._out = out
+
+    def matched_texts(self, texts: Iterable[str]) -> set[str]:
+        """Return all patterns that appear as a substring in `texts`."""
+        if not self._patterns:
+            return set()
+        matched_ids: set[int] = set()
+        total = len(self._patterns)
+        if not self._use_automaton:
+            remaining = set(range(total))
+            for text in texts:
+                if not remaining:
+                    break
+                for idx in list(remaining):
+                    if self._patterns[idx] in text:
+                        matched_ids.add(idx)
+                        remaining.remove(idx)
+        else:
+            goto = self._goto
+            fail = self._fail
+            out = self._out
+            for text in texts:
+                if len(matched_ids) == total:
+                    break
+                state = 0
+                for ch in text:
+                    while state != 0 and ch not in goto[state]:
+                        state = fail[state]
+                    state = goto[state].get(ch, 0)
+                    if out[state]:
+                        matched_ids.update(out[state])
+        return {self._patterns[idx] for idx in matched_ids}
+
+    def contains_any(self, text: str) -> bool:
+        """True if `text` contains any pattern (or is a full-length truncated prefix)."""
+        if not self._patterns or not text:
+            return False
+        if len(text) == ANCHOR_TEXT_MAX_LEN and any(
+            p.startswith(text) for p in self._long_patterns
+        ):
+            return True
+        if not self._use_automaton:
+            return any(p in text for p in self._patterns)
+        goto = self._goto
+        fail = self._fail
+        out = self._out
+        state = 0
+        for ch in text:
+            while state != 0 and ch not in goto[state]:
+                state = fail[state]
+            state = goto[state].get(ch, 0)
+            if out[state]:
+                return True
+        return False
+
+    def _find_spans(self, text: str) -> list[tuple[int, int]]:
+        raw_spans: list[tuple[int, int]] = []
+        if not self._use_automaton:
+            for pat in self._patterns:
+                plen = len(pat)
+                start = 0
+                while True:
+                    pos = text.find(pat, start)
+                    if pos < 0:
+                        break
+                    raw_spans.append((pos, pos + plen))
+                    start = pos + 1
+        else:
+            goto = self._goto
+            fail = self._fail
+            out = self._out
+            patterns = self._patterns
+            state = 0
+            for pos, ch in enumerate(text):
+                while state != 0 and ch not in goto[state]:
+                    state = fail[state]
+                state = goto[state].get(ch, 0)
+                if out[state]:
+                    end = pos + 1
+                    for idx in out[state]:
+                        raw_spans.append((end - len(patterns[idx]), end))
+        if not raw_spans:
+            return []
+        raw_spans.sort()
+        merged: list[tuple[int, int]] = [raw_spans[0]]
+        for s, e in raw_spans[1:]:
+            prev_s, prev_e = merged[-1]
+            if s <= prev_e:
+                merged[-1] = (prev_s, max(prev_e, e))
+            else:
+                merged.append((s, e))
+        return merged
+
+    def scrub_anchor(self, text: str) -> str | None:
+        """Remove all pattern occurrences from an edge `anchor_text`."""
+        if not self._patterns or not text:
+            return text
+        if len(text) == ANCHOR_TEXT_MAX_LEN and any(
+            p.startswith(text) for p in self._long_patterns
+        ):
+            return None
+        spans = self._find_spans(text)
+        if not spans:
+            return text
+        parts: list[str] = []
+        cursor = 0
+        for s, e in spans:
+            if cursor < s:
+                parts.append(text[cursor:s])
+            cursor = e
+        if cursor < len(text):
+            parts.append(text[cursor:])
+        cleaned = "".join(parts).strip()
+        return cleaned if cleaned else None
 
 _ENV_WRITE_LOG_AUTHORITATIVE: Final[str] = "AELFRICE_WRITE_LOG_AUTHORITATIVE"
 _WLAUTH_TRUTHY: Final[frozenset[str]] = frozenset({"1", "true", "yes", "on"})
@@ -1125,6 +1301,15 @@ SCHEMA_META_LOCK_SWEEP_COUNT: Final[str] = "lock_expiry_sweep_count"
 # `soft_delete_belief` set only `valid_to`). ISO timestamp on
 # completion; fresh stores stamp it after a pass that matches nothing.
 SCHEMA_META_RETIRED_LOCK_CLEANUP: Final[str] = "retired_lock_cleanup_complete"
+# #1984. Set after the one-time pass that clears `ingest_log` text for
+# beliefs deleted before #1946, redacts deleted text from neighbor
+# `derived_from.prior_text` and `edges.anchor_text`, and drops deleted
+# edges from `derived_edge_ids` while leaving #219 dedup-merged rows
+# intact. ISO timestamp on completion; fresh stores stamp it after a
+# pass that matches nothing.
+SCHEMA_META_INGEST_DELETE_SCRUB_COMPLETE: Final[str] = (
+    "ingest_delete_scrub_complete"
+)
 
 # v1.5.0 #204 federation forward-compat. Stable per-DB scope id,
 # generated on first v1.5+ open and persisted in `schema_meta`.
@@ -1969,6 +2154,7 @@ class MemoryStore:
         # helpers commit through `_commit` too.
         self._txn_depth: int = 0
         self._pending_invalidation: bool = False
+        self._pending_delete_scrub: bool = False
         # #1135: retained for sidecar-file placement (persistent BM25F
         # index). ":memory:" disables persistence.
         self._db_path: str = path
@@ -2153,6 +2339,9 @@ class MemoryStore:
         # locked. Before the expiry sweep, so a retired lock that is also
         # past its window is recorded as ended by the retire, which it was.
         self._run_guarded_migration(self._maybe_clear_retired_locks)
+        # #1984 one-time scrub of pre-#1946 deleted ingest_log rows and
+        # neighbor prior_text / anchor_text copies.
+        self._run_guarded_migration(self._maybe_purge_pre_1946_ingest_text)
         self._run_guarded_migration(self.sweep_expired_locks)
         # #1135: process-lifetime BM25F cache slot, managed by
         # `aelfrice.retrieval._store_scoped_bm25f_cache`. Typed loosely
@@ -2449,6 +2638,7 @@ class MemoryStore:
             self._txn_depth -= 1
             if self._txn_depth == 0:
                 self._pending_invalidation = False
+                self._pending_delete_scrub = False
                 try:
                     self._conn.rollback()
                 except sqlite3.Error:
@@ -2460,6 +2650,9 @@ class MemoryStore:
         self._txn_depth -= 1
         if self._txn_depth == 0:
             self._conn.commit()
+            if self._pending_delete_scrub:
+                self._pending_delete_scrub = False
+                self._vacuum_and_checkpoint_after_delete()
             if self._pending_invalidation:
                 self._pending_invalidation = False
                 self._fire_invalidation()
@@ -4128,20 +4321,239 @@ class MemoryStore:
         self._commit_mutation()
         return (float(row["alpha"]), float(row["beta"]))
 
-    def delete_belief(self, belief_id: str) -> None:
-        self._conn.execute("DELETE FROM beliefs WHERE id = ?", (belief_id,))
-        self._conn.execute("DELETE FROM beliefs_fts WHERE id = ?", (belief_id,))
-        self._conn.execute(
-            "DELETE FROM edges WHERE src = ? OR dst = ?",
-            (belief_id, belief_id),
-        )
-        self._conn.execute(
-            "DELETE FROM belief_entities WHERE belief_id = ?", (belief_id,)
-        )
-        self._purge_ingest_text(belief_id)
-        self._commit_mutation()
+    def _set_secure_delete(self, enabled: bool) -> int | None:
+        """Enable or disable SQLite `PRAGMA secure_delete`; return prior setting."""
+        row = self._conn.execute("PRAGMA secure_delete").fetchone()
+        prior = int(row[0]) if row is not None else None
+        target = 1 if enabled else 0
+        if prior != target:
+            self._conn.execute(f"PRAGMA secure_delete = {'ON' if enabled else 'OFF'}")
+        return prior
 
-    def _purge_ingest_text(self, belief_id: str) -> int:
+    def _restore_secure_delete(self, prior: int | None) -> None:
+        if prior is None:
+            return
+        self._conn.execute(f"PRAGMA secure_delete = {'ON' if prior else 'OFF'}")
+
+    def _unlink_bm25f_sidecar(self) -> None:
+        """Remove any persisted `.bm25f` sidecar so deleted terms leave disk (#1984)."""
+        if self._read_only or self._db_path == ":memory:":
+            return
+        try:
+            Path(self._db_path + ".bm25f").unlink(missing_ok=True)
+        except OSError:
+            # Best-effort sidecar cleanup; unlink errors do not affect DB consistency and are retried on next rebuild.
+            pass
+
+    def _vacuum_and_checkpoint_after_delete(self) -> None:
+        """Reclaim freed pages and truncate WAL after a scrub (#1961)."""
+        if self._read_only:
+            return
+        prior = self._set_secure_delete(True)
+        try:
+            self._conn.execute("VACUUM")
+            if self._db_path != ":memory:":
+                self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        finally:
+            self._restore_secure_delete(prior)
+
+    def _plan_neighbor_scrubs(
+        self,
+        *,
+        deleted_ids: set[str],
+        scrubber: _StringScrubber | None,
+        live_ids: set[str] | None = None,
+        log_rows: Sequence[sqlite3.Row] | None = None,
+    ) -> tuple[list[tuple[str, str | None, str]], list[tuple[str | None, str, str, str]]]:
+        """Compute `ingest_log` and `edges.anchor_text` redactions (#1984).
+
+        Touches only `raw_meta.derived_from.prior_text`, `derived_edge_ids`,
+        and `edges.anchor_text`. Other `raw_meta` keys (`role`, `call_site`,
+        etc.) are preserved verbatim.
+        """
+        if log_rows is None:
+            if len(deleted_ids) == 1:
+                only_id = next(iter(deleted_ids))
+                log_rows = self._conn.execute(
+                    "SELECT id, raw_meta, derived_edge_ids FROM ingest_log "
+                    "WHERE (derived_edge_ids IS NOT NULL AND instr(derived_edge_ids, ?) > 0) "
+                    "   OR (raw_meta IS NOT NULL AND instr(raw_meta, '\"derived_from\"') > 0)",
+                    (only_id,),
+                ).fetchall()
+            else:
+                log_rows = self._conn.execute(
+                    "SELECT id, raw_meta, derived_edge_ids FROM ingest_log "
+                    "WHERE (derived_edge_ids IS NOT NULL AND derived_edge_ids != '[]') "
+                    "   OR (raw_meta IS NOT NULL AND instr(raw_meta, '\"derived_from\"') > 0)",
+                ).fetchall()
+
+        log_updates: list[tuple[str, str | None, str]] = []
+        for row in log_rows:
+            raw_meta_blob = row["raw_meta"]
+            edge_blob = row["derived_edge_ids"]
+            meta_dict: dict[str, object] | None = None
+            meta_changed = False
+            prior_cleared = False
+            has_live_prior = False
+
+            if isinstance(raw_meta_blob, str) and raw_meta_blob:
+                try:
+                    parsed = json.loads(raw_meta_blob)
+                except (json.JSONDecodeError, TypeError):
+                    parsed = None
+                if isinstance(parsed, dict):
+                    meta_dict = cast(dict[str, object], parsed)
+                    df = meta_dict.get("derived_from")
+                    if isinstance(df, dict):
+                        df_dict = cast(dict[str, object], df)
+                        prior = df_dict.get("prior_text")
+                        if isinstance(prior, str) and prior:
+                            if scrubber is not None and scrubber.contains_any(prior):
+                                df_dict.pop("prior_text", None)
+                                if not df_dict:
+                                    meta_dict.pop("derived_from", None)
+                                meta_changed = True
+                                prior_cleared = True
+                            else:
+                                has_live_prior = True
+
+            new_edge_blob: str | None = (
+                str(edge_blob) if edge_blob is not None else None
+            )
+            edge_changed = False
+            if isinstance(edge_blob, str) and edge_blob:
+                try:
+                    parsed_edges = json.loads(edge_blob)
+                except (json.JSONDecodeError, TypeError):
+                    parsed_edges = None
+                if isinstance(parsed_edges, list):
+                    kept_edges: list[object] = []
+                    for item in cast(list[object], parsed_edges):
+                        drop = False
+                        if isinstance(item, list):
+                            elem = cast(list[object], item)
+                            if len(elem) == 3:
+                                src_s = str(elem[0])
+                                dst_s = str(elem[1])
+                                etype_s = str(elem[2])
+                                points_deleted = (
+                                    src_s in deleted_ids or dst_s in deleted_ids
+                                )
+                                if points_deleted and (prior_cleared or not has_live_prior):
+                                    drop = True
+                                elif (
+                                    prior_cleared
+                                    and etype_s == EDGE_DERIVED_FROM
+                                    and (live_ids is None or dst_s not in live_ids)
+                                ):
+                                    drop = True
+                            if drop:
+                                edge_changed = True
+                            else:
+                                kept_edges.append(elem)
+                        else:
+                            kept_edges.append(item)
+                    if edge_changed:
+                        new_edge_blob = json.dumps(kept_edges)
+
+            if meta_changed or edge_changed:
+                new_meta_str = (
+                    json.dumps(meta_dict)
+                    if meta_dict is not None
+                    else (str(raw_meta_blob) if raw_meta_blob is not None else "{}")
+                )
+                log_updates.append((new_meta_str, new_edge_blob, str(row["id"])))
+
+        edge_updates: list[tuple[str | None, str, str, str]] = []
+        if scrubber is not None:
+            for erow in self._conn.execute(
+                "SELECT src, dst, type, anchor_text FROM edges "
+                "WHERE anchor_text IS NOT NULL AND anchor_text != ''"
+            ):
+                anchor = str(erow["anchor_text"])
+                cleaned = scrubber.scrub_anchor(anchor)
+                if cleaned != anchor:
+                    edge_updates.append(
+                        (
+                            cleaned,
+                            str(erow["src"]),
+                            str(erow["dst"]),
+                            str(erow["type"]),
+                        )
+                    )
+        return (log_updates, edge_updates)
+
+    def delete_belief(self, belief_id: str) -> None:
+        row = self._conn.execute(
+            "SELECT content FROM beliefs WHERE id = ?", (belief_id,)
+        ).fetchone()
+        deleted_texts: list[str] = []
+        if row is not None:
+            content = str(row["content"])
+            if content:
+                deleted_texts.append(content)
+
+        prior_secure_delete = self._set_secure_delete(True)
+        try:
+            self._conn.execute("DELETE FROM beliefs WHERE id = ?", (belief_id,))
+            self._conn.execute("DELETE FROM beliefs_fts WHERE id = ?", (belief_id,))
+            self._conn.execute(
+                "DELETE FROM edges WHERE src = ? OR dst = ?",
+                (belief_id, belief_id),
+            )
+            self._conn.execute(
+                "DELETE FROM belief_entities WHERE belief_id = ?", (belief_id,)
+            )
+            purged_texts: list[str] = []
+            self._purge_ingest_text(belief_id, cleared_texts=purged_texts)
+            for pt in purged_texts:
+                if pt and pt not in deleted_texts:
+                    deleted_texts.append(pt)
+
+            scrub_texts = [
+                t
+                for t in deleted_texts
+                if self._conn.execute(
+                    "SELECT 1 FROM beliefs WHERE instr(content, ?) > 0 LIMIT 1",
+                    (t,),
+                ).fetchone()
+                is None
+            ]
+            scrubber = _StringScrubber(scrub_texts) if scrub_texts else None
+            log_updates, edge_updates = self._plan_neighbor_scrubs(
+                deleted_ids={belief_id},
+                scrubber=scrubber,
+            )
+            if log_updates:
+                self._conn.executemany(
+                    "UPDATE ingest_log SET raw_meta = ?, derived_edge_ids = ? "
+                    "WHERE id = ?",
+                    log_updates,
+                )
+            if edge_updates:
+                self._conn.executemany(
+                    "UPDATE edges SET anchor_text = ? "
+                    "WHERE src = ? AND dst = ? AND type = ?",
+                    edge_updates,
+                )
+            self._conn.execute(
+                "INSERT INTO beliefs_fts(beliefs_fts) VALUES('rebuild')"
+            )
+            self._commit_mutation()
+            self._unlink_bm25f_sidecar()
+            if self._txn_depth == 0 and not self._conn.in_transaction:
+                self._vacuum_and_checkpoint_after_delete()
+            else:
+                self._pending_delete_scrub = True
+        finally:
+            self._restore_secure_delete(prior_secure_delete)
+
+    def _purge_ingest_text(
+        self,
+        belief_id: str,
+        *,
+        cleared_texts: list[str] | None = None,
+    ) -> int:
         """Clear the text of the log rows that derived only deleted beliefs (#1946).
 
         A row is cleared when its `derived_belief_ids` names `belief_id`
@@ -4193,6 +4605,8 @@ class MemoryStore:
                 "UPDATE ingest_log SET raw_text = '', raw_meta = ? WHERE id = ?",
                 (json.dumps(meta), row["id"]),
             )
+            if cleared_texts is not None:
+                cleared_texts.append(raw_text)
             cleared += 1
         return cleared
 
@@ -7606,6 +8020,194 @@ class MemoryStore:
         else:
             self._commit()
         return len(cleared)
+
+    def _maybe_purge_pre_1946_ingest_text(self) -> int:
+        """#1984 one-time pass: clear log rows whose beliefs were deleted before #1946.
+
+        Runs all reads before opening any write transaction so hooks are not
+        blocked behind a long scan on 20,000-belief stores. Preserves rows
+        whose `derived_belief_ids` name a #219 content-hash dedup merged id
+        whose text still lives in `beliefs`, preserves any text contained in
+        a live belief (including as part of a longer belief), and redacts
+        deleted text from neighbor `derived_from.prior_text`, `derived_edge_ids`,
+        and `edges.anchor_text`.
+        """
+        if self.get_schema_meta(SCHEMA_META_INGEST_DELETE_SCRUB_COMPLETE) is not None:
+            return 0
+
+        ts = datetime.now(timezone.utc).isoformat()
+        live_ids: set[str] = set()
+        live_hashes: set[str] = set()
+        live_contents: list[str] = []
+        for brow in self._conn.execute(
+            "SELECT id, content, content_hash FROM beliefs"
+        ):
+            live_ids.add(str(brow["id"]))
+            live_hashes.add(str(brow["content_hash"]))
+            live_contents.append(str(brow["content"]))
+
+        log_rows = self._conn.execute(
+            "SELECT id, source_kind, raw_text, raw_meta, derived_belief_ids, derived_edge_ids "
+            "FROM ingest_log "
+            "WHERE (raw_text != '' AND derived_belief_ids IS NOT NULL) "
+            "   OR (raw_meta IS NOT NULL AND instr(raw_meta, '\"derived_from\"') > 0) "
+            "   OR (derived_edge_ids IS NOT NULL AND derived_edge_ids != '[]')"
+        ).fetchall()
+
+        purge_rows: list[tuple[str, str]] = []
+        purge_ids_set: set[str] = set()
+        deleted_belief_ids: set[str] = set()
+        candidate_texts_set: set[str] = set()
+
+        for row in log_rows:
+            row_id = str(row["id"])
+            raw_text = str(row["raw_text"])
+            db_blob = row["derived_belief_ids"]
+            if raw_text and isinstance(db_blob, str) and db_blob:
+                try:
+                    parsed_ids = json.loads(db_blob)
+                except (json.JSONDecodeError, TypeError):
+                    parsed_ids = None
+                if isinstance(parsed_ids, list) and parsed_ids:
+                    names = [str(i) for i in cast(list[object], parsed_ids)]
+                    if not any(bid in live_ids for bid in names):
+                        text_sha = hashlib.sha256(
+                            raw_text.encode("utf-8", errors="surrogatepass")
+                        ).hexdigest()
+                        is_merged_219 = text_sha in live_hashes
+                        if not is_merged_219 and str(row["source_kind"]) == INGEST_SOURCE_GIT:
+                            norm = " ".join(raw_text.split()).lower()
+                            git_sha = hashlib.sha256(
+                                norm.encode("utf-8", errors="surrogatepass")
+                            ).hexdigest()
+                            is_merged_219 = git_sha in live_hashes
+                        if not is_merged_219:
+                            purge_rows.append((row_id, raw_text))
+                            purge_ids_set.add(row_id)
+                            deleted_belief_ids.update(names)
+                            candidate_texts_set.add(raw_text)
+                            continue
+
+            raw_meta_blob = row["raw_meta"]
+            if isinstance(raw_meta_blob, str) and '"derived_from"' in raw_meta_blob:
+                try:
+                    parsed_meta = json.loads(raw_meta_blob)
+                except (json.JSONDecodeError, TypeError):
+                    parsed_meta = None
+                if isinstance(parsed_meta, dict):
+                    df = cast(dict[str, object], parsed_meta).get("derived_from")
+                    if isinstance(df, dict):
+                        prior = cast(dict[str, object], df).get("prior_text")
+                        if isinstance(prior, str) and prior:
+                            prior_sha = hashlib.sha256(
+                                prior.encode("utf-8", errors="surrogatepass")
+                            ).hexdigest()
+                            if prior_sha not in live_hashes:
+                                # Also verify no live edge target in derived_edge_ids
+                                # keeps this prior text alive.
+                                edge_live = False
+                                edge_blob = row["derived_edge_ids"]
+                                if isinstance(edge_blob, str) and edge_blob:
+                                    try:
+                                        ep = json.loads(edge_blob)
+                                    except (json.JSONDecodeError, TypeError):
+                                        ep = None
+                                    if isinstance(ep, list):
+                                        for item in cast(list[object], ep):
+                                            if isinstance(item, list):
+                                                elem = cast(list[object], item)
+                                                if (
+                                                    len(elem) == 3
+                                                    and str(elem[2]) == EDGE_DERIVED_FROM
+                                                    and str(elem[1]) in live_ids
+                                                ):
+                                                    edge_live = True
+                                                    break
+                                if not edge_live:
+                                    candidate_texts_set.add(prior)
+
+        surviving_log_rows = [
+            r for r in log_rows if str(r["id"]) not in purge_ids_set
+        ]
+        candidate_texts = sorted(candidate_texts_set)
+        active_texts: list[str] = []
+        if candidate_texts:
+            live_matched = _StringScrubber(candidate_texts).matched_texts(
+                live_contents
+            )
+            active_texts = [t for t in candidate_texts if t not in live_matched]
+
+        scrubber = _StringScrubber(active_texts) if active_texts else None
+        log_updates, edge_updates = self._plan_neighbor_scrubs(
+            deleted_ids=deleted_belief_ids,
+            scrubber=scrubber,
+            live_ids=live_ids,
+            log_rows=surviving_log_rows,
+        )
+
+        has_changes = bool(purge_rows or log_updates or edge_updates)
+        if not has_changes:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?, ?)",
+                (SCHEMA_META_INGEST_DELETE_SCRUB_COMPLETE, ts),
+            )
+            self._commit()
+            return 0
+
+        prior_secure_delete = self._set_secure_delete(True)
+        try:
+            with self._conn:
+                if purge_rows:
+                    purge_params = [
+                        (
+                            json.dumps(
+                                {
+                                    INGEST_META_PURGED_AT: ts,
+                                    INGEST_META_PURGED_SHA256: hashlib.sha256(
+                                        rt.encode("utf-8", errors="surrogatepass")
+                                    ).hexdigest(),
+                                }
+                            ),
+                            lid,
+                        )
+                        for lid, rt in purge_rows
+                    ]
+                    self._conn.executemany(
+                        "UPDATE ingest_log SET raw_text = '', raw_meta = ? "
+                        "WHERE id = ? AND raw_text != ''",
+                        purge_params,
+                    )
+                if log_updates:
+                    self._conn.executemany(
+                        "UPDATE ingest_log SET raw_meta = ?, derived_edge_ids = ? "
+                        "WHERE id = ?",
+                        log_updates,
+                    )
+                if edge_updates:
+                    self._conn.executemany(
+                        "UPDATE edges SET anchor_text = ? "
+                        "WHERE src = ? AND dst = ? AND type = ?",
+                        edge_updates,
+                    )
+                self._conn.execute(
+                    "INSERT INTO beliefs_fts(beliefs_fts) VALUES('rebuild')"
+                )
+                self._conn.execute(
+                    "UPDATE schema_meta SET value = CAST(value AS INTEGER) + 1 "
+                    "WHERE key = ?",
+                    (SCHEMA_META_STORE_GENERATION,),
+                )
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?, ?)",
+                    (SCHEMA_META_INGEST_DELETE_SCRUB_COMPLETE, ts),
+                )
+            self._unlink_bm25f_sidecar()
+            if self._txn_depth == 0 and not self._conn.in_transaction:
+                self._vacuum_and_checkpoint_after_delete()
+        finally:
+            self._restore_secure_delete(prior_secure_delete)
+
+        return len(purge_rows) + len(log_updates) + len(edge_updates)
 
     def sweep_expired_locks(self, *, now: str | None = None) -> int:
         """Flip every due time-boxed lock to `lock_level='none'`.

@@ -1687,6 +1687,17 @@
         "old": "    report.duplicate_runs = [\n        (event, key, count)\n        for (event, key), value_sets in sorted(runs.items())\n        if (count := _most_runs(event, value_sets)) > 1\n    ]",
         "new": "    report.duplicate_runs = []"
       }
+    },
+    {
+      "id": "L76-fix-delete-scrub-copies-and-fts-1984-1961",
+      "source": "CHANGELOG/unreleased/fix-delete-scrub-copies-and-fts-1984-1961.md",
+      "claim": "A hard delete in aelfrice removes deleted text from neighbor derived_from.prior_text log rows, derived_edge_ids, and edge anchor_text while preserving remaining live beliefs, invalidates the memory.db.bm25f sidecar, runs a one-time pre-#1946 scrub migration on writable open without touching #219 dedup rows, and enables secure_delete, FTS5 rebuild, VACUUM, and WAL truncation so zero deleted bytes remain in the store file (#1984, #1961).",
+      "test": "tests/test_delete_scrub_copies_and_fts_1984_1961.py::test_delete_scrubs_neighbor_prior_text_edge_anchor_and_keeps_replay_clean",
+      "mutant": {
+        "file": "src/aelfrice/store.py",
+        "old": "            scrubber = _StringScrubber(scrub_texts) if scrub_texts else None",
+        "new": "            scrubber = None"
+      }
     }
   ],
   "non_claims": [
