@@ -103,7 +103,7 @@ DEFAULT_MAX_CANDIDATE_PAIRS: Final[int] = 5000
 # --- Ingest-time auto-detection flag + write-gate (#988) ----------------
 
 # Default-OFF flag that wires the deterministic detector into the ingest
-# path so it writes CONTRADICTS / REFINES edges (the #201-ratified R2
+# path so it writes CONTRADICTS edges (the #201-ratified R2
 # write-path hook, until now deferred). When off, ingest is byte-identical
 # to today — no edges are written. Resolution precedence mirrors the
 # retrieval flags: env > explicit kwarg > `[relationship_detector]

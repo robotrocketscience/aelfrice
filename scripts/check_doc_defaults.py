@@ -59,8 +59,12 @@ CONFIG_RESOLVERS: dict[tuple[str, str], tuple[str, tuple[object, ...]]] = {
     ("retrieval", "use_bm25f_anchors"): ("retrieval:resolve_use_bm25f_anchors", ()),
     ("retrieval", "use_heat_kernel"): ("retrieval:is_heat_kernel_enabled", ()),
     ("retrieval", "use_hrr_structural"): ("retrieval:is_hrr_structural_enabled", ()),
+    ("retrieval", "use_hrr_expand"): ("retrieval:is_hrr_expand_enabled", ()),
     ("retrieval", "hrr_persist"): ("retrieval:is_hrr_persist_enabled", ()),
     ("retrieval", "use_type_aware_compression"): ("retrieval:resolve_use_type_aware_compression", ()),
+    ("retrieval", "use_max_coverage_pack"): ("retrieval:is_max_coverage_pack_enabled", ()),
+    ("retrieval", "use_gamma_posterior_temperature"): ("retrieval:resolve_use_gamma_posterior_temperature", ()),
+    ("retrieval", "use_zeta_posterior_rerank"): ("retrieval:resolve_use_zeta_posterior_rerank", ()),
     ("implicit_feedback", "enqueue_on_retrieve"): ("deferred_feedback:is_enqueue_on_retrieve_enabled", ()),
     # hook.py passes the loaded TOML, which is {} when no file exists.
     ("belief_categories", "enabled"): ("category:is_enabled", ({},)),

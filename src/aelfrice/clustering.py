@@ -32,12 +32,12 @@ from aelfrice.render_cost import belief_line_chars, chars_to_tokens
 # Default edge-weight floor: 0.4. Picked to include `EDGE_CITES` (0.5
 # in `EDGE_VALENCE`) but exclude `EDGE_RELATES_TO` (0.3) — beliefs that
 # only relate are too weak a signal to be considered the same cluster.
-# Tunable via `[retrieval] cluster_edge_weight_floor`.
+# Passed via caller arg (`edge_weight_floor`); no TOML reader exists.
 DEFAULT_CLUSTER_EDGE_FLOOR: Final[float] = 0.4
 
 # Default diversity target: 3 distinct clusters in the top-K. Three
 # covers most multi-fact queries without crowding out the score-ranked
-# tail. Tunable via `[retrieval] cluster_diversity_target`.
+# tail. Passed via caller arg (`cluster_diversity_target`); no TOML reader exists.
 DEFAULT_CLUSTER_DIVERSITY_TARGET: Final[int] = 3
 
 

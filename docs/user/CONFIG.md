@@ -8,31 +8,36 @@ This document is the reference for power users. Reach for it when your project h
 
 `.aelfrice.toml` is a single optional TOML file at the root of your project, or in any ancestor directory. It opens up the power-user surfaces below.
 
-- `[noise]` — the belief filter that runs at onboard time. It changes how `aelf onboard` ingests beliefs, and nothing else.
+- `[noise]` — the belief filter that runs on `scan_repo` (`aelf onboard <path>` without `--emit-candidates`). Paragraphs shorter than `_MIN_PARAGRAPH_CHARS` (24 characters) are dropped during paragraph splitting before `[noise]` runs. The `/aelf:onboard` handshake (`aelf onboard --emit-candidates`, calling `start_onboard_session`) and `--check` skip `[noise]`.
 - `[retrieval]` (v1.3+) — the tier toggles and ranking controls that apply at retrieval time:
   - `entity_index_enabled` — the L2.5 tier.
-  - `bfs_enabled` — the L3 tier.
+  - `bfs_enabled` — the L3 tier, gated by `expansion_gate_enabled` (default on), which skips BFS on broad prompts unless bypassed via `expansion_gate_enabled = false`, `AELFRICE_NO_EXPANSION_GATE=1`, or `AELFRICE_FORCE_EXPANSION=1`.
   - `posterior_weight` — partial Bayesian-weighted L1 ranking. On a real store this ranks by belief type and source rather than by observed confidence; see [`posterior_weight`](#posterior_weight).
-  - `l1_limit` and `token_budget` — the #1045 keys for wide retrieval. `l1_limit` caps the Best Matching 25 (BM25) candidate set, and `token_budget` caps the tokens. The defaults are 50 and 2400. Raise both together for multi-hop recall. **`token_budget` reaches only a caller that passes no budget of its own.** The resolver's precedence is environment variable, then explicit argument, then TOML, then the default, so any caller that passes a budget explicitly shadows this key. Two shipped callers that do: the `UserPromptSubmit` hook, and `aelf search`, whose `--budget` has a default and is therefore always passed. To move the hook's budget, set `AELFRICE_RETRIEVAL_TOKEN_BUDGET`, which outranks the explicit argument. The `SessionStart` hook passes no retrieval budget since [#1546](https://github.com/robotrocketscience/aelfrice/issues/1546), so this key does reach it — and changes nothing on non-compact starts, because that block is all locks and locks are never trimmed (on compaction, `source == "compact"` also appends `<core>` beliefs capped by `AELFRICE_SESSION_START_CORE_BUDGET`, default `1500`). Note that [#1526](https://github.com/robotrocketscience/aelfrice/issues/1526) did not change this number but did change what it buys: a belief now costs the whole rendered line rather than its content, so a value you wrote before that change admits fewer beliefs than it used to.
-  - `use_bm25f_anchors` — the BM25F path with anchor text, since v1.7.
+  - `l1_limit` and `token_budget` — the #1045 keys for wide retrieval. `l1_limit` caps the Best Matching 25 (BM25) candidate set, and `token_budget` caps the tokens. The defaults are 50 and 2400. Raise both together for multi-hop recall. **`token_budget` reaches only a caller that passes no budget of its own.** The resolver's precedence is environment variable, then explicit argument, then TOML, then the default, so any caller that passes a budget explicitly shadows this key. Two shipped callers that do: the `UserPromptSubmit` hook, which passes `DEFAULT_HOOK_TOKEN_BUDGET = 1500` and caps the assembled `<aelfrice-memory>` envelope at `HOOK_BLOCK_TOKEN_CEILING = 6000` (`4 * 1500`, overridable via `AELFRICE_HOOK_BLOCK_CEILING`, with `0` disabling trimming; overall hook stdout is also bounded at `HOOK_PAYLOAD_CHAR_LIMIT = 9500` characters), and `aelf search`, whose `--budget` has a default of 2400 and is therefore always passed. To move the hook's retrieval budget, set `AELFRICE_RETRIEVAL_TOKEN_BUDGET`, which outranks the explicit argument. The `SessionStart` hook passes no retrieval budget since [#1546](https://github.com/robotrocketscience/aelfrice/issues/1546), so this key does reach it — and changes nothing on non-compact starts, because that block is all locks and locks are never trimmed (on compaction, `source == "compact"` also appends `<core>` beliefs capped by `AELFRICE_SESSION_START_CORE_BUDGET`, default `1500`). Note that [#1526](https://github.com/robotrocketscience/aelfrice/issues/1526) did not change this number but did change what it buys: a belief now costs the whole rendered line rather than its content, so a value you wrote before that change admits fewer beliefs than it used to.
+  - `use_bm25f_anchors` — the BM25F path with incoming-edge anchor text, since v1.7.
+  - `bm25_k3` — query-term-frequency saturation for BM25F (default `0.0`; `AELFRICE_BM25_K3` overrides). At `0.0`, repeated terms in the query get weight `1.0`.
   - `bm25f_per_field` and `bm25_b_anchor` — the #1180 two-field BM25F scorer. It normalizes the content and the anchor text separately instead of concatenating them. The default is off, pending its bench.
   - `use_heat_kernel` — the authority-scoring lane. The default is **off** again since #1162: the lane needs an eigenbasis, no production caller builds one, and a default-on flag therefore advertised a lane that can't fire. `LaneTelemetry.heat_used` now reports at runtime whether the lane fired.
   - `use_hrr_structural` — the structural-query lane that uses a holographic reduced representation (HRR). The default is on since v2.1, and the #1107 Phase-5 cutover put the lane on the production `retrieve()` path. The lane is marker-routed, so on a query without a marker it falls through and does nothing.
-  - `hrr_persist` — on-disk persistence of the HRR structural index. The default is on since v3.0.
-  - `use_type_aware_compression` — per-belief compression by retention class. The default is on since #769.
+  - `use_hrr_expand` — additive single-hop HRR vocabulary-bridge expansion after L1 (default `false`, #981). `retrieve()` passes `use_hrr_expand=False` above the TOML tier, so the TOML key reaches `retrieve_v2()` directly while the hook and CLI `retrieve()` path honors only `AELFRICE_HRR_EXPAND=1`.
+  - `hrr_persist` — on-disk persistence of the HRR structural index (`is_hrr_persist_enabled()` defaults to `true`, #698). No production retrieval caller passes `store_path` or calls `make_hrr_struct_cache()` today (`_route_structural_query` and `retrieve_v2` build in-memory caches), and `aelf doctor` / `aelf status` build the cache without `persist_enabled`, so they ignore `[retrieval] hrr_persist` and read only `AELFRICE_HRR_PERSIST` and ephemeral-path checks.
+  - `use_type_aware_compression` — per-belief retention-class compression into `RetrievalResult.compressed_beliefs` (default `true` since #769). Nothing outside `retrieval.py` reads `compressed_beliefs` (the hooks supply `belief_cost_fn`, and `context_rebuilder` renders full content). Prompt-hook shortening uses `[user_prompt_submit_hook] kind_compression` instead.
   - `use_intentional_clustering` — co-location of related beliefs. The default is on since v3.0, and the #1107 Phase-4 cutover put the lane on the production `retrieve()` path.
-  - `expansion_gate_enabled`.
-  - `use_gamma_posterior_temperature` — the default is off.
-  - `use_zeta_posterior_rerank` — the default is off. This flag is mutually exclusive with the γ flag, and `retrieve()` raises `ValueError` when you turn both on.
+  - `use_max_coverage_pack` — budgeted max-coverage L1 pack selector (default `false`; `AELFRICE_MAX_COVERAGE_PACK` overrides). Takes precedence over `use_intentional_clustering` when enabled.
+  - `expansion_gate_enabled` — adaptive BFS expansion gate (default `true`, #741). Short-circuits BFS (`bfs_enabled`) on broad queries (over 80 tokens, no structural markers, or question-form prefix) while keeping L0, L1, and L2.5 on. `AELFRICE_FORCE_EXPANSION=1` and `AELFRICE_NO_EXPANSION_GATE=1` bypass the gate.
+  - `temporal_half_life_seconds` — temporal-decay half-life in seconds (default `604800.0`, 7 days; `AELFRICE_TEMPORAL_HALF_LIFE_SECONDS` overrides).
+  - `use_gamma_posterior_temperature` — the default is off (`AELFRICE_USE_GAMMA_POSTERIOR_TEMPERATURE` overrides).
+  - `use_zeta_posterior_rerank` — the default is off (`AELFRICE_USE_ZETA_POSTERIOR_RERANK` overrides). This flag is mutually exclusive with the γ flag, and `retrieve()` raises `ValueError` when you turn both on.
   - `use_temporal_spine` and `temporal_spine_budget` — the #1064 lane for chronological adjacency. The defaults are **on** and 32 since v4.0, and the #1107 cutover put the lane on the production `retrieve()` path. The lane works together with `[ingest] write_temporal_spine`.
-  - `use_entity_persist_demote` — the #1096 rerank modifier for entity-persistence demotion, also called the organic sink. The default is **on** since v4.0, and the #1107 cutover put the lane on the production `retrieve()` path.
+  - `use_entity_persist_demote` — the #1096 rerank modifier for entity-persistence demotion in L1, also called the organic sink. The default is **on** since v4.0, and the #1107 cutover put the lane on the production `retrieve()` path.
   - `use_origin_tiebreak` — the #1089 tie-break on origin priority inside one tier. The default is off. **This key has no TOML tier, and the kwarg tier is unreachable from `retrieve()`. The environment variable does reach it.** See its section below.
   - `use_supersession_demote`, `supersession_treatment`, and `supersession_demote_factor` — the #1187 supersession lane. The lane demotes or excludes the beliefs that a `SUPERSEDES` edge retires. The defaults are off, `demote`, and 0.5, pending the three-arm bench.
+  - `user_lock_share` — fraction of the prompt hook's output room and retrieval token budget user-scope locks may claim (default `0.35`, #1944; `AELFRICE_USER_LOCK_SHARE` overrides).
 
-  aelfrice also recognizes two placeholder flags: `use_signed_laplacian` and `use_posterior_ranking`. Setting either one emits a deprecation warning, and neither lane has shipped yet.
-- `[rebuilder]` (v1.4+) — the context rebuilder's keys: `turn_window_n` (default 50), `token_budget` (default 4000, in 4-character estimated tokens, i.e. 16,000 characters), `trigger_mode` (`manual`|`threshold`|`dynamic`, default `threshold`), `threshold_fraction` (default 0.6), and `query_strategy` (v1.7+, default `legacy-bm25`). `stack-r1-r3` was the `query_strategy` default from v3.0 until #1501. `[rebuild_floor]` (v1.7+) sets the token-budget floors for the session-scoped belief lane and the L1 belief lane, through the keys `[rebuild_floor] session` and `[rebuild_floor] l1`.
+  aelfrice also recognizes two placeholder flags: `use_signed_laplacian` and `use_posterior_ranking`. Setting either one to `true` prints a one-shot notice to stderr (not a Python deprecation warning), and neither lane has shipped yet.
+- `[rebuilder]` (v1.4+) — the context rebuilder's keys: `turn_window_n` (default 50), `token_budget` (default 4000, in 4-character estimated tokens, i.e. 16,000 characters), `trigger_mode` (`manual`|`threshold`|`dynamic`, default `threshold`), `threshold_fraction` (default 0.6 — parsed and validated for tuning reference only; no code reads it because the host's own `PreCompact` firing is the gate), and `query_strategy` (v1.7+, default `legacy-bm25`). `stack-r1-r3` was the `query_strategy` default from v3.0 until #1501. `[rebuild_floor]` (v1.7+) sets the token-budget floors for the session-scoped belief lane and the L1 belief lane, through the keys `[rebuild_floor] session` and `[rebuild_floor] l1`. Note that the `aelf rebuild` CLI command reads `turn_window_n` and `token_budget` from `[rebuilder]` but calls `rebuild_v14()` without `query_strategy` or `[rebuild_floor]`, so those keys affect hook rebuilds (`PreCompact`, `SessionStart` `source == "compact"`, and cadence checkpoints) and not `aelf rebuild`. `[rebuild_log]` holds `enabled` (default `true`; `AELFRICE_REBUILD_LOG=0` disables per-turn `rebuild_logs/` writes).
 - `[onboard.llm]` is no longer read. It gated the API-key onboard classifier, which is removed; a file that still has the table works, and the table does nothing.
-- `[cadence]`, `[implicit_feedback]`, and `[hook_audit]` — three more recognized tables. They hold the `Stop`-hook checkpoint cadence, the deferred feedback for retrieval exposure, and the per-turn hook audit log. The checkpoint cadence periodically fires the context rebuilder and is off by default. Their module docstrings document them (`src/aelfrice/cadence.py`, `src/aelfrice/deferred_feedback.py`, `src/aelfrice/hook.py`).
+- `[cadence]`, `[implicit_feedback]`, `[dedup]`, and `[hook_audit]` — four more recognized tables. They hold the `Stop`-hook checkpoint cadence, the deferred feedback for retrieval exposure, near-duplicate thresholds, and the per-turn hook audit log. The checkpoint cadence periodically fires the context rebuilder and is off by default. Their module docstrings (`src/aelfrice/cadence.py`, `src/aelfrice/deferred_feedback.py`, `src/aelfrice/dedup.py`, `src/aelfrice/hook_audit.py`) and the sections below document them.
 - `[feedback]` (v3.0+) — the feedback-lane keys. `sentiment_from_prose` (default `true` since #1647) connects the sentiment-feedback detector to `UserPromptSubmit` (#606); with it on, praise raises confidence. `sentiment_negative` (default `false`) lets complaints lower it too.
 - `[belief_categories]` (v4.x+) — the belief categories that a keyword triggers. `enabled` (default `false`) connects the category-injection lane to `UserPromptSubmit` (#1126). Manage the categories with `aelf category`.
 - `AELFRICE_TURN_DIFFERENTIAL` (v4.x+, #1382) — an environment variable with no TOML key. **The default is off.** To turn it on, export `AELFRICE_TURN_DIFFERENTIAL=1`. Once it is on, and once a belief has gone into this session's context **verbatim**, a later turn writes a one-line `seen <id>: "<topic>"` reference in the locks manifest instead of repeating the block. The text is already above in the same window, so the reference points at it.
@@ -86,7 +91,7 @@ This document is the reference for power users. Reach for it when your project h
   Flipping the switch *in the middle of a session* has one more consequence. `is_session_first_prompt` runs before aelfrice resolves the switch, so a suppressed fire consumes the session's first-prompt slot. That is deliberate, because `aelf scope-out` resolves against the `session_id` key of the same file. Flipping back to on part-way through a session therefore does not restore the #578 session-start sub-block for that session; start a new session to get it.
 - `[core_gate]` (#1638) — how the core admission gate labels the session's new core candidates. `background` (default `true`, #1741) labels them in a detached run of your `claude` CLI on its smallest model, with nothing added to your conversation; set it to `false`, or export `AELFRICE_CORE_GATE_BACKGROUND=0`, to turn it off. `session_end` (default `false`, #1740) lets the Stop hook ask the agent to label the session's new core candidates once they're ingested, at most once per transcript ingest. Each batch adds a turn to your conversation. To turn the batch on, set it to `true` or export `AELFRICE_CORE_GATE_SESSION_END=1`. See [`[core_gate]`](#core_gate-1638) below.
 - `[store]` (#1796): the store for the folder that holds the file. `path` names a directory or `git:<name>`. Without it, every folder in a git repository shares the repository's store. See [`[store]`](#store-1796) below.
-- `[user_prompt_submit_hook]` (v3.0+) — the UPS hook's keys. `prompt_shape_gate_enabled` (default `true`) controls the short-circuits for a trivial prompt and for a system envelope, which run before BM25 retrieval (#674). `conversation_aware_query_enabled` (default `true`, v3.x #909) folds a small window of recent dialog turns into the BM25 query, so a follow-up that uses a paraphrase, a pronoun, or a numeric reference still surfaces the thread that carries the answer. Two keys tune this behavior: `conversation_aware_turn_window` (default `4`) and `conversation_aware_prompt_weight` (default `3`). `kind_compression` (default `true`, #2038) keeps decisions and preferences whole while shrinking looser kinds to their first sentence and belief ID so more memories fit within the hook's 1,500-token pack limit (`DEFAULT_HOOK_TOKEN_BUDGET`).
+- `[user_prompt_submit_hook]` (v3.0+) — the UPS hook's keys. `collapse_duplicate_hashes` (default `false`) collapses exact duplicate belief contents before formatting. `prompt_shape_gate_enabled` (default `true`) controls the short-circuits for a trivial prompt and for a system envelope, which run before BM25 retrieval (#674). `conversation_aware_query_enabled` (default `true`, v3.x #909) folds a small window of recent dialog turns into the retrieval query, so a follow-up that uses a paraphrase, a pronoun, or a numeric reference still surfaces the thread that carries the answer. Two keys tune this behavior: `conversation_aware_turn_window` (default `4`) and `conversation_aware_prompt_weight` (integer `1`–`8`, default `3`). At the shipped `bm25_k3 = 0.0`, L1 BM25F ignores query term repetition (raising `bm25_k3` or `AELFRICE_BM25_K3` activates L1 TF weighting), **but** on the hook path `conversation_aware_prompt_weight` still changes the retrieved set by changing how many slots of L2.5's 16-entity cap (`DEFAULT_QUERY_ENTITY_CAP = 16`, extracted without deduplication in pattern-bank order) are filled by repeated prompt entities before recent-turn and lower-priority entities are reached (and when `bfs_enabled = true`, by pushing token count past the 80-token expansion gate). `kind_compression` (default `true`, #2038) keeps decisions and preferences whole while shrinking looser kinds to their first sentence and belief ID so more memories fit within the hook's 1,500-token pack limit (`DEFAULT_HOOK_TOKEN_BUDGET`).
 
 This file doesn't affect locks, apart from `[store]` choosing the store they live in, and it doesn't configure the mathematics of the Bayesian update. It DOES configure hook behavior, through `[user_prompt_submit_hook]`, `[feedback]`, `[cadence]`, `[hook_audit]`, and `[core_gate]`.
 
@@ -168,8 +173,11 @@ posterior_weight = 0.5
 # retrieve() / retrieve_v2() override TOML in turn.
 #
 # #1526: an explicit kwarg outranks TOML, so this key reaches only a
-# caller that passes no budget of its own. The UserPromptSubmit hook and
-# `aelf search` both pass one, so neither is moved by this key; use
+# caller that passes no budget of its own. The UserPromptSubmit hook
+# passes `DEFAULT_HOOK_TOKEN_BUDGET = 1500` (and caps the assembled block
+# at `HOOK_BLOCK_TOKEN_CEILING = 6000` / `AELFRICE_HOOK_BLOCK_CEILING`,
+# inside the 9,500-char `HOOK_PAYLOAD_CHAR_LIMIT`) and `aelf search`
+# passes `--budget` (default 2400), so neither is moved by this key; use
 # AELFRICE_RETRIEVAL_TOKEN_BUDGET for those. The SessionStart hook passes
 # none since #1546, so the key reaches that lane -- and cannot change it,
 # because the block is all locks and locks are never trimmed. #1526 also
@@ -196,10 +204,15 @@ token_budget = 2400
 
 # v1.7+. Default `true` since v1.7.0 (#154 bench gate). Enables the
 # BM25F sparse-matvec L1 path that augments belief content with
-# anchor text (#142) under Porter-stemmed FTS5 indexing. Set to
-# false to fall back to the v1.5/v1.6 FTS5-BM25 path.
+# incoming-edge anchor text (#142) under Porter-stemmed FTS5 indexing.
+# Set to false to fall back to the v1.5/v1.6 FTS5-BM25 path.
 # AELFRICE_BM25F=0 env var overrides.
 use_bm25f_anchors = true
+
+# #1166. Default `0.0`. BM25F query-term-frequency saturation constant
+# `(k3 + 1) * qf / (k3 + qf)`. At 0.0, repeated query terms get weight 1.0.
+# AELFRICE_BM25_K3 env var overrides.
+bm25_k3 = 0.0
 
 # #1180. Default `false`. Scores content and anchor text as two BM25F
 # fields, each normalised by its own length and `avgdl`, instead of
@@ -242,26 +255,54 @@ use_heat_kernel = false
 # AELFRICE_HRR_STRUCTURAL=0 env var overrides.
 use_hrr_structural = true
 
-# v3.0+. Default `true`. Persists the HRR structural-index
-# (struct.npy + meta.npz) to <store_dir>/.hrr_struct_index/ so
-# warm starts mmap the matrix instead of rebuilding (~38s at
-# N=50k → ~1s warm-load per #553). Auto-disabled when the store
-# root resolves under /tmp/, /var/tmp/, /dev/shm/, or /run/.
-# AELFRICE_HRR_PERSIST env var overrides (truthy/falsy match);
-# AELFRICE_HRR_PERSIST=1 forces persistence even on ephemeral
-# paths.
+# v3.0+. `is_hrr_persist_enabled()` defaults to `true`, and `make_hrr_struct_cache()`
+# resolves it, but no production retrieval caller calls `make_hrr_struct_cache()`
+# or passes `store_path`, and `aelf doctor` / `aelf status` construct the cache
+# without `persist_enabled`. So those probes ignore this key and read only
+# `AELFRICE_HRR_PERSIST` and ephemeral-path checks (`/tmp/`, `/var/tmp/`,
+# `/dev/shm/`, `/run/`).
 hrr_persist = true
 
 # v2.1+ (#434), default `true` since #769 (A2 + A4 bench gates
 # cleared on the lab-side compression_a* corpora). Type-aware
 # compression: populates RetrievalResult.compressed_beliefs with
 # per-belief renderings keyed by retention_class (snapshot →
-# headline, transient → stub, fact + locked → verbatim). The
-# pack-loop budget rewrite accounts in compressed rendered_tokens
-# so a tight budget admits more transient/snapshot beliefs at
-# their stub/headline cost. Composes with use_intentional_clustering
-# since #878. AELFRICE_TYPE_AWARE_COMPRESSION=0 reverts.
+# headline, transient → stub, fact + locked → verbatim). Nothing outside
+# `retrieval.py` reads `compressed_beliefs`; hooks supply `belief_cost_fn`,
+# and `context_rebuilder` renders full belief content.
+# AELFRICE_TYPE_AWARE_COMPRESSION=0 reverts.
 use_type_aware_compression = true
+
+# #741. Default `true`. Short-circuits `bfs_enabled` on broad queries
+# (> 80 tokens, no structural markers, or question-form prefix).
+# AELFRICE_FORCE_EXPANSION=1 and AELFRICE_NO_EXPANSION_GATE=1 override.
+expansion_gate_enabled = true
+
+# #1176 proposal 2. Default `false`. Budgeted max-coverage L1 pack
+# selector; takes precedence over `use_intentional_clustering` when on.
+# AELFRICE_MAX_COVERAGE_PACK=1 env var overrides.
+use_max_coverage_pack = false
+
+# #981. Default `false`. Additive single-hop HRR vocabulary-bridge
+# expansion after L1. `retrieve()` passes `use_hrr_expand=False` above
+# TOML, so this key reaches `retrieve_v2()` directly while the hook and
+# CLI `retrieve()` path honors only `AELFRICE_HRR_EXPAND=1`.
+use_hrr_expand = false
+
+# v2.1+ (#473). Default `604800.0` (7 days in seconds). Temporal-decay
+# half-life. AELFRICE_TEMPORAL_HALF_LIFE_SECONDS env var overrides.
+temporal_half_life_seconds = 604800.0
+
+# v3.x (#796 / #817). Default `false` for both; mutually exclusive.
+# AELFRICE_USE_GAMMA_POSTERIOR_TEMPERATURE and
+# AELFRICE_USE_ZETA_POSTERIOR_RERANK override.
+use_gamma_posterior_temperature = false
+use_zeta_posterior_rerank = false
+
+# #1944. Default `0.35`. Maximum share of prompt-hook output room and
+# retrieval token budget user-scope locks may claim.
+# AELFRICE_USER_LOCK_SHARE env var overrides.
+user_lock_share = 0.35
 
 # v3.0+ (#436). Default `true` since the multi-store production sweep
 # cleared 60/60 PASS at p99 0.328 ms (~15-30x margin under the 5 ms A4
@@ -294,9 +335,9 @@ temporal_spine_budget = 32
 
 # Placeholder flags reserved by #154 — recognised so callers can
 # write forward-compat config, but their lanes have not yet
-# shipped. Setting either to true emits a one-shot stderr
-# deprecation warning via warn_placeholder_flags() and is
-# otherwise a no-op.
+# shipped. Setting either to true prints a one-shot notice to stderr
+# via warn_placeholder_flags() (not a Python deprecation warning) and
+# is otherwise a no-op.
 # use_signed_laplacian = false
 # use_posterior_ranking = false
 
@@ -356,18 +397,59 @@ provenance_render = false
 summary_line = false
 
 [rebuilder]
+# v1.4+. Number of recent turns scanned by `aelf rebuild` and the
+# rebuilder helpers (default 50).
+turn_window_n = 50
 # v1.4+. Budget for `<retrieved-beliefs>` in estimated 4-character tokens
 # (default 4000 = 16000 characters). On post-compaction SessionStart,
 # bounds the full rendered `<belief>` lines (element wrapper, capped
 # content, and newline) after excluding locks already shown in
 # `<aelfrice-baseline>`.
 token_budget = 4000
-# v1.7+ / #291. Selects the query-rewriting stack used by the context
-# rebuilder. Default `"legacy-bm25"`: the raw query is passed through.
+# v1.4+. One of "manual", "threshold" (default), or "dynamic" (parked).
+trigger_mode = "threshold"
+# v1.4+. Parsed and validated in (0.0, 1.0] (default 0.6), but no code
+# reads it; the host's own PreCompact firing is the gate.
+threshold_fraction = 0.6
+# v1.7+ / #291. Selects the query-rewriting stack used by the hook
+# context rebuilder (`aelf rebuild` ignores this and uses "legacy-bm25").
+# Default `"legacy-bm25"`: the raw query is passed through.
 # `"stack-r1-r3"` runs entity expansion + per-store IDF clipping via
 # aelfrice.query_understanding. It was the default from v3.0 (#718)
 # and was reverted under #1501 — see that entry below before selecting it.
 query_strategy = "legacy-bm25"
+
+[rebuild_log]
+# #288. Default `true`. Writes per-turn diagnostic rows to
+# `rebuild_logs/<session-id>.jsonl` (capped at 5 MiB per session file).
+# AELFRICE_REBUILD_LOG=0 env var overrides.
+enabled = true
+
+[dedup]
+# Near-duplicate detection thresholds (`src/aelfrice/dedup.py`).
+# Distinct from `[relationship_detector]` thresholds; no env overrides.
+jaccard_min = 0.8
+levenshtein_min = 0.85
+max_candidate_pairs = 5000
+
+[hook_audit]
+# #280 / #1528. Per-turn hook audit log (`hook_audit.jsonl`).
+# AELFRICE_HOOK_AUDIT=0 overrides `enabled`; `max_bytes` has no env override.
+enabled = true
+max_bytes = 10485760
+
+[cadence]
+# #749 / #875 / #876. Stop-hook checkpoint cadence (default off).
+# AELFRICE_CADENCE_* env vars override each key.
+enabled = false
+policy = "off"
+k = 15
+ctx_threshold = 0.5
+ctx_byte_window = 600000
+shadow_mode_enabled = false
+p3_velocity_threshold = 3000
+p3_substantive_window = 10
+p3_substantive_threshold = 0.6
 
 [rebuild_floor]
 # v1.7+ (#289 / #364). Token-budget composite-score floors applied
@@ -464,6 +546,9 @@ background = true
 session_end = false
 
 [user_prompt_submit_hook]
+# Default `false`. Collapses exact duplicate belief contents (by SHA-1
+# hash) before formatting the prompt-hook block.
+collapse_duplicate_hashes = false
 # v3.0+ (#674). Default `true`. Short-circuits BM25 retrieval on two
 # prompt shapes: system-envelope echoes (prompts that start with a
 # <task-notification> / <system-*> / <tool-result> tag) and trivial
@@ -475,21 +560,25 @@ session_end = false
 # "system-tag:<task-notification>", etc.). The session-start
 # sub-block is preserved unaffected. Set to false to disable.
 prompt_shape_gate_enabled = true
-# v3.x (#909). Default `true`. Conditions the per-prompt BM25 query on
+# v3.x (#909). Default `true`. Conditions the per-prompt retrieval query on
 # a small window of recent dialog turns, so paraphrase / pronoun /
 # numeric-reference follow-ups still surface the load-bearing thread
 # (the topic vocabulary the prompt lacks lives in the conversation
 # history). The current prompt is repeated `conversation_aware_prompt_weight`
-# times so its terms stay dominant; the last `conversation_aware_turn_window`
-# turns are appended once. Fail-soft: any error reading turns falls back
-# to the prompt-only query. Set enabled to false for v3.2-and-earlier
-# prompt-only behaviour.
+# times and the last `conversation_aware_turn_window` turns are appended once.
+# Fail-soft: any error reading turns falls back to the prompt-only query.
+# Set enabled to false for v3.2-and-earlier prompt-only behaviour.
 conversation_aware_query_enabled = true
 # Number of trailing turns folded into the query (default 4). Kept small
 # on purpose: a large window re-buries the thread on topic-drift.
 conversation_aware_turn_window = 4
-# Prompt repeat count for BM25 term-frequency weighting (default 3,
-# minimum 1). Higher = the current prompt dominates the appended turns.
+# Prompt repeat count (integer in [1, 8], default 3). At the shipped
+# `bm25_k3 = 0.0`, L1 BM25F ignores repetition (set `[retrieval] bm25_k3`
+# or `AELFRICE_BM25_K3` > 0 for L1 TF weighting), **but** on the hook path
+# repeating the prompt still changes L2.5 entity extraction (which scans
+# without deduplicating and stops at `DEFAULT_QUERY_ENTITY_CAP = 16`), so
+# higher weights fill more of the 16-entity cap with prompt entities and
+# push out recent-turn and lower-priority entities.
 conversation_aware_prompt_weight = 3
 # #2038. Default `true`. Keeps decisions (`requirement`), preferences
 # (`preference`), and user locks whole while shrinking looser kinds to
@@ -504,6 +593,8 @@ aelfrice ignores unknown keys and unknown tables. The file is forward-compatible
 
 ## Keys
 
+`[noise]` runs only in `scan_repo` (`aelf onboard <path>` without `--emit-candidates`); `/aelf:onboard` (`aelf onboard --emit-candidates`, calling `start_onboard_session`) and `--check` skip it. Paragraphs shorter than `_MIN_PARAGRAPH_CHARS` (`24` characters) are dropped during paragraph splitting before `[noise]` runs.
+
 ### `disable`
 
 | Token | Disables | Effect |
@@ -517,13 +608,13 @@ A disabled category is silent: `ScanResult.skipped_noise` counts nothing from it
 
 ### `min_words`
 
-Integer, default `4`. aelfrice drops any paragraph shorter than this value.
+Integer, default `4`. aelfrice drops any paragraph with fewer than this many whitespace-separated words, after `_split_paragraphs` has already dropped every paragraph shorter than `_MIN_PARAGRAPH_CHARS` (`24` characters).
 
 | Setting | Use when |
 |---|---|
 | `4` (default) | Most projects. |
-| `3` or lower | You lock terse rules ("prefer composition", "no global state"). |
-| `0` | Nothing should be dropped for length. |
+| `3` or lower | You want to admit terse candidates of 24+ characters with 1–3 whitespace tokens (such as long identifiers, paths, or compound terms). Paragraphs shorter than 24 characters (like `"prefer composition"` at 18 chars or `"no global state"` at 15 chars) are dropped before `min_words` runs. |
+| `0` | Nothing should be dropped for word count (the 24-character paragraph floor still applies). |
 
 aelfrice rejects a non-integer value, writes a warning to stderr, and applies the default.
 
@@ -546,7 +637,7 @@ exclude_words = ["jso"]
 ```
 
 ```toml
-# Let terse beliefs through on a dense rule project
+# Let terse 24+-character candidates (e.g., long symbol names or paths) through
 [noise]
 min_words = 2
 ```
@@ -576,7 +667,7 @@ When you enable the tier:
 - The default token budget rises from 2,000 to 2,400, making room for the L2.5 sub-budget of 400 tokens. The L1 sub-budget of 2,000 tokens doesn't change.
 
 When you disable the tier (TOML `false`, or `AELFRICE_ENTITY_INDEX=0`, or an explicit `entity_index_enabled=False` kwarg on `retrieve()`):
-- L2.5 does not fire, and the output is byte-identical to the L0+L1 path of v1.2.
+- L2.5 does not fire. Post-v1.2 lanes inside L1 and after L1 (such as `use_bm25f_anchors`, `use_entity_persist_demote`, `use_intentional_clustering`, `use_temporal_spine`, `use_type_aware_compression`, and `use_hrr_structural`) still run unless disabled separately, so disabling L2.5 alone no longer reproduces v1.2 output.
 - The default token budget returns to 2,000, unless the caller passed an explicit budget.
 
 Precedence (the first decisive tier applies): environment variable `AELFRICE_ENTITY_INDEX=0` > explicit Python kwarg > TOML > default `true`.
@@ -646,11 +737,11 @@ Precedence (the first decisive tier applies): environment variable `AELFRICE_POS
 
 ### `use_entity_persist_demote`
 
-Boolean, default `true` in `retrieve_v2` since v4.0 ([#1096](https://github.com/robotrocketscience/aelfrice/issues/1096)), and off before that. The default flipped once the G2 mixed-corpus eval [#1103] cleared the no-regression gate. The **entity-persistence demotion lane** is a deterministic *organic sink* for the #1086 junk-percolation problem, in which junk ranks up rather than down. aelfrice applies the lane as a log-additive rerank modifier over the ranked candidate tiers.
+Boolean, default `true` in `retrieve_v2` since v4.0 ([#1096](https://github.com/robotrocketscience/aelfrice/issues/1096)), and off before that. The default flipped once the G2 mixed-corpus eval [#1103] cleared the no-regression gate. The **entity-persistence demotion lane** is a deterministic *organic sink* for the #1086 junk-percolation problem, in which junk ranks up rather than down. aelfrice applies the lane as a log-additive rerank modifier inside **L1** (`_l1_hits`); it does **not** run on L2.5 (`_l25_hits`), L0, or L3.
 
 **Scope:** the lane is default-ON on the production `retrieve()` path since the #1107 Phase-3 cutover, because the shim passes the flag in the resolver-driven form. The live `UserPromptSubmit` hook and `context_rebuilder` therefore both run the demotion, which is what carries the #1086 junk-percolation fix to real hosts rather than only to the consumers of `retrieve_v2`.
 
-For each candidate that carries an entity, the lane reads a grounding score `S1 = durable / (durable + transient + 1)` from the `belief_entities` index, in one batched query over the whole candidate set. It then applies the penalty `min(0, log(S1 + ε))`. Some beliefs ground only to *transient* coordination tokens, such as a bare pull-request number, a bare issue number, a version tag, or a branch tag; the lane demotes those below the beliefs that ground to *durable* entities, such as a file path, an error code, or a symbol identifier. The lane is a **pure demotion**: a well-grounded belief stays neutral, and the lane never boosts it. It touches only the candidates that carry an entity, so durable content without one, such as a docstring or a formula, is never penalised.
+For each L1 candidate that carries a durable (`file_path`, `error_code`, non-numeric `identifier`) or transient (`version`, `branch`, bare-number `identifier`) entity, the lane reads a grounding score `S1 = durable / (durable + transient + 1)` from the `belief_entities` index, in one batched query over the L1 candidate set. It then applies the penalty `min(0, log(S1 + ε))` (with `ε = 1e-3`). Because `S1 = d / (d + t + 1)` is strictly less than 1, every belief with durable entities receives a negative penalty (for example `S1 = 0.5` -> `-0.6911` for a single file path) until `S1 + ε >= 1`, whereas candidates with no entities or only grounding-neutral `noun_phrase` or `url` entities are absent from the map and receive `0.0`. Within L1, ephemeral coordination tokens (bare PR/issue numbers, version tags, branch tags) are demoted hardest, while a belief naming a file path still incurs a small negative penalty relative to otherwise-equal entity-free prose.
 
 Measurement on a hand-labeled set of 118 beliefs gave this separation: mean S1 was 0.56 for durable beliefs and 0.06 for ephemeral ones, and the ranking area under the curve (AUC) for durable above ephemeral rose from 0.48 to 0.87.
 
@@ -792,10 +883,11 @@ Precedence (the first decisive tier applies): environment variable `AELFRICE_UTT
 Boolean, default `false` at v1.3.0. This key toggles the L3 retrieval tier, a multi-hop BFS traversal of the graph.
 
 When you enable the tier:
-- After aelfrice packs L0, L2.5, and L1, `retrieve()` walks the outbound edges from those seeds.
+- If the adaptive expansion gate is also on (`expansion_gate_enabled = true`, the default), `retrieve_with_tiers()` runs BFS only when `should_run_expansion(query).run_bfs` is true (narrow queries with structural markers such as `#NNN`, `src/...` paths, `snake_case`/`camelCase` identifiers, or edge-type tokens, and `<= 80` whitespace tokens without a question-form prefix). Broad free-text queries skip L3 unless you set `expansion_gate_enabled = false`, `AELFRICE_NO_EXPANSION_GATE=1`, or `AELFRICE_FORCE_EXPANSION=1`.
+- After aelfrice packs L0, L2.5, and L1, `retrieve()` walks the outbound edges from those seeds (except `SUPERSEDES`, which is traversed in reverse so a hit on a superseded belief surfaces its replacement).
 - Each visited belief scores `product(BFS_EDGE_WEIGHTS[edge.type])` along its path.
 - Four bounds apply: `max_depth=2`, `nodes_per_hop=16`, `total_budget_nodes=32`, and `min_path_score=0.10`.
-- The edge-type weights move the frontier toward the decisional edges: SUPERSEDES 0.90, CONTRADICTS 0.85, DERIVED_FROM 0.70, SUPPORTS 0.60, CITES 0.40, RELATES_TO 0.30.
+- The edge-type weights (`BFS_EDGE_WEIGHTS` in `src/aelfrice/bfs_multihop.py`) move the frontier toward the decisional edges: SUPERSEDES 0.90, CONTRADICTS 0.85, DERIVED_FROM 0.70, IMPLEMENTS 0.65, SUPPORTS 0.60, TESTS 0.55, CITES 0.40, RELATES_TO 0.30, TEMPORAL_NEXT 0.25, POTENTIALLY_STALE 0.0 (marker edge skipped during traversal; demotion happens in `aelfrice.edge_rerank`).
 - The BFS expansions append to the same packed output, consuming the same `token_budget` as the earlier tiers, in order of descending score.
 - `RetrievalResult.bfs_chains` exposes the edge-type path that reached each L3 expansion.
 
@@ -806,12 +898,23 @@ Precedence (the first decisive tier applies): environment variable `AELFRICE_BFS
 
 The flag ships default-OFF at v1.3.0, because nobody has calibrated the default edge weights from the literature against the v1.2 corpus. A v1.3.x patch might tune those weights again, and the default flips to on only once a benchmark confirms an uplift. For the full specification, including the limitation on temporal coherence, see [the BFS multi-hop design note](../design/bfs_multihop.md).
 
+### `expansion_gate_enabled`
+
+Boolean; defaults to `true` (#741). Enables the deterministic adaptive expansion gate (`aelfrice.expansion_gate.should_run_expansion`) that decides whether L3 BFS (`bfs_enabled`) runs for a query. L0, L1, L2.5, and HRR-structural routing are unaffected.
+
+The gate skips BFS (`run_bfs = False`, `LaneTelemetry.expansion_gate_skipped_bfs = True`) when any of three broad-query heuristics fires:
+- **Length:** whitespace token count exceeds `BROAD_PROMPT_TOKEN_THRESHOLD` (`80`).
+- **No structural markers:** query lacks `#NNN` issue refs, `src/`/`tests/`/`docs/`/`benchmarks/`/`scripts/` file paths, `snake_case` or `camelCase` identifiers, and edge-type names (`TEMPORAL_NEXT`, `DERIVED_FROM`, `CONTRADICTS`, `IMPLEMENTS`, `RELATES_TO`, `SUPERSEDES`, `RESOLVES`, `SUPPORTS`, `CITES`, `TESTS`).
+- **Question-form prefix:** query starts with `what`, `why`, `how`, `which`, `who`, `tell me`, or `explain`.
+
+Precedence (the first decisive tier applies): `AELFRICE_FORCE_EXPANSION=1` (always runs expansion) > `AELFRICE_NO_EXPANSION_GATE=1` (disables the gate) > TOML `[retrieval] expansion_gate_enabled = false` > heuristics (default `true`). Note that when `bfs_enabled` is off (the default), the gate has nothing to short-circuit.
+
 ### `use_bm25f_anchors`
 
 Boolean, default `true` since v1.7.0 (#154 bench gate). This key enables the BM25F sparse-matvec L1 path, which adds anchor text to the belief content (#142) under Porter-stemmed FTS5 indexing.
 
 When you enable the path (the v1.7.0+ default):
-- L1 retrieval uses the BM25F implementation in `retrieval.py`, which indexes the belief text together with its anchor terms: the entity mentions, the source paths, and the identifier captures.
+- L1 retrieval uses the BM25F implementation in `retrieval.py` (`BM25Index.build`), which indexes each belief's content together with incoming-edge `anchor_text` from `store.iter_incoming_anchor_text()` (the `anchor_text` column of edges targeting the belief in `edges`). Rows in `belief_entities`, source paths, and identifier captures do **not** enter the BM25F anchor stream.
 - `LaneTelemetry.bm25f_used = True` for the call.
 - The composition-tracker bench (#154) measured an uplift of **+0.6650 in normalized discounted cumulative gain at k (NDCG@k)** against the baseline with all the flags off. That bench ran on the lab fixture `tests/corpus/v2_0/retrieve_uplift/v0_1.jsonl`, which holds 30 rows in 6 categories.
 
@@ -829,6 +932,12 @@ Three cases give up that head start, and they are not the same case:
 - **The background process never starts.** Setting `AELF_NO_SIDECAR_WARM=1` stops it, and then every first prompt rebuilds the index as it does today. Set this if your sessions typically begin with an immediate prompt, since that is the case above.
 
 Each background build records what it did in `hook_audit.jsonl` under the hook name `sidecar_warm`, so you can check whether the warm is running at all. That row obeys the hook-audit setting: if you set `AELFRICE_HOOK_AUDIT=0`, or `enabled = false` under `[hook_audit]`, the background process writes no row.
+
+### `bm25_k3`
+
+Float >= `0.0`, default `0.0` (#1166). Sets the Robertson–Walker query-term-frequency saturation constant `k3` on `BM25Index.score()`: each matched query term contributes `idf * (k3 + 1) * qf / (k3 + qf)`. At the default `0.0`, every repeated query term gets multiplier `1.0`, so repeating terms in the query (for example via `[user_prompt_submit_hook] conversation_aware_prompt_weight`) has no effect on L1 BM25F scores. Raising `bm25_k3` activates query-term-frequency weighting on the BM25F lane. Negative values clamp to `0.0`.
+
+Precedence (the first decisive tier applies): environment variable `AELFRICE_BM25_K3=<float>` > explicit Python kwarg > TOML `[retrieval] bm25_k3` > default `0.0`.
 
 ### `use_heat_kernel`
 
@@ -872,9 +981,11 @@ Precedence (the first decisive tier applies): environment variable `AELFRICE_HRR
 
 ### `hrr_persist`
 
-Boolean, default `true` (v3.0+, #698). This key toggles the persistence of the HRR structural index. When you enable persistence, `HRRStructIndexCache` writes the built `(N, dim)` matrix to `<store_dir>/.hrr_struct_index/struct.npy` on the first build, along with the metadata blob `meta.npz`. On every later cold start the cache reads the matrix with `np.load(..., mmap_mode='r')`, which turns a rebuild of about 38 s at N=50k into a warm load of about 1 s, per `docs/design/feature-hrr-integration.md`. The save is atomic: the cache writes a temporary file and then calls `os.replace`, so a reader never sees a partial write.
+Boolean, default `true` (v3.0+, #698). This key controls `is_hrr_persist_enabled()`, which is wired into `aelfrice.retrieval.make_hrr_struct_cache(...)`. When `HRRStructIndexCache` is constructed with both a `store_path` and `persist_enabled=True`, it writes the built `(N, dim)` matrix to `<store_dir>/.hrr_struct_index/struct.npy` on the first build, along with the metadata blob `meta.npz`, and on later cold starts reads the matrix with `np.load(..., mmap_mode='r')` (turning a ~38 s rebuild at N=50k into a ~1 s warm load per `docs/design/feature-hrr-integration.md`, written atomically via temp file + `os.replace`).
 
-**Automatic disable on an ephemeral path** (#695). When the store root resolves under `/tmp/`, `/var/tmp/`, `/dev/shm/`, or `/run/`, the cache treats `hrr_persist` as an explicit `false` and logs this line once per process:
+**Current production reach:** nothing in `src/aelfrice/` currently calls `make_hrr_struct_cache()`. The production retrieval lane (`_route_structural_query` and `retrieve_v2`) constructs `HRRStructIndexCache(store=store)` with no `store_path`, which stays in memory without reading or writing `.hrr_struct_index/`. In addition, `aelf doctor` (`_diagnose_hrr_persist`) and `aelf status` (`_format_hrr_persist_status_line`) construct `HRRStructIndexCache(store=..., store_path=...)` without passing `persist_enabled=is_hrr_persist_enabled(...)`, so those two commands honor `AELFRICE_HRR_PERSIST` and the ephemeral-path check below, and ignore `[retrieval] hrr_persist` in `.aelfrice.toml`.
+
+**Automatic disable on an ephemeral path** (#695). When the store root resolves under `/tmp/`, `/var/tmp/`, `/dev/shm/`, or `/run/`, the cache treats persistence as `false` and logs this line once per process:
 
 ```
 aelfrice: HRR persistence disabled on ephemeral path <path>; set AELFRICE_HRR_PERSIST=1 to force.
@@ -882,9 +993,9 @@ aelfrice: HRR persistence disabled on ephemeral path <path>; set AELFRICE_HRR_PE
 
 To override the automatic disable, set `AELFRICE_HRR_PERSIST=1`. The TOML key cannot override it, because the TOML file lives at the store root and that root is the path the cache checks, so the environment variable is the only override.
 
-Precedence (the first decisive tier applies): environment variable `AELFRICE_HRR_PERSIST` > explicit `persist_enabled=<bool>` on `HRRStructIndexCache(...)` > TOML `[retrieval] hrr_persist` > default `true`. For that environment variable, a truthy `"1"`/`"true"`/`"yes"`/`"on"` forces persistence on, and a falsy `"0"`/`"false"`/`"no"`/`"off"` disables it. A non-boolean TOML value traces to stderr and falls through to the default. The canonical construction site is `aelfrice.retrieval.make_hrr_struct_cache(...)`, which passes the resolved value into the cache for callers that don't resolve the flag themselves.
+Precedence in `make_hrr_struct_cache` / `HRRStructIndexCache` (the first decisive tier applies): environment variable `AELFRICE_HRR_PERSIST` > explicit `persist_enabled=<bool>` on `HRRStructIndexCache(...)` > TOML `[retrieval] hrr_persist` (only when resolved via `is_hrr_persist_enabled()` / `make_hrr_struct_cache()`) > default `true`. For `AELFRICE_HRR_PERSIST`, a truthy `"1"`/`"true"`/`"yes"`/`"on"` forces persistence on, and a falsy `"0"`/`"false"`/`"no"`/`"off"` disables it. A non-boolean TOML value traces to stderr and falls through to the default.
 
-**When to disable.** The opt-out exists for two cases. The first is a deployment with limited disk space: the blob on disk is 8·N·dim bytes, so at the default dim=512 it is ~41 MB at N=10k and ~200 MB at N=50k, and with the dim=2048 option it is ~800 MB at N=50k. Federation over several stores raises the total further. The second case is a read-only filesystem. You can read the resolved state in `aelf doctor`, in the `hrr.persist_enabled` row, and in `aelf status`, in the `hrr.persist_state` summary line.
+**When to disable.** The opt-out exists for two cases. The first is a deployment with limited disk space: the blob on disk is 8·N·dim bytes, so at the default dim=512 it is ~41 MB at N=10k and ~200 MB at N=50k, and with the dim=2048 option it is ~800 MB at N=50k. Federation over several stores raises the total further. The second case is a read-only filesystem. You can read the cache's env/path state in `aelf doctor` (`hrr.persist_enabled`) and `aelf status` (`hrr.persist_state`).
 
 ### `use_type_aware_compression`
 
@@ -899,9 +1010,41 @@ Boolean, default `true` since #769 (v2.1+, #434). This key populates `RetrievalR
 
 The compression is pure and deterministic: it reads no store, no clock, no environment variable, and no random source. The `compressed_beliefs` field is parallel to `beliefs`, with the same length and order. For the raw belief, read `.beliefs[i]`; for the compressed rendering, read `.compressed_beliefs[i].rendered`.
 
-The key is enabled by default, and `compressed_beliefs` is then parallel to `beliefs`, with the same length and order. For v2.x parity, set the environment variable or the TOML key to `false`; `compressed_beliefs` is then empty, and the pack accounts in the raw `_belief_tokens`.
+**Current production reach:** nothing outside `src/aelfrice/retrieval.py` reads `RetrievalResult.compressed_beliefs`, so no hook or CLI command emits a stub or headline from this key. The `UserPromptSubmit` and `PreToolUse` hooks pass their own `belief_cost_fn`, which overrides compressed costing inside `retrieve_with_tiers()`, and `context_rebuilder.py` charges compressed cost only on standalone `rebuild_v14()` when enabled while rendering each belief's full content. Prompt-hook shortening is instead governed by `[user_prompt_submit_hook] kind_compression` (#2038).
+
+The key is enabled by default, and `compressed_beliefs` is then parallel to `beliefs`, with the same length and order. For v2.x parity on `retrieve_v2()`, set the environment variable or the TOML key to `false`; `compressed_beliefs` is then empty, and the pack accounts in the raw `_belief_tokens` (unless a caller supplies `belief_cost_fn`).
 
 Precedence (the first decisive tier applies): environment variable `AELFRICE_TYPE_AWARE_COMPRESSION=0`/`1` > explicit Python kwarg `use_type_aware_compression=<bool>` > TOML `[retrieval] use_type_aware_compression` > default `true`. The default flipped to on in #769, after the A2 and A4 bench gates (`docs/design/feature-type-aware-compression.md` §"Bench-gate / ship-or-defer policy") cleared on the lab-side `compression_a*` corpora. This key composes with `use_intentional_clustering` since #878.
+
+### `use_max_coverage_pack`
+
+Boolean, default `false` (#1176 proposal 2). Replaces `use_intentional_clustering` with budgeted maximum coverage over query terms when packing L1 hits; takes precedence over `use_intentional_clustering` when both are true.
+
+Precedence (the first decisive tier applies): `AELFRICE_MAX_COVERAGE_PACK=1`/`0` > explicit Python kwarg > TOML `[retrieval] use_max_coverage_pack` > default `false`.
+
+### `use_hrr_expand`
+
+Boolean, default `false` (#981). Enables additive single-hop HRR vocabulary-bridge expansion from packed L1 seeds before BFS.
+
+Precedence (the first decisive tier applies): `AELFRICE_HRR_EXPAND=1`/`0` > explicit Python kwarg > TOML `[retrieval] use_hrr_expand` > default `false`. Note that `retrieve()` passes `use_hrr_expand=False` above the TOML tier, so on the hook and CLI `retrieve()` path only `AELFRICE_HRR_EXPAND=1` reaches the lane; `[retrieval] use_hrr_expand = true` reaches `retrieve_v2()` directly.
+
+### `temporal_half_life_seconds`
+
+Float > `0.0`, default `604800.0` (7 days, #473). Sets the temporal-decay half-life (`2 ** (-age_seconds / half_life)`) in seconds. Non-positive or non-numeric values fall through to the next tier.
+
+Precedence (the first decisive tier applies): `AELFRICE_TEMPORAL_HALF_LIFE_SECONDS=<float>` > explicit Python kwarg > TOML `[retrieval] temporal_half_life_seconds` > default `604800.0`.
+
+### `use_gamma_posterior_temperature`
+
+Boolean, default `false` (#796). Replaces the default log-additive `partial_bayesian_score` L1 reranker with `gamma_posterior_score` (`T = 1.0`). Mutually exclusive with `use_zeta_posterior_rerank` (`retrieve()` raises `ValueError` if both resolve true).
+
+Precedence (the first decisive tier applies): `AELFRICE_USE_GAMMA_POSTERIOR_TEMPERATURE=1`/`0` > explicit Python kwarg > TOML `[retrieval] use_gamma_posterior_temperature` > default `false`.
+
+### `use_zeta_posterior_rerank`
+
+Boolean, default `false` (#817 / #800). Replaces the default L1 reranker with the sigmoid-bounded `zeta_posterior_score`. Mutually exclusive with `use_gamma_posterior_temperature`.
+
+Precedence (the first decisive tier applies): `AELFRICE_USE_ZETA_POSTERIOR_RERANK=1`/`0` > explicit Python kwarg > TOML `[retrieval] use_zeta_posterior_rerank` > default `false`.
 
 ### `use_temporal_spine` / `temporal_spine_budget`
 
@@ -927,7 +1070,7 @@ use_temporal_spine = false`.
 
 ### Placeholder flags
 
-#154 reserves `use_signed_laplacian` and `use_posterior_ranking`, and neither one's lane has shipped. `warn_placeholder_flags()` recognizes both, so writing either in `.aelfrice.toml` raises no error. Setting either to `true` emits one deprecation warning to stderr and does nothing else. Source of truth: `PLACEHOLDER_FLAGS` in `src/aelfrice/retrieval.py`.
+#154 reserves `use_signed_laplacian` and `use_posterior_ranking`, and neither one's lane has shipped. `warn_placeholder_flags()` recognizes both, so writing either in `.aelfrice.toml` raises no error. Setting either to `true` prints one notice to stderr (not a Python deprecation warning) and does nothing else. Source of truth: `PLACEHOLDER_FLAGS` in `src/aelfrice/retrieval.py`.
 
 ## `[ingest]` (v4.0.0+)
 
@@ -1309,6 +1452,12 @@ did run.
 
 A malformed value in either section falls back to the field's default and writes an `aelfrice rebuilder: ignoring …` trace to stderr. A malformed value is one of the wrong type, out of range, or an unrecognized strategy string. The rebuild never raises on a bad configuration value.
 
+### `turn_window_n` / `trigger_mode` / `threshold_fraction`
+
+- `turn_window_n`: positive integer, default `50`. Number of recent turns scanned by `aelf rebuild` and the rebuilder helpers.
+- `trigger_mode`: string, one of `"manual"`, `"threshold"` (default), or `"dynamic"` (parked; raises in the hook path).
+- `threshold_fraction`: float in `(0.0, 1.0]`, default `0.6`. Parsed and stored on `RebuilderConfig.threshold_fraction` as a calibration reference only; **no code reads this field** because the host's own `PreCompact` firing is the trigger gate.
+
 ### `token_budget`
 
 Positive integer, default `4000` (v1.4+, updated #2024). Measured in estimated tokens of **4 characters each**, so the default `4000` corresponds to `16000` characters — the denominator `M` in `<retrieved-beliefs budget_used="N/M">`.
@@ -1331,15 +1480,27 @@ String, one of `"legacy-bm25"` or `"stack-r1-r3"`, defaulting to `"legacy-bm25"`
 
 An unrecognized value traces to stderr and falls back to `"legacy-bm25"`.
 
+**Scope:** `aelf rebuild` reads `[rebuilder] turn_window_n` and `token_budget`, then calls `rebuild_v14(recent, store, token_budget=budget)` directly, so `aelf rebuild` **ignores** `query_strategy` and always uses `"legacy-bm25"`. Only the hook rebuild paths (`PreCompact`, `SessionStart` `source == "compact"`, and cadence checkpoints) forward `query_strategy`.
+
 ### `[rebuild_floor] session`
 
-Float ≥ 0, default `0.10` (v1.7+, #289 / #364). This key sets the minimum composite score for a session-scoped (L2) belief to enter the rebuilt block. The rebuilder skips a belief scoring below this floor and writes a `below_floor_session:…` reason tag in the rebuild log. To disable the floor and pack every session-scoped candidate, set the key to `0.0`.
+Float ≥ 0, default `0.10` (v1.7+, #289 / #364). This key sets the minimum composite score for a session-scoped (L2) belief to enter the rebuilt block on the hook rebuild paths. The rebuilder skips a belief scoring below this floor and writes a `below_floor_session:…` reason tag in the rebuild log. To disable the floor and pack every session-scoped candidate, set the key to `0.0`.
 
 ### `[rebuild_floor] l1`
 
-Float ≥ 0, default `0.40` (v1.7+, #289 / #364). This key sets the minimum composite score for an L1 / L2.5 belief to enter the block. The rebuilder skips a belief below this floor and writes a `below_floor_l1:…` reason tag. To pack every L1 / L2.5 candidate whatever its score, set the key to `0.0`.
+Float ≥ 0, default `0.40` (v1.7+, #289 / #364). This key sets the minimum composite score for an L1 / L2.5 belief to enter the block on the hook rebuild paths. The rebuilder skips a belief below this floor and writes a `below_floor_l1:…` reason tag. To pack every L1 / L2.5 candidate whatever its score, set the key to `0.0`.
+
+`aelf rebuild` calls `rebuild_v14()` without `floor_session` or `floor_l1`, so it uses the function defaults `0.0` / `0.0` and ignores `[rebuild_floor]`.
 
 The rebuilder rejects negative and non-numeric values, applies the default, and traces the rejection to stderr.
+
+## `[rebuild_log]`
+
+Controls the per-turn diagnostic log written to `rebuild_logs/<session-id>.jsonl` beside the store (#288, capped at 5 MiB per session file).
+
+### `enabled`
+
+Boolean; defaults to `true`. Set to `false` or export `AELFRICE_REBUILD_LOG=0` to disable `rebuild_logs/` writes. Precedence: `AELFRICE_REBUILD_LOG=0` > TOML `[rebuild_log] enabled` > `true`.
 
 ## `[phantom_generation]` (v3.6+)
 
@@ -1356,7 +1517,7 @@ Boolean, default `false`. This key is the top-level opt-in. Precedence (the firs
 
 ### `max_fires_per_session`
 
-Integer ≥ 1, default `3`. This key caps the opportunity notes for each session. All three signals share the cap, and the `session_ring` state tracks it. Each signal also removes its own duplicates, which stops the same opportunity from appearing twice inside one session; the deduplication key is the normalized prompt topic for gap, the entity string for new_entity, and the sorted pair of belief ids for contradiction. This key is TOML-only, with no environment override, matching the precedent of the cadence configuration.
+Integer ≥ 1, default `3`. This key caps the **entries** emitted inside `<aelfrice-phantom-opportunity>` notes for each session (the counter increments once per entry, not once per note block, so one note carrying three entries consumes the whole default budget of `3`). All three signals share the cap, and the `session_ring` state tracks it. Each signal also removes its own duplicates, which stops the same opportunity from appearing twice inside one session; the deduplication key is the normalized prompt topic for gap, the entity string for new_entity, and the sorted pair of belief ids for contradiction. This key is TOML-only, with no environment override, matching the precedent of the cadence configuration.
 
 ### `auto_dispatch`
 
@@ -1376,11 +1537,11 @@ Boolean, default `false`. This key is the top-level opt-in. Precedence (the firs
 
 ### `max_fires_per_session`
 
-Integer ≥ 1, default `3`. This key caps the promotion-opportunity notes for each session, and the `session_ring` state tracks the cap independently of the `[phantom_generation]` budget. Per-candidate deduplication, keyed on the phantom's belief id, stops the same candidate from appearing twice inside one session. This key is TOML-only, with no environment override.
+Integer ≥ 1, default `3`. This key caps the **entries** emitted inside `<aelfrice-phantom-promotion-opportunity>` notes for each session (incremented once per entry, not once per note block), and the `session_ring` state tracks the cap independently of the `[phantom_generation]` budget. Per-candidate deduplication, keyed on the phantom's belief id, stops the same candidate from appearing twice inside one session. This key is TOML-only, with no environment override.
 
 ### `min_corroborations` / `min_sessions`
 
-Integers ≥ 1, defaults `3` / `2`. aelfrice surfaces a phantom only when three conditions hold together: the phantom has at least `min_corroborations` corroborations; those corroborations come from at least `min_sessions` distinct sessions, excluding the NULL sessions; and the phantom has no CONTRADICTS edge. These thresholds have the same shape as those in the retention-promotion rule (`belief_retention_class.md` §4). To surface fewer candidates at a higher confidence, raise the two keys. Both are TOML-only.
+Integers ≥ 1, defaults `3` / `2`. aelfrice surfaces a phantom only when four conditions hold together: the phantom has at least `min_corroborations` corroborations; those corroborations come from at least `min_sessions` distinct sessions, excluding the NULL sessions; they span at least `CORROBORATION_MIN_EPISODES` (`2`) distinct episodes separated by a gap of at least `3,600` seconds; and the phantom has no CONTRADICTS edge. These thresholds have the same shape as those in the retention-promotion rule (`belief_retention_class.md` §4). To surface fewer candidates at a higher confidence, raise the two keys. Both are TOML-only.
 
 aelfrice skips the trigger on a turn that the prompt-shape gate stopped. The trigger is fail-soft end to end: any error produces no note, and no error breaks the hook. For the full specification, see [the phantom-generation sources design note](../design/phantom_generation_sources.md) §6 (issue #1132).
 
@@ -1667,3 +1828,180 @@ drops a small set of stop words before scoring.
 ### `search_first`
 
 Boolean, default `true` (#2135). When enabled, the first `PreToolUse` search-tool or shell-search call in a prompt that finds unshown matching beliefs denies that call once while attaching the matches as `additionalContext` (or `reason` on Antigravity), and remembers the `(tool_name, query)` retry key plus current-prompt shown belief IDs until the next user prompt so the retry succeeds (while prohibitive user locks always continue to block on every retry). Precedence: environment variable `AELFRICE_SEARCH_FIRST` (`1`/`true`/`yes`/`on` vs `0`/`false`/`no`/`off`) > `[search_tool_hook] search_first` in `.aelfrice.toml` > `true`.
+
+## `[dedup]`
+
+Thresholds for near-duplicate belief detection (`src/aelfrice/dedup.py`). Distinct from `[relationship_detector]` (`jaccard_min = 0.4`, `max_candidate_pairs = 5000`); `[dedup]` has no environment overrides. Malformed or out-of-range values fall back to defaults with a stderr trace.
+
+| Key | Type | Default | Range |
+|---|---|---|---|
+| `jaccard_min` | float | `0.8` | `[0.0, 1.0]` |
+| `levenshtein_min` | float | `0.85` | `[0.0, 1.0]` |
+| `max_candidate_pairs` | int | `5000` | `>= 1` |
+
+## `[hook_audit]`
+
+Controls the per-turn hook audit log (`hook_audit.jsonl` beside the store, #280 / #1528; `src/aelfrice/hook_audit.py`).
+
+### `enabled`
+
+Boolean; defaults to `true`. `AELFRICE_HOOK_AUDIT=0` disables all hook-audit writes and overrides `.aelfrice.toml`; any other value falls through to `[hook_audit] enabled`.
+
+### `max_bytes`
+
+Integer `>= 1`, default `10485760` (10 MiB). Size threshold before single-slot rollover (`hook_audit.jsonl` -> `hook_audit.jsonl.1`). Has no environment override.
+
+## `[user_prompt_submit_hook]`
+
+Controls the `UserPromptSubmit` hook (`src/aelfrice/hook.py`, loader in `src/aelfrice/hook_audit.py`). The hook calls `retrieve()` with `DEFAULT_HOOK_TOKEN_BUDGET = 1500` (overriding `[retrieval] token_budget`; set `AELFRICE_RETRIEVAL_TOKEN_BUDGET` to move it) and enforces `HOOK_BLOCK_TOKEN_CEILING = 6000` (`4 * 1500`) on the assembled `<aelfrice-memory>` envelope inside the `9,500`-character stdout bound `HOOK_PAYLOAD_CHAR_LIMIT`. Override the ceiling with `AELFRICE_HOOK_BLOCK_CEILING` (`0` disables envelope trimming).
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `collapse_duplicate_hashes` | bool | `false` | Collapse exact duplicate belief contents (by SHA-1 hash) before formatting. |
+| `prompt_shape_gate_enabled` | bool | `true` | Skip BM25 retrieval on trivial acks (`<= 2` words / length `< 12` / fixed ack list) and `<task-notification>` / `<system-*>` / `<tool-result>` envelopes (#674). |
+| `conversation_aware_query_enabled` | bool | `true` | Compose the retrieval query from the live prompt plus recent turns (#909). |
+| `conversation_aware_turn_window` | int (`>= 0`) | `4` | Trailing turns appended once to the composed query. |
+| `conversation_aware_prompt_weight` | int (`1`–`8`) | `3` | Number of times the current prompt is repeated in the composed query. |
+| `kind_compression` | bool | `true` | Keep `requirement`, `preference`, and user locks verbatim while shrinking looser kinds to first sentence + ID (#2038; `AELFRICE_HOOK_KIND_COMPRESSION=0` disables). |
+
+**How `conversation_aware_prompt_weight` works on the hook path:** At the shipped default `[retrieval] bm25_k3 = 0.0`, `BM25Index.score()` weights every matched term by `(k3 + 1) * qf / (k3 + qf) = 1.0`, so repeating the prompt has no effect on L1 BM25F scores unless `[retrieval] bm25_k3` (or `AELFRICE_BM25_K3`) is raised above `0.0`. **Even at `bm25_k3 = 0.0`, changing `conversation_aware_prompt_weight` still changes the injected belief set on the `UserPromptSubmit` hook path:** `extract_entities(query, max_entities=16)` in L2.5 (`_l25_hits`) scans the composed query without deduplicating in pattern-bank order (`file_path`, `url`, `error_code`, `version`, `branch`, `identifier`, `noun_phrase`) and stops at `DEFAULT_QUERY_ENTITY_CAP = 16`. Repeating the prompt fills more of that 16-entity cap with repeated prompt entities, pushing out recent-turn entities and lower-priority entity kinds. When `bfs_enabled = true` and `expansion_gate_enabled = true`, repeating the prompt can also push the query past `BROAD_PROMPT_TOKEN_THRESHOLD = 80`.
+
+## `[cadence]`
+
+Controls the opt-in `Stop`-hook checkpoint cadence (`src/aelfrice/cadence.py`, #749 / #875 / #876). Every key has a matching `AELFRICE_CADENCE_*` environment variable that overrides `.aelfrice.toml`.
+
+| Key | Env override | Type | Default | Description |
+|---|---|---|---|---|
+| `enabled` | `AELFRICE_CADENCE_ENABLED` | bool | `false` | Master switch for Stop-hook cadence checkpoints. |
+| `policy` | `AELFRICE_CADENCE_POLICY` | str | `"off"` | One of `"off"`, `"p1_every_k_turns"`, `"p2_ctx_threshold"`, `"p3_velocity"`, `"p3_substantive"`. |
+| `k` | `AELFRICE_CADENCE_K` | int (`>= 1`) | `15` | Turn interval for `p1_every_k_turns`. |
+| `ctx_threshold` | `AELFRICE_CADENCE_CTX_THRESHOLD` | float `(0.0, 1.0]` | `0.50` | Context-window fraction threshold for `p2_ctx_threshold`. |
+| `ctx_byte_window` | `AELFRICE_CADENCE_CTX_BYTE_WINDOW` | int (`>= 1`) | `600000` | Assumed context window size in bytes for `p2_ctx_threshold`. |
+| `shadow_mode_enabled` | `AELFRICE_CADENCE_SHADOW_MODE_ENABLED` | bool | `false` | Log `would_fire_*` decisions for all policies to `.git/aelfrice/cadence_shadow/`. |
+| `p3_velocity_threshold` | `AELFRICE_CADENCE_P3_VELOCITY_THRESHOLD` | int (`>= 1`) | `3000` | Bytes-per-turn floor for `p3_velocity`. |
+| `p3_substantive_window` | `AELFRICE_CADENCE_P3_SUBSTANTIVE_WINDOW` | int (`>= 1`) | `10` | Trailing turn window for `p3_substantive`. |
+| `p3_substantive_threshold` | `AELFRICE_CADENCE_P3_SUBSTANTIVE_THRESHOLD` | float `(0.0, 1.0]` | `0.6` | Substantive-turn ratio floor in `(0.0, 1.0]` for `p3_substantive`. |
+
+## Environment variables
+
+Every `AELFRICE_*`, `AELF_*`, and related environment variable read by `src/aelfrice/` is listed below (`AELFRICE_DOTDIR` in `src/aelfrice/auto_install.py` is a module attribute override for tests rather than an environment variable). When a variable backs a `.aelfrice.toml` key, the environment variable takes precedence.
+
+### Store, paths, session, and install
+
+| Variable | Default | Effect |
+|---|---|---|
+| `AELFRICE_DB` | resolved by marker/git/global | Override repository SQLite DB path (`memory.db`). |
+| `AELFRICE_USER_DB` | `~/.aelfrice/user/memory.db` | Override user-scope lock store path (#1681). |
+| `AELFRICE_KNOWLEDGE_DEPS` | `<git-toplevel>/knowledge_deps.json` | Override path to read-only federation `knowledge_deps.json`. |
+| `AELFRICE_TRANSCRIPTS_DIR` | beside store / `.git/aelfrice/transcripts/` | Override directory holding `turns.jsonl` transcript logs. |
+| `AELFRICE_PROJECT_CONTEXT` | unset (no filter) | Scope `UserPromptSubmit` retrieval to matching `project_context` rows (#858). |
+| `AELF_SESSION_ID` | unset (`NULL` + stderr warning) | Fallback `session_id` stamped on ingested rows and locks when omitted. |
+| `AELFRICE_NO_AUTO_INSTALL` | unset (`off`) | Set `1`/truthy to bypass automatic hook manifest installation (`auto_install`). |
+| `AELF_NO_GIT_HOOK_INSTALL` | unset (`off`) | Set `1` to skip installing/removing the `post-commit` commit-ingest git hook during `aelf setup`/`unsetup`. |
+| `AELFRICE_MCP_CONFIG` | `~/.claude.json`, `~/.mcp.json`, `./.mcp.json` | Override host MCP JSON path inspected during legacy MCP cleanup. |
+| `AELF_NO_UPDATE_CHECK` | unset (`off`) | Set truthy (`1`/`true`/`yes`/`on`) to disable background PyPI update checks and upgrade banners. |
+| `AELF_TEST_TIMEOUT_SCALE` | `1.0` | Positive float scaling `git rev-parse` discovery timeout (test setting). |
+
+### Retrieval and ranking
+
+| Variable | Default | Effect |
+|---|---|---|
+| `AELFRICE_ENTITY_INDEX` | `true` | `0`/falsy disables L2.5 (`[retrieval] entity_index_enabled`). |
+| `AELFRICE_BFS` | `false` | Overrides `[retrieval] bfs_enabled`. |
+| `AELFRICE_FORCE_EXPANSION` | `false` | `1`/truthy forces BFS expansion regardless of expansion gate heuristics or TOML. |
+| `AELFRICE_NO_EXPANSION_GATE` | `false` | `1`/truthy disables the expansion gate (`[retrieval] expansion_gate_enabled`). |
+| `AELFRICE_POSTERIOR_WEIGHT` | `0.5` | Overrides `[retrieval] posterior_weight`. |
+| `AELFRICE_L1_LIMIT` | `50` | Overrides `[retrieval] l1_limit`. |
+| `AELFRICE_RETRIEVAL_TOKEN_BUDGET` | `2400` (`1500` in UPS hook) | Overrides `[retrieval] token_budget` and explicit caller budgets. |
+| `AELFRICE_BM25F` | `true` | Overrides `[retrieval] use_bm25f_anchors`. |
+| `AELFRICE_BM25_K3` | `0.0` | Overrides `[retrieval] bm25_k3`. |
+| `AELFRICE_BM25F_PER_FIELD` | `false` | Overrides `[retrieval] bm25f_per_field`. |
+| `AELFRICE_BM25_B_ANCHOR` | `0.75` | Overrides `[retrieval] bm25_b_anchor`. |
+| `AELFRICE_HEAT_KERNEL` | `false` | Overrides `[retrieval] use_heat_kernel` (still requires an explicit `eigenbasis_cache`). |
+| `AELFRICE_HRR_STRUCTURAL` | `true` | Overrides `[retrieval] use_hrr_structural`. |
+| `AELFRICE_HRR_EXPAND` | `false` | Overrides `[retrieval] use_hrr_expand` (only path reaching `retrieve()`). |
+| `AELFRICE_HRR_PERSIST` | `true` | Overrides `[retrieval] hrr_persist` and ephemeral-path auto-disable in `HRRStructIndexCache`. |
+| `AELFRICE_TYPE_AWARE_COMPRESSION` | `true` | Overrides `[retrieval] use_type_aware_compression`. |
+| `AELFRICE_INTENTIONAL_CLUSTERING` | `true` | Overrides `[retrieval] use_intentional_clustering`. |
+| `AELFRICE_MAX_COVERAGE_PACK` | `false` | Overrides `[retrieval] use_max_coverage_pack`. |
+| `AELFRICE_TEMPORAL_SPINE` | `true` | Overrides `[retrieval] use_temporal_spine`. |
+| `AELFRICE_TEMPORAL_SPINE_BUDGET` | `32` | Overrides `[retrieval] temporal_spine_budget`. |
+| `AELFRICE_TEMPORAL_HALF_LIFE_SECONDS` | `604800.0` | Overrides `[retrieval] temporal_half_life_seconds`. |
+| `AELFRICE_USE_GAMMA_POSTERIOR_TEMPERATURE` | `false` | Overrides `[retrieval] use_gamma_posterior_temperature`. |
+| `AELFRICE_USE_ZETA_POSTERIOR_RERANK` | `false` | Overrides `[retrieval] use_zeta_posterior_rerank`. |
+| `AELFRICE_ENTITY_PERSIST_DEMOTE` | `true` | Overrides `[retrieval] use_entity_persist_demote`. |
+| `AELFRICE_SUPERSESSION_DEMOTE` | `false` | Overrides `[retrieval] use_supersession_demote`. |
+| `AELFRICE_SUPERSESSION_TREATMENT` | `"demote"` | Overrides `[retrieval] supersession_treatment` (`"demote"` or `"exclude"`). |
+| `AELFRICE_SUPERSESSION_FACTOR` | `0.5` | Overrides `[retrieval] supersession_demote_factor`. |
+| `AELFRICE_ORIGIN_TIEBREAK` | `false` | Enables origin-priority tie-break (env-only on `retrieve()`). |
+| `AELFRICE_FAN_EFFECT` | `false` | Enables ACT-R fan-weighted L2.5 ranking (env-only on `retrieve()`). |
+| `AELFRICE_UTTERANCE_PRIOR_WEIGHT` | `0.0` | Sets utterance-vs-knowledge log-odds penalty weight (env-only on `retrieve()`). |
+| `AELFRICE_ORDER_POLICY` | `"lane"` | Overrides `[retrieval] order_policy` (`"lane"`, `"locks_last"`, `"score_desc"`). |
+| `AELFRICE_EXPLORATION` | `false` (until confidence moves) | Overrides `[retrieval] exploration_enabled`. |
+| `AELFRICE_EXPLORATION_CADENCE` | `20` | Overrides `[retrieval] exploration_cadence`. |
+| `AELFRICE_EXPLORATION_SLOTS` | `1` | Overrides `[retrieval] exploration_slots`. |
+| `AELFRICE_USER_LOCK_SHARE` | `0.35` | Overrides `[retrieval] user_lock_share`. |
+| `AELFRICE_META_BELIEF_HALF_LIFE` | `false` | Truthy/`enabled` reads `temporal_half_life_seconds` meta-belief from store. |
+| `AELFRICE_META_BELIEF_BM25F_ANCHOR_WEIGHT` | `false` | Truthy/`enabled` reads BM25F `anchor_weight` meta-belief from store. |
+| `AELFRICE_META_BELIEF_BFS_DEPTH_BUDGET` | `false` | Truthy/`enabled` reads BFS `max_depth` meta-belief from store. |
+
+### Hooks, ingest, feedback, and diagnostics
+
+| Variable | Default | Effect |
+|---|---|---|
+| `AELFRICE_MEMORY_BLOCK` | `true` | Overrides `[memory_block] enabled`. |
+| `AELFRICE_HOOK_BLOCK_CEILING` | `6000` | Token ceiling on assembled `<aelfrice-memory>` envelope (`0` disables trimming). |
+| `AELFRICE_SESSION_START_CORE_BUDGET` | `1500` | Token budget for `<core>` beliefs appended on `SessionStart` (`source == "compact"`). |
+| `AELFRICE_HOOK_KIND_COMPRESSION` | `true` | Overrides `[user_prompt_submit_hook] kind_compression`. |
+| `AELFRICE_PROVENANCE_RENDER` | `false` | Overrides `[hook] provenance_render`. |
+| `AELFRICE_HOOK_SUMMARY_LINE` | `false` | Overrides `[hook] summary_line` (Codex SessionStart UI summary). |
+| `AELFRICE_TURN_DIFFERENTIAL` | `false` | `1`/truthy replaces already-shown locks with `seen` manifest lines. |
+| `AELFRICE_INJECTION_RING_MAX` | `200` | Positive int overriding rolling injected-ID dedup ring size. |
+| `AELFRICE_BELIEF_CATEGORIES` | `false` | Overrides `[belief_categories] enabled`. |
+| `AELFRICE_SEARCH_FIRST` | `true` | Overrides `[search_tool_hook] search_first`. |
+| `AELFRICE_AGENT_CONTEXT` | `true` | `0`/`false`/`no`/`off` disables the subagent PreToolUse context hook. |
+| `AELFRICE_NO_PRE_ISSUE_GUARD` | `false` | `1` disables `aelf-pre-issue-hook` on `gh issue create`. |
+| `ALLOW_DUP_ISSUE` | unset | Set `1` in the host environment to bypass `aelf-pre-issue-hook` once. |
+| `AELFRICE_PHANTOM_GENERATION` | `false` | Overrides `[phantom_generation] enabled`. |
+| `AELFRICE_PHANTOM_PROMOTION` | `false` | Overrides `[phantom_promotion] enabled`. |
+| `AELFRICE_PHANTOM_AUTO_PROMOTE` | `false` | Overrides `[phantom_promotion] auto_promote`. |
+| `AELFRICE_WONDER_AUTOGC` | `true` | `0`/`false`/`no`/`off` disables once-per-SessionStart phantom auto-GC. |
+| `AELFRICE_WONDER_AUTOGC_TTL_DAYS` | `14` | Integer `>= 1` setting age threshold in days for phantom auto-GC. |
+| `AELFRICE_SESSIONSTART_RECAP` | `true` | `0` suppresses the SessionStart belief-write recap line. |
+| `AELFRICE_SESSIONSTART_RECAP_THRESHOLD` | `3` | Positive int minimum belief-write count to emit the SessionStart recap line. |
+| `AELF_NO_SIDECAR_WARM` | `false` | Truthy suppresses background BM25F sidecar warm process at `SessionStart`. |
+| `AELFRICE_CORE_GATE_BACKGROUND` | `true` | Overrides `[core_gate] background`. |
+| `AELFRICE_CORE_GATE_SESSION_END` | `false` | Overrides `[core_gate] session_end`. |
+| `AELF_AUTOLOCK_CORRECTIONS` | `false` | Truthy auto-locks Stop-hook correction candidates instead of prompting. |
+| `AELFRICE_INGEST_STOP_FLUSH_TURNS` | `12` | New turn lines before Stop spawns background `aelf ingest-transcript` (`0` disables). |
+| `AELFRICE_CAPTURE_PRINT_MODE` | `false` | Overrides `[ingest] capture_print_mode`. |
+| `AELFRICE_TEMPORAL_SPINE_WRITE` | `true` | Overrides `[ingest] write_temporal_spine`. |
+| `AELFRICE_LOG_REWORDED_SUPPORT` | `false` | Overrides `[ingest] log_reworded_support`. |
+| `AELFRICE_AUTO_RELATIONSHIPS` | `false` | Overrides `[relationship_detector] auto_detect`. |
+| `AELFRICE_MIRROR_CLAUDE_MEMORY` | `true` | Overrides `[memory] mirror_claude_memory`. |
+| `AELFRICE_WRITE_LOG_AUTHORITATIVE` | `false` | Truthy gates direct `insert_belief()` calls outside the derivation worker. |
+| `AELFRICE_FEEDBACK_SENTIMENT_FROM_PROSE` | `true` | Overrides `[feedback] sentiment_from_prose`. |
+| `AELFRICE_FEEDBACK_SENTIMENT_NEGATIVE` | `false` | Overrides `[feedback] sentiment_negative`. |
+| `AELFRICE_VALENCE_PROPAGATION` | `true` | `0` disables valence propagation across related beliefs. |
+| `AELFRICE_SESSION_FADE` | `true` | `0`/`false`/`no`/`off` disables per-session negative fade on unused retrieved beliefs. |
+| `AELFRICE_EXPOSURE_UPDATES_POSTERIOR` | `false` | `1` restores pre-#1086 `+0.1` posterior bump on retrieval exposure. |
+| `AELFRICE_IMPLICIT_FEEDBACK_ENQUEUE` | `false` | Overrides `[implicit_feedback] enqueue_on_retrieve`. |
+| `AELFRICE_IMPLICIT_FEEDBACK_EPSILON` | `0.05` | Overrides `[implicit_feedback] epsilon`. |
+| `AELFRICE_IMPLICIT_FEEDBACK_GRACE_SECONDS` | `1800` | Overrides `[implicit_feedback] grace_window_seconds`. |
+| `AELFRICE_CADENCE_ENABLED` | `false` | Overrides `[cadence] enabled`. |
+| `AELFRICE_CADENCE_POLICY` | `"off"` | Overrides `[cadence] policy`. |
+| `AELFRICE_CADENCE_K` | `15` | Overrides `[cadence] k`. |
+| `AELFRICE_CADENCE_CTX_THRESHOLD` | `0.50` | Overrides `[cadence] ctx_threshold`. |
+| `AELFRICE_CADENCE_CTX_BYTE_WINDOW` | `600000` | Overrides `[cadence] ctx_byte_window`. |
+| `AELFRICE_CADENCE_SHADOW_MODE_ENABLED` | `false` | Overrides `[cadence] shadow_mode_enabled`. |
+| `AELFRICE_CADENCE_P3_VELOCITY_THRESHOLD` | `3000` | Overrides `[cadence] p3_velocity_threshold`. |
+| `AELFRICE_CADENCE_P3_SUBSTANTIVE_WINDOW` | `10` | Overrides `[cadence] p3_substantive_window`. |
+| `AELFRICE_CADENCE_P3_SUBSTANTIVE_THRESHOLD` | `0.6` | Overrides `[cadence] p3_substantive_threshold`. |
+| `AELFRICE_HOOK_AUDIT` | `true` | `0` disables `[hook_audit] enabled`. |
+| `AELFRICE_REBUILD_LOG` | `true` | `0` disables `[rebuild_log] enabled`. |
+| `AELFRICE_FEED_LOG` | `true` | `0` suppresses `feed.jsonl` writes. |
+| `AELFRICE_COUNTERS_K01`..`AELFRICE_COUNTERS_K11`, `AELFRICE_COUNTERS_L15` | `true` | Overrides `[feature_counters] k01`..`k11` and `l15`. |
+| `AELFRICE_COUNTERS_TIMING` | unset | Absolute path for counter timing hand-off file (test setting). |
+| `AELFRICE_CORPUS_MIN` | `50` | Minimum corpus size before `aelf doctor` warns about a small corpus. |
+| `AELF_SHOW_CONFLICTS` | `"0"` | `"1"` shows slot conflicts in `aelf search`. |
+| `AELF_STATUSLINE_COUNTS` | `true` | `"0"` suppresses `L0=N L1=N [?=M]` count badges in `aelf statusline`. |

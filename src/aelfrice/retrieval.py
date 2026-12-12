@@ -5079,9 +5079,12 @@ def retrieve_v2(
       seeds and merges them into the candidate set before BFS. Distinct
       from `use_hrr_structural` (a marker-routed replacement lane).
       Default-OFF — #981 lands the lane + ablation only; a default flip
-      reverses locked #605 and is routed to a re-opened #897. Opt in via
-      `AELFRICE_HRR_EXPAND=1`, the kwarg, or
-      `[retrieval] use_hrr_expand = true`. The lane is a no-op (byte-
+      reverses locked #605 and is routed to a re-opened #897. On
+      `retrieve_v2()` directly, opt in via `AELFRICE_HRR_EXPAND=1`, the
+      kwarg, or `[retrieval] use_hrr_expand = true`; on `retrieve()` (the
+      production hook and CLI path), `retrieve()` passes
+      `use_hrr_expand=False` above the TOML tier, so only
+      `AELFRICE_HRR_EXPAND=1` reaches the lane. The lane is a no-op (byte-
       identical output) unless a `hrr_struct_index_cache` is available;
       when the flag is on and no cache is passed, an ephemeral in-memory
       cache is built so the lane still fires (callers running the lane
