@@ -12,8 +12,9 @@ Honors v3.0 PHILOSOPHY (#605): deterministic narrow surface, stdlib
 only, no embeddings, no model calls.
 
 Resolver precedence (first decisive wins):
-  1. ``AELFRICE_FORCE_EXPANSION=1`` env var → always run expansion
-     (escape hatch for testing and bench).
+  1. ``AELFRICE_FORCE_EXPANSION=1`` env var → bypass the gate (escape
+     hatch for testing and bench; BFS still requires ``AELFRICE_BFS``,
+     the caller's argument, or ``[retrieval] bfs_enabled`` to turn it on).
   2. ``AELFRICE_NO_EXPANSION_GATE=1`` env var → disable the gate
      entirely; behaves as pre-gate (all expansion lanes run).
   3. ``[retrieval] expansion_gate_enabled`` in ``.aelfrice.toml``.
@@ -36,8 +37,10 @@ Heuristics (all deterministic, stdlib-only):
 
 If ANY signal fires "broad", expansion is skipped. Conservative by
 design: prefer skipping when in doubt; users with a narrow query that
-the heuristic misclassifies can opt back into the full stack via
-``AELFRICE_FORCE_EXPANSION=1`` or ``aelf reason`` (which never gates).
+the heuristic misclassifies can bypass the gate via
+``AELFRICE_FORCE_EXPANSION=1`` (when BFS is also enabled via
+``AELFRICE_BFS``, the caller's argument, or ``[retrieval] bfs_enabled``)
+or use ``aelf reason`` (which never gates).
 """
 
 from __future__ import annotations

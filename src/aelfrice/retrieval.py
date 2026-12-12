@@ -5028,8 +5028,9 @@ def retrieve_v2(
       (public always returns L0 first; this wrapper drops them on demand).
     - `use_bfs` (v1.3.0) maps to `retrieve()`'s `bfs_enabled` kwarg.
       None falls through to the default-OFF resolution (env / TOML
-      / False at v1.3.0). Setting it True opts a single retrieve_v2
-      call into BFS regardless of process-wide config.
+      / False at v1.3.0). Setting it True turns BFS on for one
+      retrieve_v2 call unless `AELFRICE_BFS` is set to a falsy value
+      (subject to the adaptive expansion gate unless bypassed).
     - `use_entity_index` (v1.3.0) maps to `retrieve()`'s
       `entity_index_enabled` kwarg. None falls through to the default
       (env / TOML / True). The v1.3.0 benchmark adapter sets it

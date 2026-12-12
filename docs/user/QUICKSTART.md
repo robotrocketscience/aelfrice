@@ -103,11 +103,14 @@ In `aelf doctor graph`, `credal_gap` counts beliefs in the store that have no `f
 When a belief proves useful or harmful:
 
 ```bash
-$ aelf feedback a1f3c2d09e1b4f7a used
-applied used to a1f3c2d09e1b4f7a: alpha 9.000->10.000, beta 0.500->0.500
+$ aelf feedback 91e02d3c used
+applied used to 91e02d3c: alpha 0.600->1.600, beta 1.000->1.000
 
 $ aelf feedback 91e02d3c harmful
-applied harmful to 91e02d3c: alpha 0.600->0.600, beta 1.000->2.000
+applied harmful to 91e02d3c: alpha 1.600->1.600, beta 1.000->2.000
+
+$ aelf feedback a1f3c2d09e1b4f7a used
+recorded used for a1f3c2d09e1b4f7a but did not move it: the belief carries a user lock, and a lock is ground truth that passive feedback does not change. To change it, run `aelf unlock a1f3c2d09e1b4f7a` first (or `aelf delete` / `aelf demote`), then re-lock the corrected statement.
 ```
 
 `used` increases α, and `harmful` increases β. Locks resist passive feedback by design. [#814](https://github.com/robotrocketscience/aelfrice/issues/814) removed the v2.x auto-demote mechanism at v3.2. To change a wrong lock, use `aelf unlock` or `aelf delete`. You can also lock the corrected statement again.

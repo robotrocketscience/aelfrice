@@ -669,6 +669,34 @@ def test_doctor_hooks_skips_graph_audit(isolated_db: Path) -> None:
     assert "audit:" not in out
 
 
+def test_doctor_graph_exits_nonzero_when_audit_fails(isolated_db: Path) -> None:
+    """Forcing an FTS5 drift makes `aelf doctor graph` exit 1."""
+    _run("lock", "rule for the failing case")
+    s = MemoryStore(str(isolated_db))
+    try:
+        s._conn.execute("DELETE FROM beliefs_fts")  # type: ignore[attr-defined]
+        s._conn.commit()  # type: ignore[attr-defined]
+    finally:
+        s.close()
+    code, out = _run("doctor", "graph")
+    assert code == 1
+    assert "FAIL" in out
+
+
+def test_doctor_exits_nonzero_when_graph_audit_fails(isolated_db: Path) -> None:
+    """Forcing an FTS5 drift makes `aelf doctor` (default scope) exit 1."""
+    _run("lock", "rule for the failing case")
+    s = MemoryStore(str(isolated_db))
+    try:
+        s._conn.execute("DELETE FROM beliefs_fts")  # type: ignore[attr-defined]
+        s._conn.commit()  # type: ignore[attr-defined]
+    finally:
+        s.close()
+    code, out = _run("doctor")
+    assert code == 1
+    assert "FAIL" in out
+
+
 def test_health_is_deprecated_alias_for_doctor_graph(isolated_db: Path) -> None:
     """`aelf health` still works (one-minor back-compat) and runs graph audit."""
     code, out = _run("health")

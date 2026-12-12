@@ -112,6 +112,38 @@ def test_hook_marks_locked_beliefs(
     ) in out
 
 
+def test_hook_injects_locked_belief_without_lexical_overlap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """L0 must inject locked beliefs on per-turn UPS even with zero lexical overlap."""
+    db = tmp_path / "memory.db"
+    _seed_db(
+        db,
+        [
+            _mk(
+                "L1",
+                "never push directly to main",
+                lock_level=LOCK_USER,
+                locked_at="2026-04-26T01:00:00Z",
+            ),
+        ],
+    )
+    _set_db(monkeypatch, db)
+    # Mark session as already seen so the SessionStart sub-block does not
+    # fire; only the per-turn L0 lane in retrieval.py can surface L1 here.
+    (tmp_path / "session_first_prompt.json").write_text(
+        json.dumps({"session_id": "s1"}), encoding="utf-8"
+    )
+    sin = io.StringIO(
+        _payload("how are infrared telescopes calibrated in orbit", session_id="s1")
+    )
+    sout = io.StringIO()
+    rc = user_prompt_submit(stdin=sin, stdout=sout)
+    assert rc == 0
+    out = sout.getvalue()
+    assert '<belief id="L1" lock="user">never push directly to main</belief>' in out
+
+
 def test_hook_silent_on_empty_stdin(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

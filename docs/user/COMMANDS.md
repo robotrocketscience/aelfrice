@@ -1,6 +1,6 @@
 # Commands
 
-The `aelf` command-line interface (CLI) has many subcommands. To list the full set, run `aelf --help --advanced`. The retrieval and feedback commands also exist as slash commands, described in [the slash-command reference](SLASH_COMMANDS.md). Most lifecycle commands have a slash-command form too: `setup`, `doctor`, `upgrade`, and `uninstall` all have `/aelf:*` forms. Only `migrate`, `store split`, and `unsetup` are CLI-only. `aelf unsetup` has no slash form, and the `/aelf:uninstall` flow does the teardown.
+The `aelf` command-line interface (CLI) has many subcommands. To list the full set, run `aelf --help --advanced`. The retrieval and feedback commands also exist as slash commands, described in [the slash-command reference](SLASH_COMMANDS.md). Most lifecycle commands have a slash-command form too: `setup`, `doctor`, `upgrade`, and `uninstall` all have `/aelf:*` forms. Five visible `aelf --help` subcommands (`export-obsidian`, `migrate`, `reconcile-claude-memory`, `scan-derivation`, and `sweep-feedback`) and twenty-four hidden `aelf --help --advanced` subcommands (`backfill`, `bench`, `cadence-score`, `clamp-ghosts`, `context`, `core-gate`, `demote`, `export-canvas`, `feedback`, `gate`, `health`, `ingest-transcript`, `label`, `project-warm`, `regime`, `resolve`, `session-delta`, `spine`, `stats`, `statusline`, `store`, `unsetup`, `upgrade-cmd`, and `validate`) are CLI-only and have no slash file. `aelf unsetup` has no slash form, and the `/aelf:uninstall` flow does the teardown.
 
 ```
 aelf <subcommand> [args] [options]
@@ -220,13 +220,13 @@ section says so and leaves out the different-digest count.
 
 ## Help flags
 
-`aelf --help` shows the everyday surface, which is the visible subcommands. `aelf --help --advanced` (or `aelf --advanced`) shows the full surface. The full surface includes the hidden subcommands (`bench`, `cadence-score`, `clamp-ghosts`, `context`, `core-gate`, `demote`, `export-canvas`, `feedback`, `gate`, `health`, `ingest-transcript`, `label`, `project-warm`, `regime`, `resolve`, `session-delta`, `spine`, `stats`, `statusline`, `uninstall`, `unsetup`, `upgrade`, `upgrade-cmd`, `validate`). PR #174 wired the `--advanced` flag in v1.4. `export-obsidian` is visible in the everyday `--help`.
+`aelf --help` shows the everyday surface, which is the visible subcommands. `aelf --help --advanced` (or `aelf --advanced`) shows the full surface. The full surface includes the hidden subcommands (`backfill`, `bench`, `cadence-score`, `clamp-ghosts`, `context`, `core-gate`, `demote`, `export-canvas`, `feedback`, `gate`, `health`, `ingest-transcript`, `label`, `project-warm`, `regime`, `resolve`, `session-delta`, `spine`, `stats`, `statusline`, `store`, `uninstall`, `unsetup`, `upgrade`, `upgrade-cmd`, `validate`). PR #174 wired the `--advanced` flag in v1.4. `export-obsidian` is visible in the everyday `--help`.
 
 ## Output and exit codes
 
 - aelf prints human-readable output on stdout and errors on stderr.
 - `bench` prints JSON.
-- Exit codes: `0` = success or no-op; `1` = bad argument, belief not found, or structural audit failure; `>1` = uncaught exception.
+- Exit codes: `0` = success or no-op; `1` = command failure (such as belief not found, structural audit failure, or unreadable store) or an uncaught exception (with a traceback); `2` = argument parsing (`argparse`) errors, invalid flag combinations, or command refusals (such as `aelf uninstall` without a disposition flag or a bad `[store]` marker).
 
 ## Defaults that matter
 

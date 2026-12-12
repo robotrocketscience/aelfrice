@@ -1784,6 +1784,11 @@
       "source": "CHANGELOG/unreleased/1944-user-lock-share.md",
       "text": "User-scope locks reach every repository, and on a store of 70 of them they filled the prompt hook's output: 98.5% of the injected rows were locks, and the median block sat at the 9,500-character limit.",
       "reason": "Pre-change baseline observation motivating the 0.35 user_lock_share default."
+    },
+    {
+      "source": "CHANGELOG/unreleased/1922-docs-and-test-drift.md",
+      "text": "Updated docs/user/COMMANDS.md and docs/user/SLASH_COMMANDS.md so the CLI-only subcommand lists match cli.build_parser() and exit code 2 documents argparse errors and command refusals while exit code 1 covers command failures and uncaught exceptions (#1922); updated src/aelfrice/slash_commands/rebuild.md to name the SessionStart (source == \"compact\") compaction path (#1925); updated docs/user/QUICKSTART.md so the aelf feedback example demonstrates unlocked used/harmful updates alongside the real locked-belief message (#1920); clarified the expansion_gate and retrieve_v2 docstrings on AELFRICE_FORCE_EXPANSION=1 and AELFRICE_BFS precedence (#1992); and replaced tests/test_smoke.py with aelf doctor graph / aelf doctor audit-failure exit tests and a zero-overlap per-turn L0 lock assertion in tests/test_hook_user_prompt_submit.py (#1918).",
+      "reason": "Summary of documentation, docstring, and test-coverage edits across #1922, #1925, #1920, #1992, and #1918; verified by tests/test_docs_drift_1920_1922_1925_1992.py, tests/test_cli.py, and tests/test_hook_user_prompt_submit.py."
     }
   ],
   "pre_ledger_sources": [
