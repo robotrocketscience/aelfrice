@@ -47,6 +47,7 @@ from aelfrice.models import (
     ANCHOR_TEXT_MAX_LEN,
     AUTO_WONDER_GENERATOR_FAMILY,
     BELIEF_SCOPE_PROJECT,
+    BELIEF_SCOPE_USER,
     BELIEF_SPECULATIVE,
     BELIEF_TYPES,
     CORE_GATE_ORIGIN_SESSION_END,
@@ -75,7 +76,9 @@ from aelfrice.models import (
     EXPOSURE_ONLY_FEEDBACK_SOURCES,
     FEEDBACK_SOURCE_REASSERT_REVIVE,
     ORIGIN_SPECULATIVE,
+    ORIGIN_USER_STATED,
     ORIGIN_USER_TRANSCRIPT,
+    ORIGIN_USER_VALIDATED,
     INGEST_SOURCE_GIT,
     INGEST_SOURCE_KINDS,
     INGEST_SOURCE_LEGACY_UNKNOWN,
@@ -1327,6 +1330,11 @@ SCHEMA_META_LOCAL_SCOPE_ID: Final[str] = "local_scope_id"
 SCHEMA_META_PROJECT_CONTEXT_BACKFILL: Final[str] = (
     "project_context_backfill_complete"
 )
+# #1948: one-shot backfill updating legacy user-store rows from
+# scope='project' to scope='user' when opened with default_scope='user'.
+SCHEMA_META_USER_SCOPE_BACKFILL: Final[str] = (
+    "user_scope_backfill_complete"
+)
 # Marker for the v1.5.0 backfill that stamps `{local_scope: 1}`
 # on every pre-#204 belief and edge row. ISO timestamp on
 # completion; absence triggers the backfill on next open.
@@ -2103,6 +2111,7 @@ class MemoryStore:
         path: str,
         *,
         project_context_default: str = "",
+        default_scope: str = BELIEF_SCOPE_PROJECT,
         read_only: bool = False,
         busy_timeout_ms: int = 5000,
         create: bool = True,
@@ -2146,6 +2155,8 @@ class MemoryStore:
         # stamping and the backfill — direct callers that open a store
         # without a repo identity keep the pre-#970 cross-context behaviour.
         # db_paths._open_store() injects the value derived from the DB path.
+        validate_belief_scope(default_scope)
+        self._default_scope: str = default_scope
         self._project_context_default: str = project_context_default
         # #1135 write-group batching. Non-zero depth suppresses the
         # per-call commits issued by mutation methods (via `_commit`);
@@ -2289,6 +2300,12 @@ class MemoryStore:
         # this DB with a non-empty default. Idempotent; no-op when the
         # default is '' (direct opens). Locked/global rows stay ''.
         self._run_guarded_migration(self._maybe_backfill_project_context)
+        # #1948 user-store scope backfill. When opened as the user lock
+        # store (`default_scope='user'`), rewrite legacy scope='project'
+        # rows to scope='user' once. Skip calling the migration wrapper on
+        # non-user stores so normal project opens avoid an extra schema_meta lookup.
+        if self._default_scope == BELIEF_SCOPE_USER:
+            self._run_guarded_migration(self._maybe_backfill_user_scope)
         # v2.x #263 legacy log synthesis. Must run BEFORE the log
         # version-vector backfill so synthesized rows are included in
         # the backfill's INSERT OR IGNORE pass on the same open.
@@ -2964,6 +2981,24 @@ class MemoryStore:
         self._commit()
         self.set_schema_meta(
             SCHEMA_META_PROJECT_CONTEXT_BACKFILL,
+            datetime.now(timezone.utc).isoformat(),
+        )
+        return stamped
+
+    def _maybe_backfill_user_scope(self) -> int:
+        """One-shot backfill setting scope='user' on legacy user-store rows (#1948)."""
+        if self._default_scope != BELIEF_SCOPE_USER:
+            return 0
+        if self.get_schema_meta(SCHEMA_META_USER_SCOPE_BACKFILL):
+            return 0
+        cur = self._conn.execute(
+            "UPDATE beliefs SET scope = ? WHERE scope = ?",
+            (BELIEF_SCOPE_USER, BELIEF_SCOPE_PROJECT),
+        )
+        stamped = cur.rowcount or 0
+        self._commit()
+        self.set_schema_meta(
+            SCHEMA_META_USER_SCOPE_BACKFILL,
             datetime.now(timezone.utc).isoformat(),
         )
         return stamped
@@ -4503,6 +4538,16 @@ class MemoryStore:
             )
             self._conn.execute(
                 "DELETE FROM belief_entities WHERE belief_id = ?", (belief_id,)
+            )
+            # #1948: prune exposure-only retrieval rows (`source = 'hook'`) so
+            # hard-deleted beliefs do not leave hundreds of orphan exposure rows
+            # behind, while preserving intentional audit rows (e.g.
+            # `user_deleted`, `user_deleted_force`).
+            marks = ", ".join("?" for _ in EXPOSURE_ONLY_FEEDBACK_SOURCES)
+            self._conn.execute(
+                f"DELETE FROM feedback_history "
+                f"WHERE belief_id = ? AND source IN ({marks})",
+                (belief_id, *sorted(EXPOSURE_ONLY_FEEDBACK_SOURCES)),
             )
             purged_texts: list[str] = []
             self._purge_ingest_text(belief_id, cleared_texts=purged_texts)
@@ -7066,6 +7111,55 @@ class MemoryStore:
         self._commit()
         return log_id
 
+    def copy_ingest_log_row(
+        self,
+        *,
+        log_id: str,
+        ts: str,
+        source_kind: str,
+        raw_text: str,
+        source_path: str | None = None,
+        raw_meta: str | None = None,
+        derived_belief_ids: str | None = None,
+        derived_edge_ids: str | None = None,
+        classifier_version: str | None = None,
+        rule_set_hash: str | None = None,
+        session_id: str | None = None,
+    ) -> bool:
+        """Copy an existing `ingest_log` row into this store by id (#1948).
+
+        Used by `migrate` to preserve source provenance (such as
+        `cli_remember` on migrated locks). Unknown `source_kind` values
+        from newer versions are normalized to `legacy_unknown`.
+        Idempotent via `INSERT OR IGNORE` on `id`; returns True if a
+        new row was inserted.
+        """
+        kind = (
+            source_kind
+            if source_kind in INGEST_SOURCE_KINDS
+            else INGEST_SOURCE_LEGACY_UNKNOWN
+        )
+        cur = self._conn.execute(
+            """
+            INSERT OR IGNORE INTO ingest_log (
+                id, ts, source_kind, source_path, raw_text, raw_meta,
+                derived_belief_ids, derived_edge_ids,
+                classifier_version, rule_set_hash, session_id
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                log_id, ts, kind, source_path, raw_text, raw_meta,
+                derived_belief_ids, derived_edge_ids,
+                classifier_version, rule_set_hash, session_id,
+            ),
+        )
+        if (cur.rowcount or 0) == 0:
+            return False
+        self._bump_log_version(log_id)
+        self._commit()
+        return True
+
     def update_ingest_derived_ids(
         self,
         log_id: str,
@@ -8353,6 +8447,54 @@ class MemoryStore:
         """
         cur = self._conn.execute("SELECT alpha, beta FROM beliefs")
         return [(float(r["alpha"]), float(r["beta"])) for r in cur.fetchall()]
+
+    def count_credal_gap(self) -> int:
+        """Count beliefs that have never received feedback (#1894).
+
+        Counts beliefs with no `feedback_history` row. If a minimal or
+        pre-feedback store lacks the `feedback_history` table, falls back
+        to counting beliefs whose `(alpha, beta)` equals the source-adjusted
+        prior from `get_source_adjusted_prior` for their `type` and `origin`.
+        """
+        try:
+            row = self._conn.execute(
+                "SELECT COUNT(*) AS n FROM beliefs b "
+                "WHERE NOT EXISTS ("
+                "  SELECT 1 FROM feedback_history fh WHERE fh.belief_id = b.id"
+                ")"
+            ).fetchone()
+            return int(row["n"]) if row else 0
+        except sqlite3.OperationalError as exc:
+            if "feedback_history" not in str(exc).lower():
+                raise
+            from aelfrice.classification_core import (
+                USER_SOURCE,
+                get_source_adjusted_prior,
+            )
+
+            cur = self._conn.execute(
+                "SELECT alpha, beta, type, origin FROM beliefs"
+            )
+            count = 0
+            for r in cur.fetchall():
+                origin = str(r["origin"]) if r["origin"] is not None else ""
+                source = (
+                    USER_SOURCE
+                    if origin in (
+                        ORIGIN_USER_STATED,
+                        ORIGIN_USER_VALIDATED,
+                        ORIGIN_USER_TRANSCRIPT,
+                    )
+                    else "agent"
+                )
+                prior_a, prior_b = get_source_adjusted_prior(
+                    str(r["type"]), source
+                )
+                if math.isclose(
+                    float(r["alpha"]), prior_a, abs_tol=1e-9
+                ) and math.isclose(float(r["beta"]), prior_b, abs_tol=1e-9):
+                    count += 1
+            return count
 
     def list_locked_beliefs(self) -> list[Belief]:
         """All beliefs with lock_level != 'none', ordered by locked_at DESC.

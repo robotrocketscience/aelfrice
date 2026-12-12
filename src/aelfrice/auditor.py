@@ -32,6 +32,7 @@ as of v3.8.0, not yet removed.
 """
 from __future__ import annotations
 
+import sqlite3
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Final
@@ -358,18 +359,24 @@ def _gather_metrics(store: MemoryStore) -> dict[str, float | int]:
     n_beliefs = store.count_beliefs()
     n_edges = store.count_edges()
     n_locked = store.count_locked()
-    n_feedback = store.count_feedback_events()
+    try:
+        n_feedback = store.count_feedback_events()
+    except sqlite3.OperationalError as exc:
+        if "feedback_history" not in str(exc).lower():
+            raise
+        n_feedback = 0
     edges_by_type = store.count_edges_by_type()
     pairs = store.alpha_beta_pairs()
     if pairs:
         avg_confidence = sum(a / (a + b) for a, b in pairs if a + b > 0) / len(pairs)
-        # credal gap: beliefs whose alpha+beta is at the type prior — i.e.
-        # never received feedback. v1.0 type priors all sum to mass <= 4.0
-        # (factual 4.0, requirement 9.5, preference 5.0, correction 9.0);
-        # we approximate "untested" as (alpha+beta) <= the smallest prior
-        # mass observed (3.5, the factual prior alpha=3.0, beta=0.5 ≈ 3.5).
-        # Beliefs at higher mass have received feedback events.
-        credal_gap = sum(1 for a, b in pairs if a + b <= 3.5)
+        # credal gap (#1894): beliefs that have never received feedback — i.e.
+        # rows with no `feedback_history` row (with an exact-prior fallback
+        # against `get_source_adjusted_prior` when `feedback_history` is absent).
+        # Prior mass varies by type and source (e.g. requirement (9.0, 0.5) = 9.5,
+        # correction (9.0, 0.5) = 9.5, preference (7.0, 1.0) = 8.0, user factual
+        # (3.0, 1.0) = 4.0, deflated agent factual (0.6, 1.0) = 1.6), so no
+        # fixed mass threshold separates untested beliefs from tested ones.
+        credal_gap = store.count_credal_gap()
     else:
         avg_confidence = 0.0
         credal_gap = 0

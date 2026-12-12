@@ -96,6 +96,8 @@ scanned user: ~/.claude/settings.json
 summary: 1 ok, 0 broken, 0 skipped
 ```
 
+In `aelf doctor graph`, `credal_gap` counts beliefs in the store that have no `feedback_history` row (never received feedback).
+
 ## 6. Feedback
 
 When a belief proves useful or harmful:

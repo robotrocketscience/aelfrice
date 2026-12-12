@@ -1698,6 +1698,28 @@
         "old": "            scrubber = _StringScrubber(scrub_texts) if scrub_texts else None",
         "new": "            scrubber = None"
       }
+    },
+    {
+      "id": "L77-fix-migrate-lock-credal-gap-1970-1948-1894",
+      "source": "CHANGELOG/unreleased/fix-migrate-lock-credal-gap-1970-1948-1894.md",
+      "claim": "Aelfrice migrate --apply serializes each belief's existence check and insert inside BEGIN IMMEDIATE and preserves matching ingest_log provenance (#1970, #1948), while user-store writes record scope = 'user', aelf delete prunes source = 'hook' exposure rows while keeping audit rows (#1948), and aelf doctor graph counts credal_gap from missing feedback_history rows instead of a fixed 3.5 mass threshold (#1894).",
+      "test": "tests/test_migrate_concurrency_and_provenance_1970_1948.py::test_migrate_apply_concurrent_writer_skips_duplicate_and_copies_rest_1970",
+      "mutant": {
+        "file": "src/aelfrice/migrate.py",
+        "old": "                with target.transaction(immediate=True):\n                    if (\n                        target.get_belief(b.id, include_retired=True) is not None",
+        "new": "                if True:\n                    if (\n                        target.get_belief(b.id, include_retired=True) is not None"
+      }
+    },
+    {
+      "id": "Q04-quickstart-credal-gap",
+      "source": "docs/user/QUICKSTART.md",
+      "claim": "In aelf doctor graph, credal_gap counts beliefs in the store that have no feedback_history row (never received feedback).",
+      "test": "tests/test_auditor.py::test_credal_gap_counts_untested_user_factual_not_tested_agent_factual",
+      "mutant": {
+        "file": "src/aelfrice/auditor.py",
+        "old": "        credal_gap = store.count_credal_gap()",
+        "new": "        credal_gap = sum(1 for a, b in pairs if a + b <= 3.5)"
+      }
     }
   ],
   "non_claims": [

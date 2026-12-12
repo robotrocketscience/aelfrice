@@ -420,3 +420,110 @@ def test_ingest_gap_handles_z_suffix_belief_vs_offset_turn(
     )
     assert f.severity == SEVERITY_WARN
     assert f.count == 2
+
+
+# --- credal_gap (#1894) ----------------------------------------------
+
+
+def test_credal_gap_counts_untested_user_factual_not_tested_agent_factual(
+    store: MemoryStore,
+) -> None:
+    """#1894: credal_gap counts beliefs with no feedback_history row.
+
+    An untested user factual belief at (3.0, 1.0) (mass 4.0 > 3.5) MUST
+    be counted, while an agent factual belief with one feedback event
+    moving it from (0.6, 1.0) to (1.6, 1.0) (mass 2.6 <= 3.5) MUST NOT
+    be counted. Both assertions fail under the stale `a + b <= 3.5` rule.
+    """
+    from aelfrice.classification_core import USER_SOURCE, get_source_adjusted_prior
+    from aelfrice.feedback import apply_feedback
+    from aelfrice.models import ORIGIN_USER_TRANSCRIPT
+
+    ua, ub = get_source_adjusted_prior(BELIEF_FACTUAL, USER_SOURCE)
+    assert (ua, ub) == (3.0, 1.0)
+    aa, ab = get_source_adjusted_prior(BELIEF_FACTUAL, "agent")
+    assert aa == pytest.approx(0.6)
+    assert ab == 1.0
+
+    user_fact = Belief(
+        id="u-fact-1",
+        content="The test suite runs on Archon over SSH.",
+        content_hash="hash-u-fact-1",
+        alpha=ua,
+        beta=ub,
+        type=BELIEF_FACTUAL,
+        lock_level=LOCK_NONE,
+        locked_at=None,
+        created_at="2026-10-01T00:00:00Z",
+        last_retrieved_at=None,
+        origin=ORIGIN_USER_TRANSCRIPT,
+    )
+    store.insert_belief(user_fact)
+    # Untested user factual belief alone: mass 4.0, zero feedback rows -> 1.
+    assert audit(store).metrics["credal_gap"] == 1
+
+    agent_fact = Belief(
+        id="a-fact-1",
+        content="The cache warms lazily on first read.",
+        content_hash="hash-a-fact-1",
+        alpha=aa,
+        beta=ab,
+        type=BELIEF_FACTUAL,
+        lock_level=LOCK_NONE,
+        locked_at=None,
+        created_at="2026-10-01T00:00:00Z",
+        last_retrieved_at=None,
+        origin=ORIGIN_AGENT_INFERRED,
+    )
+    store.insert_belief(agent_fact)
+    apply_feedback(store, agent_fact.id, valence=1.0, source="used")
+    updated = store.get_belief(agent_fact.id)
+    assert updated is not None
+    assert updated.alpha == pytest.approx(1.6)
+    assert updated.beta == 1.0
+
+    # Combined: only the untested user factual belief is counted (1, not 1
+    # from the wrong belief; removing user_fact leaves 0, not 1).
+    assert audit(store).metrics["credal_gap"] == 1
+    store.delete_belief(user_fact.id)
+    assert audit(store).metrics["credal_gap"] == 0
+
+
+def test_credal_gap_fallback_when_feedback_table_absent(tmp_path: Path) -> None:
+    """#1894: when feedback_history does not exist, fall back to exact prior."""
+    from aelfrice.models import ORIGIN_USER_TRANSCRIPT
+
+    db = tmp_path / "no-fh.db"
+    s = MemoryStore(str(db))
+    try:
+        s.insert_belief(Belief(
+            id="uf",
+            content="User factual prior",
+            content_hash="h-uf",
+            alpha=3.0,
+            beta=1.0,
+            type=BELIEF_FACTUAL,
+            lock_level=LOCK_NONE,
+            locked_at=None,
+            created_at="2026-10-01T00:00:00Z",
+            last_retrieved_at=None,
+            origin=ORIGIN_USER_TRANSCRIPT,
+        ))
+        s.insert_belief(Belief(
+            id="af-tested",
+            content="Agent factual with feedback delta",
+            content_hash="h-af-tested",
+            alpha=1.6,
+            beta=1.0,
+            type=BELIEF_FACTUAL,
+            lock_level=LOCK_NONE,
+            locked_at=None,
+            created_at="2026-10-01T00:00:00Z",
+            last_retrieved_at=None,
+            origin=ORIGIN_AGENT_INFERRED,
+        ))
+        s._conn.execute("DROP TABLE feedback_history")  # pyright: ignore[reportPrivateUsage]
+        s._conn.commit()  # pyright: ignore[reportPrivateUsage]
+        assert audit(s).metrics["credal_gap"] == 1
+    finally:
+        s.close()

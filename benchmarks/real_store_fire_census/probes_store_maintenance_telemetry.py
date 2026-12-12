@@ -69,6 +69,26 @@ def _logged_belief_ids(ctx: cc.Ctx) -> set[str]:
     return out
 
 
+def _migrated_logged_belief_ids(ctx: cc.Ctx) -> set[str]:
+    """Belief ids whose ingest_log row carries a `migrated_from` tag (#1948)."""
+    if (
+        not ctx.column_exists("ingest_log", "derived_belief_ids")
+        or not ctx.column_exists("ingest_log", "raw_meta")
+    ):
+        return set()
+    out: set[str] = set()
+    rows = ctx.require_db().execute(
+        "SELECT j.value FROM ingest_log l, json_each(l.derived_belief_ids) j "
+        "WHERE l.derived_belief_ids IS NOT NULL AND json_valid(l.derived_belief_ids) "
+        "AND l.raw_meta IS NOT NULL AND json_valid(l.raw_meta) "
+        "AND json_type(l.raw_meta, '$.migrated_from') IS NOT NULL"
+    )
+    for (v,) in rows:
+        if isinstance(v, str):
+            out.add(v)
+    return out
+
+
 def _unlogged_beliefs(ctx: cc.Ctx) -> list[tuple[str, str]]:
     """(id, origin) for beliefs no ingest_log row derives."""
     logged = _logged_belief_ids(ctx)
@@ -185,18 +205,20 @@ def _a280(ctx: cc.Ctx) -> cc.Result:
 # only when a beliefs table exists, has no `origin` column and holds rows.
 # doctor._auto_migrate_legacy_dbs -> migrate.migrate_in_place renames the
 # file to memory.db.pre-v1x.bak and writes a fresh modern-schema memory.db
-# whose rows carry origin='unknown' and no ingest_log reference.
+# whose rows carry origin='unknown' and either no ingest_log reference
+# (pre-#1948) or a legacy_unknown ingest_log row with raw_meta.migrated_from
+# (#1948).
 # Three cases per legacy store:
 #   eligible      legacy schema with rows: doctor would migrate it, has not
 #   empty_legacy  legacy schema, zero rows: doctor skips it by design
-#   migrated      origin column present plus unlogged origin='unknown' rows
+#   migrated      origin column present plus migrated origin='unknown' rows
 # Fired if migrated; silent otherwise (detail eligible = 1 when doctor would migrate).
 
 def _a281(ctx: cc.Ctx) -> cc.Result:
     if not _is_legacy(ctx):
         return cc.silent(0, note="applies to legacy per-project stores only")
     d = {"eligible": 0, "empty_legacy": 0, "migrated": 0, "unlogged_unknown": 0,
-         "rows": 0, "has_origin": 0}
+         "migrated_unknown": 0, "rows": 0, "has_origin": 0}
     if ctx.db is None:
         return cc.silent(0, d, note="no db")
     if not ctx.table_exists("beliefs"):
@@ -210,26 +232,49 @@ def _a281(ctx: cc.Ctx) -> cc.Result:
         return cc.silent(0, d, note="legacy schema, zero rows; doctor skips by design")
     d["has_origin"] = 1
     logged = _logged_belief_ids(ctx)
-    unk = sum(1 for (i,) in ctx.require_db().execute(
-        "SELECT id FROM beliefs WHERE origin='unknown'") if str(i) not in logged)
+    migrated_logged = _migrated_logged_belief_ids(ctx)
+    unknown_ids = [
+        str(i) for (i,) in ctx.require_db().execute(
+            "SELECT id FROM beliefs WHERE origin='unknown'")
+    ]
+    unk = sum(1 for bid in unknown_ids if bid not in logged)
+    migrated_unk = sum(1 for bid in unknown_ids if bid in migrated_logged)
     d["unlogged_unknown"] = unk
-    if unk > 0:
+    d["migrated_unknown"] = migrated_unk
+    total = unk + migrated_unk
+    if total > 0:
         d["migrated"] = 1
-        return cc.fired(unk, d, note="modern schema with unlogged unknown-origin rows")
+        return cc.fired(total, d, note="modern schema with migrated unknown-origin rows")
     return cc.silent(0, d, note="modern schema, no migration trace")
 
 
 # --- A283 aelf migrate (legacy global -> per-project) ----------------------
-# migrate.migrate: target.insert_belief with no ingest_log row. Ambiguous
-# with a derivation-worker crash between insert and stamp.
+# migrate.migrate preserves ingest_log rows with raw_meta.migrated_from (#1948)
+# -> fired; older migrated stores have target.insert_belief with no ingest_log
+# row (ambiguous with a derivation-worker crash between insert and stamp).
 
 def _a283(ctx: cc.Ctx) -> cc.Result:
     if ctx.is_global or _is_legacy(ctx) or _is_named(ctx):
         return cc.silent(0, note="applies to repository stores only")
     if ctx.db is None or not ctx.table_exists("beliefs"):
         return cc.silent(0, note="no db")
+    migrated_ids = _migrated_logged_belief_ids(ctx)
+    if migrated_ids:
+        has_origin = ctx.column_exists("beliefs", "origin")
+        sql = "SELECT id, origin FROM beliefs" if has_origin else "SELECT id, 'unknown' FROM beliefs"
+        migrated_rows = [
+            (str(i), str(o)) for i, o in ctx.require_db().execute(sql)
+            if str(i) in migrated_ids
+        ]
+        if migrated_rows:
+            detail: dict[str, int] = {}
+            for _, o in migrated_rows:
+                k = o if o in _ORIGINS else "other"
+                detail[k] = detail.get(k, 0) + 1
+            return cc.fired(len(migrated_rows), detail,
+                            note="ingest_log rows carry migrated_from provenance")
     rows = [(i, o) for i, o in _unlogged_beliefs(ctx) if o not in _UNLOGGED_OTHER_ORIGINS]
-    detail: dict[str, int] = {}
+    detail = {}
     for _, o in rows:
         k = o if o in _ORIGINS else "other"
         detail[k] = detail.get(k, 0) + 1

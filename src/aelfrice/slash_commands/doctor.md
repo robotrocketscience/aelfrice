@@ -11,7 +11,8 @@ the project-scope .claude/settings.json under cwd if present) for
 hook / statusline commands whose program token does not resolve, and
 surfaces orphan slash files. Graph side runs the structural auditor:
 orphan threads, FTS5 desync, locked-pair contradictions, plus
-informational metrics (credal gap, thread counts, feedback coverage).
+informational metrics (`credal_gap`, thread counts, feedback coverage).
+`credal_gap` counts beliefs in the store that have no `feedback_history` row (never received feedback).
 
 With no argument, runs both checks. Pass `hooks` or `graph` to limit.
 </objective>

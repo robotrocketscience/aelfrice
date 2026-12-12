@@ -207,6 +207,7 @@ def test_belief_scope_round_trips_through_store() -> None:
 @pytest.mark.parametrize("valid_scope", [
     "project",
     "global",
+    "user",
     "shared:teamalpha",
     "shared:team-beta",
     "shared:x1",
@@ -263,6 +264,7 @@ def test_scope_regex_pattern() -> None:
     """BELIEF_SCOPE_RE accepts exactly the documented pattern."""
     assert BELIEF_SCOPE_RE.match("project")
     assert BELIEF_SCOPE_RE.match("global")
+    assert BELIEF_SCOPE_RE.match("user")
     assert BELIEF_SCOPE_RE.match("shared:foo")
     assert BELIEF_SCOPE_RE.match("shared:foo-bar_baz")
     assert not BELIEF_SCOPE_RE.match("shared:")

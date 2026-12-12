@@ -297,7 +297,7 @@ def test_a283_migrate_legacy_global(ps: PlantedStore) -> None:
                   apply=True, copy_all=True)
     assert rep.counts.inserted_beliefs == n
     r = run("A283", store_ctx(ps))
-    assert r.status == "ambiguous" and r.count == n, r
+    fired(r, n)
     silent(run("A283", store_ctx(ps, "legacy")))
 
 

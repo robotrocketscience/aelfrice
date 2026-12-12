@@ -31,26 +31,31 @@ from __future__ import annotations
 
 import dataclasses
 import hashlib
+import json
 import sqlite3
 import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Final
+from typing import Callable, Final, cast
 
 from aelfrice.config_discovery import safe_home
 from aelfrice.db_paths import (
     check_database_header,
+    db_path,
     repo_identity_from_db_path,
     store_file_size,
+    user_db_path,
 )
 from aelfrice.models import (
     BELIEF_SCOPE_PROJECT,
+    BELIEF_SCOPE_USER,
     CORROBORATION_SOURCE_CONSOLIDATION_MIGRATION,
     CORROBORATION_SOURCE_TYPES,
     CORROBORATION_SPEAKER_USER,
     CORROBORATION_SPEAKERS,
     DEFAULT_LOCK_TIER,
+    INGEST_SOURCE_LEGACY_UNKNOWN,
     LOCK_TIERS,
     LOCK_USER,
     ORIGIN_UNKNOWN,
@@ -61,6 +66,7 @@ from aelfrice.models import (
     Edge,
 )
 from aelfrice.store import MemoryStore, read_only_uri
+from aelfrice.ulid import ulid
 
 LEGACY_DB_NAME: Final[str] = "memory.db"
 LEGACY_DB_DIR_RELATIVE_TO_HOME: Final[str] = ".aelfrice"
@@ -258,6 +264,109 @@ def _read_legacy_corroborations(
     ]
 
 
+@dataclass(frozen=True)
+class _IngestLogRow:
+    id: str
+    ts: str
+    source_kind: str
+    source_path: str | None
+    raw_text: str
+    raw_meta: str | None
+    derived_belief_ids: str
+    derived_edge_ids: str | None
+    classifier_version: str | None
+    rule_set_hash: str | None
+    session_id: str | None
+
+
+def _read_legacy_ingest_logs(
+    conn: sqlite3.Connection,
+) -> dict[str, list[_IngestLogRow]]:
+    """Read `ingest_log` rows indexed by each derived belief id (#1948)."""
+    has_table = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' "
+        "AND name = 'ingest_log'"
+    ).fetchone()
+    if has_table is None:
+        return {}
+    rows = conn.execute(
+        "SELECT * FROM ingest_log "
+        "WHERE derived_belief_ids IS NOT NULL ORDER BY id"
+    ).fetchall()
+    if not rows:
+        return {}
+    keys = set(rows[0].keys())
+    by_belief: dict[str, list[_IngestLogRow]] = {}
+    for row in rows:
+        raw_ids = row["derived_belief_ids"]
+        try:
+            parsed = json.loads(raw_ids)
+        except (json.JSONDecodeError, TypeError):
+            continue
+        if not isinstance(parsed, list):
+            continue
+        entry = _IngestLogRow(
+            id=str(row["id"]),
+            ts=str(row["ts"]),
+            source_kind=str(row["source_kind"]),
+            source_path=row["source_path"] if "source_path" in keys else None,
+            raw_text=str(row["raw_text"]),
+            raw_meta=row["raw_meta"] if "raw_meta" in keys else None,
+            derived_belief_ids=str(raw_ids),
+            derived_edge_ids=(
+                row["derived_edge_ids"] if "derived_edge_ids" in keys else None
+            ),
+            classifier_version=(
+                row["classifier_version"]
+                if "classifier_version" in keys
+                else None
+            ),
+            rule_set_hash=(
+                row["rule_set_hash"] if "rule_set_hash" in keys else None
+            ),
+            session_id=row["session_id"] if "session_id" in keys else None,
+        )
+        seen_bids: set[str] = set()
+        for raw_bid in cast("list[object]", parsed):
+            bid = str(raw_bid)
+            if bid not in seen_bids:
+                seen_bids.add(bid)
+                by_belief.setdefault(bid, []).append(entry)
+    return by_belief
+
+
+def _raw_meta_with_migrated_from(
+    raw_meta: str | None,
+    legacy_path: Path,
+) -> str:
+    """Attach `migrated_from` to a copied `ingest_log.raw_meta` JSON object."""
+    if raw_meta:
+        try:
+            parsed = json.loads(raw_meta)
+        except (json.JSONDecodeError, TypeError):
+            parsed = None
+        if isinstance(parsed, dict):
+            parsed_dict = cast(dict[str, object], parsed)
+            parsed_dict.setdefault("migrated_from", str(legacy_path))
+            return json.dumps(parsed_dict)
+        return raw_meta
+    return json.dumps({"migrated_from": str(legacy_path)})
+
+
+def _target_is_user_store(target_path: Path) -> bool:
+    """True when `target_path` resolves to the user lock store (not repo store)."""
+    if str(target_path) == ":memory:":
+        return False
+    try:
+        resolved_target = target_path.resolve()
+        return (
+            resolved_target == user_db_path().resolve()
+            and resolved_target != db_path().resolve()
+        )
+    except OSError:
+        return False
+
+
 def _is_known_corroboration(c: _CorroborationRow) -> bool:
     """True when `record_corroboration` accepts this row's values.
 
@@ -317,6 +426,7 @@ def migrate(
         )
         legacy_edges = _read_legacy_edges(legacy_conn)
         legacy_corroborations = _read_legacy_corroborations(legacy_conn)
+        ingest_logs_by_belief = _read_legacy_ingest_logs(legacy_conn)
     finally:
         legacy_conn.close()
 
@@ -366,21 +476,31 @@ def migrate(
 
     if apply:
         target_path.parent.mkdir(parents=True, exist_ok=True)
-        target = MemoryStore(str(target_path))
+        target_is_user = _target_is_user_store(target_path)
+        target = MemoryStore(
+            str(target_path),
+            default_scope=(
+                BELIEF_SCOPE_USER if target_is_user else BELIEF_SCOPE_PROJECT
+            ),
+        )
         try:
             for b in matched:
-                # include_retired (#1210): an id-existence check against the target.
-                # A tombstone still owns its primary key, so treating it as absent
-                # would re-insert and trip a UNIQUE constraint.
-                if target.get_belief(b.id, include_retired=True) is not None:
-                    skipped_existing += 1
-                    continue
-                # #1911: one transaction per belief. A run that stops
-                # partway leaves each belief either absent from the target
-                # or present with its retire and its corroboration rows, so
-                # a rerun copies the rest. Without it, a rerun skipped a
-                # belief left active or left without its rows.
-                with target.transaction():
+                if target_is_user and b.scope == BELIEF_SCOPE_PROJECT:
+                    b = dataclasses.replace(b, scope=BELIEF_SCOPE_USER)
+                # #1970 / #1911: take the SQLite IMMEDIATE write lock before
+                # checking existence so two concurrent `--apply` runs serialize
+                # check+insert per belief without tripping UNIQUE(content_hash).
+                # include_retired (#1210): tombstones still own id & content_hash.
+                with target.transaction(immediate=True):
+                    if (
+                        target.get_belief(b.id, include_retired=True) is not None
+                        or target.get_belief_by_content_hash(
+                            b.content_hash, include_retired=True
+                        )
+                        is not None
+                    ):
+                        skipped_existing += 1
+                        continue
                     if b.valid_to is None:
                         target.insert_belief(b)
                     else:
@@ -401,6 +521,39 @@ def migrate(
                             source_path_hash=c.source_path_hash,
                             ts=c.ingested_at, speaker=c.speaker,
                         )
+                    # #1948: preserve matching ingest_log provenance (e.g.
+                    # cli_remember on migrated locks), or write a legacy_unknown
+                    # migration row naming the source store when absent.
+                    src_logs = ingest_logs_by_belief.get(b.id, ())
+                    if src_logs:
+                        for lg in src_logs:
+                            target.copy_ingest_log_row(
+                                log_id=lg.id,
+                                ts=lg.ts,
+                                source_kind=lg.source_kind,
+                                raw_text=lg.raw_text,
+                                source_path=lg.source_path,
+                                raw_meta=_raw_meta_with_migrated_from(
+                                    lg.raw_meta, legacy_path,
+                                ),
+                                derived_belief_ids=lg.derived_belief_ids,
+                                derived_edge_ids=lg.derived_edge_ids,
+                                classifier_version=lg.classifier_version,
+                                rule_set_hash=lg.rule_set_hash,
+                                session_id=lg.session_id,
+                            )
+                    else:
+                        target.copy_ingest_log_row(
+                            log_id=ulid(),
+                            ts=b.created_at,
+                            source_kind=INGEST_SOURCE_LEGACY_UNKNOWN,
+                            raw_text=b.content,
+                            raw_meta=json.dumps({"migrated_from": str(legacy_path)}),
+                            derived_belief_ids=json.dumps([b.id]),
+                            classifier_version=None,
+                            rule_set_hash=None,
+                            session_id=b.session_id,
+                        )
                 inserted_beliefs += 1
                 copied_corroborations += target.count_corroborations(b.id)
                 skipped_unknown_corroborations += unknown_corroborations.get(
@@ -414,13 +567,14 @@ def migrate(
             target_existing_ids = {
                 b.id for b in matched if target.get_belief(b.id, include_retired=True) is not None
             }
-            valid_endpoints = target_existing_ids | matched_ids
+            valid_endpoints = target_existing_ids
             for e in legacy_edges:
                 if e.src in valid_endpoints and e.dst in valid_endpoints:
-                    if target.get_edge(e.src, e.dst, e.type) is not None:
-                        continue
-                    if target.insert_edge(e):
-                        inserted_edges += 1
+                    with target.transaction(immediate=True):
+                        if target.get_edge(e.src, e.dst, e.type) is not None:
+                            continue
+                        if target.insert_edge(e):
+                            inserted_edges += 1
                 else:
                     skipped_orphan_edges += 1
         finally:
@@ -434,6 +588,10 @@ def migrate(
                 would_insert = [
                     b for b in matched
                     if target.get_belief(b.id, include_retired=True) is None
+                    and target.get_belief_by_content_hash(
+                        b.content_hash, include_retired=True
+                    )
+                    is None
                 ]
             finally:
                 target.close()

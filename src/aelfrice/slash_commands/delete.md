@@ -10,7 +10,8 @@ Permanently remove one belief from the store, including its FTS entry,
 all edges (both src and dst), and entity index rows. One audit row is
 written to feedback_history (valence=-1.0, source=user_deleted, or user_deleted_force when --force is used) before
 the cascade, so the forensic record of "belief X existed and was deleted
-at T" survives.
+at T" survives. Exposure-only retrieval rows (`source=hook`) for the deleted
+belief are pruned during the cascade so they do not accumulate as orphans.
 
 The delete also clears the text of each ingest log row once no belief
 that row derived exists; the row keeps only the text's sha256 and the

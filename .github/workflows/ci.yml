@@ -38,7 +38,7 @@ env:
   # factor so a loaded developer machine does not lose tests that have no
   # defect. CI runs on a dedicated runner and wants the unscaled budgets:
   # a 4x-looser timeout is 4x longer to notice a hang. The `pytest` job
-  # below has a 30-minute `timeout-minutes` backstop for the whole leg.
+  # below has a 45-minute `timeout-minutes` backstop for the whole leg.
   #
   # Pinned per workflow, and not inferred from `CI` being set: `CI` is
   # commonly exported in local shells, so the implicit form would change
@@ -58,11 +58,12 @@ jobs:
     # these legs fail unless it passed. The other jobs here keep
     # `ubuntu-latest`.
     runs-on: ubuntu-24.04
-    # A hung leg is cancelled at 30 minutes instead of the platform's
-    # 360. Recent green legs took 11 to 14 minutes. The wait for
-    # `derived-figures` comes before the leg starts and does not count
-    # toward these 30 minutes. That job's own `timeout-minutes` bounds it.
-    timeout-minutes: 30
+    # A hung leg is cancelled at 45 minutes instead of the platform's
+    # 360. The 20k+ suite now takes 19–30 minutes on slow 3.12 runners.
+    # The wait for `derived-figures` comes before the leg starts and
+    # does not count toward these 45 minutes. That job's own
+    # `timeout-minutes` bounds it.
+    timeout-minutes: 45
     # The branch ruleset requires the two `pytest` legs and not
     # `derived-figures`, so the legs carry that job's result: each leg waits
     # for it and fails in its first step, before checkout, unless it

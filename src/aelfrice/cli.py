@@ -60,6 +60,7 @@ from aelfrice.hosts import (
     host_of,
 )
 from aelfrice.models import (
+    BELIEF_SCOPE_USER,
     CORE_MIN_POSTERIOR_FEEDBACK_EVENTS,
     CORROBORATION_MIN_EPISODES,
     CORROBORATION_SOURCE_CLI_REMEMBER,
@@ -2720,6 +2721,7 @@ def _write_promoted_copy(
         row.lock_level = LOCK_USER
         if row.origin != ORIGIN_USER_VALIDATED:
             row.origin = ORIGIN_USER_STATED
+        row.scope = BELIEF_SCOPE_USER
         row.lock_tier = repo_lock.lock_tier
         row.lock_expires_at = repo_lock.lock_expires_at
         row.lock_trigger = repo_lock.lock_trigger
@@ -2867,7 +2869,11 @@ def _promote_into_user_store(
     for f in sidecars:
         f.unlink(missing_ok=True)
     try:
-        tstore = MemoryStore(str(tmp), project_context_default="")
+        tstore = MemoryStore(
+            str(tmp),
+            project_context_default="",
+            default_scope=BELIEF_SCOPE_USER,
+        )
         try:
             result = _write_promoted_copy(
                 tstore, repo_lock, session_id=session_id, now=now,
@@ -3372,12 +3378,18 @@ def _cmd_lock(args: argparse.Namespace, out: object) -> int:
                     messages_out.append(f"promoted phantom: {phantom_id}")
 
                 resolved = store.get_belief(actual_id, include_retired=True)
-                if resolved is not None and resolved.lock_level != LOCK_USER:
-                    resolved.lock_level = LOCK_USER
-                    resolved.locked_at = now
-                    # Do not overwrite a promotion (ORIGIN_USER_VALIDATED > ORIGIN_USER_STATED).
-                    if resolved.origin != ORIGIN_USER_VALIDATED:
-                        resolved.origin = ORIGIN_USER_STATED
+                if resolved is not None and (
+                    resolved.lock_level != LOCK_USER
+                    or (user_scope and resolved.scope != BELIEF_SCOPE_USER)
+                ):
+                    if resolved.lock_level != LOCK_USER:
+                        resolved.lock_level = LOCK_USER
+                        resolved.locked_at = now
+                        # Do not overwrite a promotion (ORIGIN_USER_VALIDATED > ORIGIN_USER_STATED).
+                        if resolved.origin != ORIGIN_USER_VALIDATED:
+                            resolved.origin = ORIGIN_USER_STATED
+                    if user_scope:
+                        resolved.scope = BELIEF_SCOPE_USER
                     store.update_belief(resolved)
 
                 # #1620: never report a lock that did not happen, checked against

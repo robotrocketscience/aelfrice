@@ -444,17 +444,20 @@ BELIEF_SCOPE_PROJECT: Final[str] = "project"
 """Default. Visible only within the owning DB. Not surfaced to peers."""
 BELIEF_SCOPE_GLOBAL: Final[str] = "global"
 """Visible to any peer DB that depends on the owning DB."""
+BELIEF_SCOPE_USER: Final[str] = "user"
+"""User-scope row (shared user lock store; not surfaced to peer DBs)."""
 
 # shared:<name> is open-ended; no constant defined for the name part.
 # Validation via BELIEF_SCOPE_RE below.
 
 BELIEF_SCOPE_RE: Final[re.Pattern[str]] = re.compile(
-    r"^project$|^global$|^shared:[a-z0-9_-]+$"
+    r"^project$|^global$|^user$|^shared:[a-z0-9_-]+$"
 )
 """Compiled regex for write-time scope validation.
 
-Valid values: 'project', 'global', 'shared:<name>' where <name> matches
-``[a-z0-9_-]+``. Invalid values must raise ``ValueError`` at write time.
+Valid values: 'project', 'global', 'user', 'shared:<name>' where <name>
+matches ``[a-z0-9_-]+``. Invalid values must raise ``ValueError`` at write
+time.
 """
 
 
@@ -463,7 +466,7 @@ def validate_belief_scope(scope: str) -> None:
     if not BELIEF_SCOPE_RE.match(scope):
         raise ValueError(
             f"invalid belief scope {scope!r}; must match "
-            r"^project$|^global$|^shared:[a-z0-9_-]+$"
+            r"^project$|^global$|^user$|^shared:[a-z0-9_-]+$"
         )
 
 

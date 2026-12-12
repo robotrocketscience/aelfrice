@@ -29,6 +29,7 @@ from tempfile import NamedTemporaryFile
 from typing import TYPE_CHECKING, Any, Final, cast
 
 from aelfrice.config_discovery import WORKTREE_MARKER, discover_config, safe_home
+from aelfrice.models import BELIEF_SCOPE_PROJECT, BELIEF_SCOPE_USER
 from aelfrice.store import MemoryStore
 
 if TYPE_CHECKING:
@@ -908,6 +909,19 @@ def _ensure_parent_dir(path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
 
 
+def _user_store_default_scope(p: Path) -> str:
+    """Return `user` unless `p` aliases the active repository store."""
+    if str(p) == ":memory:":
+        return BELIEF_SCOPE_USER
+    try:
+        if _same_file(p, db_path()):
+            return BELIEF_SCOPE_PROJECT
+    except OSError:
+        # Missing or unreadable store path means p does not alias the active repo store.
+        pass
+    return BELIEF_SCOPE_USER
+
+
 def open_user_store() -> MemoryStore:
     """Open the user-scope lock store for writing, creating it if needed.
 
@@ -924,7 +938,11 @@ def open_user_store() -> MemoryStore:
     p = user_db_path()
     if str(p) != ":memory:":
         _ensure_parent_dir(p)
-    return MemoryStore(str(p), project_context_default="")
+    return MemoryStore(
+        str(p),
+        project_context_default="",
+        default_scope=_user_store_default_scope(p),
+    )
 
 
 def store_file_present(path: Path | str) -> bool:
@@ -1001,13 +1019,17 @@ def open_user_store_if_present() -> MemoryStore | None:
     p = user_db_path()
     if str(p) == ":memory:":
         return None
-    return _open_existing_store(p)
+    return _open_existing_store(
+        p, default_scope=_user_store_default_scope(p),
+    )
 
 
 def _open_existing_store(
     p: Path,
     identity: Callable[[], str] | None = None,
     unreadable: Callable[[OSError], Exception] | None = None,
+    *,
+    default_scope: str = BELIEF_SCOPE_PROJECT,
 ) -> MemoryStore | None:
     """Open the store at `p` without creating it, or return None (#2025).
 
@@ -1047,7 +1069,12 @@ def _open_existing_store(
     check_database_header(p)
     ident = identity() if identity is not None else ""
     try:
-        return MemoryStore(str(p), project_context_default=ident, create=False)
+        return MemoryStore(
+            str(p),
+            project_context_default=ident,
+            default_scope=default_scope,
+            create=False,
+        )
     except sqlite3.DatabaseError as exc:
         if not is_readonly_open_failure(exc):
             raise
@@ -1055,7 +1082,12 @@ def _open_existing_store(
     if not present():
         return None
     try:
-        return MemoryStore(str(p), project_context_default=ident, read_only=True)
+        return MemoryStore(
+            str(p),
+            project_context_default=ident,
+            default_scope=default_scope,
+            read_only=True,
+        )
     except sqlite3.OperationalError as exc:
         if not present():
             return None

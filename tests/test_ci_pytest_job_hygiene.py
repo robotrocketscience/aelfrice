@@ -228,7 +228,7 @@ def test_the_job_runs_on_the_pinned_image() -> None:
 
 
 def test_the_job_has_a_timeout() -> None:
-    assert _job_keys().get("timeout-minutes") == "30"
+    assert _job_keys().get("timeout-minutes") == "45"
 
 
 def test_one_leg_failing_does_not_cancel_the_other() -> None:
