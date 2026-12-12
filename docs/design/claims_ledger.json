@@ -842,6 +842,17 @@
       }
     },
     {
+      "id": "L24-1981-cadence-checkpoint-room-budget",
+      "source": "CHANGELOG/unreleased/fix-cadence-checkpoint-room-budget-1981.md",
+      "claim": "On UserPromptSubmit cadence checkpoint fires, the context rebuilder caps recent turns to a fixed share of room_chars by dropping oldest turns first, enforces the remaining character room (with bounded locks and [rebuilder] token_budget first) so _fit_to_room deletes zero beliefs unnecessarily, strips leading indent when _BELIEF_ELEMENT_RE or _fit_to_room deletes elements, deletes turn elements oldest-first before any belief in _fit_to_room, and recomputes budget_used after any cut.",
+      "test": "tests/test_cadence_checkpoint_room_budget_1981.py::test_case_b_50_long_turns_drops_oldest_turns_preserves_beliefs_and_no_cut_marker",
+      "mutant": {
+        "file": "src/aelfrice/context_rebuilder.py",
+        "old": "    if room_chars is not None:\n        clamped_room = max(0, room_chars)\n        turns_for_block = _fit_recent_turns_to_room(\n            recent_turns,\n            int(clamped_room * RECENT_TURNS_ROOM_SHARE),\n        )\n        outside_chars = _outside_beliefs_chars(turns_for_block, working_state)",
+        "new": "    if False:\n        clamped_room = max(0, room_chars)\n        turns_for_block = _fit_recent_turns_to_room(\n            recent_turns,\n            int(clamped_room * RECENT_TURNS_ROOM_SHARE),\n        )\n        outside_chars = _outside_beliefs_chars(turns_for_block, working_state)"
+      }
+    },
+    {
       "id": "L23-2050-is-current-lock",
       "source": "CHANGELOG/unreleased/2050-supersedes-current.md",
       "claim": "A belief is current when it is live (valid_to unset) and no other live belief reaches it by a SUPERSEDES path of length one or more; a locked belief counts as reached only by a live locked belief, and a path from a belief back to itself does not supersede it.",
@@ -966,11 +977,11 @@
       "id": "L26-w2-rebuilder-budget-consistency",
       "source": "CHANGELOG/unreleased/w2-rebuilder-budget-consistency.md",
       "claim": "On the cadence-checkpoint path, aelfrice.hook._run_cadence_rebuild now uses rendered_line_budget=True in _rebuild_and_format and recompute_budget=True in _fit_to_room, so both SessionStart (source == \"compact\") and UserPromptSubmit cadence-checkpoint rebuilds pack beliefs at rendered belief line length and report exact post-trim budget_used values; docs/user/CONFIG.md documents the shared budget currency, and the misplaced docstring of _BELIEF_ELEMENT_RE in src/aelfrice/hook.py sits directly beneath its definition.",
-      "test": "tests/test_rebuild_budget_used_2024.py::test_ups_cadence_checkpoint_uses_rendered_line_budget_and_recomputes_budget_used",
+      "test": "tests/test_rebuild_budget_used_2024.py::test_cadence_checkpoint_stop_side_uses_rendered_line_budget",
       "mutant": {
         "file": "src/aelfrice/hook.py",
-        "old": "    body = _rebuild_and_format(\n        recent,\n        token_budget,\n        rebuild_log_enabled=rebuilder_cfg.rebuild_log_enabled,\n        floor_session=rebuilder_cfg.floor_session,\n        floor_l1=rebuilder_cfg.floor_l1,\n        query_strategy=rebuilder_cfg.query_strategy,\n        rendered_line_budget=True,\n    )\n    if room_chars is not None:\n        body = _fit_to_room(body, max(0, room_chars), recompute_budget=True)",
-        "new": "    body = _rebuild_and_format(\n        recent,\n        token_budget,\n        rebuild_log_enabled=rebuilder_cfg.rebuild_log_enabled,\n        floor_session=rebuilder_cfg.floor_session,\n        floor_l1=rebuilder_cfg.floor_l1,\n        query_strategy=rebuilder_cfg.query_strategy,\n        rendered_line_budget=False,\n    )\n    if room_chars is not None:\n        body = _fit_to_room(body, max(0, room_chars), recompute_budget=False)"
+        "old": "    body = _rebuild_and_format(\n        recent,\n        token_budget,\n        rebuild_log_enabled=rebuilder_cfg.rebuild_log_enabled,\n        floor_session=rebuilder_cfg.floor_session,\n        floor_l1=rebuilder_cfg.floor_l1,\n        query_strategy=rebuilder_cfg.query_strategy,\n        rendered_line_budget=True,\n        bound_locks=room_chars is not None,\n        room_chars=max(0, room_chars) if room_chars is not None else None,\n    )\n    if room_chars is not None:\n        body = _fit_to_room(body, max(0, room_chars), recompute_budget=True)",
+        "new": "    body = _rebuild_and_format(\n        recent,\n        token_budget,\n        rebuild_log_enabled=rebuilder_cfg.rebuild_log_enabled,\n        floor_session=rebuilder_cfg.floor_session,\n        floor_l1=rebuilder_cfg.floor_l1,\n        query_strategy=rebuilder_cfg.query_strategy,\n        rendered_line_budget=False,\n        bound_locks=room_chars is not None,\n        room_chars=max(0, room_chars) if room_chars is not None else None,\n    )\n    if room_chars is not None:\n        body = _fit_to_room(body, max(0, room_chars), recompute_budget=False)"
       }
     },
     {

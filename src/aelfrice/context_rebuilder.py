@@ -195,6 +195,14 @@ carry the durable session state. Cap each turn's quoted text so the
 block size stays bounded even when one turn is enormous (e.g., a
 pasted log)."""
 
+RECENT_TURNS_ROOM_SHARE: Final[float] = 0.35
+"""Maximum share of `room_chars` that `<recent-turns>` may claim (#1981).
+
+Only applied on the room-bounded cadence-checkpoint path (`room_chars is
+not None`). Ranks turns below beliefs per `MAX_TURN_TEXT_CHARS`, so a
+50-turn window drops its oldest turns first instead of starving
+`<retrieved-beliefs>`."""
+
 OPEN_TAG: Final[str] = "<aelfrice-rebuild>"
 CLOSE_TAG: Final[str] = "</aelfrice-rebuild>"
 
@@ -259,6 +267,7 @@ def rebuild_v14(
     rendered_line_budget: bool = False,
     bound_locks: bool = False,
     exclude_lock_ids: Collection[str] = (),
+    room_chars: int | None = None,
 ) -> str:
     """v1.4 rebuild: L0 + session-scoped + L2.5/L1 via `retrieve()`.
 
@@ -390,12 +399,28 @@ def rebuild_v14(
     # Pack, accounting tokens. When `bound_locks` is enabled (#2024), locks
     # keep render order up to `token_budget` and omitted ids are named in an
     # overflow pointer line; otherwise L0 always survives.
+    # When `room_chars` is provided (#1981), keep `token_budget` as the first
+    # constraint and also enforce the hard rendered-character room (room minus
+    # everything `_format_block` renders outside `<retrieved-beliefs>`, the
+    # `<retrieved-beliefs>` tags, and any lock-overflow pointer line).
+    turns_for_block: list[RecentTurn] = recent_turns
+    clamped_room: int | None = None
+    outside_chars = 0
+    if room_chars is not None:
+        clamped_room = max(0, room_chars)
+        turns_for_block = _fit_recent_turns_to_room(
+            recent_turns,
+            int(clamped_room * RECENT_TURNS_ROOM_SHARE),
+        )
+        outside_chars = _outside_beliefs_chars(turns_for_block, working_state)
+
     # Output-level content_hash dedup (#281): different belief_ids can
     # share a content_hash (re-ingest before #219, multi-source ingest,
     # or any future dedup gap). Without this, the rebuild block can
     # surface 10+ identical lines. Locked wins (it's prepended whole);
     # subsequent tiers skip any hash already packed.
     used: int = 0
+    used_chars: int = 0
     out: list[Belief] = []
     omitted_lock_ids: list[str] = []
     seen_hashes: set[str] = {
@@ -414,14 +439,72 @@ def rebuild_v14(
     n_dropped_by_floor = 0
     locks_overflowed = False
 
-    for b in candidate_locks:
+    def _fits_room(
+        next_belief_chars: int,
+        omitted: Sequence[str] = (),
+    ) -> bool:
+        if clamped_room is None:
+            return True
+        return (
+            _projected_block_chars(
+                outside_chars,
+                used_chars + next_belief_chars,
+                token_budget,
+                omitted_lock_ids=omitted,
+            )
+            <= clamped_room
+        )
+
+    all_locks_fit = True
+    if bound_locks and clamped_room is not None and candidate_locks:
+        total_lock_tokens = sum(
+            _estimate_belief_tokens(
+                b,
+                compress_on=compress_on,
+                rendered_line=rendered_line_budget,
+                session_scoped=False,
+            )
+            for b in candidate_locks
+        )
+        total_lock_chars = sum(
+            len(_format_belief_line(b, session_scoped=False)) + 1
+            for b in candidate_locks
+        )
+        all_locks_fit = (
+            total_lock_tokens <= token_budget
+            and _projected_block_chars(
+                outside_chars,
+                total_lock_chars,
+                token_budget,
+            )
+            <= clamped_room
+        )
+
+    for idx, b in enumerate(candidate_locks):
         cost = _estimate_belief_tokens(
             b,
             compress_on=compress_on,
             rendered_line=rendered_line_budget,
             session_scoped=False,
         )
-        if bound_locks and (locks_overflowed or used + cost > token_budget):
+        line_chars = (
+            len(_format_belief_line(b, session_scoped=False)) + 1
+            if clamped_room is not None
+            else 0
+        )
+        if bound_locks:
+            if locks_overflowed or used + cost > token_budget:
+                over_room = True
+            elif clamped_room is not None and not all_locks_fit:
+                projected_omitted = [c.id for c in candidate_locks[idx + 1 :]]
+                over_room = not projected_omitted or not _fits_room(
+                    line_chars, omitted=projected_omitted,
+                )
+            else:
+                over_room = False
+        else:
+            over_room = False
+        if over_room:
             locks_overflowed = True
             omitted_lock_ids.append(b.id)
             n_dropped_by_budget += 1
@@ -438,6 +521,7 @@ def rebuild_v14(
             continue
         out.append(b)
         used += cost
+        used_chars += line_chars
         seen_hashes.add(b.content_hash)
         hash_to_packed_id[b.content_hash] = b.id
         log_candidates.append(
@@ -481,7 +565,12 @@ def rebuild_v14(
                 rendered_line=rendered_line_budget,
                 session_scoped=True,
             )
-            if used + cost > token_budget:
+            line_chars = (
+                len(_format_belief_line(b, session_scoped=True)) + 1
+                if clamped_room is not None
+                else 0
+            )
+            if used + cost > token_budget or not _fits_room(line_chars):
                 budget_exceeded_session = True
                 decision = "dropped"
                 reason = "budget_exceeded"
@@ -489,6 +578,7 @@ def rebuild_v14(
             else:
                 out.append(b)
                 used += cost
+                used_chars += line_chars
                 seen_hashes.add(b.content_hash)
                 hash_to_packed_id[b.content_hash] = b.id
                 decision = "packed"
@@ -536,7 +626,12 @@ def rebuild_v14(
                 rendered_line=rendered_line_budget,
                 session_scoped=False,
             )
-            if used + cost > token_budget:
+            line_chars = (
+                len(_format_belief_line(b, session_scoped=False)) + 1
+                if clamped_room is not None
+                else 0
+            )
+            if used + cost > token_budget or not _fits_room(line_chars):
                 budget_exceeded_non_locked = True
                 decision2 = "dropped"
                 reason2 = "budget_exceeded"
@@ -544,6 +639,7 @@ def rebuild_v14(
             else:
                 out.append(b)
                 used += cost
+                used_chars += line_chars
                 seen_hashes.add(b.content_hash)
                 hash_to_packed_id[b.content_hash] = b.id
                 decision2 = "packed"
@@ -614,7 +710,7 @@ def rebuild_v14(
         return ""
 
     return _format_block(
-        recent_turns,
+        turns_for_block,
         out,
         session_ids,
         token_budget=token_budget,
@@ -886,6 +982,79 @@ def _estimate_belief_tokens(
     return int((len(b.content) + _CHARS_PER_TOKEN - 1) // _CHARS_PER_TOKEN)
 
 
+def _format_turn_line(t: RecentTurn) -> str:
+    """Render one `<turn>` element line for `_format_block` (#1981)."""
+    text = _normalize_turn_text(t.text)
+    role = _xml_attr_value(t.role)
+    return f'    <turn role="{role}">{_xml_escape(text)}</turn>'
+
+
+def _fit_recent_turns_to_room(
+    recent_turns: list[RecentTurn],
+    max_turn_chars: int,
+) -> list[RecentTurn]:
+    """Keep newest `<turn>` suffix fitting in `max_turn_chars`, dropping oldest first (#1981)."""
+    if not recent_turns or max_turn_chars <= 0:
+        return []
+    wrapper_chars = len("  <recent-turns>") + 1 + len("  </recent-turns>") + 1
+    if wrapper_chars >= max_turn_chars:
+        return []
+    used = wrapper_chars
+    kept_reversed: list[RecentTurn] = []
+    for t in reversed(recent_turns):
+        cost = len(_format_turn_line(t)) + 1
+        if used + cost > max_turn_chars:
+            break
+        used += cost
+        kept_reversed.append(t)
+    kept_reversed.reverse()
+    return kept_reversed
+
+
+def _outside_beliefs_chars(
+    turns_for_block: list[RecentTurn],
+    working_state: "WorkingState | None",
+) -> int:
+    """Exact rendered character length outside `<retrieved-beliefs>` (#1981)."""
+    chars = len(OPEN_TAG) + 1
+    if turns_for_block:
+        chars += len("  <recent-turns>") + 1
+        for t in turns_for_block:
+            chars += len(_format_turn_line(t)) + 1
+        chars += len("  </recent-turns>") + 1
+    if working_state is not None and not working_state.is_empty():
+        chars += sum(len(line) + 1 for line in _format_working_state(working_state))
+    chars += len("  <continue/>") + 1
+    chars += len(CLOSE_TAG) + 1
+    return chars
+
+
+def _projected_block_chars(
+    outside_chars: int,
+    belief_chars: int,
+    token_budget: int,
+    omitted_lock_ids: Sequence[str] = (),
+) -> int:
+    """Exact projected length of `_format_block` with `belief_chars` and optional overflow (#1981)."""
+    if belief_chars == 0 and not omitted_lock_ids:
+        return outside_chars
+    open_rb = (
+        len('  <retrieved-beliefs budget_used="')
+        + len(str(belief_chars))
+        + 1
+        + len(str(token_budget * 4))
+        + len('">')
+        + 1
+    )
+    close_rb = len("  </retrieved-beliefs>") + 1
+    overflow_chars = (
+        len(f"    {lock_overflow_line(list(omitted_lock_ids)).strip()}") + 1
+        if omitted_lock_ids
+        else 0
+    )
+    return outside_chars + open_rb + belief_chars + overflow_chars + close_rb
+
+
 def _format_block(
     recent_turns: list[RecentTurn],
     hits: list[Belief],
@@ -899,9 +1068,7 @@ def _format_block(
     if recent_turns:
         lines.append("  <recent-turns>")
         for t in recent_turns:
-            text = _normalize_turn_text(t.text)
-            role = _xml_attr_value(t.role)
-            lines.append(f'    <turn role="{role}">{_xml_escape(text)}</turn>')
+            lines.append(_format_turn_line(t))
         lines.append("  </recent-turns>")
     if working_state is not None and not working_state.is_empty():
         lines.extend(_format_working_state(working_state))

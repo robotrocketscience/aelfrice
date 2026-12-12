@@ -636,14 +636,14 @@ scripts/measure_block_ceiling.py --cadence`.
 <!-- derived: scripts/measure_block_ceiling.py#cadence_fire_payload_tokens = 10349 -->
 <!-- derived: scripts/measure_block_ceiling.py#cadence_fire_memory_tokens = 5898 -->
 
-With the payload bound in force, the same fire writes 9382 characters
+With the payload bound in force, the same fire writes 9222 characters
 where it wrote 41395, and a 300-lock store writes 9185 where it wrote
 106565: 21 locks shown whole, and 279 cut and listed in the overflow
 line, 20 by id and the rest as a count.
 Re-derive with `uv run python scripts/measure_block_ceiling.py
 --payload`; `test_hook_inline_limit_1639.py` asserts the bound against
 captured stdout.
-<!-- derived: scripts/measure_block_ceiling.py#payload_cadence_chars_bounded = 9382 -->
+<!-- derived: scripts/measure_block_ceiling.py#payload_cadence_chars_bounded = 9222 -->
 <!-- derived: scripts/measure_block_ceiling.py#payload_cadence_chars_lifted = 41395 -->
 <!-- derived: scripts/measure_block_ceiling.py#payload_locks_chars_bounded = 9185 -->
 <!-- derived: scripts/measure_block_ceiling.py#payload_locks_chars_lifted = 106565 -->
@@ -689,19 +689,28 @@ need more still gets them named by the #1639 overflow line.
 """
 
 _BELIEF_ELEMENT_RE: Final[re.Pattern[str]] = re.compile(
-    r'<belief id="(?P<id>[^"]*)"(?P<attrs>[^>]*)>.*?</belief>\n?', re.DOTALL
+    r'[ \t]*<belief id="(?P<id>[^"]*)"(?P<attrs>[^>]*)>.*?</belief>\n?', re.DOTALL
 )
-"""One rendered `<belief>` element, with its id and its attribute tail.
+"""One rendered `<belief>` element, with leading indent, id, and attribute tail.
 
 `attrs` is matched so the dropper can read a lock marker off the element
-it is about to delete. This module's own render sites
-(`_split_belief_lines`, the `<locked>` section of the session-start
+it is about to delete. Leading horizontal whitespace is matched so cutting
+indented elements (such as inside `<aelfrice-rebuild>` or `<cadence-resume>`)
+leaves no orphaned indent spaces behind (#1981). This module's own render
+sites (`_split_belief_lines`, the `<locked>` section of the session-start
 sub-block) write `lock="user"`, and it survives `_group_by_provenance`,
 which rewrites only the `speculative` marker and appends evidence
 attributes. A `<cadence-resume>` recap is the other renderer whose
 elements land in this envelope, and it writes `locked="true"`; see
 `_element_is_locked`.
 """
+
+_TURN_ELEMENT_RE: Final[re.Pattern[str]] = re.compile(
+    r'[ \t]*<turn\b[^>]*>.*?</turn>\n?', re.DOTALL
+)
+_EMPTY_RECENT_TURNS_RE: Final[re.Pattern[str]] = re.compile(
+    r'[ \t]*<recent-turns>\s*</recent-turns>\n?'
+)
 
 _BUDGET_USED_ATTR_RE: Final[re.Pattern[str]] = re.compile(
     r'(<retrieved-beliefs\b[^>]*\bbudget_used=")(\d+)(/\d+")'
@@ -7580,6 +7589,7 @@ def _rebuild_and_format(
     rendered_line_budget: bool = False,
     bound_locks: bool = False,
     exclude_lock_ids: Iterable[str] = (),
+    room_chars: int | None = None,
 ) -> str:
     """Open the store and run the v1.4 rebuild.
 
@@ -7608,6 +7618,8 @@ def _rebuild_and_format(
     excluded = tuple(exclude_lock_ids)
     if excluded:
         extra_kwargs["exclude_lock_ids"] = excluded
+    if room_chars is not None:
+        extra_kwargs["room_chars"] = max(0, room_chars)
     try:
         return cast("str", _lazy("rebuild_v14")(
             recent,
@@ -9390,23 +9402,24 @@ def _fit_to_room(
     body: str,
     room_chars: int,
     *,
-    recompute_budget: bool = False,
+    recompute_budget: bool = True,
 ) -> str:
-    """Cut a block body to `room_chars`, at element boundaries (#1639).
+    """Cut a block body to `room_chars`, at element boundaries (#1639, #1981).
 
     Used for the UPS cadence checkpoint and for the post-compaction rebuild
     block `session_start` writes after its baseline.
 
-    The backstop for the rebuilder's pack loop, which is soft (#1546): it
-    has reported `budget_used` over its own budget. Whole trailing
-    `<belief>` elements go first, so what remains is well-formed. When
-    `recompute_budget` is True (#2024), `<retrieved-beliefs budget_used="N/M">`
-    is recomputed from the `<belief>` lines (newlines included) that remain.
-    A body that still does not fit -- one with no elements, or a long
-    preamble -- is cut at the last line that fits and says so, rather than
-    being emitted over the payload bound; that cut can leave a tag unclosed,
-    which the marker states. A room too small for the marker itself gets
-    nothing: the result is never longer than `room_chars`.
+    Whole `<turn>` elements are dropped oldest-first before any `<belief>`
+    element (#1981), removing an emptied `<recent-turns>` wrapper when the
+    last turn goes. If still over `room_chars`, trailing `<belief>` elements
+    go tail-first (including their leading indent so no orphaned spaces
+    remain). When `recompute_budget` is True (#2024), `<retrieved-beliefs
+    budget_used="N/M">` is recomputed from the `<belief>` lines (newlines
+    included) that remain. A body that still does not fit -- one with no
+    elements, or a long preamble -- is cut at the last line that fits and
+    says so, rather than being emitted over the payload bound; that cut can
+    leave a tag unclosed, which the marker states. A room too small for the
+    marker itself gets nothing: the result is never longer than `room_chars`.
     """
     if recompute_budget:
         recomputed = _recompute_budget_used(body)
@@ -9414,6 +9427,13 @@ def _fit_to_room(
             return recomputed
     elif len(body) <= room_chars:
         return body
+    while (turn_m := _TURN_ELEMENT_RE.search(body)) is not None:
+        body = body[: turn_m.start()] + body[turn_m.end():]
+        if _TURN_ELEMENT_RE.search(body) is None:
+            body = _EMPTY_RECENT_TURNS_RE.sub("", body)
+        candidate = _recompute_budget_used(body) if recompute_budget else body
+        if len(candidate) <= room_chars:
+            return candidate
     for m in reversed(list(_BELIEF_ELEMENT_RE.finditer(body))):
         body = body[: m.start()] + body[m.end():]
         candidate = _recompute_budget_used(body) if recompute_budget else body
@@ -9895,6 +9915,8 @@ def _run_cadence_rebuild(
         floor_l1=rebuilder_cfg.floor_l1,
         query_strategy=rebuilder_cfg.query_strategy,
         rendered_line_budget=True,
+        bound_locks=room_chars is not None,
+        room_chars=max(0, room_chars) if room_chars is not None else None,
     )
     if room_chars is not None:
         body = _fit_to_room(body, max(0, room_chars), recompute_budget=True)

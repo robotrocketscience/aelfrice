@@ -293,8 +293,11 @@ def test_fit_to_room_recomputes_budget_used_after_cutting_elements() -> None:
     assert denominator == 16000
     assert numerator < orig_used
 
-    # Tighter room removes every <belief> element; numerator must be 0.
-    empty_beliefs_room = len(body) - orig_used + 20
+    # Tighter room removes the turn section and every <belief> element; numerator must be 0.
+    turns_section_chars = len(
+        '  <recent-turns>\n    <turn role="user">check budget</turn>\n  </recent-turns>\n'
+    )
+    empty_beliefs_room = len(body) - orig_used - turns_section_chars + 20
     trimmed_empty = _fit_to_room(body, empty_beliefs_room, recompute_budget=True)
     assert len(trimmed_empty) <= empty_beliefs_room
     assert '<belief ' not in trimmed_empty
@@ -597,7 +600,7 @@ def test_run_cadence_rebuild_recomputes_budget_used_after_fit_to_room(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Bounded _run_cadence_rebuild trims trailing beliefs and updates budget_used."""
+    """Bounded _run_cadence_rebuild packs to room_chars and keeps budget_used exact."""
     db = tmp_path / "memory.db"
     _seed_short_session_beliefs(db, 30, alpha=1.0, session_id="s1")
     transcripts_dir = tmp_path / "transcripts"
@@ -636,14 +639,15 @@ def test_run_cadence_rebuild_recomputes_budget_used_after_fit_to_room(
     surviving = [ln for ln in body.splitlines() if ln.lstrip().startswith("<belief ")]
     rebuild_log = tmp_path / "rebuild_logs" / "s1.jsonl"
     rec = json.loads(rebuild_log.read_text(encoding="utf-8").splitlines()[-1])
-    assert 0 < len(surviving) < rec["pack_summary"]["n_packed"]
+    assert 0 < len(surviving) == rec["pack_summary"]["n_packed"]
+    assert rec["pack_summary"]["n_dropped_by_budget"] > 0
 
 
 def test_ups_cadence_checkpoint_uses_rendered_line_budget_and_recomputes_budget_used(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """UserPromptSubmit <cadence-checkpoint> uses rendered-line budget and recomputes budget_used after _fit_to_room."""
+    """UserPromptSubmit <cadence-checkpoint> packs within room_chars and keeps budget_used exact."""
     db = tmp_path / "memory.db"
     # 80 * 12 content tokens = 960 <= room // 4 (~1364), so only rendered-line
     # accounting (~80 * 32 = 2560 > 1364) drops beliefs during packing.
@@ -710,4 +714,4 @@ def test_ups_cadence_checkpoint_uses_rendered_line_budget_and_recomputes_budget_
     rec = json.loads(rebuild_log.read_text(encoding="utf-8").splitlines()[-1])
     assert rec["pack_summary"]["n_packed"] < 80
     assert rec["pack_summary"]["n_dropped_by_budget"] > 0
-    assert 0 < len(surviving) < rec["pack_summary"]["n_packed"]
+    assert 0 < len(surviving) == rec["pack_summary"]["n_packed"]
