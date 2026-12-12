@@ -1705,6 +1705,16 @@ def _inspect_command(
         # recognise a spaced path as `aelf-*` at all, and a deletion the
         # moment it could. Check the reading that names a real file, and
         # keep reporting the raw token when none does.
+        if idx == 0 and program == raw_program and launcher.is_unquoted_spaced_command(stripped):
+            return CommandFinding(
+                settings_path=settings_path,
+                location=location,
+                command=command,
+                program=program,
+                status="broken",
+                detail="unquoted path contains spaces (shell will split it); re-run `aelf setup` to quote it",
+                silent_failure=silent,
+            )
         if idx == 0 and program == raw_program:
             resolved = launcher.existing_program_path(stripped)
             target = program if resolved is None else str(resolved)

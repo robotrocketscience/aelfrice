@@ -84,8 +84,8 @@ def spaced_bin(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         target = bin_dir / script_name
         if not target.exists():
             target.write_text("#!/bin/sh\n", encoding="utf-8")
-            target.chmod(0o755)
-        return str(target)
+            target.chmod(0o700)
+        return launcher.quote_command_path(str(target), windows=False)
 
     monkeypatch.setattr(setup, "_resolve_script", _resolve)
     assert " " in setup.resolve_hook_command("user")
@@ -369,7 +369,9 @@ class TestClaudeHost:
         entries = data["hooks"]["UserPromptSubmit"]
         commands = [e["hooks"][0]["command"] for e in entries]
         assert len(entries) == 2, commands
-        assert sorted(Path(c).name for c in commands) == [
+        assert sorted(
+            Path(launcher.program_token(c, windows=False)).name for c in commands
+        ) == [
             "aelf-hook", "aelf-transcript-logger",
         ]
 

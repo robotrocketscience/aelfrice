@@ -261,7 +261,7 @@ def _resolve_script(script_name: str, scope: SettingsScope) -> str:
         chosen = path_hook or venv_hook
     if chosen is None:
         return script_name
-    return str(chosen)
+    return launcher.quote_command_path(str(chosen))
 
 
 def detect_default_scope(cwd: Path | None = None) -> SettingsScope:

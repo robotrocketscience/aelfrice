@@ -390,6 +390,52 @@ def which_in(directory: Path, name: str) -> Path | None:
     return None
 
 
+def _split_posix_path(path: str) -> list[str] | None:
+    """Return shlex tokens for `path`, or None on unmatched quotes."""
+    try:
+        return shlex.split(path)
+    except ValueError:
+        return None
+
+
+def quote_command_path(path: str, *, windows: bool | None = None) -> str:
+    """Shell-quote an executable path when needed; idempotent on quoted paths.
+
+    Unspaced paths such as ``/usr/local/bin/aelf-hook`` and bare names such as
+    ``aelf-hook`` are returned unchanged. Spaced or metacharacter-bearing paths
+    are quoted with double quotes on Windows and `shlex.quote` on POSIX.
+    """
+    if not path:
+        return path
+    if _resolve_windows(windows):
+        if len(path) >= 2 and path[0] == '"' and path[-1] == '"':
+            return path
+        if not any(ch.isspace() for ch in path):
+            return path
+        return f'"{path}"'
+    tokens = _split_posix_path(path)
+    if tokens is not None and len(tokens) == 1 and shlex.quote(tokens[0]) == path:
+        return path
+    return shlex.quote(path)
+
+
+def is_unquoted_spaced_command(
+    command: str, *, windows: bool | None = None,
+) -> bool:
+    """True when `command` starts with an unquoted path containing spaces."""
+    win = _resolve_windows(windows)
+    tokens = command_tokens(command, windows=win)
+    if len(tokens) < 2:
+        return False
+    try:
+        if Path(tokens[0]).exists():
+            return False
+    except OSError:
+        return False
+    resolved = existing_program_path(command, windows=win)
+    return resolved is not None and str(resolved) != tokens[0]
+
+
 def which_on_path(name: str) -> Path | None:
     """Resolve `name` on `PATH`, without the win32 current-directory search.
 

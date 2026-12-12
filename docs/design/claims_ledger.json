@@ -1621,6 +1621,17 @@
         "old": "    if cmd not in _AUTO_INSTALL_SKIP_CMDS:\n        # Idempotent post-upgrade hook installer (#623). Gated on a",
         "new": "    if False:\n        # Idempotent post-upgrade hook installer (#623). Gated on a"
       }
+    },
+    {
+      "id": "L71-v6-setup-spaced-path-quoting-1908",
+      "source": "CHANGELOG/unreleased/v6-setup-spaced-path-quoting-1908.md",
+      "claim": "Aelfrice setup writes shell-quoted hook command paths for installs containing spaces on Claude, Codex, and Antigravity hosts while leaving unspaced paths unchanged, replaces legacy unquoted handlers on re-run without duplication, and exits nonzero in aelf doctor across all three hosts when an existing hook command has unquoted spaces (#1908).",
+      "test": "tests/test_setup_spaced_path_quoting_1908.py::test_spaced_install_executes_via_sh_and_passes_doctor_all_hosts_1908",
+      "mutant": {
+        "file": "src/aelfrice/setup.py",
+        "old": "    if chosen is None:\n        return script_name\n    return launcher.quote_command_path(str(chosen))",
+        "new": "    if chosen is None:\n        return script_name\n    return str(chosen)"
+      }
     }
   ],
   "non_claims": [

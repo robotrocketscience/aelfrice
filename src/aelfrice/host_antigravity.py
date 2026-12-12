@@ -19,7 +19,6 @@ from __future__ import annotations
 
 import json
 import os
-import shlex
 import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -40,9 +39,11 @@ from aelfrice.host_codex import (
 from aelfrice.launcher import (
     command_launcher_key,
     command_program_keys,
+    is_unquoted_spaced_command,
     owned_keys,
     program_exists,
     program_token,
+    quote_command_path,
 )
 from aelfrice.search_tool_names import (
     ANTIGRAVITY_SEARCH_TOOL_NAMES,
@@ -219,11 +220,7 @@ def resolve_antigravity_skills_dir(ag_dir: Path | None = None) -> Path:
 
 def _with_host_flag(command: str) -> str:
     """Append ``--host antigravity`` to a resolved console script path."""
-    if os.name == "nt":
-        quoted = f'"{command}"' if any(c.isspace() for c in command) else command
-    else:
-        quoted = shlex.quote(command)
-    return f"{quoted} --host antigravity"
+    return f"{quote_command_path(command)} --host antigravity"
 
 
 def _handler(command: str, *, timeout: int) -> dict[str, object]:
@@ -733,6 +730,7 @@ class AntigravityDoctorReport:
     missing_events: list[str] = field(default_factory=list[str])
     missing_handlers: list[str] = field(default_factory=list[str])
     stale_commands: list[str] = field(default_factory=list[str])
+    unquoted_commands: list[str] = field(default_factory=list[str])
     warnings: list[str] = field(default_factory=list[str])
 
     def tampering(self) -> list[str]:
@@ -745,6 +743,11 @@ class AntigravityDoctorReport:
             reasons.append(
                 "hook command(s) configured but not present on disk: "
                 + ", ".join(self.stale_commands),
+            )
+        if self.unquoted_commands:
+            reasons.append(
+                "hook command(s) have unquoted spaces and will be split by a shell: "
+                + ", ".join(self.unquoted_commands),
             )
         if self.missing_events:
             reasons.append(
@@ -869,13 +872,17 @@ def doctor_antigravity(
                 _owned_command_key(cmd, windows=windows)
                 or command_launcher_key(cmd, windows=windows)
             )
-            exe = Path(program_token(cmd, windows=windows))
-            if (
-                exe.is_absolute()
-                and not program_exists(cmd, windows=windows)
-                and cmd not in report.stale_commands
-            ):
-                report.stale_commands.append(cmd)
+            if is_unquoted_spaced_command(cmd, windows=windows):
+                if cmd not in report.unquoted_commands:
+                    report.unquoted_commands.append(cmd)
+            else:
+                exe = Path(program_token(cmd, windows=windows))
+                if (
+                    exe.is_absolute()
+                    and not program_exists(cmd, windows=windows)
+                    and cmd not in report.stale_commands
+                ):
+                    report.stale_commands.append(cmd)
 
     for event in expected_events:
         raw_val = aelf_entry.get(event)
@@ -903,6 +910,11 @@ def doctor_antigravity(
     )
     for cmd in report.stale_commands:
         report.warnings.append(f"hook command not found on disk: {cmd}")
+    for cmd in report.unquoted_commands:
+        report.warnings.append(
+            f"hook command has unquoted spaces (shell will split it): {cmd} "
+            "— re-run `aelf setup --host antigravity`",
+        )
     if report.missing_events:
         if report.owned_handler_count:
             report.warnings.append(

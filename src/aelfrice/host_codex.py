@@ -41,7 +41,6 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import shlex
 import tempfile
 import tomllib
 from collections.abc import Callable
@@ -55,9 +54,11 @@ from aelfrice.config_discovery import safe_home
 from aelfrice.launcher import (
     command_launcher_key,
     command_program_keys,
+    is_unquoted_spaced_command,
     owned_keys,
     program_exists,
     program_token,
+    quote_command_path,
 )
 from aelfrice.setup import (
     SettingsScope,
@@ -190,11 +191,7 @@ def _handler(command: str, *, timeout: int | None = None) -> dict[str, object]:
 
 def _with_codex_host_flag(command: str) -> str:
     """Append ``--host codex`` to a resolved console script path."""
-    if os.name == "nt":
-        quoted = f'"{command}"' if any(c.isspace() for c in command) else command
-    else:
-        quoted = shlex.quote(command)
-    return f"{quoted} --host codex"
+    return f"{quote_command_path(command)} --host codex"
 
 
 def desired_codex_hooks(scope: SettingsScope = "user") -> dict[str, list[dict[str, object]]]:
@@ -1364,6 +1361,7 @@ class CodexDoctorReport:
     missing_events: list[str] = field(default_factory=list[str])
     missing_handlers: list[str] = field(default_factory=list[str])
     stale_commands: list[str] = field(default_factory=list[str])
+    unquoted_commands: list[str] = field(default_factory=list[str])
     feature_flag_on: bool | None = None
     #: Approved ``[hooks.state]`` entries on this host — **all** of them,
     #: not only ours (#1486). The keys are positional digests with no path
@@ -1403,6 +1401,11 @@ class CodexDoctorReport:
             reasons.append(
                 "hook command(s) configured but not present on disk: "
                 + ", ".join(self.stale_commands),
+            )
+        if self.unquoted_commands:
+            reasons.append(
+                "hook command(s) have unquoted spaces and will be split by a shell: "
+                + ", ".join(self.unquoted_commands),
             )
         if self.missing_events:
             reasons.append(
@@ -1564,13 +1567,17 @@ def doctor_codex(
                         _owned_command_key(cmd, windows=windows)
                         or command_launcher_key(cmd, windows=windows),
                     )
-                    exe = Path(program_token(cmd, windows=windows))
-                    if (
-                        exe.is_absolute()
-                        and not program_exists(cmd, windows=windows)
-                        and cmd not in report.stale_commands
-                    ):
-                        report.stale_commands.append(cmd)
+                    if is_unquoted_spaced_command(cmd, windows=windows):
+                        if cmd not in report.unquoted_commands:
+                            report.unquoted_commands.append(cmd)
+                    else:
+                        exe = Path(program_token(cmd, windows=windows))
+                        if (
+                            exe.is_absolute()
+                            and not program_exists(cmd, windows=windows)
+                            and cmd not in report.stale_commands
+                        ):
+                            report.stale_commands.append(cmd)
     report.missing_events = sorted(expected_events - covered)
     report.missing_handlers = sorted(
         f"{event}:{key}"
@@ -1580,6 +1587,11 @@ def doctor_codex(
     )
     for cmd in report.stale_commands:
         report.warnings.append(f"hook command not found on disk: {cmd}")
+    for cmd in report.unquoted_commands:
+        report.warnings.append(
+            f"hook command has unquoted spaces (shell will split it): {cmd} "
+            "— re-run `aelf setup --host codex`",
+        )
     if report.missing_events:
         # #1412: this used to be gated on `owned_handler_count and ...`, so
         # the *worst* state — a hooks.json present and valid with zero
