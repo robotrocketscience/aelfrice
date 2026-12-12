@@ -973,6 +973,78 @@ def uninstall_commit_ingest_git_hook(repo: Path) -> GitHookResult:
     return GitHookResult(path=path, status="removed")
 
 
+def _nearest_existing_ancestor(path: Path) -> Path | None:
+    curr = path
+    while True:
+        if curr.exists() or curr.is_symlink():
+            return curr
+        parent = curr.parent
+        if parent == curr:
+            return None
+        curr = parent
+
+
+def _dir_writable_error(target: Path, container: Path, action: str) -> str | None:
+    if container.is_symlink() and not container.exists():
+        return f"cannot {action} {target}: {container} is a broken symlink"
+    if container.exists() and not container.is_dir():
+        return f"cannot {action} {target}: {container} is not a directory"
+    if container.exists() and not os.access(container, os.W_OK | os.X_OK):
+        return f"cannot {action} {target}: {container} is not writable"
+    return None
+
+
+def preflight_commit_ingest_git_hook_install(repo: Path, *, command: str) -> str | None:
+    """Return an error string if installing the git `post-commit` hook would fail."""
+    if not command:
+        return "commit-ingest hook command must be a non-empty string"
+    hooks = _git_hooks_dir(repo)
+    if hooks is None:
+        return None
+    if _hooks_dir_problem(repo, hooks) is not None:
+        return None
+    path = hooks / GIT_HOOK_NAME
+    if path.exists() or path.is_symlink():
+        text = _editable_hook_text(path)
+        if text is None:
+            return None
+        _, old_block = _split_git_hook_block(text)
+        created = old_block is not None and GIT_HOOK_CREATED in old_block
+        if old_block == _git_hook_block(command, created=created):
+            return None
+        if not os.access(hooks, os.X_OK) or not os.access(path, os.W_OK):
+            return f"cannot update git hook {path}: permission denied"
+        return None
+    ancestor = _nearest_existing_ancestor(hooks)
+    if ancestor is None:
+        return None
+    return _dir_writable_error(path, ancestor, "create git hook")
+
+
+def preflight_commit_ingest_git_hook_uninstall(repo: Path) -> str | None:
+    """Return an error string if removing the git `post-commit` hook would fail."""
+    hooks = _git_hooks_dir(repo)
+    if hooks is None:
+        return None
+    path = hooks / GIT_HOOK_NAME
+    if not path.exists() or path.is_symlink():
+        return None
+    try:
+        text = path.read_bytes().decode("utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+    rest, block = _split_git_hook_block(text)
+    if block is None:
+        return None
+    if GIT_HOOK_CREATED in block and not rest.partition("\n")[2].strip():
+        if not os.access(hooks, os.W_OK | os.X_OK):
+            return f"cannot remove git hook {path}: {hooks} is not writable"
+        return None
+    if not os.access(hooks, os.X_OK) or not os.access(path, os.W_OK):
+        return f"cannot update git hook {path}: permission denied"
+    return None
+
+
 # --- Claude-memory mirror wiring (#985) -------------------------------
 
 
@@ -2256,6 +2328,62 @@ def read_settings(path: Path) -> dict[str, object]:
     the file under it and trips the fingerprint check at commit.
     """
     return _load_settings(path)
+
+
+def validate_settings_file(
+    path: Path,
+    *,
+    check_events: tuple[str, ...] = (),
+    check_writable: bool = False,
+) -> None:
+    """Validate `path` before entering a transaction or mutating external state."""
+    if path.is_symlink() and not path.exists():
+        raise ValueError(f"settings path is a broken symlink: {path}")
+    try:
+        st = path.stat()
+    except FileNotFoundError:
+        if check_writable:
+            ancestor = _nearest_existing_ancestor(path.parent)
+            if ancestor is not None:
+                err = _dir_writable_error(path, ancestor, "write settings")
+                if err is not None:
+                    raise OSError(err)
+        return
+    except OSError as exc:
+        if str(path) in str(exc):
+            raise
+        raise OSError(f"{path}: {exc}") from exc
+    if stat.S_ISDIR(st.st_mode):
+        raise IsADirectoryError(f"settings path is a directory, not a file: {path}")
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"settings path is not a regular file: {path}")
+    if check_writable:
+        err = _dir_writable_error(path, path.parent, "write settings")
+        if err is not None:
+            raise OSError(err)
+    try:
+        data = _read_settings_file(path)
+        json.dumps(data, ensure_ascii=False).encode("utf-8")
+        if check_events:
+            hooks_obj = data.get(_HOOKS_KEY)
+            if hooks_obj is not None:
+                if not isinstance(hooks_obj, dict):
+                    raise ValueError(
+                        f"'{_HOOKS_KEY}' must be a JSON object in {path}"
+                    )
+                hooks_dict = cast(dict[str, object], hooks_obj)
+                for event in check_events:
+                    ev_obj = hooks_dict.get(event)
+                    if ev_obj is not None and not isinstance(ev_obj, list):
+                        raise ValueError(
+                            f"'{_HOOKS_KEY}.{event}' must be a list in {path}"
+                        )
+    except (json.JSONDecodeError, UnicodeError, RecursionError) as exc:
+        raise ValueError(f"{path}: {exc}") from exc
+    except (ValueError, OSError) as exc:
+        if str(path) in str(exc):
+            raise
+        raise ValueError(f"{path}: {exc}") from exc
 
 
 def write_settings(path: Path, data: dict[str, object]) -> None:

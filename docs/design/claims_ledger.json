@@ -1632,6 +1632,17 @@
         "old": "    if chosen is None:\n        return script_name\n    return launcher.quote_command_path(str(chosen))",
         "new": "    if chosen is None:\n        return script_name\n    return str(chosen)"
       }
+    },
+    {
+      "id": "L72-v6-setup-unsetup-preflight-hardening-1935",
+      "source": "CHANGELOG/unreleased/v6-setup-unsetup-preflight-hardening-1935.md",
+      "claim": "Aelfrice setup validates cross-scope settings files, lone UTF-16 surrogates, git post-commit writability, and .aelfrice dotdir symlinks before mutating state, while aelf unsetup validates git post-commit writability before removing hooks and Codex hooks.json transactions refuse non-regular files without blocking or creating hooks.json.lock residue (#1935).",
+      "test": "tests/test_setup_unsetup_preflight_hardening_1935.py::test_setup_refuses_malformed_other_scope_before_mutating_1935",
+      "mutant": {
+        "file": "src/aelfrice/cli.py",
+        "old": "        for sp in sorted(other_paths):\n            if sp != path:\n                validate_settings_file(sp, check_events=(\"PostToolUse\",))",
+        "new": "        for sp in sorted(other_paths):\n            if False:\n                validate_settings_file(sp, check_events=(\"PostToolUse\",))"
+      }
     }
   ],
   "non_claims": [

@@ -41,6 +41,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import stat
 import tempfile
 import tomllib
 from collections.abc import Callable
@@ -488,6 +489,12 @@ def _fingerprint(path: Path) -> str:
     to miss a fast rewrite, and a same-size edit defeats size alone.
     """
     try:
+        st = path.stat()
+    except FileNotFoundError:
+        return ""
+    if not stat.S_ISREG(st.st_mode):
+        raise OSError(f"{path} is not a regular file")
+    try:
         return hashlib.sha256(path.read_bytes()).hexdigest()
     except FileNotFoundError:
         return ""
@@ -500,6 +507,12 @@ def _read_hooks_snapshot(path: Path) -> tuple[str | None, str]:
     the *same* `read_bytes`, so nothing can slip between the content we
     merge and the fingerprint we later check it against.
     """
+    try:
+        st = path.stat()
+    except FileNotFoundError:
+        return None, ""
+    if not stat.S_ISREG(st.st_mode):
+        raise OSError(f"{path} is not a regular file")
     try:
         raw = path.read_bytes()
     except FileNotFoundError:
@@ -738,6 +751,34 @@ def _plan_remove(
     return json.dumps(doc, indent=2) + "\n", result
 
 
+def _preflight_read_hooks_text(path: Path) -> str | None:
+    """Read `path` for lockless preflight without touching `Path.read_bytes`."""
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    try:
+        fd = os.open(os.fspath(path), flags)
+    except FileNotFoundError:
+        if path.is_symlink():
+            raise OSError(f"{path} is a broken symlink")
+        return None
+    chunks: list[bytes] = []
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(f"{path} is not a regular file")
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+    finally:
+        os.close(fd)
+    return b"".join(chunks).decode("utf-8")
+
+
 def commit_hooks_json_transaction(
     hooks_path: Path,
     plan: Callable[[str | None], tuple[str | None, _T]],
@@ -748,6 +789,20 @@ def commit_hooks_json_transaction(
     Shared by Codex and Antigravity `hooks.json` transactions (#1428).
     """
     from aelfrice.session_ring import FileLockTimeout, exclusive_file_lock
+
+    # #1935: preflight without creating `hooks.json.lock` so refused calls
+    # (malformed JSON, non-regular files such as FIFOs, unreadable paths)
+    # and no-ops leave no zero-byte lock residue on disk.
+    try:
+        text = _preflight_read_hooks_text(hooks_path)
+    except (OSError, UnicodeDecodeError) as exc:
+        return on_error(
+            f"could not read {hooks_path} ({exc}); "
+            "the existing file is unchanged"
+        )
+    serialized, result = plan(text)
+    if serialized is None:
+        return result
 
     try:
         with exclusive_file_lock(hooks_path, timeout=_HOOKS_LOCK_TIMEOUT):
@@ -806,7 +861,13 @@ def _commit_under_lock(
 ) -> _T:
     """The bounded read-plan-commit loop. Caller holds the lock."""
     for _ in range(_HOOKS_COMMIT_ATTEMPTS):
-        text, fingerprint = _read_hooks_snapshot(hooks_path)
+        try:
+            text, fingerprint = _read_hooks_snapshot(hooks_path)
+        except (OSError, UnicodeDecodeError) as exc:
+            return on_error(
+                f"could not read {hooks_path} ({exc}); "
+                "the existing file is unchanged"
+            )
         serialized, result = plan(text)
         if serialized is None:
             return result

@@ -178,7 +178,8 @@ from aelfrice.setup import (
     install_user_prompt_submit_hook,
     LOCK_GUARD_EDIT_SCRIPT_NAME,
     PRE_ISSUE_GUARD_SCRIPT_NAME,
-    read_settings,
+    preflight_commit_ingest_git_hook_install,
+    preflight_commit_ingest_git_hook_uninstall,
     resolve_agent_context_command,
     resolve_claude_memory_mirror_command,
     resolve_commit_ingest_command,
@@ -214,6 +215,7 @@ from aelfrice.setup import (
     uninstall_stop_hook,
     uninstall_transcript_ingest_hooks,
     uninstall_user_prompt_submit_hook,
+    validate_settings_file,
 )
 from aelfrice.db_paths import (
     DEFAULT_DB_FILENAME,
@@ -6310,8 +6312,9 @@ def _effective_scope(args: argparse.Namespace) -> SettingsScope:
     scope = getattr(args, "scope", None)
     if scope == "user" or scope == "project":
         return scope
+    project_root_arg = getattr(args, "project_root", None)
     project_root = (
-        Path(args.project_root) if args.project_root is not None else None
+        Path(project_root_arg) if project_root_arg is not None else None
     )
     return detect_default_scope(cwd=project_root)
 
@@ -6492,7 +6495,7 @@ def _cmd_setup(args: argparse.Namespace, out: object) -> int:
         return 1
     except (
         json.JSONDecodeError,
-        UnicodeDecodeError,
+        UnicodeError,
         ValueError,
         OSError,
         RecursionError,
@@ -6505,22 +6508,51 @@ def _cmd_setup_locked(args: argparse.Namespace, out: object) -> int:
     return _host_command(_SETUP_BY_HOST, "setup", args)(args, out)
 
 
+_CLAUDE_SETUP_HOOK_EVENTS: Final[tuple[str, ...]] = (
+    "UserPromptSubmit",
+    "SessionStart",
+    "Stop",
+    "PreToolUse",
+    "PostToolUse",
+    "PreCompact",
+    "PostCompact",
+)
+
+
+def _preflight_dotdir(dotdir: Path) -> None:
+    if dotdir.is_symlink() and not dotdir.exists():
+        raise ValueError(f"aelfrice state directory is a broken symlink: {dotdir}")
+    if dotdir.exists() and not dotdir.is_dir():
+        raise NotADirectoryError(
+            f"aelfrice state directory is not a directory: {dotdir}"
+        )
+
+
 def _cmd_setup_claude(args: argparse.Namespace, out: object) -> int:
     """`aelf setup` for the claude host: settings.json and slash commands."""
-    # #1915: validate the target settings file before mutating ~/.aelfrice
-    # markers, creating settings.json.lock, or running migrations.
+    # #1915 / #1935: validate dotdir, target settings, other-scope settings,
+    # and git hook writability before mutating ~/.aelfrice markers, creating
+    # settings.json.lock, or running migrations.
+    _preflight_dotdir(_auto_install.AELFRICE_DOTDIR)
+    scope = _effective_scope(args)
     path = _resolve_settings_path(args)
-    try:
-        read_settings(path)
-    except (
-        json.JSONDecodeError,
-        UnicodeDecodeError,
-        ValueError,
-        OSError,
-        RecursionError,
-    ) as exc:
-        msg = str(exc)
-        raise ValueError(msg if str(path) in msg else f"{path}: {msg}") from exc
+    validate_settings_file(
+        path, check_events=_CLAUDE_SETUP_HOOK_EVENTS, check_writable=True,
+    )
+    if getattr(args, "commit_ingest", True):
+        other_paths = {
+            default_settings_path("user"),
+            default_settings_path("project"),
+        }
+        for sp in sorted(other_paths):
+            if sp != path:
+                validate_settings_file(sp, check_events=("PostToolUse",))
+        if os.environ.get("AELF_NO_GIT_HOOK_INSTALL") != "1":
+            git_err = preflight_commit_ingest_git_hook_install(
+                Path.cwd(), command=resolve_commit_ingest_command(scope),
+            )
+            if git_err is not None:
+                raise OSError(git_err)
 
     # #1053: an explicit claude-host setup is explicit re-consent —
     # clear any persistent claude auto-install opt-out.
@@ -7747,7 +7779,13 @@ def _cmd_unsetup(args: argparse.Namespace, out: object) -> int:
     except SettingsChangedDuringTransaction as exc:
         print(f"unsetup aborted: {exc}", file=out)  # type: ignore[arg-type]
         return 1
-    except (json.JSONDecodeError, ValueError, OSError) as exc:
+    except (
+        json.JSONDecodeError,
+        UnicodeError,
+        ValueError,
+        OSError,
+        RecursionError,
+    ) as exc:
         print(f"unsetup failed: {exc}", file=sys.stderr)
         return 1
 
@@ -7759,6 +7797,16 @@ def _cmd_unsetup_locked(args: argparse.Namespace, out: object) -> int:
 def _cmd_unsetup_claude(args: argparse.Namespace, out: object) -> int:
     """`aelf unsetup` for the claude host: settings.json and slash commands."""
     path = _resolve_settings_path(args)
+    validate_settings_file(
+        path, check_events=_CLAUDE_SETUP_HOOK_EVENTS, check_writable=path.exists(),
+    )
+    if (
+        getattr(args, "commit_ingest", True)
+        and os.environ.get("AELF_NO_GIT_HOOK_INSTALL") != "1"
+    ):
+        git_err = preflight_commit_ingest_git_hook_uninstall(Path.cwd())
+        if git_err is not None:
+            raise OSError(git_err)
     # #1161: same single-lock, single-write transaction as setup.
     # Removal is a read-modify-write too, so an unsetup interleaved
     # with a concurrent install could resurrect an entry it had just
