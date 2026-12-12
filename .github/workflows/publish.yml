@@ -60,9 +60,29 @@ jobs:
       # shipped the `.hypothesis/` cache this job's pytest wrote. A failed
       # test still stops the job before attestation and upload.
       - run: uv build
-      # `tests/e2e` and `tests/stage0` run as dedicated required PR checks on `main`
-      # (matching `ci.yml`), so skip them here to keep publish well under 45 minutes.
+      # `tests/stage0` runs as a dedicated required PR check on `main`
+      # (matching `ci.yml`), so skip it here to keep publish well under 45 minutes;
+      # `tests/e2e` runs right below against the built wheel (#1916).
       - run: uv run pytest tests/ --ignore=tests/e2e --ignore=tests/stage0 -q
+      # Install the built wheel into a fresh venv and run tests/e2e against its
+      # installed `aelf` binary before attestation and upload (#1916).
+      - name: Run e2e suite against built wheel
+        run: |
+          set -euo pipefail
+          venv_dir="$(mktemp -d)"
+          trap 'rm -rf "$venv_dir"' EXIT
+          uv venv --python 3.13 "$venv_dir"
+          shopt -s nullglob
+          wheels=(dist/*.whl)
+          if [ "${#wheels[@]}" -ne 1 ]; then
+            echo "::error::expected exactly one wheel in dist/, found ${#wheels[@]}"
+            exit 1
+          fi
+          uv pip install --python "$venv_dir/bin/python" "${wheels[0]}"
+          bin="$venv_dir/bin/aelf"
+          test -x "$bin" || { echo "::error::aelf binary not found at $bin"; exit 1; }
+          export AELFRICE_E2E_BIN="$bin"
+          uv run pytest tests/e2e/ -q --maxfail=3
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: 'dist/*'

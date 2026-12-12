@@ -600,7 +600,7 @@ it verifies that the branch is a fast-forward on current `main` and that all
 commits are signed, waits for the gating checks to complete, and then makes an
 FF push to `main`. The concurrency of the workflow is 1, so no two merges race.
 
-"Gating" is wider than the eight contexts that branch protection marks
+"Gating" is wider than the nine contexts that branch protection marks
 *required*. `scripts/merge_train_gate.py` blocks on any failing check-run
 that is not advisory. The script also has a presence floor: the set of checks
 that must have *reported at all*, not merely not-failed. That floor is the
@@ -710,9 +710,10 @@ The PR is then not mergeable. A push does not repair the PR either, because
 the push is exactly the event that GitHub does not deliver.
 
 `ci.yml` and `staging-gate.yml` accept `workflow_dispatch`. Between them
-these two workflows carry all eight required contexts: `pytest (3.12)`,
-`pytest (3.13)`, `stage0 (3.12)`, `stage0 (3.13)`, `test-outcomes`,
-`secrets-scan`, `pattern-scan`, and `history-scan`. A
+these two workflows carry all nine required contexts: `pytest (3.12)`,
+`pytest (3.13)`, `stage0 (3.12)`, `stage0 (3.13)`, `claims-ledger`,
+`test-outcomes`, `secrets-scan`, `pattern-scan`, and `history-scan` (see
+`DESIRED_REQUIRED_CHECKS` in `scripts/sync-repo-settings.sh`). A
 dispatch goes over the REST API rather than the webhook path, so a dispatch
 still works when delivery is degraded:
 
@@ -745,7 +746,7 @@ feature.
   cannot run outside a pull request live in `pr-metadata.yml`, which has no
   `workflow_dispatch`.
 - **⚠️ A dispatch of these two does *not* mean the PR is safe to label.**
-  The two workflows produce the eight *required* contexts. The presence floor
+  The two workflows produce the nine *required* contexts. The presence floor
   of `merge-train` (`missing`, #1435, #1458) is the required set plus
   `merge_train_gate.FLOOR_NAMES`, the check-runs of every workflow that runs
   on every PR head. The train waits for a floor row that has not reported

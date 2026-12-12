@@ -108,7 +108,7 @@ aelfrice uses semantic versioning (semver), and the current line is v6.x. The pr
    Do not cut a release on a silent skip.
 
 8. Open a PR with the title `release: vX.Y.Z`. Use the CHANGELOG entries and the bench-gate block as the PR body.
-9. `staging-gate` must be green before you merge. Its jobs are `secrets-scan`, `pattern-scan`, `history-scan`, `release-docs-check`, and the prefix checks for the commit message, the PR title, and the PR body. The `pytest` jobs in the separate `ci.yml` workflow, which run Python 3.12 and Python 3.13, must also pass.
+9. `staging-gate` and `ci.yml` must be green before you merge. That covers the nine required checks (`secrets-scan`, `pattern-scan`, `history-scan`, `pytest (3.12)`, `pytest (3.13)`, `stage0 (3.12)`, `stage0 (3.13)`, `claims-ledger`, and `test-outcomes`) along with `release-docs-check`, `commit-msg-prefix`, and the `pr-metadata` checks.
 10. Merge the PR. Keep the history linear, and create no merge commits.
 
 ## Tag and publish
@@ -124,9 +124,10 @@ You sign the **release commit** with SSH (`gpg.format = ssh`, key `~/.ssh/id_rrs
 1. Run `scripts/release_preflight.sh`. The job stops here unless `main` contains the tagged commit and the `pyproject.toml` version at that commit equals the tag without its leading `v`.
 2. Build the sdist and the wheel. The build comes before the tests, so the sdist holds only the checkout and none of the files a test run writes, such as the `.hypothesis/` cache (#1940).
 3. Run pytest as a gate. A failed test stops the job before anything is attested or uploaded.
-4. Generate the Sigstore attestation.
-5. Upload the files to PyPI through [Trusted Publishing](https://docs.pypi.org/trusted-publishers/).
-6. Promote the drafted GitHub Release to published and to Latest.
+4. Create a fresh virtual environment, install the built wheel (`dist/*.whl`), and run `tests/e2e` against the installed `aelf` binary (`AELFRICE_E2E_BIN`). A failed end-to-end test stops the job before anything is attested or uploaded.
+5. Generate the Sigstore attestation.
+6. Upload the files to PyPI through [Trusted Publishing](https://docs.pypi.org/trusted-publishers/).
+7. Promote the drafted GitHub Release to published and to Latest.
 
 The PyPI publish path has been live since v1.0. Either `pip index versions aelfrice` or `uv tool install aelfrice` reflects the current released set.
 
@@ -173,9 +174,9 @@ uv tool install --pre aelfrice==5.4.0rc1
 The public repo protects `main` with two mechanisms:
 
 - the merge-train workflow, which makes fast-forward-only pushes at concurrency 1 and verifies the signature (see `.github/workflows/merge-train.yml`)
-- the required checks, which are the staging-gate jobs (`secrets-scan`, `pattern-scan`, `history-scan`, and `release-docs-check`) and the `pytest` matrix from the separate `ci.yml` workflow
+- the nine required checks in the `main` branch ruleset: `secrets-scan`, `pattern-scan`, `history-scan` (from `staging-gate.yml`), and `pytest (3.12)`, `pytest (3.13)`, `stage0 (3.12)`, `stage0 (3.13)`, `claims-ledger`, `test-outcomes` (from `ci.yml`). `scripts/sync-repo-settings.sh` holds this list in `DESIRED_REQUIRED_CHECKS`.
 
-You can also configure GitHub's native branch-protection APIs. To read the current state, run `gh api repos/robotrocketscience/aelfrice/branches/main/protection`.
+You can also configure GitHub's native branch-protection APIs. To read the active ruleset on `main`, run `gh api repos/robotrocketscience/aelfrice/rules/branches/main`.
 
 ## Sign keys
 

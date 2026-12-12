@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
 import subprocess
 from pathlib import Path
 
@@ -454,3 +455,60 @@ def test_publish_job_settings() -> None:
         if "astral-sh/setup-uv@" in step:
             assert re.search(r"enable-cache:\s*false\b", step), step
             assert re.search(r"python-version:\s*'3\.13'", step), step
+
+
+def test_publish_runs_e2e_against_built_wheel_before_upload() -> None:
+    """#1916: publish must test the built wheel via tests/e2e before upload."""
+    steps = _steps(_jobs(_publish_text())["publish"])
+    build = _runs(steps, r"uv build(\s|$)")
+    shipped = _index(steps, r"attest-build-provenance@|gh-action-pypi-publish@")
+    wheel_e2e = [
+        i for i, step in enumerate(steps)
+        if "uv venv" in step
+        and "uv pip install" in step
+        and "dist/*.whl" in step
+        and "AELFRICE_E2E_BIN" in step
+        and "tests/e2e" in step
+    ]
+    assert len(build) == 1, build
+    assert len(shipped) == 2, shipped
+    assert len(wheel_e2e) == 1, wheel_e2e
+    assert build[0] < wheel_e2e[0] < min(shipped), (build, wheel_e2e, shipped)
+    step = steps[wheel_e2e[0]]
+    assert "--no-deps" not in step, "fresh venv must install runtime deps too"
+    assert "${{" not in step, "pass values through shell/env, not expressions"
+
+
+def _desired_required_checks() -> list[str]:
+    script = (_REPO / "scripts" / "sync-repo-settings.sh").read_text(encoding="utf-8")
+    match = re.search(
+        r"DESIRED_REQUIRED_CHECKS=\(\s*(.*?)\s*^\)",
+        script,
+        re.DOTALL | re.MULTILINE,
+    )
+    assert match is not None, "DESIRED_REQUIRED_CHECKS not found in sync-repo-settings.sh"
+    return shlex.split(match.group(1))
+
+
+def test_release_and_contributing_docs_list_all_required_checks() -> None:
+    """#1916: RELEASING.md and CONTRIBUTING.md match main's ruleset checks."""
+    desired = _desired_required_checks()
+    assert len(desired) == 9, desired
+
+    releasing = _RELEASING.read_text(encoding="utf-8")
+    branch_protection = releasing[releasing.index("## Branch protection") :]
+    missing_releasing = [c for c in desired if f"`{c}`" not in branch_protection]
+    assert not missing_releasing, (
+        f"RELEASING.md Branch protection missing required checks: {missing_releasing}"
+    )
+    assert "`release-docs-check`" not in branch_protection.split("\n\n")[1], (
+        "release-docs-check is a merge-train floor check, not a ruleset required check"
+    )
+
+    contributing = (_REPO / "CONTRIBUTING.md").read_text(encoding="utf-8")
+    anchor = "### When a check never reports"
+    recovery = contributing[contributing.index(anchor) : contributing.index("## Code of Conduct")]
+    missing_contributing = [c for c in desired if f"`{c}`" not in recovery]
+    assert not missing_contributing, (
+        f"CONTRIBUTING.md recovery section missing required checks: {missing_contributing}"
+    )
