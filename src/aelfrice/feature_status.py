@@ -240,7 +240,7 @@ class HookEntry:
     script: str
 
 
-_CODEX_SESSION_MATCHER: Final[str] = "startup|resume|clear|compact"
+_CODEX_SESSION_MATCHER: Final[str] = "startup|resume|clear|compact|fork"
 """Codex's SessionStart matcher; `host_codex` keeps its copy private."""
 
 HOOK_ROWS: Final[tuple[str, ...]] = tuple(row for row, _ in ROWS if row.startswith("H"))

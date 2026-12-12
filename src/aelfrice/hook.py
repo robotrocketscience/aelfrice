@@ -37,7 +37,7 @@ import tomllib
 import traceback
 from contextlib import contextmanager
 from contextvars import ContextVar, Token
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from datetime import datetime, timezone
 from pathlib import Path
@@ -7727,6 +7727,45 @@ def _pending_update_banner(*, host: str) -> str:
         return ""
 
 
+@dataclass
+class _SessionStartTally:
+    """What one SessionStart fire injected, for the summary line (#1812).
+
+    `injected` maps each belief id the fire wrote to stdout to whether it
+    is a user lock. It covers the baseline block (the beliefs the audit
+    row records) and, on a post-compaction fire, the rebuild block written
+    after it. A belief both blocks show counts once.
+
+    `failed` names the exception type that cut the fire short, so the
+    line can't tell the user an unreadable store is an empty one. None
+    when the fire ran to the end.
+    """
+
+    cwd: str | None = None
+    injected: dict[str, bool] = field(default_factory=dict[str, bool])
+    failed: str | None = None
+
+    def note(self, belief_id: str, locked: bool) -> None:
+        """Record one belief the fire showed the model."""
+        self.injected[belief_id] = self.injected.get(belief_id, False) or locked
+
+    def note_block(self, block: str) -> None:
+        """Record every whole `<belief>` element in a block written out."""
+        for m in _BELIEF_ELEMENT_RE.finditer(block):
+            self.note(m.group("id"), _element_is_locked(m.group("attrs")))
+
+    @property
+    def n_beliefs(self) -> int:
+        return len(self.injected)
+
+    @property
+    def n_locked(self) -> int:
+        return sum(self.injected.values())
+
+
+_SESSION_START_EVENT: Final[str] = "SessionStart"
+
+
 def session_start(
     *,
     stdin: IO[str] | None = None,
@@ -7742,8 +7781,8 @@ def session_start(
     non-compaction vs compaction handling) and emits `<aelfrice-baseline>`
     to stdout (wrapped in Antigravity `injectSteps` JSON when
     `host == "antigravity"`, or Codex `systemMessage` JSON when
-    `host == "codex"` and a cached update banner is pending). Fires once per
-    session, before any user message.
+    `host == "codex"` and a cached update banner or `[hook] summary_line`
+    is active). Fires once per session, before any user message.
     """
     if host == "antigravity":
         sout = stdout if stdout is not None else sys.stdout
@@ -7757,14 +7796,46 @@ def session_start(
         return rc
     if host == "codex":
         sout = stdout if stdout is not None else sys.stdout
+        serr = stderr if stderr is not None else sys.stderr
         buf = io.StringIO()
-        rc = _session_start_impl(stdin=stdin, stdout=buf, stderr=stderr)
-        banner = _pending_update_banner(host="codex")
-        sout.write(
-            format_codex_session_start(
-                buf.getvalue(), system_message=banner or None
-            )
+        tally = _SessionStartTally()
+        rc = _session_start_impl(
+            stdin=stdin, stdout=buf, stderr=serr, tally=tally,
         )
+        context = buf.getvalue()
+        banner = _pending_update_banner(host="codex")
+        codex_output: str | None = None
+        try:
+            from aelfrice.hook_summary import (  # noqa: PLC0415
+                codex_hook_json,
+                is_summary_line_enabled,
+                summary_message,
+            )
+
+            start_dir = Path(tally.cwd) if tally.cwd else None
+            if is_summary_line_enabled(start=start_dir, stderr=serr):
+                if not banner:
+                    codex_output = codex_hook_json(
+                        _SESSION_START_EVENT,
+                        context,
+                        n_beliefs=tally.n_beliefs,
+                        n_locked=tally.n_locked,
+                        failed=tally.failed,
+                    )
+                else:
+                    msg = summary_message(
+                        tally.n_beliefs, tally.n_locked, failed=tally.failed,
+                    )
+                    codex_output = format_codex_session_start(
+                        context, system_message=f"{msg}\n{banner}",
+                    )
+        except Exception:
+            traceback.print_exc(file=serr)
+        if codex_output is None:
+            codex_output = format_codex_session_start(
+                context, system_message=banner or None,
+            )
+        sout.write(codex_output)
         return rc
     return _session_start_impl(stdin=stdin, stdout=stdout, stderr=stderr)
 
@@ -7774,6 +7845,7 @@ def _session_start_impl(
     stdin: IO[str] | None = None,
     stdout: IO[str] | None = None,
     stderr: IO[str] | None = None,
+    tally: _SessionStartTally | None = None,
 ) -> int:
     """Core SessionStart implementation writing raw context to `stdout`."""
     sin = stdin if stdin is not None else sys.stdin
@@ -7801,6 +7873,8 @@ def _session_start_impl(
             recap_line = None
     serr = stderr if stderr is not None else sys.stderr
     if not _IMPORTS_OK:
+        if tally is not None:
+            tally.failed = type(_IMPORT_ERR).__name__
         return _report_incomplete_install(_IMPORT_ERR, serr)
     # #1513: spawn the detached BM25 sidecar warm FIRST, so the child has
     # the whole of this hook's own work plus the user's first typing pause
@@ -7836,6 +7910,9 @@ def _session_start_impl(
         payload = _parse_pre_compact_payload(raw) or {}
         source_obj = payload.get(_SOURCE_KEY)
         source = source_obj if isinstance(source_obj, str) else ""
+        if tally is not None:
+            cwd_obj = payload.get(_CWD_KEY)
+            tally.cwd = cwd_obj if isinstance(cwd_obj, str) and cwd_obj else None
         # #1652: a `$HOME/.aelfrice.toml` that #1582 stopped reading. Not on
         # a post-compaction fire, which would only repeat it; resolved from
         # the agent's cwd, the project whose config applies. Printed last on
@@ -7907,6 +7984,9 @@ def _session_start_impl(
             # Now that the baseline is on stdout, record what it showed
             # verbatim. Only reachable once the bytes are written.
             _begin_injection_epoch(session_id, hits)
+            if tally is not None:
+                for h in hits:
+                    tally.note(h.id, h.lock_level == LOCK_USER)
             # #280 mitigation 3: per-turn audit of the rendered block.
             # #321 additive fields: beliefs[], latency_ms, tokens.
             _ss_row_written = _write_hook_audit_record(
@@ -7938,9 +8018,11 @@ def _session_start_impl(
             ctx_token = _COMPACTION_SHOWN_LOCKS_CTX.set(shown_lock_ids)
             try:
                 rebuild_block = _build_rebuild_block_from_payload(payload)
-            except Exception:  # non-blocking: surface but do not fail
+            except Exception as exc:  # non-blocking: surface but do not fail
                 rebuild_block = ""
                 traceback.print_exc(file=serr)
+                if tally is not None:
+                    tally.failed = type(exc).__name__
             finally:
                 _COMPACTION_SHOWN_LOCKS_CTX.reset(ctx_token)
             if rebuild_block:
@@ -7956,6 +8038,8 @@ def _session_start_impl(
                     if sep:
                         sout.write(sep)
                     sout.write(rebuild_block)
+                    if tally is not None:
+                        tally.note_block(rebuild_block)
     except ImportError as exc:
         # #1527: the retrieval subtree resolves through `_lazy` and a few
         # function-scope imports, so a partial install no longer trips the
@@ -7969,8 +8053,12 @@ def _session_start_impl(
         # optional dependency reachable through a lazy retrieval call (numpy,
         # say) silently delete two unrelated features.
         _ = _report_incomplete_install(exc, serr)
-    except Exception:  # non-blocking: surface but do not fail
+        if tally is not None:
+            tally.failed = type(exc).__name__
+    except Exception as exc:  # non-blocking: surface but do not fail
         traceback.print_exc(file=serr)
+        if tally is not None:
+            tally.failed = type(exc).__name__
     if lock_gap_line:
         try:
             print(lock_gap_line, file=sout)

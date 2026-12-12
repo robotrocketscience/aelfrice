@@ -100,8 +100,8 @@
       "test": "tests/test_cli_setup.py::test_setup_default_command_writes_project_settings",
       "mutant": {
         "file": "src/aelfrice/cli.py",
-        "old": "        result = install_user_prompt_submit_hook(\n            path,\n            command=command,\n            timeout=_timeout_for(\"user_prompt_submit\"),\n            status_message=args.status_message,\n        )",
-        "new": "        from aelfrice.setup import InstallResult\n        result = InstallResult(path=path, installed=False, already_present=False)"
+        "old": "    result = install_user_prompt_submit_hook(\n        path,\n        command=command,\n        timeout=timeout_for(\"user_prompt_submit\"),\n        status_message=status_message,\n    )",
+        "new": "    from aelfrice.setup import InstallResult\n    result = InstallResult(path=path, installed=False, already_present=False)"
       }
     },
     {
@@ -1653,6 +1653,39 @@
         "file": "src/aelfrice/cli.py",
         "old": "        for sp in sorted(other_paths):\n            if sp != path:\n                validate_settings_file(sp, check_events=(\"PostToolUse\",))",
         "new": "        for sp in sorted(other_paths):\n            if False:\n                validate_settings_file(sp, check_events=(\"PostToolUse\",))"
+      }
+    },
+    {
+      "id": "L73-codex-hook-signals-fields-and-matcher",
+      "source": "CHANGELOG/unreleased/1812-codex-hook-signals.md",
+      "claim": "Aelfrice setup --host codex writes \"additionalContextLimit\": 9500 on context-returning handlers (SessionStart, UserPromptSubmit retrieval, and PreToolUse search-tool), updates the SessionStart matcher to startup|resume|clear|compact|fork, appends --host codex to the SessionStart command, and accepts --status-message TEXT for the statusMessage handler field.",
+      "test": "tests/test_codex_hook_signals_1812.py::test_context_limit_is_on_the_three_context_handlers_only",
+      "mutant": {
+        "file": "src/aelfrice/host_codex.py",
+        "old": "    if additional_context_limit is not None:\n        entry[\"additionalContextLimit\"] = additional_context_limit",
+        "new": "    if False:\n        entry[\"additionalContextLimit\"] = additional_context_limit"
+      }
+    },
+    {
+      "id": "L74-codex-session-start-summary-line",
+      "source": "CHANGELOG/unreleased/1812-codex-hook-signals.md",
+      "claim": "Aelfrice SessionStart on the codex host emits a systemMessage injection summary when [hook] summary_line or AELFRICE_HOOK_SUMMARY_LINE=1 is enabled (off by default).",
+      "test": "tests/test_codex_hook_signals_1812.py::test_opt_in_env_prints_json_with_the_same_context",
+      "mutant": {
+        "file": "src/aelfrice/hook_summary.py",
+        "old": "    override = _env_override(env)\n    if override is not None:\n        return override",
+        "new": "    override = _env_override(env)\n    if False:\n        return override"
+      }
+    },
+    {
+      "id": "L75-codex-doctor-dups-and-setup-prechecks",
+      "source": "CHANGELOG/unreleased/1812-codex-hook-signals.md",
+      "claim": "Aelfrice doctor --host codex detects approved duplicate runs of setup's commands across hooks.json and config.toml [hooks], stale SessionStart matchers missing fork, and parser-rejected hooks.json/config.toml files, and both setup halves validate UTF-8, JSON nesting depth (256 levels), lone surrogates, symlink/HOME preconditions, and opt-out ledger writability before mutating state (and predict uv tool dir --bin changes when --migrate-to-uv is passed).",
+      "test": "tests/test_codex_hook_signals_1812.py::test_doctor_faults_a_copied_session_start_handler",
+      "mutant": {
+        "file": "src/aelfrice/host_codex.py",
+        "old": "    report.duplicate_runs = [\n        (event, key, count)\n        for (event, key), value_sets in sorted(runs.items())\n        if (count := _most_runs(event, value_sets)) > 1\n    ]",
+        "new": "    report.duplicate_runs = []"
       }
     }
   ],

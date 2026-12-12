@@ -79,9 +79,34 @@ aelf unsetup --host codex    # remove the aelfrice hooks and skills together
 
 `aelf setup --host codex` writes the hook set to the Codex configuration home (#1052). The same command installs the `/aelf:*` slash-command bundle as `$aelf-*` agent skills under `~/.agents/skills/` (v4.1.0+). aelfrice generates both surfaces from one source bundle, so the two never differ. To install the hooks only, pass `--no-codex-skills`. The default is `--codex-skills`.
 
-`aelf setup --host codex` accepts only `--force` and `--codex-skills` / `--no-codex-skills`, and `aelf unsetup --host codex` accepts no option but `--host`. The Codex path never reads the other options the two commands share with the `claude` host — `--scope`, `--settings-path`, `--no-statusline`, `--rebuilder`, and the per-lane opt-outs among them — so passing one exits 2 and changes nothing, rather than reporting success for an instruction that was discarded (#1429).
+`aelf setup --host codex` accepts only `--force`, `--codex-skills` / `--no-codex-skills`, and `--status-message`, and `aelf unsetup --host codex` accepts no option but `--host`. The Codex path never reads the other options the two commands share with the `claude` host, such as `--scope`, `--settings-path`, `--no-statusline`, `--rebuilder`, and the per-lane opt-outs. Passing one of them exits 2 and changes nothing, rather than reporting success for an instruction that was discarded (#1429).
 
 The skill install is idempotent and removes orphan skills. It touches only the skills aelfrice generated, because an `AELFRICE-CODEX-SKILL` marker controls replacement and removal. For the full detail — the invocation, the generation transform, and the approval warnings specific to Codex — see [the Codex host section of the slash-command reference](SLASH_COMMANDS.md#codex-host-aelf--skills).
+
+#### Signs that aelfrice ran (unreleased)
+
+Codex adds the text a hook prints to the model's context and doesn't show it to you, and its status line takes only built-in items. aelfrice offers two ways to see it run (#1812):
+
+- `aelf setup --host codex --status-message "aelfrice memory"` writes the text as the Codex `statusMessage` field of the retrieval, SessionStart, and stop handlers. Codex shows it only while the hook runs, so it can disappear within a fraction of a second. Run setup without the option to remove it.
+- The `[hook] summary_line` key, or `AELFRICE_HOOK_SUMMARY_LINE=1`, makes the SessionStart hook add one line that Codex shows, such as `aelfrice: 37 beliefs injected (37 locked)`. It's off by default. For the details, see [`[hook] summary_line`](CONFIG.md#hook-summary_line-unreleased).
+
+`aelf setup --host codex` also writes `"additionalContextLimit": 9500` on the SessionStart, retrieval, and search-tool handlers, the three that return context to the model. Codex saves hook output over its limit, about 2,500 tokens by default, to a file and gives the model only a preview ([Codex hooks](https://developers.openai.com/codex/hooks)). aelfrice caps each hook's output at 9,500 characters, so a limit of 9,500 tokens keeps the whole block in the model's context.
+
+Setup writes the SessionStart matcher `startup|resume|clear|compact|fork`, so a thread that you fork from another one gets the baseline block too. Earlier releases wrote `startup|resume|clear|compact`, which leaves out `fork`.
+
+If you set up Codex with an earlier release, run `aelf setup --host codex` again to get these fields, the `--host codex` argument that the summary line needs, and the SessionStart matcher with `fork`. The same run refreshes the `$aelf-setup` skill, whose text now names `--status-message`. Then open `/hooks` in a Codex session and approve the changed entries, because Codex skips a hook whose definition changed until you approve it again. `aelf doctor --host codex` accepts both the earlier and the new handler shapes, but until you rerun setup it exits 1. It names `aelf-setup` among the installed skills that don't match this build, and it reports the SessionStart group that runs aelfrice under the earlier matcher as a stale install that a setup rerun fixes.
+
+##### Move off a SessionStart wrapper
+
+Some setups replace the SessionStart handler with a wrapper script that runs `aelf-session-start-hook` and adds a `systemMessage`. The summary line makes that wrapper unnecessary. Setup decides which handlers it owns by the program each command runs, so it treats a wrapper started by `python3` as one of your own handlers, keeps it, and adds its own SessionStart handler next to it. Codex then starts two commands that each run the session-start hook, so it can inject the baseline twice. `aelf doctor --host codex` checks each event for this state:
+
+- When two or more handlers in one event have a command that is byte-identical to a command `aelf setup --host codex` writes for the same aelfrice program, and a plain `codex` launch starts each of them, doctor reports a failure that names the event and the program, and exits 1. Codex starts a handler in `$CODEX_HOME` only when no `[hooks.state]` entry disables it and you have approved it with `/hooks` ([`discovery.rs`, lines 917-940](https://github.com/openai/codex/blob/69231e119bfca0b14453515e97d99688ce1c47c9/codex-rs/hooks/src/engine/discovery.rs#L917-L940)). The approval is the `trusted_hash` of the handler's `[hooks.state]` entry in `config.toml`. It holds only while it equals the hash that Codex computes for the handler now, which doctor computes the same way (`sha256` of the matcher, `"command"`, and the handler's `command` or `commandWindows`, `statusMessage`, `timeout`, and `additionalContextLimit` fields as `config.rs` lays them out). A copy you haven't approved yet, one that changed since you approved it, or one whose hash doctor can't compute with certainty counts no run. When one fire runs it beside another copy, doctor emits a `[warn]` line noting that Codex starts the command twice once both copies are approved.
+- Doctor compares commands character for character with what setup would write now, at any install path, and reads no shell syntax. It compares only handlers whose `type` is `command` (on Windows `commandWindows` / `command_windows` when present).
+- Every other handler that contains the name of an aelfrice program in any of its strings gets a `[warn]` line, and the duplicate check doesn't fail because of it.
+- Two handlers count as two runs only when one fire runs both, and doctor counts a run only in a group whose matcher it reads.
+- Codex loads the `[hooks]` table in `$CODEX_HOME/config.toml` as well as `hooks.json`, and runs the handlers in both ([`discovery.rs`, lines 171-215](https://github.com/openai/codex/blob/69231e119bfca0b14453515e97d99688ce1c47c9/codex-rs/hooks/src/engine/discovery.rs#L171-L215)). Doctor reads both for duplicate and string checks.
+- Doctor scores a plain `codex` launch, which reads `config.toml` and no profile file, and warns about each `<name>.config.toml` profile file that disables or enables hooks or holds handlers or program names.
+- A `hooks.json` or `config.toml` that Codex's parser rejects whole (including a lone UTF-16 surrogate, nesting past parser depth limits, or `NaN`/`Infinity`) makes doctor exit 1.
 
 #### `$CODEX_HOME` (unreleased)
 
@@ -94,9 +119,15 @@ Codex reads its configuration from `$CODEX_HOME` when that variable has a non-em
 
 `aelf doctor --host codex` prints the resolved home on its first line, so you can see which directory the command inspected.
 
-A `$CODEX_HOME` that doesn't exist is an error, not a condition for a fallback, and a `$CODEX_HOME` that names something other than a directory is an error too. In both cases, setup, doctor, and unsetup refuse the operation, create nothing, and leave `~/.codex` unchanged.
+A `$CODEX_HOME` that doesn't exist is an error, not a condition for a fallback, and a `$CODEX_HOME` that names something other than a directory, or that aelfrice can't read, such as one under a folder you can't search, is an error too. In each case, setup, doctor, and unsetup refuse the operation, create nothing, and leave `~/.codex` unchanged.
+
+A Codex home that you can't search, such as one with mode `600` or `000`, is an error as well, whether `$CODEX_HOME` names it or it's `~/.codex`. Setup and unsetup exit 1 with a message that names `hooks.json` and the system error, and write nothing. Doctor exits 1 with a warning that names `hooks.json` and says it can't tell whether the file exists, and it reads `config.toml` as a file Codex can't read.
 
 Both refusals match how Codex behaves. `CODEX_HOME=/nowhere codex mcp list` reports `CODEX_HOME points to "/nowhere", but that path does not exist` and then stops.
+
+Codex doesn't expand a `~` at the start of `$CODEX_HOME`. Doctor and unsetup read the value the same way without expanding `~`, and setup exits 1 for a `$CODEX_HOME` that starts with `~` and writes nothing. When `$CODEX_HOME` is unset or empty, Codex reads `.codex` under `$HOME` (or the password database home folder when `$HOME` is unset/empty).
+
+`aelf setup` exits 1 and writes nothing for an empty `$HOME`, a relative one, or one that starts with `~`, for every host and whether or not `$CODEX_HOME` is set. Set `$HOME` to an absolute path and run setup again.
 
 aelfrice doesn't create the directory for you. Codex refuses to start against such a configuration home, so a report of "setup succeeded" would be false. Create the directory, correct the variable, or unset the variable.
 
@@ -123,6 +154,15 @@ If the file keeps changing across three attempts, the command refuses and writes
 Two refusals are new and intentional. aelfrice leaves a non-object `hooks` value byte-for-byte unchanged and reports it, and it does the same with a non-list value on an event it installs into. A `null` value gets the same treatment, because `null` is a value at that position and not an absence.
 
 aelfrice can merge only into the documented `{"hooks": {"<Event>": [...]}}` shape. Merging into any other would delete structure it didn't write. Correct the file, or pass `--force` to replace it.
+
+A `hooks.json` that isn't valid JSON, or isn't UTF-8 text, such as one that Windows PowerShell 5.1 saved as UTF-16, gets the same treatment, and so does one whose arrays or objects nest more than 256 levels deep or that holds an integer of more than 4,300 digits, which Python's `json` module can't read. Setup and unsetup exit 1 with a message that names the file and the cause, leaving the file unchanged, and `setup --force` replaces it.
+
+Before its first write, each half of setup reads the files and checks the folders it touches, so a refusal from these checks leaves no part of an install behind:
+
+- `aelf setup --host codex` reads `hooks.json` and `~/.claude/settings.json` (and `~/.aelfrice/opt-out-hooks.json` and `~/.agents/skills` unless `--no-codex-skills`).
+- `aelf setup` for the Claude host validates `~/.claude/settings.json`, the other scope's settings file, the repository's git `post-commit` hook folder, `~/.claude/commands/aelf`, `~/.aelfrice` and `~/.aelfrice/opt-out-hooks.json`, and (when `--migrate-to-uv` is passed) predicts where a pending uv migration installs hook programs via `uv tool dir --bin` before mutating state.
+
+Both halves refuse non-UTF-8 files, JSON nested over 256 levels deep, integers over 4,300 digits, lone UTF-16 surrogates, a settings file starting with a UTF-8 BOM, invalid `hooks` shapes, and dangling parent symlinks.
 
 One window stays open. A process that takes no lock can still replace the file in the instant between the final check of aelfrice and the rename. Closing that window needs a mutation protocol from Codex, and Codex doesn't offer one today.
 
