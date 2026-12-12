@@ -450,6 +450,7 @@ def _scan_pool(
     # calls `classify_sentence`); importing scanner at top-level here
     # would form a circular import. Doing it inside the function defers
     # resolution until the cycle is already broken.
+    from aelfrice.noise_filter import NoiseConfig, is_noise
     from aelfrice.scanner import (
         _build_file_recency_map,  # pyright: ignore[reportPrivateUsage]
         extract_ast,
@@ -458,6 +459,9 @@ def _scan_pool(
         extract_transcripts,
     )
 
+    # #1892: apply the same noise filter (built-in categories + .aelfrice.toml
+    # [noise] rules) that scan_repo uses before counting or emitting candidates.
+    noise_cfg = NoiseConfig.discover(repo_path)
     # #1609: mirror scan_repo's git-recency wiring so doc/ast candidates
     # carry commit_date too, not only git:commit:* ones (which the
     # extractor dates itself, recency map or not).
@@ -474,6 +478,8 @@ def _scan_pool(
     pool = _Pool(pending=[], stored=[], n_already_present=0, n_already_rejected=0)
     seen_stored: set[str] = set()
     for c in candidates:
+        if is_noise(c.text, noise_cfg):
+            continue
         bid = _derive_belief_id(c.text, c.source)
         present = _present_belief(store, c.text, bid)
         if present is not None:

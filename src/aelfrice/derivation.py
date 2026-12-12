@@ -247,17 +247,20 @@ def is_claude_memory_id(belief_id: str, content: str) -> bool:
     return belief_id == _belief_id(content, INGEST_SOURCE_CLAUDE_MEMORY)
 
 
-def _belief_id(text: str, source: str) -> str:
+def belief_id(text: str, source: str) -> str:
     """Deterministic id from sha256(source + NUL + text)[:16].
 
     Shared scheme with the derivation-worker path used by `ingest.py`
     and `scanner.py` — both route belief creation through
-    `derivation_worker.run_worker` -> `derive()` -> `_belief_id`; neither
+    `derivation_worker.run_worker` -> `derive()` -> `belief_id`; neither
     module defines its own id helper — so the same (text, source) pair
     always resolves to the same id regardless of call site.
     """
     h = hashlib.sha256(f"{source}\x00{text}".encode("utf-8")).hexdigest()
     return h[:_BELIEF_ID_HEX_LEN]
+
+
+_belief_id = belief_id
 
 
 def _derived_from_edges(
@@ -333,8 +336,12 @@ def triple_belief_id(phrase: str) -> str:
 _triple_belief_id = triple_belief_id
 
 
-def _content_hash(text: str) -> str:
+def content_hash(text: str) -> str:
+    """Deterministic SHA-256 hex digest of belief text."""
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+_content_hash = content_hash
 
 
 def triple_content_hash(phrase: str) -> str:

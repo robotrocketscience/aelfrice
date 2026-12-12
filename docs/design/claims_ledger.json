@@ -1753,6 +1753,17 @@
         "old": "    if not getattr(store, \"read_only\", False):\n        store.set_schema_meta(",
         "new": "    if False:\n        store.set_schema_meta("
       }
+    },
+    {
+      "id": "L81-fix-onboard-noise-filter-and-rerun-dedup-1892-1883",
+      "source": "CHANGELOG/unreleased/fix-onboard-noise-filter-and-rerun-dedup-1892-1883.md",
+      "claim": "Aelfrice applies is_noise with NoiseConfig.discover inside _scan_pool so aelf onboard --check and --emit-candidates drop filtered noise and match scan_repo (#1892), and skips already-stored candidates by id and content_hash before calling llm_router.classify inside scan_repo while CLI --llm-classify remains removed per PR #2064 (#1883).",
+      "test": "tests/test_onboard_noise_filter_and_rerun_dedup_1892_1883.py::test_emit_candidates_and_check_filter_noise_and_match_scan_repo",
+      "mutant": {
+        "file": "src/aelfrice/classification.py",
+        "old": "        if is_noise(c.text, noise_cfg):\n            continue",
+        "new": "        if False:\n            continue"
+      }
     }
   ],
   "non_claims": [

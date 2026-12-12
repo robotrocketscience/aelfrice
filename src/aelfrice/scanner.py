@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any, Final
 
 from aelfrice.classification_core import INGEST_CLASSIFIER_VERSION, rule_set_hash
+from aelfrice.derivation import belief_id, content_hash
 from aelfrice.derivation_worker import run_worker
 from aelfrice.extraction import CODE_FENCE_RE as CODE_FENCE_RE, strip_code_fences
 from aelfrice.inedible import is_inedible
@@ -260,19 +261,39 @@ def scan_repo(
             continue
         filtered.append(candidate)
 
-    routes: list[LLMRoute] | None = None
+    to_classify: list[SentenceCandidate] = filtered
     if llm_router is not None:
-        routes = llm_router.classify(filtered)
-        if len(routes) != len(filtered):
+        # #1883: drop candidates whose deterministic id or content_hash is
+        # already stored (including retired tombstones) before invoking the
+        # router so re-scans never re-classify already-stored content.
+        candidate_ids = [belief_id(c.text, c.source) for c in filtered]
+        candidate_hashes = [content_hash(c.text) for c in filtered]
+        existing_ids, existing_hashes = store.existing_belief_keys(
+            candidate_ids, candidate_hashes,
+        )
+        remaining: list[SentenceCandidate] = []
+        for candidate, cand_id, cand_hash in zip(
+            filtered, candidate_ids, candidate_hashes, strict=True,
+        ):
+            if cand_id in existing_ids or cand_hash in existing_hashes:
+                skipped_existing += 1
+                continue
+            remaining.append(candidate)
+        to_classify = remaining
+
+    routes: list[LLMRoute] | None = None
+    if llm_router is not None and to_classify:
+        routes = llm_router.classify(to_classify)
+        if len(routes) != len(to_classify):
             # The router contract requires one-route-per-candidate
             # in input order. A length mismatch is a programming
             # error, not a user-visible state.
             raise RuntimeError(
                 f"llm_router.classify returned {len(routes)} routes for "
-                f"{len(filtered)} candidates"
+                f"{len(to_classify)} candidates"
             )
 
-    for idx, candidate in enumerate(filtered):
+    for idx, candidate in enumerate(to_classify):
         created_at = candidate.commit_date or timestamp
         raw_meta: dict[str, Any] = {
             "call_site": CORROBORATION_SOURCE_FILESYSTEM_INGEST,

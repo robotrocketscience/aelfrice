@@ -57,7 +57,7 @@ def _repo(tmp_path: Path) -> Path:
            "-c", "commit.gpgsign=false"]
     subprocess.run([*git, "init", "-q"], cwd=repo, check=True, timeout=30)
     subprocess.run([*git, "add", "-A"], cwd=repo, check=True, timeout=30)
-    subprocess.run([*git, "commit", "-qm", "init"], cwd=repo, check=True,
+    subprocess.run([*git, "commit", "-qm", "Add initial widget service documentation"], cwd=repo, check=True,
                    timeout=30, env=env)
     return repo
 
