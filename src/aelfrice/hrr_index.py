@@ -189,6 +189,12 @@ class HRRStructIndex:
     _zero_rows_of: np.ndarray | None = field(
         default=None, init=False, repr=False, compare=False,
     )
+    struct_generation: int | None = field(
+        default=None, init=False, repr=False, compare=False,
+    )
+    scope_id: str | None = field(
+        default=None, init=False, repr=False, compare=False,
+    )
 
     def build(
         self,
@@ -346,23 +352,30 @@ class HRRStructIndex:
             else np.zeros((0, self.dim), dtype=np.float64)
         )
 
+        meta_fields: dict[str, np.ndarray] = {
+            "version": np.array([_LAYOUT_VERSION], dtype=np.int32),
+            "dim": np.array([self.dim], dtype=np.int64),
+            "seed": np.array([self.seed], dtype=np.uint64),
+            "belief_ids": np.asarray(self.belief_ids, dtype=object),
+            "id_names": id_names,
+            "id_matrix": id_matrix,
+            "role_names": role_names,
+            "role_matrix": role_matrix,
+        }
+        if self.struct_generation is not None:
+            meta_fields["struct_generation"] = np.array(
+                [self.struct_generation], dtype=np.int64,
+            )
+        if self.scope_id is not None:
+            meta_fields["scope_id"] = np.array([self.scope_id], dtype=object)
+
         # np.save / np.savez append ``.npy`` / ``.npz`` to string paths
         # whose extension does not match; pass open file handles so the
         # caller-controlled ``.tmp`` suffix sticks for os.replace.
         with open(struct_tmp, "wb") as f:
             np.save(f, self.struct, allow_pickle=False)
         with open(meta_tmp, "wb") as f:
-            np.savez(
-                f,
-                version=np.array([_LAYOUT_VERSION], dtype=np.int32),
-                dim=np.array([self.dim], dtype=np.int64),
-                seed=np.array([self.seed], dtype=np.uint64),
-                belief_ids=np.asarray(self.belief_ids, dtype=object),
-                id_names=id_names,
-                id_matrix=id_matrix,
-                role_names=role_names,
-                role_matrix=role_matrix,
-            )
+            np.savez(f, **meta_fields)  # type: ignore[arg-type]
         os.replace(struct_tmp, struct_final)
         os.replace(meta_tmp, meta_final)
 
@@ -399,17 +412,21 @@ class HRRStructIndex:
     def _load_split(cls, d: Path, *, mmap: bool) -> "HRRStructIndex":
         mmap_mode = "r" if mmap else None
         struct = np.load(d / _STRUCT_FILENAME, mmap_mode=mmap_mode)
-        meta = np.load(d / _META_FILENAME, allow_pickle=True)
-        idx = cls(dim=int(meta["dim"][0]), seed=int(meta["seed"][0]))
-        idx.belief_ids = [str(x) for x in meta["belief_ids"].tolist()]
-        idx._index = {bid: i for i, bid in enumerate(idx.belief_ids)}
-        idx.struct = struct
-        id_names = [str(x) for x in meta["id_names"].tolist()]
-        id_matrix = meta["id_matrix"]
-        idx.id_vecs = {n: id_matrix[i] for i, n in enumerate(id_names)}
-        role_names = [str(x) for x in meta["role_names"].tolist()]
-        role_matrix = meta["role_matrix"]
-        idx.role_vecs = {n: role_matrix[i] for i, n in enumerate(role_names)}
+        with np.load(d / _META_FILENAME, allow_pickle=True) as meta:
+            idx = cls(dim=int(meta["dim"][0]), seed=int(meta["seed"][0]))
+            idx.belief_ids = [str(x) for x in meta["belief_ids"].tolist()]
+            idx._index = {bid: i for i, bid in enumerate(idx.belief_ids)}
+            idx.struct = struct
+            id_names = [str(x) for x in meta["id_names"].tolist()]
+            id_matrix = meta["id_matrix"]
+            idx.id_vecs = {n: id_matrix[i] for i, n in enumerate(id_names)}
+            role_names = [str(x) for x in meta["role_names"].tolist()]
+            role_matrix = meta["role_matrix"]
+            idx.role_vecs = {n: role_matrix[i] for i, n in enumerate(role_names)}
+            if "struct_generation" in meta.files:
+                idx.struct_generation = int(meta["struct_generation"][0])
+            if "scope_id" in meta.files:
+                idx.scope_id = str(meta["scope_id"][0])
         return idx
 
     @classmethod
@@ -473,11 +490,18 @@ class HRRStructIndexCache:
     seed: int | None = None
     persist_enabled: bool | None = None
     _index: HRRStructIndex | None = field(default=None, init=False, repr=False)
+    _struct_generation: int | None = field(default=None, init=False, repr=False)
     _subscribed: bool = field(default=False, init=False, repr=False)
 
     def __post_init__(self) -> None:
         if not self._subscribed:
-            self.store.add_invalidation_callback(self.invalidate)
+            add_struct_cb = getattr(
+                self.store, "add_structural_invalidation_callback", None,
+            )
+            if callable(add_struct_cb):
+                add_struct_cb(self.invalidate)
+            else:
+                self.store.add_invalidation_callback(self.invalidate)
             self._subscribed = True
 
     def _resolve_persist_dir(
@@ -554,12 +578,19 @@ class HRRStructIndexCache:
                 "on_disk_bytes": 0,
                 "reason": "no store path",
             }
-        if os.environ.get(_ENV_PERSIST, "1") == "0":
+        env_raw = os.environ.get(_ENV_PERSIST)
+        if env_raw is not None and env_raw.strip().lower() in {
+            "0", "false", "no", "off",
+        }:
             return {
                 "enabled": False,
                 "dir": None,
                 "on_disk_bytes": 0,
-                "reason": "AELFRICE_HRR_PERSIST=0",
+                "reason": (
+                    "AELFRICE_HRR_PERSIST=0"
+                    if env_raw.strip() == "0"
+                    else f"AELFRICE_HRR_PERSIST={env_raw.strip()}"
+                ),
             }
         persist_dir = self._resolve_persist_dir(log_on_ephemeral=False)
         if persist_dir is None:
@@ -569,14 +600,15 @@ class HRRStructIndexCache:
             # ephemeral path).  Use the same resolve+prefix logic.
             resolved_parent = Path(self.store_path).resolve(strict=False).parent
             path_with_slash = str(resolved_parent).rstrip("/") + "/"
-            reason = (
-                "ephemeral path"
-                if any(
-                    path_with_slash.startswith(prefix)
-                    for prefix in _EPHEMERAL_PATH_PREFIXES
-                )
-                else None
-            )
+            if any(
+                path_with_slash.startswith(prefix)
+                for prefix in _EPHEMERAL_PATH_PREFIXES
+            ):
+                reason: str | None = "ephemeral path"
+            elif self.persist_enabled is False:
+                reason = "hrr_persist=false"
+            else:
+                reason = None
             return {
                 "enabled": False,
                 "dir": None,
@@ -590,24 +622,75 @@ class HRRStructIndexCache:
             "reason": None,
         }
 
+    def _expected_seed(self) -> int:
+        if self.seed is not None:
+            return self.seed
+        if self.store_path is not None:
+            return _seed_from_path(self.store_path)
+        return 0
+
+    def _store_struct_generation(self) -> int | None:
+        fn = getattr(self.store, "struct_generation", None)
+        if not callable(fn):
+            return None
+        return int(fn())  # type: ignore[arg-type]
+
+    def _is_loaded_index_valid(
+        self, idx: HRRStructIndex, current_gen: int | None,
+    ) -> bool:
+        if idx.dim != self.dim:
+            return False
+        if idx.seed != self._expected_seed():
+            return False
+        db_path = getattr(self.store, "db_path", ":memory:")
+        if db_path != ":memory:" and idx.scope_id:
+            if idx.scope_id != getattr(self.store, "local_scope_id", ""):
+                return False
+        if current_gen is not None:
+            if idx.struct_generation is not None:
+                if idx.struct_generation != current_gen:
+                    return False
+            elif len(idx.belief_ids) != len(self.store.list_belief_ids()):
+                return False
+        return True
+
     def get(self) -> HRRStructIndex:
         """Return the current index, building or rebuilding as needed."""
+        current_gen = self._store_struct_generation()
         if self._index is not None:
-            return self._index
+            if (
+                self._struct_generation is None
+                or current_gen is None
+                or self._struct_generation == current_gen
+            ):
+                return self._index
+            self._index = None
+            self._struct_generation = None
         persist_dir = self._resolve_persist_dir()
         if persist_dir is not None and (persist_dir / _STRUCT_FILENAME).is_file():
             try:
-                self._index = HRRStructIndex.load(persist_dir, mmap=True)
-                return self._index
+                loaded = HRRStructIndex.load(persist_dir, mmap=True)
+                if self._is_loaded_index_valid(loaded, current_gen):
+                    self._index = loaded
+                    self._struct_generation = current_gen
+                    return self._index
             except (FileNotFoundError, OSError, KeyError, ValueError) as e:
                 _logger.warning(
                     "HRRStructIndexCache: persist load failed at %s: %s; rebuilding",
                     persist_dir,
                     e,
                 )
+        build_gen = self._store_struct_generation()
         idx = HRRStructIndex(dim=self.dim)
         idx.build(self.store, store_path=self.store_path, seed=self.seed)
-        if persist_dir is not None:
+        idx.struct_generation = build_gen
+        db_path = getattr(self.store, "db_path", ":memory:")
+        idx.scope_id = (
+            getattr(self.store, "local_scope_id", "")
+            if db_path != ":memory:"
+            else ""
+        )
+        if persist_dir is not None and not getattr(self.store, "read_only", False):
             try:
                 idx.save(persist_dir)
             except OSError as e:
@@ -617,11 +700,15 @@ class HRRStructIndexCache:
                     e,
                 )
         self._index = idx
+        self._struct_generation = build_gen
         return self._index
 
     def invalidate(self) -> None:
-        """Drop the cached index. Wired to the store mutation hook."""
+        """Drop the cached index. Wired to the store structural mutation hook."""
         self._index = None
+        self._struct_generation = None
+        if getattr(self.store, "read_only", False):
+            return
         persist_dir = self._resolve_persist_dir()
         if persist_dir is None or not persist_dir.is_dir():
             return

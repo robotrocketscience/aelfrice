@@ -1242,6 +1242,12 @@ SCHEMA_META_ENTITY_BACKFILL: Final[str] = "entity_backfill_complete"
 # change ranking inputs, not index content).
 SCHEMA_META_STORE_GENERATION: Final[str] = "store_generation"
 
+# #1893: durable structural-mutation counter for the HRR structural index.
+# Bumped only on mutations that change belief IDs or in-use edge topology
+# (`list_belief_ids` / `edges_from`), so non-structural writes (posterior bumps,
+# lock sweeps, retire/restore, content edits) preserve warm persistence.
+SCHEMA_META_STRUCT_GENERATION: Final[str] = "struct_generation"
+
 # #1135: marker for the v1.2 origin backfill (_BACKFILL_STATEMENTS).
 # The two UPDATE statements ran unguarded on every open — two
 # full-table writes per open, compounding with the hook's multi-open
@@ -2174,6 +2180,7 @@ class MemoryStore:
         # helpers commit through `_commit` too.
         self._txn_depth: int = 0
         self._pending_invalidation: bool = False
+        self._pending_structural_invalidation: bool = False
         self._pending_delete_scrub: bool = False
         # #1135: retained for sidecar-file placement (persistent BM25F
         # index). ":memory:" disables persistence.
@@ -2270,6 +2277,7 @@ class MemoryStore:
         self._conn.execute(f"PRAGMA busy_timeout={int(busy_timeout_ms)}")
         self._conn.execute("PRAGMA foreign_keys=ON")
         self._invalidation_callbacks: list[Callable[[], None]] = []
+        self._structural_invalidation_callbacks: list[Callable[[], None]] = []
         self._confidence_moved_cache: bool = False
         # #1310: the whole open-time schema window runs under one
         # schema-cookie retry, not just the DDL loops. Every statement
@@ -2380,6 +2388,10 @@ class MemoryStore:
         # pre-#1135 per-retrieve construction leaked one callback per
         # query on long-running processes.
         self._bm25f_shared_cache: object | None = None
+        # #1893: process-lifetime HRR structural-index cache slot, managed
+        # by `aelfrice.retrieval._store_scoped_hrr_struct_cache`. Typed
+        # loosely to avoid a store->hrr_index import cycle.
+        self._hrr_struct_shared_cache: object | None = None
         # #655 read-only federation. Peer DBs are opened on demand via
         # `federation.open_peer_connection`; the deps list itself is
         # cached eagerly so `aelf health` can report missing peers
@@ -2556,6 +2568,10 @@ class MemoryStore:
         """Register a zero-arg callback fired after every store mutation."""
         self._invalidation_callbacks.append(fn)
 
+    def add_structural_invalidation_callback(self, fn: Callable[[], None]) -> None:
+        """Register a zero-arg callback fired after structural mutations (#1893)."""
+        self._structural_invalidation_callbacks.append(fn)
+
     def _fire_invalidation(self) -> None:
         # Inside a transaction() the mutation is not yet visible to
         # readers; defer to one post-commit fire so callbacks never
@@ -2566,6 +2582,14 @@ class MemoryStore:
         for fn in self._invalidation_callbacks:
             fn()
 
+    def _fire_structural_invalidation(self) -> None:
+        """Fire structural-only invalidation callbacks, deferring inside txns."""
+        if self._txn_depth > 0:
+            self._pending_structural_invalidation = True
+            return
+        for fn in self._structural_invalidation_callbacks:
+            fn()
+
     # --- Write-group batching (#1135) ------------------------------------
 
     def _commit(self) -> None:
@@ -2573,23 +2597,33 @@ class MemoryStore:
         if self._txn_depth == 0:
             self._conn.commit()
 
-    def _commit_mutation(self) -> None:
+    def _commit_mutation(self, *, structural: bool = False) -> None:
         """Commit a belief/edge content mutation.
 
         Bumps the durable store generation in the same transaction as
         the mutation (so cross-process caches keyed on the generation
         can never observe a stale-but-matching pair), then commits and
-        fires the in-process invalidation registry. Inside
-        `transaction()` the bump rides the outer commit and the fire is
-        deferred, like any other write.
+        fires the in-process invalidation registry. When ``structural``
+        is True, also bumps ``struct_generation`` and fires structural
+        invalidation callbacks (#1893). Inside ``transaction()`` the bump
+        rides the outer commit and the fire is deferred, like any other
+        write.
         """
         self._conn.execute(
             "UPDATE schema_meta SET value = CAST(value AS INTEGER) + 1 "
             "WHERE key = ?",
             (SCHEMA_META_STORE_GENERATION,),
         )
+        if structural:
+            self._conn.execute(
+                "INSERT INTO schema_meta (key, value) VALUES (?, '1') "
+                "ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1",
+                (SCHEMA_META_STRUCT_GENERATION,),
+            )
         self._commit()
         self._fire_invalidation()
+        if structural:
+            self._fire_structural_invalidation()
 
     @property
     def db_path(self) -> str:
@@ -2635,6 +2669,24 @@ class MemoryStore:
         except (TypeError, ValueError):
             return 0
 
+    def struct_generation(self) -> int:
+        """Durable structural-mutation counter (#1893).
+
+        Bumped only on mutations that change belief IDs or in-use edge
+        topology. Missing key (a store with no structural mutations since
+        #1893 shipped) reads as 0.
+        """
+        row = self._conn.execute(
+            "SELECT value FROM schema_meta WHERE key = ?",
+            (SCHEMA_META_STRUCT_GENERATION,),
+        ).fetchone()
+        if row is None:
+            return 0
+        try:
+            return int(row["value"])
+        except (TypeError, ValueError):
+            return 0
+
     @contextmanager
     def transaction(self, *, immediate: bool = False) -> Iterator[None]:
         """Group multiple mutating calls into one SQLite transaction.
@@ -2668,6 +2720,7 @@ class MemoryStore:
             self._txn_depth -= 1
             if self._txn_depth == 0:
                 self._pending_invalidation = False
+                self._pending_structural_invalidation = False
                 self._pending_delete_scrub = False
                 try:
                     self._conn.rollback()
@@ -2686,6 +2739,9 @@ class MemoryStore:
             if self._pending_invalidation:
                 self._pending_invalidation = False
                 self._fire_invalidation()
+            if self._pending_structural_invalidation:
+                self._pending_structural_invalidation = False
+                self._fire_structural_invalidation()
 
     # --- Schema meta (v1.3+ migration tracker) ---------------------------
 
@@ -4082,7 +4138,7 @@ class MemoryStore:
         )
         self._write_belief_entities(b.id, b.content)
         self._bump_belief_version(b.id)
-        self._commit_mutation()
+        self._commit_mutation(structural=True)
 
     def existing_belief_keys(
         self, belief_ids: list[str], content_hashes: list[str],
@@ -4597,7 +4653,7 @@ class MemoryStore:
             self._conn.execute(
                 "INSERT INTO beliefs_fts(beliefs_fts) VALUES('rebuild')"
             )
-            self._commit_mutation()
+            self._commit_mutation(structural=True)
             self._unlink_bm25f_sidecar()
             if self._txn_depth == 0 and not self._conn.in_transaction:
                 self._vacuum_and_checkpoint_after_delete()
@@ -9556,7 +9612,7 @@ class MemoryStore:
             if cur.rowcount == 0:
                 return False
             self._bump_edge_version(e.src, e.dst, e.type)
-            self._commit_mutation()
+            self._commit_mutation(structural=(e.writer != EDGE_WRITER_ONBOARD))
             return True
 
     def get_edge(self, src: str, dst: str, type_: str) -> Edge | None:
@@ -9582,7 +9638,7 @@ class MemoryStore:
             "DELETE FROM edges WHERE src = ? AND dst = ? AND type = ?",
             (src, dst, type_),
         )
-        self._commit_mutation()
+        self._commit_mutation(structural=True)
 
     def delete_edges_by_type(self, type_: str) -> int:
         """Delete every edge of ``type_``; return how many were removed.
@@ -9601,7 +9657,7 @@ class MemoryStore:
             "DELETE FROM edges WHERE type = ?", (type_,)
         )
         removed = cur.rowcount
-        self._commit_mutation()
+        self._commit_mutation(structural=removed > 0)
         return removed
 
     def delete_spine_edges(self, type_: str, weight: float) -> int:
@@ -9632,7 +9688,7 @@ class MemoryStore:
             (type_, weight),
         )
         removed = cur.rowcount
-        self._commit_mutation()
+        self._commit_mutation(structural=removed > 0)
         return removed
 
     def edges_from(self, src: str) -> list[Edge]:
@@ -11516,7 +11572,7 @@ class MemoryStore:
                             ("ingest_log_restore", "ingest_log", payload),
                         )
 
-            self._commit_mutation()
+            self._commit_mutation(structural=True)
         return (deleted_edges, deleted_beliefs)
 
     def restore_commit_triple_cleanup(self) -> tuple[int, int]:
@@ -11723,7 +11779,7 @@ class MemoryStore:
             self._conn.execute(
                 f"DROP TABLE IF EXISTS {self._COMMIT_TRIPLE_UNDO_TABLE}"
             )
-            self._commit_mutation()
+            self._commit_mutation(structural=(restored_beliefs > 0 or restored_edges > 0))
         return (restored_edges, restored_beliefs)
 
     def purge_commit_triple_undo(self) -> tuple[int, int]:

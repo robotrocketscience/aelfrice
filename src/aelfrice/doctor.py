@@ -1326,7 +1326,7 @@ def diagnose(
     # does not trigger any build or WARNING log).
     if hrr_store_path is not None:
         report.hrr_persist_state = _diagnose_hrr_persist(
-            hrr_store_path, hrr_dim,
+            hrr_store_path, hrr_dim, project_root=project_root,
         )
     # #1359: memory-block injection state. Resolved from `project_root`
     # so a project-local `.aelfrice.toml` is honoured, and unconditional
@@ -1361,6 +1361,8 @@ def _diagnose_memory_block(project_root: Path | None) -> bool | None:
 def _diagnose_hrr_persist(
     store_path: str,
     dim: int,
+    *,
+    project_root: Path | None = None,
 ) -> dict[str, object]:
     """Return the HRR persist-state dict for the given store path (#696).
 
@@ -1376,11 +1378,15 @@ def _diagnose_hrr_persist(
             HRRStructIndexCache,
             last_build_seconds as _last_build_seconds,
         )
+        from aelfrice.retrieval import is_hrr_persist_enabled  # noqa: PLC0415
         from aelfrice.store import MemoryStore as _MemoryStore  # noqa: PLC0415
         _store = _MemoryStore(":memory:")
         try:
             cache = HRRStructIndexCache(
-                store=_store, dim=dim, store_path=store_path,
+                store=_store,
+                dim=dim,
+                store_path=store_path,
+                persist_enabled=is_hrr_persist_enabled(start=project_root),
             )
             state: dict[str, object] = dict(cache.resolve_persist_state())
             state["last_build_seconds"] = _last_build_seconds()

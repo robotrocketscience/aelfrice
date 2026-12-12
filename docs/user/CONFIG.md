@@ -20,7 +20,7 @@ This document is the reference for power users. Reach for it when your project h
   - `use_heat_kernel` — the authority-scoring lane. The default is **off** again since #1162: the lane needs an eigenbasis, no production caller builds one, and a default-on flag therefore advertised a lane that can't fire. `LaneTelemetry.heat_used` now reports at runtime whether the lane fired.
   - `use_hrr_structural` — the structural-query lane that uses a holographic reduced representation (HRR). The default is on since v2.1, and the #1107 Phase-5 cutover put the lane on the production `retrieve()` path. The lane is marker-routed, so on a query without a marker it falls through and does nothing.
   - `use_hrr_expand` — additive single-hop HRR vocabulary-bridge expansion after L1 (default `false`, #981). `retrieve()` passes `use_hrr_expand=False` above the TOML tier, so the TOML key reaches `retrieve_v2()` directly while the hook and CLI `retrieve()` path honors only `AELFRICE_HRR_EXPAND=1`.
-  - `hrr_persist` — on-disk persistence of the HRR structural index (`is_hrr_persist_enabled()` defaults to `true`, #698). No production retrieval caller passes `store_path` or calls `make_hrr_struct_cache()` today (`_route_structural_query` and `retrieve_v2` build in-memory caches), and `aelf doctor` / `aelf status` build the cache without `persist_enabled`, so they ignore `[retrieval] hrr_persist` and read only `AELFRICE_HRR_PERSIST` and ephemeral-path checks.
+  - `hrr_persist` — on-disk persistence of the HRR structural index (default `true`, #698, wired into production retrieval in #1893). On-disk stores write `<store_dir>/.hrr_struct_index/struct.npy` and `meta.npz` on the first structural query (or `use_hrr_expand` query) and warm-load via `mmap_mode='r'` in subsequent processes. Non-structural mutations (`bump_posterior`, `clear_lock`, `soft_delete_belief`, etc.) preserve the persisted index; structural mutations (`insert_belief`, `delete_belief`, `insert_edge`, `delete_edge`, etc.) bump `struct_generation` and invalidate it. `aelf status` and `aelf doctor` honor `AELFRICE_HRR_PERSIST`, `[retrieval] hrr_persist`, and ephemeral-path checks.
   - `use_type_aware_compression` — per-belief retention-class compression into `RetrievalResult.compressed_beliefs` (default `true` since #769). Nothing outside `retrieval.py` reads `compressed_beliefs` (the hooks supply `belief_cost_fn`, and `context_rebuilder` renders full content). Prompt-hook shortening uses `[user_prompt_submit_hook] kind_compression` instead.
   - `use_intentional_clustering` — co-location of related beliefs. The default is on since v3.0, and the #1107 Phase-4 cutover put the lane on the production `retrieve()` path.
   - `use_max_coverage_pack` — budgeted max-coverage L1 pack selector (default `false`; `AELFRICE_MAX_COVERAGE_PACK` overrides). Takes precedence over `use_intentional_clustering` when enabled.
@@ -255,12 +255,11 @@ use_heat_kernel = false
 # AELFRICE_HRR_STRUCTURAL=0 env var overrides.
 use_hrr_structural = true
 
-# v3.0+. `is_hrr_persist_enabled()` defaults to `true`, and `make_hrr_struct_cache()`
-# resolves it, but no production retrieval caller calls `make_hrr_struct_cache()`
-# or passes `store_path`, and `aelf doctor` / `aelf status` construct the cache
-# without `persist_enabled`. So those probes ignore this key and read only
-# `AELFRICE_HRR_PERSIST` and ephemeral-path checks (`/tmp/`, `/var/tmp/`,
-# `/dev/shm/`, `/run/`).
+# v3.0+ (#698, wired into production retrieval in #1893). Persists the HRR
+# structural index to `<store_dir>/.hrr_struct_index/` (`struct.npy` + `meta.npz`)
+# on non-ephemeral on-disk stores and warm-loads via mmap across processes.
+# AELFRICE_HRR_PERSIST=0/1 overrides (also overrides ephemeral-path auto-disable
+# under `/tmp/`, `/var/tmp/`, `/dev/shm/`, `/run/`).
 hrr_persist = true
 
 # v2.1+ (#434), default `true` since #769 (A2 + A4 bench gates
@@ -975,15 +974,15 @@ Examples:
 
 On a hit in the structural lane, the locked beliefs pin to the head of the result when `include_locked=True`, bypassing the budget as the existing public-API contract requires. aelfrice then appends the HRR-ranked beliefs in order of descending score until the token budget is exhausted, removing from the HRR tail any belief already in the locked set.
 
-A long-running consumer should pass an explicit `hrr_struct_index_cache: HRRStructIndexCache | None`, which spreads the per-belief cost of the HRR encoding across the queries. A value of None falls through to a fresh build on each call. The cache subscribes to the store's invalidation registry, so mutating a belief or an edge drops the index without further action.
+A long-running consumer can pass an explicit `hrr_struct_index_cache: HRRStructIndexCache | None` to pin a custom `dim` or `seed`. When `None` is passed, `retrieve()` and `retrieve_v2()` use a store-scoped `HRRStructIndexCache` constructed via `make_hrr_struct_cache(store, store_path=...)` (staying in memory for `:memory:` stores, and persisting to `.hrr_struct_index/` for non-ephemeral on-disk stores). The cache subscribes to the store's structural invalidation registry and stamps `struct_generation`, so structural belief/edge mutations drop the index while non-structural writes preserve it.
 
 Precedence (the first decisive tier applies): environment variable `AELFRICE_HRR_STRUCTURAL=0`/`1` > explicit Python kwarg `use_hrr_structural=<bool>` > TOML `[retrieval] use_hrr_structural` > default `true`. The flip landed when the #437 reproducibility-harness reached 11/11 (see #154). For parity with the v2.0.x ranking, set the flag to `false`.
 
 ### `hrr_persist`
 
-Boolean, default `true` (v3.0+, #698). This key controls `is_hrr_persist_enabled()`, which is wired into `aelfrice.retrieval.make_hrr_struct_cache(...)`. When `HRRStructIndexCache` is constructed with both a `store_path` and `persist_enabled=True`, it writes the built `(N, dim)` matrix to `<store_dir>/.hrr_struct_index/struct.npy` on the first build, along with the metadata blob `meta.npz`, and on later cold starts reads the matrix with `np.load(..., mmap_mode='r')` (turning a ~38 s rebuild at N=50k into a ~1 s warm load per `docs/design/feature-hrr-integration.md`, written atomically via temp file + `os.replace`).
+Boolean, default `true` (v3.0+, #698; wired into production retrieval in #1893). This key controls `is_hrr_persist_enabled()`, which is wired into `aelfrice.retrieval.make_hrr_struct_cache(...)`. When `HRRStructIndexCache` is constructed with both a `store_path` and `persist_enabled=True` (and the store is writable), it writes the built `(N, dim)` matrix to `<store_dir>/.hrr_struct_index/struct.npy` on the first build, along with the metadata blob `meta.npz` (stamped with `struct_generation` and `scope_id`), and on later cold starts reads the matrix with `np.load(..., mmap_mode='r')` (turning a ~38 s rebuild at N=50k into a ~1 s warm load per `docs/design/feature-hrr-integration.md`, written atomically via temp file + `os.replace`).
 
-**Current production reach:** nothing in `src/aelfrice/` currently calls `make_hrr_struct_cache()`. The production retrieval lane (`_route_structural_query` and `retrieve_v2`) constructs `HRRStructIndexCache(store=store)` with no `store_path`, which stays in memory without reading or writing `.hrr_struct_index/`. In addition, `aelf doctor` (`_diagnose_hrr_persist`) and `aelf status` (`_format_hrr_persist_status_line`) construct `HRRStructIndexCache(store=..., store_path=...)` without passing `persist_enabled=is_hrr_persist_enabled(...)`, so those two commands honor `AELFRICE_HRR_PERSIST` and the ephemeral-path check below, and ignore `[retrieval] hrr_persist` in `.aelfrice.toml`.
+**Production reach:** `retrieve()` and `retrieve_v2()` (and therefore `aelf search` and the `UserPromptSubmit` hook) construct a store-scoped `HRRStructIndexCache` via `make_hrr_struct_cache(store, store_path=store.db_path)` whenever `store.db_path != ":memory:"` and either the structural-marker lane or `use_hrr_expand` fires with no explicit cache passed. Read-only store handles (`store.read_only=True`) warm-load an existing `.hrr_struct_index/` without writing to disk. Non-structural mutations (`bump_posterior`, `clear_lock`, `soft_delete_belief`, etc.) do not bump `struct_generation` or delete the persisted blob; structural mutations (`insert_belief`, `delete_belief`, `insert_edge`, `delete_edge`, etc.) bump `struct_generation` and invalidate both the in-memory and on-disk index so cross-process readers rebuild cleanly. Both `aelf doctor` (`_diagnose_hrr_persist`) and `aelf status` (`_format_hrr_persist_status_line`) pass `persist_enabled=is_hrr_persist_enabled(...)`, so they honor `AELFRICE_HRR_PERSIST`, `[retrieval] hrr_persist`, and the ephemeral-path check below.
 
 **Automatic disable on an ephemeral path** (#695). When the store root resolves under `/tmp/`, `/var/tmp/`, `/dev/shm/`, or `/run/`, the cache treats persistence as `false` and logs this line once per process:
 

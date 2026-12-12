@@ -1775,6 +1775,17 @@
         "old": "    if working_state is not None:\n        extra_kwargs[\"working_state\"] = working_state",
         "new": "    if False and working_state is not None:\n        extra_kwargs[\"working_state\"] = working_state"
       }
+    },
+    {
+      "id": "L83-hrr-struct-index-persist-wiring-1893",
+      "source": "CHANGELOG/unreleased/fix-hrr-struct-index-persist-wiring-1893.md",
+      "claim": "Aelfrice retrieval wires a store-scoped HRRStructIndexCache through make_hrr_struct_cache on non-:memory: stores so aelf search, the UserPromptSubmit hook, retrieve(), and retrieve_v2() persist and warm-load .hrr_struct_index/ across processes, bumps struct_generation only on structural belief and edge topology mutations so non-structural writes preserve the disk cache, skips persistence writes on read-only handles, and honors [retrieval] hrr_persist in aelf status and aelf doctor (#1893).",
+      "test": "tests/test_hrr_struct_persist_wiring_1893.py::test_cli_search_persists_and_second_process_warm_loads",
+      "mutant": {
+        "file": "src/aelfrice/retrieval.py",
+        "old": "    store_path = None if store.db_path == \":memory:\" else store.db_path",
+        "new": "    store_path = None"
+      }
     }
   ],
   "non_claims": [

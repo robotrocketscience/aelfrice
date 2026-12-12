@@ -6073,12 +6073,16 @@ def _format_hrr_persist_status_line(store_path: Path) -> str:
         HRRStructIndexCache,
         last_build_seconds as _last_build_seconds,
     )
+    from aelfrice.retrieval import is_hrr_persist_enabled  # noqa: PLC0415
     from aelfrice.store import MemoryStore as _MemoryStore  # noqa: PLC0415
     try:
         _store = _MemoryStore(":memory:")
         try:
             cache = HRRStructIndexCache(
-                store=_store, dim=512, store_path=str(store_path),
+                store=_store,
+                dim=512,
+                store_path=str(store_path),
+                persist_enabled=is_hrr_persist_enabled(),
             )
             state = cache.resolve_persist_state()
         finally:

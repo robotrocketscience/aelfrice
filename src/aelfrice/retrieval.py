@@ -1550,7 +1550,7 @@ def _parsed_retrieval_section(candidate: Path) -> dict[str, Any] | None:
             f"aelfrice retrieval: cannot read {candidate}: {exc}",
             file=serr,
         )
-    except tomllib.TOMLDecodeError as exc:
+    except (tomllib.TOMLDecodeError, RecursionError) as exc:
         print(
             f"aelfrice retrieval: malformed TOML in {candidate}: {exc}",
             file=serr,
@@ -2742,6 +2742,42 @@ def make_hrr_struct_cache(
     )
 
 
+def _store_scoped_hrr_struct_cache(
+    store: MemoryStore,
+    *,
+    dim: int | None = None,
+    seed: int | None = None,
+    start: Path | None = None,
+) -> HRRStructIndexCache:
+    """One process-lifetime :class:`HRRStructIndexCache` per store (#1893).
+
+    Mirrors :func:`_store_scoped_bm25f_cache`: resolves ``store_path``
+    from ``store.db_path`` (``None`` for ``":memory:"``) through
+    :func:`make_hrr_struct_cache` so on-disk stores persist and warm-load
+    ``.hrr_struct_index/`` across processes while long-running processes
+    keep one shared cache and one structural invalidation subscription.
+    """
+    from aelfrice.hrr_index import HRRStructIndexCache  # noqa: PLC0415
+
+    store_path = None if store.db_path == ":memory:" else store.db_path
+    persist = is_hrr_persist_enabled(start=start)
+    cached = getattr(store, "_hrr_struct_shared_cache", None)
+    if (
+        isinstance(cached, HRRStructIndexCache)
+        and cached.store_path == store_path
+        and (dim is None or cached.dim == dim)
+        and (seed is None or cached.seed == seed)
+    ):
+        if cached.persist_enabled != persist:
+            cached.persist_enabled = persist
+        return cached
+    cache = make_hrr_struct_cache(
+        store, store_path=store_path, dim=dim, seed=seed, start=start,
+    )
+    store._hrr_struct_shared_cache = cache  # noqa: SLF001 — slot owned here
+    return cache
+
+
 def _route_structural_query(
     store: MemoryStore,
     query: str,
@@ -2781,21 +2817,15 @@ def _route_structural_query(
     strict no-op — byte-identical packing — whenever the locks already
     leave at least that much room.
     """
-    from aelfrice.hrr_index import (  # noqa: PLC0415
-        HRRStructIndex,
-        parse_structural_marker,
-    )
+    from aelfrice.hrr_index import parse_structural_marker  # noqa: PLC0415
 
     parsed = parse_structural_marker(query)
     if parsed is None:
         return None
     kind, target_id = parsed
-    idx: HRRStructIndex
     if cache is None:
-        idx = HRRStructIndex()
-        idx.build(store)
-    else:
-        idx = cache.get()
+        cache = _store_scoped_hrr_struct_cache(store)
+    idx = cache.get()
     hits = idx.probe(kind, target_id, top_k=top_k)
     if not hits:
         # Marker parsed but the (kind, target) pair is unknown to the
@@ -5086,9 +5116,11 @@ def retrieve_v2(
       `use_hrr_expand=False` above the TOML tier, so only
       `AELFRICE_HRR_EXPAND=1` reaches the lane. The lane is a no-op (byte-
       identical output) unless a `hrr_struct_index_cache` is available;
-      when the flag is on and no cache is passed, an ephemeral in-memory
-      cache is built so the lane still fires (callers running the lane
-      hot should pass an explicit cache to amortise the build).
+      when the flag is on and no cache is passed, a store-scoped cache is
+      built via `make_hrr_struct_cache` (persisting to `.hrr_struct_index/`
+      for non-ephemeral on-disk stores, or staying in-memory for `:memory:`
+      stores). Callers running the lane hot can still pass an explicit cache
+      to pin custom `dim` / `seed`.
     - `use_temporal_spine` (#1064) — when True, the temporal-spine lane
       runs as an additive candidate source after L1: it traverses
       TEMPORAL_NEXT chains from the top-5 packed L1 seeds (both
@@ -5104,16 +5136,15 @@ def retrieve_v2(
       or `[retrieval] temporal_spine_budget` TOML).
     - `hrr_struct_index_cache` (#152) — explicit
       `HRRStructIndexCache` to reuse an already-built index across
-      calls. None falls through to a fresh build per call.
-      Long-running consumers (interactive shells, bench harnesses)
-      should pass an explicit cache to amortise the per-belief HRR
-      encode cost.
+      calls. None falls through to `_store_scoped_hrr_struct_cache(store)`
+      (persisting to `.hrr_struct_index/` via `make_hrr_struct_cache` for
+      non-ephemeral on-disk stores, or staying in memory for `:memory:`).
+      Long-running consumers or bench harnesses with custom `dim` / `seed`
+      can pass an explicit cache.
     - Returns a `RetrievalResult` wrapper so adapters can read
       `result.beliefs` (and stub diagnostics fields, plus the new
       v1.3 `entity_hits` and `bfs_chains`).
     """
-    from aelfrice.hrr_index import HRRStructIndexCache  # noqa: PLC0415
-
     # #1045 wide-retrieval knobs: resolve here so both the HRR-structural
     # lane below and the retrieve_with_tiers delegation see the same
     # env/TOML-resolved values (the narrow `DEFAULT_L1_LIMIT` /
@@ -5172,14 +5203,15 @@ def retrieve_v2(
         ),
     )
 
-    # #981 expansion-lane index cache. When the lane resolves ON but no cache
-    # was passed, build an ephemeral in-memory cache so the lane still fires
-    # (no persistence — store_path is not threaded into this wrapper). When
+    # #981 / #1893 expansion-lane index cache. When the lane resolves ON
+    # and no cache was passed, use the store-scoped cache built via
+    # `make_hrr_struct_cache` (so on-disk stores persist and warm-load
+    # `.hrr_struct_index/` while `:memory:` stores stay in memory). When
     # the lane is OFF (the default) the cache stays None and the build is
     # skipped entirely, so the default path is unchanged.
     expand_cache = hrr_struct_index_cache
     if is_hrr_expand_enabled(use_hrr_expand) and expand_cache is None:
-        expand_cache = HRRStructIndexCache(store=store)
+        expand_cache = _store_scoped_hrr_struct_cache(store)
 
     retrieve_start = time.perf_counter()
     (

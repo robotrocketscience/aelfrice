@@ -82,7 +82,7 @@ threads:           42
 locked:            1
 feedback events:   0
 phantoms:          0 active · 0 promoted · 0 retired (latest: —)
-hrr.persist_state:  on 1181696 bytes, last build 0.412s
+hrr.persist_state:  on 1181696 bytes
 
 $ aelf doctor graph
 audit:

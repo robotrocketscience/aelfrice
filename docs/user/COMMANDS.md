@@ -116,22 +116,22 @@ Three rows under the `HRR` block:
 
 | Row | Type | Meaning |
 |---|---|---|
-| `hrr.persist_enabled` | `true` / `false` | The row holds the result of `HRRStructIndexCache._resolve_persist_dir()`, and is `true` when the resolver returns a path that is not `None`. That case captures three conditions: `store_path` is set; `AELFRICE_HRR_PERSIST != "0"`; and (#695) the ephemeral path has not auto-disabled persistence. |
+| `hrr.persist_enabled` | `true` / `false` | The row holds the result of `HRRStructIndexCache._resolve_persist_dir()`, and is `true` when the resolver returns a path that is not `None`. That case captures four conditions: `store_path` is set; `AELFRICE_HRR_PERSIST` is not falsy; `[retrieval] hrr_persist` is not `false` (unless overridden by `AELFRICE_HRR_PERSIST=1`); and (#695) the ephemeral path has not auto-disabled persistence. |
 | `hrr.on_disk_bytes` | int | `os.path.getsize(<persist_dir>/struct.npy) + os.path.getsize(<persist_dir>/meta.npz)` when both files exist, and `0` otherwise. |
 | `hrr.last_build_seconds` | float / `n/a` | The wall-clock duration of the most recent `HRRStructIndex.build()` call in this process, or `n/a` if no build has fired since the process started. |
 
-On `aelf doctor`, `--json` affects `--meta-beliefs` only. The report for the hooks and the graph, which includes the HRR rows, is text-only today. When persistence is off, the command appends the `reason` string to the `hrr.persist_enabled: false` row. That string is `no store path`, `AELFRICE_HRR_PERSIST=0`, or `ephemeral path`.
+On `aelf doctor`, `--json` affects `--meta-beliefs` only. The report for the hooks and the graph, which includes the HRR rows, is text-only today. When persistence is off, the command appends the `reason` string to the `hrr.persist_enabled: false` row. That string is `no store path`, `AELFRICE_HRR_PERSIST=0`, `hrr_persist=false`, or `ephemeral path`.
 
 ### `aelf status`
 
 One summary line:
 
 ```
-hrr.persist_state: on <N> bytes, last build <X>s
+hrr.persist_state: on <N> bytes[, last build <X>s]
 hrr.persist_state: off (<reason>)
 ```
 
-The `<reason>` value is one of `no store path`, `AELFRICE_HRR_PERSIST=0`, `ephemeral path`, or `unknown (probe error)`.
+The `<reason>` value is one of `no store path`, `AELFRICE_HRR_PERSIST=0`, `hrr_persist=false`, `ephemeral path`, or `unknown (probe error)`. `, last build <X>s` is appended when a build ran in the same process.
 
 For the underlying flag, see [`hrr_persist` in the configuration reference](CONFIG.md). For the substrate specification, see [`docs/design/feature-hrr-integration.md`](../design/feature-hrr-integration.md). For the matrix of observable states, see `tests/test_hrr_struct_index.py`.
 
