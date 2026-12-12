@@ -12,6 +12,7 @@ All tests use a real ``MemoryStore(":memory:")`` — no mocks.
 from __future__ import annotations
 
 import hashlib
+from pathlib import Path
 
 import pytest
 
@@ -776,93 +777,219 @@ def test_clear_then_backfill_preserves_prose_edge_direction(
         )
 
 
-# --- maybe_backfill_temporal_spine (sentinel-gated auto migration) ---------
+# --- maybe_backfill_temporal_spine (per-store schema_meta auto migration) ---
 
 
-def test_auto_backfill_deferred_when_writer_off(store: MemoryStore, tmp_path) -> None:
-    _seed_two_session_beliefs(store)
-    sentinel = tmp_path / "spine-backfilled"
-    result = maybe_backfill_temporal_spine(
-        store, sentinel_path=sentinel, write_enabled=False,
+def _clear_backfill_marker(store: MemoryStore) -> None:
+    """Simulate a pre-#2003 store with no temporal_spine_backfill_complete row."""
+    from aelfrice.temporal_spine import SCHEMA_META_TEMPORAL_SPINE_BACKFILL
+
+    store._conn.execute(  # type: ignore[attr-defined]  # noqa: SLF001
+        "DELETE FROM schema_meta WHERE key = ?",
+        (SCHEMA_META_TEMPORAL_SPINE_BACKFILL,),
     )
+    store._conn.commit()  # type: ignore[attr-defined]  # noqa: SLF001
+
+
+def test_auto_backfill_deferred_when_writer_off(store: MemoryStore) -> None:
+    from aelfrice.temporal_spine import SCHEMA_META_TEMPORAL_SPINE_BACKFILL
+
+    _seed_two_session_beliefs(store)
+    _clear_backfill_marker(store)
+    result = maybe_backfill_temporal_spine(store, write_enabled=False)
     assert result.ran is False
     assert result.n_edges == 0
-    # Deferred, NOT sentinel-written — so it re-arms after the flip.
-    assert not sentinel.exists()
+    # Deferred, NOT marker-written — so it re-arms after the flip.
+    assert store.get_schema_meta(SCHEMA_META_TEMPORAL_SPINE_BACKFILL) is None
     assert not store.has_edge_type(EDGE_TEMPORAL_NEXT)
 
 
-def test_auto_backfill_runs_when_enabled_and_writes_sentinel(
-    store: MemoryStore, tmp_path,
+def test_auto_backfill_runs_when_enabled_and_writes_marker(
+    store: MemoryStore,
 ) -> None:
+    from aelfrice.temporal_spine import SCHEMA_META_TEMPORAL_SPINE_BACKFILL
+
     _seed_two_session_beliefs(store)
-    sentinel = tmp_path / "spine-backfilled"
-    result = maybe_backfill_temporal_spine(
-        store, sentinel_path=sentinel, write_enabled=True,
-    )
+    _clear_backfill_marker(store)
+    result = maybe_backfill_temporal_spine(store, write_enabled=True)
     assert result.ran is True
     assert result.n_edges == 2
-    assert sentinel.exists()
+    assert store.get_schema_meta(SCHEMA_META_TEMPORAL_SPINE_BACKFILL) is not None
     assert store.has_edge_type(EDGE_TEMPORAL_NEXT)
 
 
-def test_auto_backfill_sentinel_makes_it_one_shot(
-    store: MemoryStore, tmp_path,
+def test_auto_backfill_marker_makes_it_one_shot(
+    store: MemoryStore,
 ) -> None:
     _seed_two_session_beliefs(store)
-    sentinel = tmp_path / "spine-backfilled"
-    first = maybe_backfill_temporal_spine(
-        store, sentinel_path=sentinel, write_enabled=True,
-    )
-    second = maybe_backfill_temporal_spine(
-        store, sentinel_path=sentinel, write_enabled=True,
-    )
+    _clear_backfill_marker(store)
+    first = maybe_backfill_temporal_spine(store, write_enabled=True)
+    second = maybe_backfill_temporal_spine(store, write_enabled=True)
     assert first.ran is True
     assert second.ran is False
-    assert "sentinel" in second.reason
+    assert "schema_meta" in second.reason
 
 
-def test_auto_backfill_rearms_after_flip(store: MemoryStore, tmp_path) -> None:
+def test_auto_backfill_rearms_after_flip(store: MemoryStore) -> None:
     """Writer-off leaves the check un-armed; a later writer-on call (the
     flip) fires it exactly once."""
     _seed_two_session_beliefs(store)
-    sentinel = tmp_path / "spine-backfilled"
-    deferred = maybe_backfill_temporal_spine(
-        store, sentinel_path=sentinel, write_enabled=False,
-    )
-    fired = maybe_backfill_temporal_spine(
-        store, sentinel_path=sentinel, write_enabled=True,
-    )
+    _clear_backfill_marker(store)
+    deferred = maybe_backfill_temporal_spine(store, write_enabled=False)
+    fired = maybe_backfill_temporal_spine(store, write_enabled=True)
     assert deferred.ran is False
     assert fired.ran is True
     assert fired.n_edges == 2
 
 
 def test_auto_backfill_default_gate_reads_writer_flag(
-    store: MemoryStore, tmp_path, monkeypatch: pytest.MonkeyPatch,
+    store: MemoryStore, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """With write_enabled unset, the gate falls to the real resolver —
     default-ON since the #1064 writer flip means the backfill runs once
     without an explicit kwarg."""
+    from aelfrice.temporal_spine import SCHEMA_META_TEMPORAL_SPINE_BACKFILL
+
     monkeypatch.delenv(ENV_TEMPORAL_SPINE_WRITE, raising=False)
     _seed_two_session_beliefs(store)
-    sentinel = tmp_path / "spine-backfilled"
-    result = maybe_backfill_temporal_spine(store, sentinel_path=sentinel)
+    _clear_backfill_marker(store)
+    result = maybe_backfill_temporal_spine(store)
     assert result.ran is True
-    assert sentinel.exists()
+    assert store.get_schema_meta(SCHEMA_META_TEMPORAL_SPINE_BACKFILL) is not None
 
 
 def test_auto_backfill_deferred_when_writer_opted_out(
-    store: MemoryStore, tmp_path, monkeypatch: pytest.MonkeyPatch,
+    store: MemoryStore, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Explicit opt-out (env=0) defers the auto-backfill and leaves no
-    sentinel, so re-enabling later still runs it once."""
+    marker, so re-enabling later still runs it once."""
+    from aelfrice.temporal_spine import SCHEMA_META_TEMPORAL_SPINE_BACKFILL
+
     monkeypatch.setenv(ENV_TEMPORAL_SPINE_WRITE, "0")
     _seed_two_session_beliefs(store)
-    sentinel = tmp_path / "spine-backfilled"
-    result = maybe_backfill_temporal_spine(store, sentinel_path=sentinel)
+    _clear_backfill_marker(store)
+    result = maybe_backfill_temporal_spine(store)
     assert result.ran is False
-    assert not sentinel.exists()
+    assert store.get_schema_meta(SCHEMA_META_TEMPORAL_SPINE_BACKFILL) is None
+
+
+@pytest.mark.timeout(20)
+def test_per_store_backfill_runs_once_per_store_on_first_writable_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#2003: every unmarked store on the host gets backfilled once on first
+    writable open, and a second writable open writes nothing."""
+    from aelfrice.temporal_spine import SCHEMA_META_TEMPORAL_SPINE_BACKFILL
+
+    monkeypatch.delenv(ENV_TEMPORAL_SPINE_WRITE, raising=False)
+    stores = []
+    for name in ("store_a.db", "store_b.db"):
+        db = tmp_path / name
+        seed = MemoryStore(str(db))
+        _seed_two_session_beliefs(seed)
+        _clear_backfill_marker(seed)
+        assert not seed.has_edge_type(EDGE_TEMPORAL_NEXT)
+        seed.close()
+        stores.append(db)
+
+    # Read-only open on an unmarked store must write nothing and leave no marker.
+    ro = MemoryStore(str(stores[0]), read_only=True)
+    try:
+        assert not ro.has_edge_type(EDGE_TEMPORAL_NEXT)
+        assert ro.get_schema_meta(SCHEMA_META_TEMPORAL_SPINE_BACKFILL) is None
+    finally:
+        ro.close()
+
+    # Opening store_a writable backfills store_a; opening store_b still
+    # backfills store_b (previously blocked by the host-wide sentinel).
+    for db in stores:
+        opened = MemoryStore(str(db))
+        try:
+            assert opened._conn.total_changes > 0  # type: ignore[attr-defined]  # noqa: SLF001
+            assert len(_spine_edges(opened)) == 2
+            assert opened.get_schema_meta(SCHEMA_META_TEMPORAL_SPINE_BACKFILL) is not None
+        finally:
+            opened.close()
+
+        reopened = MemoryStore(str(db))
+        try:
+            assert reopened._conn.total_changes == 0  # type: ignore[attr-defined]  # noqa: SLF001
+            assert len(_spine_edges(reopened)) == 2
+        finally:
+            reopened.close()
+
+
+@pytest.mark.timeout(20)
+def test_spine_clear_sets_marker_and_blocks_rebackfill_on_next_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#2003 / #1379: clearing the spine sets the per-store marker so
+    neither a subsequent writable open nor maybe_backfill_temporal_spine
+    rebuilds it automatically."""
+    from aelfrice import cli
+    from aelfrice.temporal_spine import SCHEMA_META_TEMPORAL_SPINE_BACKFILL
+
+    # Part 1: unmarked store cleared directly -> marker must be written by
+    # clear_temporal_spine itself so the next writable open does not rebuild.
+    db_direct = tmp_path / "cleared-direct.db"
+    seed_direct = MemoryStore(str(db_direct))
+    _seed_two_session_beliefs(seed_direct)
+    backfill_temporal_spine(seed_direct)
+    _clear_backfill_marker(seed_direct)
+    assert clear_temporal_spine(seed_direct) == 2
+    marker = seed_direct.get_schema_meta(SCHEMA_META_TEMPORAL_SPINE_BACKFILL)
+    assert marker is not None and marker.startswith("cleared:")
+    seed_direct.close()
+
+    reopened_direct = MemoryStore(str(db_direct))
+    try:
+        assert not reopened_direct.has_edge_type(EDGE_TEMPORAL_NEXT)
+        assert reopened_direct._conn.total_changes == 0  # type: ignore[attr-defined]  # noqa: SLF001
+    finally:
+        reopened_direct.close()
+
+    # Part 2: CLI `aelf spine clear` sets the cleared marker and stays cleared.
+    db = tmp_path / "cleared.db"
+    monkeypatch.setenv("AELFRICE_DB", str(db))
+    seed = MemoryStore(str(db))
+    _seed_two_session_beliefs(seed)
+    backfill_temporal_spine(seed)
+    assert len(_spine_edges(seed)) == 2
+    seed.close()
+
+    assert cli.main(["spine", "clear"]) == 0
+
+    reopened = MemoryStore(str(db))
+    try:
+        assert not reopened.has_edge_type(EDGE_TEMPORAL_NEXT)
+        cli_marker = reopened.get_schema_meta(SCHEMA_META_TEMPORAL_SPINE_BACKFILL)
+        assert cli_marker is not None and cli_marker.startswith("cleared:")
+        assert reopened._conn.total_changes == 0  # type: ignore[attr-defined]  # noqa: SLF001
+        res = maybe_backfill_temporal_spine(reopened)
+        assert res.ran is False
+        assert not reopened.has_edge_type(EDGE_TEMPORAL_NEXT)
+    finally:
+        reopened.close()
+
+
+@pytest.mark.timeout(20)
+def test_docs_and_readme_claim_no_spine_gain_and_per_store_marker() -> None:
+    """#2003: docs and README make no unmeasured real-store spine gain claim,
+    do not claim TEMPORAL_NEXT/DERIVED_FROM are written for every
+    conversation, and document the per-store schema_meta marker."""
+    root = Path(__file__).resolve().parent.parent
+    benchmarks_md = (root / "docs" / "concepts" / "BENCHMARKS.md").read_text(encoding="utf-8")
+    config_md = (root / "docs" / "user" / "CONFIG.md").read_text(encoding="utf-8")
+    design_md = (root / "docs" / "design" / "feature-temporal-spine.md").read_text(encoding="utf-8")
+    readme_md = (root / "README.md").read_text(encoding="utf-8")
+
+    assert "claims\n> no retrieval gain for the temporal spine" in benchmarks_md
+    assert "aelfrice claims no retrieval gain\n# for this lane (#2003)" in config_md
+    assert "aelfrice claims no gain\n> for it" in design_md
+    assert "per-store" in design_md
+    assert "temporal_spine_backfill_complete" in design_md
+    assert "sentinel-gated on\n    `~/.aelfrice/spine-backfilled`" not in design_md
+    assert "written for every conversation" not in readme_md
 
 
 # --- CLI dispatch (`aelf spine {backfill,clear}`) --------------------------

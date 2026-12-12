@@ -261,10 +261,17 @@ def test_a134_ingest_transcript_command(ps: PlantedStore) -> None:
 
 
 def test_a175_is_ambiguous_without_a_backfill_sentinel(ps: PlantedStore) -> None:
+    from aelfrice.temporal_spine import SCHEMA_META_TEMPORAL_SPINE_BACKFILL
+
     ps.ingest_turns([{"role": "user", "text": T1, "session_id": "s1"},
                      {"role": "user", "text": T2, "session_id": "s1"}])
+    store = ps.open()
+    store._conn.execute(  # pyright: ignore[reportPrivateUsage]
+        "DELETE FROM schema_meta WHERE key = ?",
+        (SCHEMA_META_TEMPORAL_SPINE_BACKFILL,),
+    )
+    store._conn.commit()  # pyright: ignore[reportPrivateUsage]
     ps.close()
-    ps.remove_precreated_sentinels()
     r = probe(ps, "A175")
     assert r.status == "ambiguous" and r.count == 1, r
     assert r.detail["backfill_sentinel"] == 0

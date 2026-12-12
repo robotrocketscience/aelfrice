@@ -1742,6 +1742,17 @@
         "old": "        if parsed is not _UNPARSEABLE:\n            surrogate = lone_surrogate_cause(parsed)\n            if surrogate is not None:",
         "new": "        if False:\n            surrogate = lone_surrogate_cause(parsed)\n            if surrogate is not None:"
       }
+    },
+    {
+      "id": "L80-fix-spine-per-store-backfill-and-bench-2003-2028",
+      "source": "CHANGELOG/unreleased/fix-spine-per-store-backfill-and-bench-2003-2028.md",
+      "claim": "The one-shot temporal-spine backfill gates per store via temporal_spine_backfill_complete in schema_meta on writable MemoryStore open and aelf setup instead of a host sentinel, clear_temporal_spine (aelf spine clear) sets that marker so cleared spines are not rebuilt on subsequent opens (#2003), README.md and docs/design/feature-temporal-spine.md drop the host-sentinel and every-conversation claims (#2003), and benchmarks/temporal_spine_latency.py scopes its corpus and queries per session so the lane packs nonzero survivors at budget 1500 and fails LaneFireProbe.fired when survivors_total is zero (#2028).",
+      "test": "tests/test_temporal_spine.py::test_spine_clear_sets_marker_and_blocks_rebackfill_on_next_open",
+      "mutant": {
+        "file": "src/aelfrice/temporal_spine.py",
+        "old": "    if not getattr(store, \"read_only\", False):\n        store.set_schema_meta(",
+        "new": "    if False:\n        store.set_schema_meta("
+      }
     }
   ],
   "non_claims": [

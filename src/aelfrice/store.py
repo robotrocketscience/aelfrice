@@ -1398,6 +1398,14 @@ SCHEMA_META_CORROBORATIONS_BELIEF_ID_RETYPED: Final[str] = (
 SCHEMA_META_CORROBORATION_SOURCE_DEDUP: Final[str] = (
     "corroboration_source_dedup_complete"
 )
+# #2003. Per-store one-shot temporal-spine backfill marker (replaces the
+# per-host ~/.aelfrice/spine-backfilled sentinel). Stamped on completion
+# by `_maybe_backfill_temporal_spine` / `maybe_backfill_temporal_spine`
+# and by `clear_temporal_spine` (`aelf spine clear`) so cleared spines
+# are not rebuilt automatically.
+SCHEMA_META_TEMPORAL_SPINE_BACKFILL: Final[str] = (
+    "temporal_spine_backfill_complete"
+)
 
 # #1945. Ends a lock on one belief, as `aelf unlock` does: `lock_level`
 # back to 'none', `locked_at` and `lock_expires_at` cleared. Binds
@@ -2360,6 +2368,10 @@ class MemoryStore:
         # #1984 one-time scrub of pre-#1946 deleted ingest_log rows and
         # neighbor prior_text / anchor_text copies.
         self._run_guarded_migration(self._maybe_purge_pre_1946_ingest_text)
+        # #2003 per-store one-shot temporal-spine backfill (after legacy log
+        # synthesis and dedup so session_belief_ids_ordered sees canonical rows).
+        self._spine_backfill_result: object | None = None
+        self._run_guarded_migration(self._maybe_backfill_temporal_spine)
         self._run_guarded_migration(self.sweep_expired_locks)
         # #1135: process-lifetime BM25F cache slot, managed by
         # `aelfrice.retrieval._store_scoped_bm25f_cache`. Typed loosely
@@ -5308,6 +5320,32 @@ class MemoryStore:
             datetime.now(timezone.utc).isoformat(),
         )
         return inserted
+
+    def _maybe_backfill_temporal_spine(self) -> int:
+        """One-shot per-store temporal-spine backfill (#2003).
+
+        Checks ``SCHEMA_META_TEMPORAL_SPINE_BACKFILL`` first so settled
+        stores short-circuit with a single ``SELECT``. Otherwise delegates to
+        ``temporal_spine.maybe_backfill_temporal_spine(self)``.
+        """
+        if self.get_schema_meta(SCHEMA_META_TEMPORAL_SPINE_BACKFILL) is not None:
+            return 0
+        if self._conn.execute("SELECT 1 FROM beliefs LIMIT 1").fetchone() is None:
+            raw_env = os.environ.get("AELFRICE_TEMPORAL_SPINE_WRITE")
+            if raw_env is not None and raw_env.strip().lower() in {
+                "0", "false", "no", "off",
+            }:
+                return 0
+            self.set_schema_meta(
+                SCHEMA_META_TEMPORAL_SPINE_BACKFILL,
+                f"noop:{datetime.now(timezone.utc).isoformat()}",
+            )
+            return 0
+        from aelfrice.temporal_spine import maybe_backfill_temporal_spine
+
+        result = maybe_backfill_temporal_spine(self)
+        self._spine_backfill_result = result
+        return int(getattr(result, "n_edges", 0))
 
     def belief_entities_for(self, belief_id: str) -> list[tuple[str, str, str]]:
         """List of (entity_lower, entity_raw, kind) for one belief.

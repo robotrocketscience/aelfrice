@@ -32,22 +32,66 @@ from __future__ import annotations
 
 import os
 import sys
-import time
 import tomllib
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import IO, TYPE_CHECKING, Any, Final, cast
+from typing import IO, TYPE_CHECKING, Any, Final, Protocol, cast
 
-from aelfrice.config_discovery import discover_config, safe_home
+from aelfrice.config_discovery import discover_config
 
-from aelfrice.models import EDGE_TEMPORAL_NEXT, Edge
+from aelfrice.models import EDGE_TEMPORAL_NEXT, Belief, Edge
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Sequence
 
-    from aelfrice.feature_counters import CounterRun
-    from aelfrice.models import Belief
-    from aelfrice.store import MemoryStore
+
+class SpineStore(Protocol):
+    """Structural store interface for temporal spine operations (avoids store import cycle)."""
+
+    @property
+    def read_only(self) -> bool:
+        ...
+
+    def get_belief(
+        self, belief_id: str, *, include_retired: bool = False,
+    ) -> Belief | None:
+        ...
+
+    def session_predecessor_id(self, belief_id: str) -> str | None:
+        ...
+
+    def session_belief_ids_ordered(self) -> list[tuple[str, str]]:
+        ...
+
+    def get_edge(self, src: str, dst: str, type_: str) -> Edge | None:
+        ...
+
+    def insert_edge(self, e: Edge) -> bool:
+        ...
+
+    def delete_spine_edges(self, type_: str, weight: float) -> int:
+        ...
+
+    def delete_edge(self, src: str, dst: str, type_: str) -> None:
+        ...
+
+    def edges_from(self, src: str) -> list[Edge]:
+        ...
+
+    def edges_for_beliefs(self, belief_ids: list[str]) -> list[Edge]:
+        ...
+
+    def get_schema_meta(self, key: str) -> str | None:
+        ...
+
+    def set_schema_meta(self, key: str, value: str) -> None:
+        ...
+
+
+SCHEMA_META_TEMPORAL_SPINE_BACKFILL: Final[str] = (
+    "temporal_spine_backfill_complete"
+)
 
 ENV_TEMPORAL_SPINE_WRITE: Final[str] = "AELFRICE_TEMPORAL_SPINE_WRITE"
 SECTION: Final[str] = "ingest"
@@ -195,7 +239,7 @@ def _count_line(row: str, event: str) -> None:
     if fc is None:
         return
     try:
-        run: CounterRun | None = fc.current_run()
+        run: Any = fc.current_run()
         if run is not None and run.writes(row):
             run.record(row, event, once=True)
     except Exception:  # noqa: BLE001 - counting never changes the caller
@@ -203,7 +247,7 @@ def _count_line(row: str, event: str) -> None:
 
 
 def write_temporal_spine(
-    store: "MemoryStore",
+    store: "SpineStore",
     *,
     new_belief_ids: "Sequence[str]",
 ) -> SpineWriteReport:
@@ -306,7 +350,7 @@ class SpineBackfillReport:
 
 
 def backfill_temporal_spine(
-    store: "MemoryStore",
+    store: "SpineStore",
     *,
     dry_run: bool = False,
 ) -> SpineBackfillReport:
@@ -362,13 +406,18 @@ def backfill_temporal_spine(
     )
 
 
-def clear_temporal_spine(store: "MemoryStore") -> int:
-    """Delete the spine's own ``TEMPORAL_NEXT`` edges; return the count.
+def clear_temporal_spine(store: "SpineStore") -> int:
+    """Delete the spine's own ``TEMPORAL_NEXT`` edges and mark the store
+    cleared; return the deleted count.
 
     The reversibility counterpart to ``backfill_temporal_spine`` — backs
     ``aelf spine clear`` (#1064 G4). Beliefs are untouched; only the
-    per-session chain edges are dropped, so a later backfill rebuilds
-    them byte-identically (the G5 determinism property).
+    per-session chain edges are dropped, so a later explicit backfill
+    rebuilds them byte-identically (the G5 determinism property).
+
+    Sets ``SCHEMA_META_TEMPORAL_SPINE_BACKFILL`` in ``schema_meta`` so
+    subsequent writable opens and ``maybe_backfill_temporal_spine`` do
+    not automatically rebuild a spine the user explicitly cleared (#2003).
 
     The byte-identical rebuild holds for rows *this module wrote* and
     only those. ``TEMPORAL_NEXT`` has a second writer: the triple
@@ -384,9 +433,15 @@ def clear_temporal_spine(store: "MemoryStore") -> int:
     ``store.delete_spine_edges``. Prose-derived rows survive the clear,
     which is the only reason the round trip is one.
     """
-    return store.delete_spine_edges(
+    removed = store.delete_spine_edges(
         EDGE_TEMPORAL_NEXT, TEMPORAL_SPINE_EDGE_WEIGHT,
     )
+    if not getattr(store, "read_only", False):
+        store.set_schema_meta(
+            SCHEMA_META_TEMPORAL_SPINE_BACKFILL,
+            f"cleared:{datetime.now(timezone.utc).isoformat()}",
+        )
+    return removed
 
 
 def _is_spine_edge(e: Edge) -> bool:
@@ -399,7 +454,7 @@ def _is_spine_edge(e: Edge) -> bool:
 
 
 def rechain_sessions(
-    store: "MemoryStore", session_ids: "Iterable[str]",
+    store: "SpineStore", session_ids: "Iterable[str]",
 ) -> tuple[int, int]:
     """Rebuild the spine chain of each named session from the current
     `(created_at, ingest_log.id, beliefs.id)` order. Returns `(removed, written)`.
@@ -444,38 +499,18 @@ def rechain_sessions(
     return removed, written
 
 
-# --- Auto-backfill migration (G4) -----------------------------------------
-
-# Sentinel marking that the one-shot auto-backfill has run on this host.
-# Persists across versions (lives beside the uv-migration + auto_install
-# stamps under ~/.aelfrice/); once written, `aelf setup` short-circuits
-# the check. Reversal is `aelf spine clear`, not deleting this file.
-# Declaration only: resolved lazily via `__getattr__` (#1930).
-SPINE_BACKFILLED_SENTINEL: Path
-
-
-def _spine_backfilled_sentinel() -> Path:
-    override = globals().get("SPINE_BACKFILLED_SENTINEL")
-    if isinstance(override, Path):
-        return override
-    return safe_home() / ".aelfrice" / "spine-backfilled"
-
-
-def __getattr__(name: str) -> Any:
-    if name == "SPINE_BACKFILLED_SENTINEL":
-        return _spine_backfilled_sentinel()
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+# --- Auto-backfill migration (G4 / #2003) ---------------------------------
 
 
 @dataclass(frozen=True)
 class SpineAutoBackfillResult:
     """Outcome of a ``maybe_backfill_temporal_spine()`` call.
 
-    ``ran`` is True iff the backfill actually executed (the sentinel was
-    absent and the writer was enabled). ``n_edges`` is what it wrote (0 on
-    a fresh/empty or already-chained store). ``reason`` is a one-line
-    description suitable for a stderr notice, populated in the skipped
-    paths too.
+    ``ran`` is True iff the backfill actually executed (the per-store
+    ``schema_meta`` marker was absent and the writer was enabled).
+    ``n_edges`` is what it wrote (0 on a fresh/empty or already-chained
+    store). ``reason`` is a one-line description suitable for a stderr
+    notice, populated in the skipped paths too.
     """
 
     ran: bool
@@ -484,45 +519,40 @@ class SpineAutoBackfillResult:
 
 
 def maybe_backfill_temporal_spine(
-    store: "MemoryStore",
+    store: "SpineStore",
     *,
-    sentinel_path: Path | None = None,
     write_enabled: bool | None = None,
 ) -> SpineAutoBackfillResult:
-    """One-shot auto-backfill of the spine on the flip release (#1064 G4).
+    """One-shot per-store auto-backfill of the temporal spine (#1064 G4, #2003).
 
-    The default-ON flip starts the ingest writer chaining *new* beliefs,
-    but existing stores have no spine over their history. This builds it
-    once so the lane is effective on day one rather than only after enough
-    new turns accrue.
+    Every store without a ``SCHEMA_META_TEMPORAL_SPINE_BACKFILL`` marker in
+    ``schema_meta`` is backfilled once when first opened writable by a build
+    with this fix (or when called from ``aelf setup``). Replacing the old
+    per-host ``~/.aelfrice/spine-backfilled`` sentinel ensures additional
+    stores on the same host also receive their historical spine (#2003).
 
-    Sentinel-gated + idempotent, so it fires exactly once per host and is
-    safe to call from every ``aelf setup``. Short-circuit order (cheapest
-    first):
+    Marker-gated + idempotent. Short-circuit order (cheapest first):
 
-      1. sentinel exists -> no-op (already ran).
-      2. the spine writer is disabled (opted out via env/toml; the
+      1. read-only store -> no-op.
+      2. ``schema_meta`` marker exists -> no-op (already ran or cleared).
+      3. the spine writer is disabled (opted out via env/toml; the
          writer is default-ON since the #1111 flip) -> no-op, and the
-         sentinel is NOT written, so the check re-arms and fires on the
-         first setup after the writer is enabled again.
-      3. otherwise run ``backfill_temporal_spine`` (idempotent), write the
-         sentinel, and report the edge count.
+         marker is NOT written, so the check re-arms and fires on the
+         first writable open/setup after the writer is enabled again.
+      4. otherwise run ``backfill_temporal_spine`` (idempotent), write the
+         per-store ``schema_meta`` marker, and report the edge count.
 
-    ``sentinel_path`` resolves from the module-level
-    ``SPINE_BACKFILLED_SENTINEL`` when omitted — late-bound so tests
-    patching the constant are honoured (#1320). A bound default was
-    evaluated at import, so the suite wrote the real host sentinel and
-    permanently suppressed the one-shot backfill on contributor
-    machines.
-
-    Reversible via ``aelf spine clear``. Never raises — any failure
+    Reversible via ``aelf spine clear`` (which sets the marker so the
+    cleared spine is not rebuilt automatically). Never raises — any failure
     returns a result describing it and leaves the store untouched.
     """
-    if sentinel_path is None:
-        sentinel_path = _spine_backfilled_sentinel()
-    if sentinel_path.exists():
+    if getattr(store, "read_only", False):
         return SpineAutoBackfillResult(
-            False, 0, "already backfilled (sentinel exists)"
+            False, 0, "store is read-only — backfill skipped"
+        )
+    if store.get_schema_meta(SCHEMA_META_TEMPORAL_SPINE_BACKFILL) is not None:
+        return SpineAutoBackfillResult(
+            False, 0, "already backfilled (schema_meta marker exists)"
         )
     enabled = (
         write_enabled if write_enabled is not None
@@ -530,26 +560,28 @@ def maybe_backfill_temporal_spine(
     )
     if not enabled:
         return SpineAutoBackfillResult(
-            False, 0, "spine writer disabled — backfill deferred until the flip"
+            False, 0, "spine writer disabled — backfill deferred until enabled"
         )
     try:
         report = backfill_temporal_spine(store)
-    except Exception as exc:  # noqa: BLE001 — never break `aelf setup`
+    except Exception as exc:  # noqa: BLE001 — never break store open or setup
         return SpineAutoBackfillResult(False, 0, f"backfill failed: {exc}")
+    now_iso = datetime.now(timezone.utc).isoformat()
+    marker_value = (
+        f"backfilled:{report.n_edges_written}:{now_iso}"
+        if report.n_edges_written > 0
+        else f"noop:{now_iso}"
+    )
     try:
-        sentinel_path.parent.mkdir(parents=True, exist_ok=True)
-        sentinel_path.write_text(
-            f"spine auto-backfilled {report.n_edges_written} edges "
-            f"at {time.time():.0f}\n",
-            encoding="utf-8",
+        store.set_schema_meta(
+            SCHEMA_META_TEMPORAL_SPINE_BACKFILL,
+            marker_value,
         )
-    except OSError as exc:
-        # Backfill is done + idempotent; a missing sentinel only costs a
-        # harmless re-run next setup (which writes 0 new edges).
+    except Exception as exc:  # noqa: BLE001 — marker failure shouldn't crash open
         return SpineAutoBackfillResult(
             True, report.n_edges_written,
             f"backfilled {report.n_edges_written} edges "
-            f"(sentinel write failed: {exc})",
+            f"(schema_meta marker write failed: {exc})",
         )
     return SpineAutoBackfillResult(
         True, report.n_edges_written,
@@ -566,7 +598,7 @@ DEFAULT_SPINE_NODE_BUDGET: Final[int] = 32
 
 
 def spine_neighbors(
-    store: "MemoryStore",
+    store: "SpineStore",
     seed_ids: "Sequence[str]",
     *,
     depth: int = DEFAULT_SPINE_DEPTH,

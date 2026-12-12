@@ -118,13 +118,6 @@ def _archive_files(c: Ctx) -> list[Path]:
     return sorted(p for p in adir.glob("turns-*.jsonl") if p.is_file())
 
 
-def _global_flag(c: Ctx, name: str) -> int:
-    """1 when the global dir holds `name`; 0 when it does not or there is none."""
-    if c.global_dir is None:
-        return 0
-    return 1 if c.global_file(name).is_file() else 0
-
-
 # --- classifier tables copied from classification_core.py -------------------
 
 _QUESTION_PREFIXES = ("what ", "how ", "why ", "when ", "where ", "can ", "does ",
@@ -927,7 +920,14 @@ def a175(c: Ctx) -> Result:
         "eligible_since_v4": c.count(_SPINE_ELIGIBLE + "SELECT COUNT(*) FROM e "
                                      "WHERE created_at>=?", (SPINE_DEFAULT_ON,)),
         "eligible_covered": c.count(_SPINE_ELIGIBLE + "SELECT COUNT(*) FROM e WHERE " + covered),
-        "backfill_sentinel": _global_flag(c, "spine-backfilled"),
+        "backfill_sentinel": (
+            c.count(
+                "SELECT COUNT(*) FROM schema_meta WHERE key = ?",
+                ("temporal_spine_backfill_complete",),
+            )
+            if c.table_exists("schema_meta")
+            else 0
+        ),
     }
     n = c.count(_TRANSCRIPT_IDS_CTE + "SELECT COUNT(*) FROM edges x JOIN t ON t.id=x.src "
                 "WHERE " + _SPINE_EDGE)

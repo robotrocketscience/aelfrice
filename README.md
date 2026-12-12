@@ -178,7 +178,7 @@ Every belief has one type. A rule-based classifier types transcript text; `/aelf
 | `preference` | How you like things done. | Contains "I prefer", "always use", or similar. |
 | `speculative` | A phantom: a guess that isn't trusted yet. | `/aelf:wonder` writes it (or `/aelf:onboard` when marked by a subagent). |
 
-Edges link a source belief to a target belief. Today, only `TEMPORAL_NEXT` and `DERIVED_FROM` are written for every conversation. Earlier releases also stored edges from relation phrases in commit messages, such as "X supersedes Y". The commit hook no longer stores anything, but a store from an earlier release keeps the beliefs and edges that hook wrote, and retrieval still reads them.
+Edges link a source belief to a target belief. Today, only `TEMPORAL_NEXT` and `DERIVED_FROM` are written automatically during transcript ingest (for newly inserted beliefs; turns that only corroborate existing beliefs do not add new `TEMPORAL_NEXT` links, and existing stores without a per-store backfill marker are backfilled once on first writable open). Earlier releases also stored edges from relation phrases in commit messages, such as "X supersedes Y". The commit hook no longer stores anything, but a store from an earlier release keeps the beliefs and edges that hook wrote, and retrieval still reads them.
 
 | Edge | Meaning | Written by | Default |
 |---|---|---|---|

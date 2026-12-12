@@ -78,7 +78,6 @@ HOME_PINS: tuple[tuple[str, str, str], ...] = (
     ("aelfrice.lifecycle", "CACHE_DIR", ".cache/aelfrice"),
     ("aelfrice.lifecycle", "CACHE_FILE", ".cache/aelfrice/update_check.json"),
     ("aelfrice.lifecycle", "MIGRATED_TO_UV_SENTINEL", ".aelfrice/migrated-to-uv"),
-    ("aelfrice.temporal_spine", "SPINE_BACKFILLED_SENTINEL", ".aelfrice/spine-backfilled"),
     ("aelfrice.mcp_cleanup", "MCP_CLEANUP_SENTINEL", ".aelfrice/mcp-surface-removed"),
     ("aelfrice.doctor", "HOOK_FAILURES_LOG", ".aelfrice/logs/hook-failures.log"),
     ("aelfrice.doctor", "_AELFRICE_PROJECTS_DIR", ".aelfrice/projects"),
@@ -90,7 +89,7 @@ HOME_PINS: tuple[tuple[str, str, str], ...] = (
 # install, a spine backfill, an MCP cleanup) is created up front, as the
 # session fixture does. A test that probes one of these deletes it first.
 PRECREATED_SENTINELS: frozenset[str] = frozenset({
-    "MIGRATED_TO_UV_SENTINEL", "SPINE_BACKFILLED_SENTINEL", "MCP_CLEANUP_SENTINEL",
+    "MIGRATED_TO_UV_SENTINEL", "MCP_CLEANUP_SENTINEL",
 })
 
 

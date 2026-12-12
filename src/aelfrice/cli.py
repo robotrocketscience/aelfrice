@@ -7298,21 +7298,28 @@ def _cmd_setup_claude(args: argparse.Namespace, out: object) -> int:
                 print(f"aelfrice: mcp cleanup — {note}", file=sys.stderr)
     except Exception as exc:  # noqa: BLE001 — cleanup must never break setup
         print(f"aelfrice: mcp cleanup skipped — {exc}", file=sys.stderr)
-    # #1064 G4: one-shot auto-backfill of the temporal spine over an
-    # existing store. Sentinel-gated inside maybe_backfill_temporal_spine
-    # and inert while the writer is default-off (pre-flip) — it re-arms and
-    # fires on the first setup after the flip turns the writer on. Opening
-    # the store is best-effort so a store-less/fresh host never breaks setup.
+    # #1064 G4 / #2003: one-shot per-store auto-backfill of the temporal spine
+    # over an existing store. Gated per store in `schema_meta` inside
+    # `MemoryStore` open / `maybe_backfill_temporal_spine` — inert while the
+    # writer is disabled, re-arms once enabled. Opening the store is
+    # best-effort so a store-less/fresh host never breaks setup.
     try:
         from aelfrice.temporal_spine import maybe_backfill_temporal_spine
 
         _spine_store = _open_store()
         try:
-            spine_bf = maybe_backfill_temporal_spine(_spine_store)
+            cached_bf = getattr(_spine_store, "_spine_backfill_result", None)
+            if cached_bf is not None and getattr(cached_bf, "ran", False):
+                spine_reason = str(getattr(cached_bf, "reason", ""))
+                spine_ran = True
+            else:
+                spine_bf = maybe_backfill_temporal_spine(_spine_store)
+                spine_ran = spine_bf.ran
+                spine_reason = spine_bf.reason
         finally:
             _spine_store.close()
-        if spine_bf.ran:
-            print(f"aelfrice: temporal spine — {spine_bf.reason}", file=sys.stderr)
+        if spine_ran:
+            print(f"aelfrice: temporal spine — {spine_reason}", file=sys.stderr)
     except Exception as exc:  # noqa: BLE001 — auto-backfill must never break setup
         print(f"aelfrice: temporal spine backfill skipped — {exc}", file=sys.stderr)
     # #1089: one-shot full-set reconcile of the claude-memory fact files

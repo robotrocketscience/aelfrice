@@ -733,7 +733,6 @@ _HOME_PINS: list[tuple[str, str, str]] = [
     ("aelfrice.lifecycle", "CACHE_DIR", ".cache/aelfrice"),
     ("aelfrice.lifecycle", "CACHE_FILE", ".cache/aelfrice/update_check.json"),
     ("aelfrice.lifecycle", "MIGRATED_TO_UV_SENTINEL", ".aelfrice/migrated-to-uv"),
-    ("aelfrice.temporal_spine", "SPINE_BACKFILLED_SENTINEL", ".aelfrice/spine-backfilled"),
     ("aelfrice.mcp_cleanup", "MCP_CLEANUP_SENTINEL", ".aelfrice/mcp-surface-removed"),
     # Read-only today, but pinned so the dotdir stays internally
     # consistent: `test_uninstall_dotdir` asserts HOOK_FAILURES_LOG is
@@ -751,7 +750,6 @@ _HOME_PINS: list[tuple[str, str, str]] = [
 # aelfrice`, a real spine backfill) runs on every call. Pre-create them.
 _PRECREATED_SENTINELS: frozenset[str] = frozenset({
     "MIGRATED_TO_UV_SENTINEL",
-    "SPINE_BACKFILLED_SENTINEL",
     "MCP_CLEANUP_SENTINEL",
 })
 
@@ -796,9 +794,8 @@ def _sandbox_real_home(
     Without this the suite rewrote `~/.aelfrice/opt-out-hooks.json` (losing
     the `opt_out_hosts` key), `~/.aelfrice/installed-manifest-version`,
     `~/.claude/commands/aelf/` (pruning user-authored files),
-    `~/.cache/aelfrice/update_check.json`, and created
-    `~/.aelfrice/spine-backfilled`, which permanently suppresses the
-    one-shot spine backfill on the contributor's machine.
+    `~/.cache/aelfrice/update_check.json`. (The temporal-spine backfill marker
+    moved per-store into `schema_meta` in #2003.)
 
     `AELF_NO_UPDATE_CHECK` is set because no `setattr` can reach the update
     check: `maybe_check_for_update_async` spawns a *detached interpreter*

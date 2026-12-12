@@ -174,21 +174,23 @@ which is what exposes it on the live `retrieve()` hook path:
     assertion in pytest — latency gates flake on shared runners).
 - **G4 — migration:** backfill shipped + doctor row (DONE in the
   landing PRs).
-  - **RESOLVED (operator, 2026-07-05): auto-once backfill, not prompted.**
-    `maybe_backfill_temporal_spine` (in `temporal_spine.py`) runs the
-    backfill exactly once per host, sentinel-gated on
-    `~/.aelfrice/spine-backfilled` and wired into `aelf setup` (beside the
-    #733 uv-migration). It is **gated on the writer flag**, so it stays
-    inert while the spine is default-off (pre-flip) and **re-arms**: the
-    first `aelf setup` after the flip turns the writer on fires it once,
-    then the sentinel makes it a no-op. So existing stores get a historical
-    spine on day one of the flip without a manual step, and a fresh
-    install is untouched until then. Reversible via **`aelf spine clear`**
-    (deletes every `TEMPORAL_NEXT` edge; beliefs untouched) — and because
-    the backfill is deterministic (G5), a later re-backfill rebuilds the
-    identical spine. Both flips have now landed: the writer default-ON
-    flip (#1111) and the lane default-ON flip with the #1107 Phase-2
-    cutover. This mechanism readied the migration for that flip.
+  - **RESOLVED (operator, 2026-07-05; fixed per-store in #2003): auto-once backfill per store, not prompted.**
+    `maybe_backfill_temporal_spine` (in `temporal_spine.py`, called on
+    first writable `MemoryStore` open and from `aelf setup`) runs the
+    backfill once per store, gated by the per-store
+    `temporal_spine_backfill_complete` marker in `schema_meta` (#2003;
+    replaced the earlier per-host `~/.aelfrice/spine-backfilled`
+    sentinel so every store on a host gets its historical spine on first
+    writable open). It is **gated on the writer flag**, so it stays inert
+    when the writer is disabled and **re-arms** until enabled. Subsequent
+    writable opens see the `schema_meta` marker and write nothing.
+    Reversible via **`aelf spine clear`** (deletes spine-shaped
+    `TEMPORAL_NEXT` edges and sets the `schema_meta` marker so a cleared
+    spine is not rebuilt on next open; beliefs and prose-derived edges
+    stay untouched) — and an explicit `aelf spine backfill` still rebuilds
+    deterministically (G5). Both flips have now landed: the writer
+    default-ON flip (#1111) and the lane default-ON flip with the #1107
+    Phase-2 cutover. This mechanism readied the migration for that flip.
 - **G5 — determinism/repro:** two-build byte-identity of the spine
   table on a fixed corpus; ablation bench green in CI.
   - **DONE.** `tests/test_temporal_spine_repro.py` pins both halves in the

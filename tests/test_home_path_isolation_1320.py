@@ -293,26 +293,33 @@ def test_maybe_migrate_to_uv_honours_a_patched_sentinel(
     assert "sentinel exists" in result.reason
 
 
-def test_maybe_backfill_spine_honours_a_patched_sentinel(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_maybe_backfill_spine_uses_per_store_marker_not_home_sentinel(
+    tmp_path: Path,
 ) -> None:
-    """The one-shot spine sentinel must never be read from the real home.
+    """#2003 replaced the per-host `~/.aelfrice/spine-backfilled` sentinel
+    with a per-store `schema_meta` marker, so `maybe_backfill_temporal_spine`
+    never reads or writes under the user's home directory."""
+    from aelfrice.store import MemoryStore
 
-    A bound default let the suite create `~/.aelfrice/spine-backfilled` on
-    contributor machines, permanently suppressing the #1064-G4 backfill —
-    silently, because the documented reversal is `aelf spine clear`, not
-    deleting the file.
-    """
-    pinned = tmp_path / "spine-backfilled"
-    pinned.touch()
-    monkeypatch.setattr(temporal_spine, "SPINE_BACKFILLED_SENTINEL", pinned)
-
-    result = temporal_spine.maybe_backfill_temporal_spine(
-        store=None,  # pyright: ignore[reportArgumentType] — never dereferenced
+    assert not hasattr(temporal_spine, "SPINE_BACKFILLED_SENTINEL")
+    real_sentinel = REAL_HOME / ".aelfrice" / "spine-backfilled"
+    real_before = real_sentinel.read_bytes() if real_sentinel.exists() else None
+    sandbox_sentinel = Path.home() / ".aelfrice" / "spine-backfilled"
+    sandbox_before = (
+        sandbox_sentinel.read_bytes() if sandbox_sentinel.exists() else None
     )
 
+    store = MemoryStore(str(tmp_path / "isolated.db"))
+    try:
+        result = temporal_spine.maybe_backfill_temporal_spine(store)
+    finally:
+        store.close()
+
     assert result.ran is False
-    assert "sentinel exists" in result.reason
+    assert (real_sentinel.read_bytes() if real_sentinel.exists() else None) == real_before
+    assert (
+        sandbox_sentinel.read_bytes() if sandbox_sentinel.exists() else None
+    ) == sandbox_before
 
 
 # ---------------------------------------------------------------------------

@@ -212,15 +212,13 @@ def test_a071_opt_out_sync(ps: PlantedStore) -> None:
     assert r.detail == {"host:claude": 1}
 
 
-# --- A075 spine backfill sentinel ------------------------------------------
+# --- A075 spine backfill marker --------------------------------------------
 
 
 def test_a075_spine_backfill_sentinel(ps: PlantedStore) -> None:
-    from aelfrice import temporal_spine
     from aelfrice.models import INGEST_SOURCE_TRANSCRIPT
+    from aelfrice.temporal_spine import SCHEMA_META_TEMPORAL_SPINE_BACKFILL
 
-    sentinel(ps, "spine-backfilled").unlink()
-    assert run(ps, "A075").status == "silent"
     store = ps.open()
     for t in ("First step of the session.", "Second step of the session.",
               "Third step of the session."):
@@ -232,8 +230,14 @@ def test_a075_spine_backfill_sentinel(ps: PlantedStore) -> None:
             ts="2026-01-01T00:00:00Z",
             derived_belief_ids=[bid],
         )
-    res = temporal_spine.maybe_backfill_temporal_spine(store)
-    assert (res.ran, res.n_edges) == (True, 2)
+    store._conn.execute(  # pyright: ignore[reportPrivateUsage]
+        "DELETE FROM schema_meta WHERE key = ?",
+        (SCHEMA_META_TEMPORAL_SPINE_BACKFILL,),
+    )
+    store._conn.commit()  # pyright: ignore[reportPrivateUsage]
+    assert run(ps, "A075").status == "silent"
+    # Opening writable auto-backfills the unmarked store once and sets the marker.
+    ps.open()
     r = run(ps, "A075")
     assert r.status == "fired" and r.count == 1
     c = ps.ctx()
@@ -248,10 +252,10 @@ def test_a075_spine_backfill_sentinel(ps: PlantedStore) -> None:
 
 def test_setup_fires_the_setup_traces(ps: PlantedStore, monkeypatch: pytest.MonkeyPatch) -> None:
     from aelfrice.models import INGEST_SOURCE_TRANSCRIPT
+    from aelfrice.temporal_spine import SCHEMA_META_TEMPORAL_SPINE_BACKFILL
 
     stub_uv(ps.root, monkeypatch)
     sentinel(ps, "migrated-to-uv").unlink()
-    sentinel(ps, "spine-backfilled").unlink()
     store = ps.open()
     for t in ("First step of the session.", "Second step of the session."):
         bid = ps.belief(t, session_id="s1")
@@ -262,6 +266,11 @@ def test_setup_fires_the_setup_traces(ps: PlantedStore, monkeypatch: pytest.Monk
             ts="2026-01-01T00:00:00Z",
             derived_belief_ids=[bid],
         )
+    store._conn.execute(  # pyright: ignore[reportPrivateUsage]
+        "DELETE FROM schema_meta WHERE key = ?",
+        (SCHEMA_META_TEMPORAL_SPINE_BACKFILL,),
+    )
+    store._conn.commit()  # pyright: ignore[reportPrivateUsage]
     assert ps.cli("setup", "--scope", "user", "--no-commit-ingest", "--migrate-to-uv") == 0
     assert run(ps, "A064").status == "fired"
     assert run(ps, "A075").status == "fired"

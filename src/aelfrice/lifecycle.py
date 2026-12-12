@@ -1070,7 +1070,7 @@ def artifact_paths(
 
 _DOTDIR_INSTALL_STATE: Final[tuple[str, ...]] = (
     "llm-classify-consented",      # consent file of the removed API-key classifier
-    "spine-backfilled",            # temporal_spine.SPINE_BACKFILLED_SENTINEL
+    "spine-backfilled",            # legacy per-host sentinel removed in #2003
     "installed-manifest-version",  # auto_install.STAMP_PATH
     "migrated-to-uv",              # MIGRATED_TO_UV_SENTINEL (this module)
     "mcp-surface-removed",         # mcp_cleanup.MCP_CLEANUP_SENTINEL (#1422)

@@ -36,9 +36,9 @@ belief carries a ``session_id`` and a strictly increasing
 ``created_at`` within its session, so ``backfill_temporal_spine``
 links each consecutive pair with one ``TEMPORAL_NEXT`` edge —
 ``beliefs − sessions`` edges total (the first belief in each chain has
-no predecessor). Bodies embed two ``sess_NNNN_entity_K`` anchors for
-the L2.5 path plus a per-belief condition tail so BM25 differentiates
-the 50 beliefs in a chain.
+no predecessor). Bodies embed two ``Sess<Tag>Ent<Word>`` anchors for
+the L2.5 path plus a session-scoped condition/rank tail so BM25
+differentiates the 50 beliefs in a chain without matching across sessions.
 
 The corpus is not a real-world distribution; it exists to exercise the
 v3.0 default retrieval stack against a store whose size and chain
@@ -120,6 +120,24 @@ _CORPUS_EPOCH: Final[datetime] = datetime(
 # --- Corpus generation ------------------------------------------------------
 
 
+_ENTITY_WORDS: Final[tuple[str, ...]] = ("Alpha", "Bravo", "Charlie", "Delta")
+
+
+def _session_tag(sess: int) -> str:
+    """Four-letter base-26 session tag (supports up to 456,976 sessions).
+
+    Letters-only with no underscores so ``BM25Index.tokenize()`` keeps
+    each ``Sess<Tag>Ent<Word>`` identifier as a single session-scoped
+    token and ``entity_extractor`` matches it as CamelCase for L2.5.
+    """
+    n = sess
+    chars: list[str] = []
+    for _ in range(4):
+        chars.append(chr(ord("a") + (n % 26)))
+        n //= 26
+    return "".join(reversed(chars)).capitalize()
+
+
 def _session_id(sess: int) -> str:
     return f"sess_{sess:04d}"
 
@@ -129,20 +147,19 @@ def _belief_id(sess: int, idx: int) -> str:
 
 
 def _belief_content(sess: int, idx: int) -> str:
-    """Deterministic body with two ``sess_NNNN_entity_K`` anchors + tail.
+    """Deterministic body with two ``Sess<Tag>Ent<Word>`` anchors + tail.
 
-    Shape: ``sess_NNNN_entity_A relates_to sess_NNNN_entity_B under
-    condition_MM; observation rank_MM stable across replays.`` The
-    entities anchor the L2.5 path; the condition / rank tail keeps BM25
-    from collapsing all beliefs in a chain to identical scores so a
-    query resolves to one mid-chain seed.
+    The CamelCase anchors exercise L2.5 without splitting on underscores
+    in ``BM25Index.tokenize()``, and the session-scoped condition/rank
+    tokens keep L1 scoped to the target session instead of saturating
+    budget 1500 across all 10,000 beliefs (#2028).
     """
-    a = idx % 3
-    b = (idx + 1) % 3
+    tag = _session_tag(sess)
+    a = _ENTITY_WORDS[idx % len(_ENTITY_WORDS)]
+    b = _ENTITY_WORDS[(idx + 1) % len(_ENTITY_WORDS)]
     return (
-        f"{_session_id(sess)}_entity_{a} relates_to "
-        f"{_session_id(sess)}_entity_{b} under condition_{idx:02d}; "
-        f"observation rank_{idx} stable across replays."
+        f"Sess{tag}Ent{a} links Sess{tag}Ent{b} under "
+        f"Cond{tag}M{idx:02d}; observation Rank{tag}M{idx} stable."
     )
 
 
@@ -240,11 +257,10 @@ def synth_spine_queries(
 ) -> tuple[str, ...]:
     """Precise queries that resolve to a mid-chain belief per session.
 
-    Each query is shaped ``sess_NNNN_entity_K relates_to condition_MM``
-    — enough to make L1 rank one belief first, whose chained neighbours
-    the spine lane then traverses. Targets are spread across sessions
-    (stride ``sessions // count``) and biased to a mid-chain index so
-    the lane has predecessors *and* successors to reach.
+    Each query is shaped ``Sess<Tag>Ent<Word> Cond<Tag>M<idx>
+    Rank<Tag>M<idx>`` so L2.5 + L1 match only the target session's
+    subset, leaving room in the 1500-token budget for the spine lane
+    to pack chronological neighbours (#2028).
     """
     if count <= 0:
         raise ValueError(f"count must be positive: {count!r}")
@@ -258,9 +274,10 @@ def synth_spine_queries(
     for i in range(count):
         s = (i * stride) % sessions
         idx = (mid + i) % per_session
+        tag = _session_tag(s)
+        word = _ENTITY_WORDS[idx % len(_ENTITY_WORDS)]
         out.append(
-            f"{_session_id(s)}_entity_{idx % 3} relates_to "
-            f"condition_{idx:02d}"
+            f"Sess{tag}Ent{word} Cond{tag}M{idx:02d} Rank{tag}M{idx}"
         )
     return tuple(out)
 
@@ -360,7 +377,7 @@ class LaneFireProbe:
 
     @property
     def fired(self) -> bool:
-        return self.candidates_total > 0
+        return self.candidates_total > 0 and self.survivors_total > 0
 
     def to_dict(self) -> dict[str, object]:
         return {**asdict(self), "fired": self.fired}
@@ -447,7 +464,7 @@ def _git_commit() -> str:
     try:
         out = subprocess.run(
             ["git", "rev-parse", "HEAD"],
-            check=True, capture_output=True, text=True,
+            check=True, capture_output=True, text=True, timeout=10,
         )
         return out.stdout.strip()
     except (FileNotFoundError, subprocess.CalledProcessError):
@@ -572,10 +589,17 @@ def main(argv: Sequence[str] | None = None) -> int:
             file=sys.stderr,
         )
         if not probe.fired:
+            why = (
+                "zero candidates across all queries"
+                if probe.candidates_total == 0
+                else (
+                    f"{probe.candidates_total} candidates but zero packed "
+                    f"survivors at budget {args.budget}"
+                )
+            )
             print(
-                f"[{HARNESS_NAME}] FATAL: spine lane produced zero "
-                f"candidates across all queries — the latency delta would "
-                f"be a vacuous null. Refusing to report.",
+                f"[{HARNESS_NAME}] FATAL: spine lane produced {why} — "
+                f"the latency delta would be a vacuous null. Refusing to report.",
                 file=sys.stderr,
             )
             store.close()

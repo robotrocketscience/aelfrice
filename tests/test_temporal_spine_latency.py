@@ -26,8 +26,10 @@ from benchmarks.temporal_spine_latency import (
     GATE_DELTA_P50_MS,
     GATE_DELTA_P95_MS,
     GATE_MAX_OVER_MEDIAN_RATIO,
+    LaneFireProbe,
     _percentile,
     evaluate_gate,
+    main,
     probe_lane_fires,
     seed_spine_corpus,
     synth_spine_queries,
@@ -121,8 +123,8 @@ def test_synth_queries_shape_and_spread() -> None:
     qs = synth_spine_queries(count=5, sessions=100, per_session=50)
     assert len(qs) == 5
     for q in qs:
-        assert q.startswith("sess_")
-        assert "relates_to" in q and "condition_" in q
+        assert q.startswith("Sess")
+        assert "Ent" in q and "Cond" in q and "Rank" in q
 
 
 def test_synth_queries_validates_input() -> None:
@@ -161,19 +163,21 @@ def test_seed_corpus_edge_count_is_beliefs_minus_sessions() -> None:
             store.close()
 
 
+@pytest.mark.timeout(20)
 def test_lane_actually_fires_on_seeded_corpus() -> None:
-    """The core not-a-null guard: the spine lane must produce candidates.
+    """The core not-a-null guard: the spine lane must produce candidates
+    AND packed survivors at the production budget (1500, l1_limit=50,
+    per_session=50) (#2028).
 
     A latency delta is only meaningful if turning the lane on changes
-    the work done. This proves the seeded corpus + generated queries
-    reach chained beliefs, so the bench's delta is not vacuous.
+    packed retrieval output, not merely pre-pack candidate counts.
     """
     with tempfile.TemporaryDirectory() as td:
         store = MemoryStore(str(Path(td) / "s.sqlite"))
         try:
-            seed_spine_corpus(store, belief_count=100, sessions=5)
+            seed_spine_corpus(store, belief_count=250, sessions=5)
             queries = synth_spine_queries(
-                count=5, sessions=5, per_session=20,
+                count=5, sessions=5, per_session=50,
             )
             probe = probe_lane_fires(
                 store, queries, budget=1500, l1_limit=50,
@@ -181,6 +185,35 @@ def test_lane_actually_fires_on_seeded_corpus() -> None:
             assert probe.queries_total == 5
             assert probe.fired is True
             assert probe.candidates_total > 0
+            assert probe.survivors_total > 0
             assert probe.queries_fired > 0
         finally:
             store.close()
+
+
+@pytest.mark.timeout(20)
+def test_probe_fired_requires_nonzero_survivors(tmp_path: Path) -> None:
+    """#2028: candidates without packed survivors must fail the not-a-null guard."""
+    assert LaneFireProbe(
+        queries_fired=1, queries_total=1, candidates_total=5, survivors_total=0,
+    ).fired is False
+    assert LaneFireProbe(
+        queries_fired=1, queries_total=1, candidates_total=0, survivors_total=1,
+    ).fired is False
+    assert LaneFireProbe(
+        queries_fired=1, queries_total=1, candidates_total=5, survivors_total=2,
+    ).fired is True
+
+    out = tmp_path / "out.json"
+    rc = main([
+        "--beliefs", "100",
+        "--sessions", "5",
+        "--queries", "3",
+        "--budget", "50",
+        "--l1-limit", "50",
+        "--iterations", "1",
+        "--warmup", "0",
+        "--output", str(out),
+    ])
+    assert rc == 2
+    assert not out.exists()

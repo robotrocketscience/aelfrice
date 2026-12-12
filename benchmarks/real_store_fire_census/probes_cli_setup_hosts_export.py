@@ -24,9 +24,11 @@ Traces, from the code under src/aelfrice:
         list of ~/.aelfrice/opt-out-hooks.json (aelf setup --no-X only).
         The `opt_out_hosts` key is also written by setup --host codex and
         by uninstall.
-  A075  temporal_spine.maybe_backfill_temporal_spine (called from aelf
-        setup): ~/.aelfrice/spine-backfilled. Its edges have the ingest
-        writer's exact shape, and `aelf spine backfill` writes no sentinel.
+  A075  temporal_spine.maybe_backfill_temporal_spine (called on first
+        writable MemoryStore open and from aelf setup): per-store
+        schema_meta marker `temporal_spine_backfill_complete`. Its edges
+        have the ingest writer's exact shape, and `aelf spine clear` sets
+        the marker so a cleared spine is not rebuilt automatically.
 """
 from __future__ import annotations
 
@@ -90,6 +92,20 @@ def _sentinel(name: str, note: str = "") -> Callable[[cc.Ctx], cc.Result]:
         return cc.from_count(1 if ctx.global_file(name).is_file() else 0, note=note)
     fn.__name__ = "sentinel_" + name.replace("-", "_").replace(".", "_")
     return fn
+
+
+def _a075(ctx: cc.Ctx) -> cc.Result:
+    if not ctx.table_exists("schema_meta"):
+        return cc.silent(0, note="no schema_meta table")
+    n = ctx.count(
+        "SELECT COUNT(*) FROM schema_meta WHERE key = ? "
+        "AND (value LIKE 'backfilled:%' OR value LIKE 'cleared:%')",
+        ("temporal_spine_backfill_complete",),
+    )
+    return cc.from_count(
+        n,
+        note="per-store schema_meta marker set by writable open, setup, or spine clear",
+    )
 
 
 def _a065(ctx: cc.Ctx) -> cc.Result:
@@ -218,11 +234,8 @@ PROBES: list[cc.Probe] = [
        "commands land under the host commands dir, outside any store or global dir"),
     _U("A074", "Statusline install at setup",
        "statusLine entry lives in host settings.json outside any store"),
-    cc.Probe("A075", "Temporal-spine auto-backfill at setup and aelf spine backfill/clear",
-             "global-log",
-             _sentinel("spine-backfilled",
-                       note="sentinel marks the setup auto-backfill only; manual spine "
-                            "backfill edges match the ingest writer")),
+    cc.Probe("A075", "Temporal-spine auto-backfill at open/setup and aelf spine backfill/clear",
+             "store", _a075),
     _U("A076", "upgrade-cmd advisory upgrade",
        "prints the upgrade command; check mode refreshes update_check.json under HOME .cache"),
 ]
