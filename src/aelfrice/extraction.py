@@ -318,3 +318,9 @@ def extract_sentences(text: str) -> list[str]:
     space.
     """
     return [form.holed for form in sentence_forms(text)]
+
+
+KNOWN_CREDENTIAL_RE = _KNOWN_CREDENTIAL_RE
+LONG_TOKEN_RE = _LONG_TOKEN_RE
+RANDOM_MIN_BITS = _RANDOM_MIN_BITS
+bits_per_char = _bits_per_char

@@ -407,6 +407,11 @@ HIDDEN_SUBCOMMANDS = frozenset({
     # beliefs with second-label verification. Hidden: a maintenance and
     # relabeling surface, like `core-gate` and `spine`, not a daily verb.
     "backfill",
+    # `scrub` (#1878) audits and redacts/purges credential-shaped text
+    # from the SQLite store and companion logs. Hidden: a store-hygiene
+    # maintenance CLI command, like `migrate`/`store`/`backfill`, not a
+    # daily slash-command verb.
+    "scrub",
 })
 
 

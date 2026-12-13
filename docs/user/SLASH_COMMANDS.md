@@ -6,7 +6,7 @@ The set tracks the release history: the v1.2.0 CLI consolidation, the v1.4.0 `re
 
 The slash files cover the everyday user-facing surface, plus a few operator workflows where one keystroke matters (`/aelf:uninstall`, `/aelf:upgrade`). The hidden subcommands without a slash command are `backfill`, `bench`, `cadence-score`, `clamp-ghosts`, `context`, `core-gate`, `demote`, `export-canvas`, `feedback`, `gate`, `health`, `ingest-transcript`, `label`, `project-warm`, `regime`, `resolve`, `session-delta`, `spine`, `stats`, `statusline`, `store`, `unsetup`, `upgrade-cmd`, and `validate`. Those subcommands and the per-hook entry points stay callable from the CLI for scripting and backward compatibility, and neither group appears as a slash command.
 
-The visible CLI verbs `export-obsidian`, `migrate`, `reconcile-claude-memory`, `scan-derivation`, and `sweep-feedback` are also CLI-only. They are operator and scripting flows, not a per-turn agent surface.
+The visible CLI verbs `export-obsidian`, `migrate`, `reconcile-claude-memory`, `scan-derivation`, `scrub`, and `sweep-feedback` are also CLI-only. They are operator and scripting flows, not a per-turn agent surface.
 
 `aelf setup` installs all the slash-command files into `~/.claude/commands/aelf/`, and it prunes any stale file that a rename left behind, such as `stats.md` after the v1.2.0 rename to `status.md`. To keep the set current after an upgrade, run `aelf setup` again. Nothing else is needed.
 

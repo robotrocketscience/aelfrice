@@ -29,7 +29,7 @@ def test_desired_set_covers_portable_events() -> None:
     events = set(desired_codex_hooks().keys())
     assert events == {
         "UserPromptSubmit", "Stop", "PreCompact", "PostCompact",
-        "SessionStart", "PreToolUse", "PostToolUse",
+        "SessionStart", "PreToolUse",
     }
 
 
@@ -37,21 +37,19 @@ def test_tool_hooks_match_bash_only() -> None:
     """#1055: Codex canonicalizes shell commands to tool_name "Bash";
     Grep/Glob tools do not exist there and must not be matched."""
     desired = desired_codex_hooks()
-    for event in ("PreToolUse", "PostToolUse"):
-        for group in desired[event]:
-            assert group["matcher"] == "Bash"
+    for group in desired["PreToolUse"]:
+        assert group["matcher"] == "Bash"
     pre_cmds = [
         h["command"] for g in desired["PreToolUse"] for h in g["hooks"]
     ]
     assert any("aelf-search-tool-hook" in c for c in pre_cmds)
     assert any("aelf-pre-issue-hook" in c for c in pre_cmds)
-    post_cmds = [
-        h["command"] for g in desired["PostToolUse"] for h in g["hooks"]
-    ]
-    assert any("aelf-commit-ingest" in c for c in post_cmds)
+    # #1907: commit ingest moved to the git post-commit hook; PostToolUse
+    # is no longer installed in Codex hooks.json.
+    assert "PostToolUse" not in desired
     # The Claude-memory mirror is host-specific and must stay out.
-    all_cmds = pre_cmds + post_cmds
-    assert not any("claude-memory-mirror" in c for c in all_cmds)
+    assert not any("claude-memory-mirror" in c for c in pre_cmds)
+    assert not any("aelf-commit-ingest" in c for c in pre_cmds)
 
 
 def test_session_start_matcher_includes_compact() -> None:

@@ -238,7 +238,7 @@ def test_doctor_accepts_the_new_fields(tmp_path: Path) -> None:
     install_codex_skills(tmp_path / "skills")
     rc, out = _doctor(codex_dir, tmp_path / "skills")
     assert rc == 0, out
-    assert "aelfrice_handlers=10" in out
+    assert "aelfrice_handlers=9" in out
 
 
 @pytest.mark.timeout(60)
@@ -1365,8 +1365,8 @@ def test_doctor_says_nothing_about_an_unrelated_group_matcher(
         # reads a regex there only when each branch is `^name$`.
         ("PreToolUse", "^Ba"),
         ("PreToolUse", "^Web"),
-        ("PostToolUse", "Web.*"),
-        ("PostToolUse", "^Bash$|Read"),
+        ("PreToolUse", "Web.*"),
+        ("PreToolUse", "^Bash$|Read"),
     ],
 )
 def test_doctor_counts_no_run_under_a_tool_matcher_it_does_not_read(
@@ -1551,7 +1551,6 @@ def test_doctor_reads_the_compaction_trigger_matcher(
     [
         # `.*` matches every tool name, so the copy runs beside setup's.
         ("PreToolUse", ".*"),
-        ("PostToolUse", ".*"),
         # Codex ignores a matcher on Stop.
         ("Stop", "never"),
         ("Stop", "(?=x)"),
@@ -1574,12 +1573,12 @@ def test_doctor_counts_every_handler_where_every_fire_runs_it(
 # `Write` and `Edit`, and `spawn_agent` is also `Agent`.
 _TOOL_MATCHERS = {
     "WebSearch": ("PreToolUse", ["WebSearch"], 0),
-    "Write": ("PostToolUse", ["Write"], 0),
+    "Write": ("PreToolUse", ["Write"], 0),
     "Write and WebSearch": ("PreToolUse", ["Write", "WebSearch"], 0),
     "Bash|WebSearch": ("PreToolUse", ["Bash|WebSearch"], 2),
-    "Bash": ("PostToolUse", ["Bash"], 2),
+    "Bash": ("PreToolUse", ["Bash"], 2),
     "Write and Edit": ("PreToolUse", ["Write", "Edit"], 2),
-    "Write and apply_patch": ("PostToolUse", ["Write", "apply_patch"], 2),
+    "Write and apply_patch": ("PreToolUse", ["Write", "apply_patch"], 2),
     "Agent and spawn_agent": ("PreToolUse", ["Agent", "spawn_agent"], 2),
     "Edit|Agent and spawn_agent": (
         "PreToolUse", ["Edit|Agent", "spawn_agent"], 2,

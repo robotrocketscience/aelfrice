@@ -1907,6 +1907,28 @@
         "old": "        if is_reinject_locks_enabled(start=start_dir):",
         "new": "        if False:"
       }
+    },
+    {
+      "id": "L95-feat-cred-scrub-1878",
+      "source": "CHANGELOG/unreleased/feat-cred-scrub-and-codex-postcommit-1878-1907.md",
+      "claim": "Aelf scrub scans a store and its companion JSONL logs by fixed credential shapes (plus opt-in high-entropy tokens), prints only counts by shape and target, refuses when another process holds the store, and on --apply deletes matched beliefs and redacts remaining rows and logs before rebuilding FTS5 and vacuuming (#1878).",
+      "test": "tests/test_scrub_1878.py::test_scrub_dry_run_vs_apply_and_byte_search",
+      "mutant": {
+        "file": "src/aelfrice/scrub.py",
+        "old": "    if apply:\n        if locked_count > 0 and not force:",
+        "new": "    if False:\n        if locked_count > 0 and not force:"
+      }
+    },
+    {
+      "id": "L96-feat-codex-postcommit-1907",
+      "source": "CHANGELOG/unreleased/feat-cred-scrub-and-codex-postcommit-1878-1907.md",
+      "claim": "Aelf setup --host codex installs the per-repository git post-commit block and strips any legacy PostToolUse aelf-commit-ingest entry from hooks.json while unsetup keeps a shared post-commit block until the other host unsets and doctor --host codex flags leftover PostToolUse commit-ingest handlers as stale (#1907).",
+      "test": "tests/test_codex_post_commit_1907.py::test_shared_post_commit_block_survives_until_last_host_unsets",
+      "mutant": {
+        "file": "src/aelfrice/cli.py",
+        "old": "    keep_for_claude = want_commit_ingest and _claude_host_has_any_hooks()",
+        "new": "    keep_for_claude = False"
+      }
     }
   ],
   "non_claims": [

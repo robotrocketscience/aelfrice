@@ -432,7 +432,7 @@ def test_claude_setup_clears_the_claude_opt_out(sandbox: Sandbox) -> None:
 _HOOKS_FILE = "<TMP>/userhome/.codex/hooks.json"
 _SKILLS_DIR = "<TMP>/userhome/.agents/skills"
 _CODEX_EVENTS = (
-    "PostCompact, PostToolUse, PreCompact, PreToolUse, SessionStart, Stop, "
+    "PostCompact, PreCompact, PreToolUse, SessionStart, Stop, "
     "UserPromptSubmit"
 )
 
@@ -482,9 +482,6 @@ _CODEX_HOOKS = {
                 ],
             },
         ],
-        "PostToolUse": [
-            {"matcher": "Bash", "hooks": [_codex_handler("aelf-commit-ingest")]},
-        ],
     },
 }
 
@@ -499,6 +496,7 @@ def _codex_setup_lines() -> list[str]:
         "  next: The Codex `hooks` feature is stable and enabled by default; "
         "no action is needed unless you disabled it ([features].hooks = "
         "false in config.toml).",
+        "commit-ingest git hook not installed (AELF_NO_GIT_HOOK_INSTALL=1)",
         f"installed {len(_skill_names())} Codex skill(s) in {_SKILLS_DIR}: "
         "invoke as $" + ", $".join(_skill_names()),
         "  note: opted the claude host out of auto-install (#1053) — aelf "
@@ -539,12 +537,12 @@ def test_codex_doctor_reports_the_pinned_lines(sandbox: Sandbox) -> None:
     assert rc == 0
     assert lines == [
         "[i] codex home: <TMP>/userhome/.codex",
-        "[ok] codex hooks.json: present=True valid=True aelfrice_handlers=10",
+        "[ok] codex hooks.json: present=True valid=True aelfrice_handlers=9",
         "[i] codex `hooks` feature: unknown; approved [hooks.state] entries: "
         "0 (all hooks on this host, not only aelfrice)",
         f"[i] codex skills ($aelf-*): {len(_skill_names())} installed "
         f"(0 orphaned) in {_SKILLS_DIR}",
-        "[warn] 10 aelfrice handler(s) configured but no approved "
+        "[warn] 9 aelfrice handler(s) configured but no approved "
         "[hooks.state] entries exist — unapproved hooks are silently "
         "skipped; run /hooks in a Codex session to approve them",
     ]

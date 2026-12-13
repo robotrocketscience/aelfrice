@@ -1102,6 +1102,22 @@ def uninstall_commit_ingest_git_hook(repo: Path) -> GitHookResult:
     return GitHookResult(path=path, status="removed")
 
 
+def commit_ingest_git_hook_path(repo: Path) -> Path | None:
+    """Return `repo`'s `post-commit` path when it holds aelfrice's block, else None."""
+    hooks = _git_hooks_dir(repo)
+    if hooks is None:
+        return None
+    path = hooks / GIT_HOOK_NAME
+    if not path.exists() or path.is_symlink():
+        return None
+    try:
+        text = path.read_bytes().decode("utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+    _, block = _split_git_hook_block(text)
+    return path if block is not None else None
+
+
 def _nearest_existing_ancestor(path: Path) -> Path | None:
     curr = path
     while True:

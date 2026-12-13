@@ -583,6 +583,9 @@ _FEEDBACK_WRITERS: dict[tuple[str, str], tuple[str, ...]] = {
     ("review.py", "apply_decisions"): (
         "audit: review:lock, 0",
     ),
+    ("scrub.py", "_apply_sql_scrubs"): (
+        "person: user_deleted / user_deleted_force, negative",
+    ),
     ("sentiment_feedback.py", "apply_sentiment_to_pending"): (
         "automatic: sentiment_inferred",
     ),

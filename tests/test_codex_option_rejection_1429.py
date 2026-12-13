@@ -40,13 +40,14 @@ from aelfrice.host_codex import _bundled_codex_skills
 # Measured from the parser on 2026-09-17: setup rejected 18 options and
 # unsetup 14, matching the counts the issue reports. On main with
 # --claude-memory-mirror and --migrate-to-uv / --lock-guard-edit, plus
-# --status-message accepted on Codex (#1812), and --subagent-stop (#1964)
-# rejected on Codex, setup rejects 20 and unsetup rejects 16. The sets
-# themselves are always derived below,
-# never hard-coded, so an option added to either parser is covered by
-# the gate the moment it is registered; these two numbers exist so that
-# a *silent* change in the population is visible in a diff.
-_EXPECTED_INAPPLICABLE_COUNTS: dict[str, int] = {"setup": 20, "unsetup": 16}
+# --status-message accepted on Codex (#1812), --subagent-stop (#1964)
+# rejected on Codex, and --commit-ingest / --no-commit-ingest accepted
+# on Codex setup/unsetup (#1907), setup rejects 19 and unsetup rejects 15.
+# The sets themselves are always derived below, never hard-coded, so an
+# option added to either parser is covered by the gate the moment it is
+# registered; these two numbers exist so that a *silent* change in the
+# population is visible in a diff.
+_EXPECTED_INAPPLICABLE_COUNTS: dict[str, int] = {"setup": 19, "unsetup": 15}
 
 
 def _sample_value(action: argparse.Action) -> str | None:
@@ -236,9 +237,9 @@ def test_applicable_dests_are_the_ones_the_codex_path_reads() -> None:
     assert 'getattr(args, "force"' in setup_src
     assert 'getattr(args, "codex_skills"' in setup_src
     assert 'getattr(args, "status_message"' in setup_src
-    # unsetup reads nothing off the namespace at all.
+    assert 'getattr(args, "commit_ingest"' in setup_src
     unsetup_src = inspect.getsource(_cmd_unsetup_codex)
-    assert re.search(r"^\s+_ = args$", unsetup_src, re.M)
+    assert 'getattr(args, "commit_ingest"' in unsetup_src
 
 
 # --- refusal ---------------------------------------------------------------
@@ -341,6 +342,8 @@ def test_omission_control_setup_then_unsetup_exit_0(
         ["--codex-skills"],
         ["--no-codex-skills"],
         ["--status-message", "aelfrice"],
+        ["--commit-ingest"],
+        ["--no-commit-ingest"],
     ],
 )
 def test_applicable_options_are_still_accepted(

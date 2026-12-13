@@ -215,7 +215,6 @@ class TestCodexSetup:
                 setup.resolve_stop_hook_command("user"),
                 setup.resolve_search_tool_bash_command("user"),
                 setup.resolve_pre_issue_guard_command("user"),
-                setup.resolve_commit_ingest_command("user"),
             },
         )
 

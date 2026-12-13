@@ -34,12 +34,15 @@ rest. `--rebuilder` adds the opt-in `PreCompact` bookkeeping entry. Run
 `aelf setup --help` for the full claude-host flag list.
 
 On the `codex` host, `aelf setup --host codex` accepts only `--force`,
-`--codex-skills` / `--no-codex-skills`, and `--status-message TEXT`,
-which writes TEXT as the Codex `statusMessage` of the retrieval,
-SessionStart, and stop handlers (#1812). It reads none of the other
-claude-host flags above, so it refuses any of them with exit 2 and
-changes nothing (#1429). `aelf unsetup --host codex` accepts no flag but
-`--host`. Pass no other options to either command on this host.
+`--codex-skills` / `--no-codex-skills`, `--status-message TEXT`, which
+writes TEXT as the Codex `statusMessage` of the retrieval, SessionStart,
+and stop handlers (#1812), and `--commit-ingest` / `--no-commit-ingest`,
+which controls the per-repository git `post-commit` commit-ingest hook
+block (#1907). It reads none of the other claude-host flags above, so it
+refuses any of them with exit 2 and changes nothing (#1429). `aelf unsetup
+--host codex` accepts only `--host` and `--commit-ingest` /
+`--no-commit-ingest`. Pass no other options to either command on this
+host.
 </objective>
 
 <process>

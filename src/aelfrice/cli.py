@@ -161,6 +161,7 @@ from aelfrice.setup import (
     AGENT_CONTEXT_SCRIPT_NAME,
     CLAUDE_MEMORY_MIRROR_SCRIPT_NAME,
     clean_dangling_shims,
+    commit_ingest_git_hook_path,
     COMMIT_INGEST_SCRIPT_NAME,
     default_settings_path,
     detect_default_scope,
@@ -5479,6 +5480,97 @@ def _cmd_delete(args: argparse.Namespace, out: object) -> int:
     return 0
 
 
+def _cmd_scrub(args: argparse.Namespace, out: object) -> int:
+    """Find and remove credential-shaped text from a store (#1878)."""
+    import sqlite3
+    from dataclasses import asdict
+
+    from aelfrice.scrub import (
+        LockedBeliefsRequireForceError,
+        StoreBusyError,
+        scrub_store,
+    )
+
+    if getattr(args, "user_scope", False):
+        if _user_store_is_repo_store():
+            print(_user_scope_conflict_message("scrub"), file=sys.stderr)
+            return 1
+        target_path = user_db_path()
+    else:
+        target_path = db_path()
+
+    try:
+        report = scrub_store(
+            target_path,
+            apply=bool(getattr(args, "apply", False)),
+            include_high_entropy=bool(getattr(args, "high_entropy", False)),
+            force=bool(getattr(args, "force", False)),
+        )
+    except (LockedBeliefsRequireForceError, StoreBusyError) as exc:
+        print(f"aelf scrub: {exc}", file=sys.stderr)
+        return 1
+    except (sqlite3.Error, OSError) as exc:
+        print(f"aelf scrub: {exc}", file=sys.stderr)
+        return 1
+
+    if getattr(args, "json", False):
+        print(json.dumps(asdict(report), indent=2), file=out)  # type: ignore[arg-type]
+        return 0
+
+    mode = "dry-run" if report.dry_run else "applied"
+    print(f"scrub ({mode}): {report.store_path}", file=out)  # type: ignore[arg-type]
+    if not report.store_exists and report.total_matches == 0:
+        print("no store exists at this path; nothing to scrub", file=out)  # type: ignore[arg-type]
+    elif report.total_matches == 0:
+        print("no credential-shaped text found", file=out)  # type: ignore[arg-type]
+    else:
+        belief_detail = (
+            f" ({report.matched_beliefs} belief(s), {report.locked_beliefs} locked)"
+            if report.matched_beliefs
+            else ""
+        )
+        print(
+            f"matches: {report.total_matches} total{belief_detail}",
+            file=out,  # type: ignore[arg-type]
+        )
+        print("by shape:", file=out)  # type: ignore[arg-type]
+        for shape, count in report.by_shape.items():
+            print(f"  {shape}: {count}", file=out)  # type: ignore[arg-type]
+        print("by target:", file=out)  # type: ignore[arg-type]
+        for target, count in report.by_target.items():
+            print(f"  {target}: {count}", file=out)  # type: ignore[arg-type]
+        if report.dry_run and report.locked_beliefs > 0:
+            print(
+                f"note: {report.locked_beliefs} matching belief(s) are locked "
+                "(lock_level=user); --apply requires --force to delete them",
+                file=out,  # type: ignore[arg-type]
+            )
+        if report.dry_run:
+            print(
+                "dry-run only; re-run with --apply to remove matched text",
+                file=out,  # type: ignore[arg-type]
+            )
+    if report.backups_found:
+        print(
+            "existing backups beside the store (not touched by scrub):",
+            file=out,  # type: ignore[arg-type]
+        )
+        for bak in report.backups_found:
+            print(f"  {bak}", file=out)  # type: ignore[arg-type]
+        print(
+            "note: backups may still contain removed secrets; inspect, "
+            "re-scrub a copy, or securely delete them separately.",
+            file=out,  # type: ignore[arg-type]
+        )
+    if report.total_matches > 0 or report.backups_found:
+        print(
+            "note: removing text from the store does not revoke exposed "
+            "credentials — rotate any exposed credentials at their provider first.",
+            file=out,  # type: ignore[arg-type]
+        )
+    return 0
+
+
 def _cmd_retire(args: argparse.Namespace, out: object) -> int:
     """Soft-delete (retire) a belief — reversible via `aelf restore` (#1081).
 
@@ -6610,27 +6702,8 @@ def _maybe_reconcile_claude_memory_at_setup() -> None:
         )
 
 
-def _setup_commit_ingest_git_hook(
-    scope: SettingsScope, settings_path: Path, out: object,
-) -> None:
-    """Install commit ingest as this repository's git `post-commit` hook,
-    and drop the PostToolUse entry it replaces (#1698).
-
-    The old entry is removed from both the user and the project settings
-    file, not just this run's scope: one left in the other scope would
-    keep firing beside the git hook under a different session key.
-    """
-    settings_paths = {settings_path, default_settings_path("user"),
-                      default_settings_path("project")}
-    for sp in sorted(settings_paths):
-        old = uninstall_commit_ingest_hook(
-            sp, command_basename=COMMIT_INGEST_SCRIPT_NAME,
-        )
-        if old.removed:
-            print(
-                f"removed the old commit-ingest PostToolUse entry from {old.path}",
-                file=out,  # type: ignore[arg-type]
-            )
+def _install_commit_ingest_git_hook_only(scope: SettingsScope, out: object) -> None:
+    """Install commit ingest as this repository's git `post-commit` hook (#1698, #1907)."""
     if os.environ.get("AELF_NO_GIT_HOOK_INSTALL") == "1":
         # The test suite runs inside a real checkout whose hooks directory
         # every worktree shares; it sets this so setup can't write there.
@@ -6667,6 +6740,30 @@ def _setup_commit_ingest_git_hook(
         ),
     }
     print(messages[gh.status], file=out)  # type: ignore[arg-type]
+
+
+def _setup_commit_ingest_git_hook(
+    scope: SettingsScope, settings_path: Path, out: object,
+) -> None:
+    """Install commit ingest as this repository's git `post-commit` hook,
+    and drop the PostToolUse entry it replaces (#1698).
+
+    The old entry is removed from both the user and the project settings
+    file, not just this run's scope: one left in the other scope would
+    keep firing beside the git hook under a different session key.
+    """
+    settings_paths = {settings_path, default_settings_path("user"),
+                      default_settings_path("project")}
+    for sp in sorted(settings_paths):
+        old = uninstall_commit_ingest_hook(
+            sp, command_basename=COMMIT_INGEST_SCRIPT_NAME,
+        )
+        if old.removed:
+            print(
+                f"removed the old commit-ingest PostToolUse entry from {old.path}",
+                file=out,  # type: ignore[arg-type]
+            )
+    _install_commit_ingest_git_hook_only(scope, out)
 
 
 def _unsetup_commit_ingest_git_hook(out: object) -> bool:
@@ -7764,6 +7861,21 @@ def _print_setup_jsonl_history_hint(out: object) -> None:
     )
 
 
+def _claude_host_has_any_hooks() -> bool:
+    """True iff Claude user or project settings wire any aelfrice hook (#1907)."""
+    from aelfrice.host_codex import claude_host_has_aelfrice_hooks
+    from aelfrice.setup import USER_SETTINGS_PATH, SetupInputError
+
+    paths = {USER_SETTINGS_PATH, default_settings_path("project")}
+    for sp in sorted(paths):
+        try:
+            if claude_host_has_aelfrice_hooks(sp):
+                return True
+        except (SetupInputError, OSError):
+            continue
+    return False
+
+
 def _cmd_setup_codex(
     args: argparse.Namespace,
     out: object,
@@ -7813,6 +7925,17 @@ def _cmd_setup_codex(
     except SetupInputError as exc:
         print(_doctor_text(f"setup --host codex: {exc}"), file=sys.stderr)
         return 1
+    want_commit_ingest = bool(getattr(args, "commit_ingest", True))
+    if (
+        want_commit_ingest
+        and os.environ.get("AELF_NO_GIT_HOOK_INSTALL") != "1"
+    ):
+        git_err = preflight_commit_ingest_git_hook_install(
+            Path.cwd(), command=resolve_commit_ingest_command("user"),
+        )
+        if git_err is not None:
+            print(_doctor_text(f"setup --host codex: {git_err}"), file=sys.stderr)
+            return 1
     result = install_codex_hooks(
         target,
         scope="user",
@@ -7832,6 +7955,8 @@ def _cmd_setup_codex(
     )
     for line in result.guidance:
         print(_doctor_text(f"  next: {line}"), file=out)  # type: ignore[arg-type]
+    if want_commit_ingest:
+        _install_commit_ingest_git_hook_only("user", out)
 
     # Codex skills: the `$aelf-*` port of the `/aelf:*` slash commands.
     if getattr(args, "codex_skills", True):
@@ -7947,7 +8072,17 @@ def _cmd_unsetup_codex(
         remove_codex_hooks,
     )
 
-    _ = args
+    want_commit_ingest = bool(getattr(args, "commit_ingest", True))
+    keep_for_claude = want_commit_ingest and _claude_host_has_any_hooks()
+    if (
+        want_commit_ingest
+        and not keep_for_claude
+        and os.environ.get("AELF_NO_GIT_HOOK_INSTALL") != "1"
+    ):
+        git_err = preflight_commit_ingest_git_hook_uninstall(Path.cwd())
+        if git_err is not None:
+            print(_doctor_text(f"unsetup --host codex: {git_err}"), file=sys.stderr)
+            return 1
     try:
         target = hooks_path if hooks_path is not None else codex_hooks_path()
     except CodexHomeError as exc:
@@ -7972,6 +8107,19 @@ def _cmd_unsetup_codex(
             ),
             file=out,  # type: ignore[arg-type]
         )
+    if keep_for_claude:
+        if os.environ.get("AELF_NO_GIT_HOOK_INSTALL") != "1":
+            kept_path = commit_ingest_git_hook_path(Path.cwd())
+            if kept_path is not None:
+                print(
+                    _doctor_text(
+                        f"kept the commit-ingest block in {kept_path} "
+                        "(Claude host still has aelfrice hooks installed)"
+                    ),
+                    file=out,  # type: ignore[arg-type]
+                )
+    elif want_commit_ingest:
+        _unsetup_commit_ingest_git_hook(out)
 
     from aelfrice.host_codex import remove_codex_skills
 
@@ -8571,12 +8719,16 @@ def _cmd_unsetup_locked(args: argparse.Namespace, out: object) -> int:
 
 def _cmd_unsetup_claude(args: argparse.Namespace, out: object) -> int:
     """`aelf unsetup` for the claude host: settings.json and slash commands."""
+    from aelfrice.host_codex import codex_host_has_aelfrice_hooks
+
     path = _resolve_settings_path(args)
     validate_settings_file(
         path, check_events=_CLAUDE_SETUP_HOOK_EVENTS, check_writable=path.exists(),
     )
+    codex_wired = codex_host_has_aelfrice_hooks()
     if (
         getattr(args, "commit_ingest", True)
+        and not codex_wired
         and os.environ.get("AELF_NO_GIT_HOOK_INSTALL") != "1"
     ):
         git_err = preflight_commit_ingest_git_hook_uninstall(Path.cwd())
@@ -8689,9 +8841,24 @@ def _cmd_unsetup_claude(args: argparse.Namespace, out: object) -> int:
                     f"{'y' if ci_result.removed == 1 else 'ies'} from {ci_result.path}",
                     file=out,  # type: ignore[arg-type]
                 )
-            removed_block = _unsetup_commit_ingest_git_hook(out)
-            if not removed_block and not ci_result.removed:
-                print("no commit-ingest hook to remove", file=out)  # type: ignore[arg-type]
+            if codex_wired:
+                kept_path = (
+                    commit_ingest_git_hook_path(Path.cwd())
+                    if os.environ.get("AELF_NO_GIT_HOOK_INSTALL") != "1"
+                    else None
+                )
+                if kept_path is not None:
+                    print(
+                        f"kept the commit-ingest block in {kept_path} "
+                        "(Codex host still has aelfrice hooks installed)",
+                        file=out,  # type: ignore[arg-type]
+                    )
+                elif not ci_result.removed:
+                    print("no commit-ingest hook to remove", file=out)  # type: ignore[arg-type]
+            else:
+                removed_block = _unsetup_commit_ingest_git_hook(out)
+                if not removed_block and not ci_result.removed:
+                    print("no commit-ingest hook to remove", file=out)  # type: ignore[arg-type]
         if getattr(args, "claude_memory_mirror", True):
             cmm_result = uninstall_claude_memory_mirror_hook(
                 path, command_basename=CLAUDE_MEMORY_MIRROR_SCRIPT_NAME,
@@ -13875,6 +14042,45 @@ def build_parser(*, show_advanced: bool = False) -> argparse.ArgumentParser:
     )
     p_delete.set_defaults(func=_cmd_delete)
 
+    # Credential scrubber (#1878): find and remove credential-shaped text.
+    p_scrub = sub.add_parser(
+        "scrub",
+        help="find and remove credential-shaped text from a store (dry-run by default)",
+    )
+    p_scrub.add_argument(
+        "--apply",
+        action="store_true",
+        default=False,
+        help="remove/redact matched credential shapes (default: dry-run)",
+    )
+    p_scrub.add_argument(
+        "--high-entropy",
+        dest="high_entropy",
+        action="store_true",
+        default=False,
+        help="also match high-entropy random-looking tokens (>= 32 chars, >= 4.5 bits/char)",
+    )
+    p_scrub.add_argument(
+        "--user",
+        dest="user_scope",
+        action="store_true",
+        default=False,
+        help="scrub the user-scope store instead of this repository's store",
+    )
+    p_scrub.add_argument(
+        "--force",
+        action="store_true",
+        default=False,
+        help="allow deletion of matching beliefs with lock_level=user",
+    )
+    p_scrub.add_argument(
+        "--json",
+        action="store_true",
+        default=False,
+        help="emit JSON counts only (never matched values, prefixes, or lengths)",
+    )
+    p_scrub.set_defaults(func=_cmd_scrub)
+
     # Soft-delete (retire) — the reversible sibling of `delete`. Sets
     # valid_to so the belief drops out of retrieval/search but its
     # evidence trail survives; `aelf restore` brings it back (#1081).
@@ -15716,8 +15922,10 @@ _UPDATE_CHECK_SKIP_CMDS: Final[frozenset[str]] = frozenset(
 # with what the caller wanted. Making these options take effect on the
 # Codex host is separate work, and stays gated on a Codex host.
 _CODEX_APPLICABLE_DESTS: Final[dict[str, frozenset[str]]] = {
-    "setup": frozenset({"host", "force", "codex_skills", "status_message"}),
-    "unsetup": frozenset({"host"}),
+    "setup": frozenset({
+        "host", "force", "codex_skills", "status_message", "commit_ingest",
+    }),
+    "unsetup": frozenset({"host", "commit_ingest"}),
 }
 
 _ANTIGRAVITY_APPLICABLE_DESTS: Final[dict[str, frozenset[str]]] = {

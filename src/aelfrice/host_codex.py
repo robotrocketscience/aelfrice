@@ -79,7 +79,6 @@ from aelfrice.setup import (
     json_unreadable_cause,
     load_setup_json,
     lone_surrogate_cause,
-    resolve_commit_ingest_command,
     resolve_hook_command,
     resolve_pre_issue_guard_command,
     resolve_search_tool_bash_command,
@@ -494,7 +493,6 @@ def desired_codex_hooks(
     stop_cmd = resolve_stop_hook_command(scope)
     search_bash_cmd = resolve_search_tool_bash_command(scope)
     pre_issue_cmd = resolve_pre_issue_guard_command(scope)
-    commit_cmd = resolve_commit_ingest_command(scope)
     return {
         "UserPromptSubmit": [
             {"hooks": [
@@ -532,6 +530,8 @@ def desired_codex_hooks(
         # Bash-matcher hooks are host-portable verbatim. The search-tool
         # matcher (Grep|Glob|WebSearch|WebFetch) is omitted — Grep and
         # Glob do not exist on Codex.
+        # #1907: commit ingest runs from the git `post-commit` hook rather
+        # than PostToolUse:Bash, matching the Claude host (#1698).
         "PreToolUse": [
             {
                 "matcher": "Bash",
@@ -543,9 +543,6 @@ def desired_codex_hooks(
                     _handler(pre_issue_cmd),
                 ],
             },
-        ],
-        "PostToolUse": [
-            {"matcher": "Bash", "hooks": [_handler(commit_cmd)]},
         ],
     }
 
@@ -706,6 +703,45 @@ def claude_host_has_aelfrice_hooks(
                 continue
             gd = cast(dict[str, object], group)
             for handler in cast(list[object], gd.get("hooks", []) or []):
+                if any(
+                    key.startswith("aelf-")
+                    for key in _command_keys(handler, windows=windows)
+                ):
+                    return True
+    return False
+
+
+def codex_host_has_aelfrice_hooks(
+    hooks_path: Path | None = None, *, windows: bool | None = None,
+) -> bool:
+    """True iff the Codex-host ``hooks.json`` wires any aelfrice hook (#1907).
+
+    Used by ``aelf unsetup`` (Claude host) to keep a shared git
+    ``post-commit`` commit-ingest block when Codex still has hooks
+    configured. Missing, unreadable, or unparseable configs return False
+    so a broken or unconfigured Codex home never blocks Claude unsetup.
+    """
+    try:
+        target = hooks_path if hooks_path is not None else codex_hooks_path()
+        raw = _preflight_read_hooks_text(target)
+    except (CodexHomeError, OSError, UnicodeDecodeError):
+        return False
+    if raw is None:
+        return False
+    try:
+        parsed = load_setup_json(raw)
+    except (json.JSONDecodeError, RecursionError, ValueError):
+        return False
+    if not isinstance(parsed, dict):
+        return False
+    hooks = cast(dict[str, object], parsed).get("hooks")
+    if not isinstance(hooks, dict):
+        return False
+    for groups in cast(dict[str, object], hooks).values():
+        if not isinstance(groups, list):
+            continue
+        for group in cast(list[object], groups):
+            for handler in _handlers_in(group):
                 if any(
                     key.startswith("aelf-")
                     for key in _command_keys(handler, windows=windows)
@@ -1021,6 +1057,22 @@ def _plan_install(
             if survivor is not None
         ]
         hooks_map[event] = kept + cast(list[object], groups)
+    # #1907: commit ingest moved from PostToolUse:Bash to the git post-commit
+    # hook. Strip any leftover owned handlers (e.g. aelf-commit-ingest) from
+    # PostToolUse on existing hooks.json while preserving foreign handlers.
+    if "PostToolUse" not in desired and isinstance(hooks_map.get("PostToolUse"), list):
+        kept_post = [
+            survivor
+            for survivor in (
+                _without_owned_handlers(g, windows=windows)
+                for g in cast(list[object], hooks_map["PostToolUse"])
+            )
+            if survivor is not None
+        ]
+        if kept_post:
+            hooks_map["PostToolUse"] = kept_post
+        else:
+            del hooks_map["PostToolUse"]
     existing["hooks"] = hooks_map
     after = json.dumps({"hooks": hooks_map}, sort_keys=True)
 
@@ -2029,6 +2081,10 @@ class CodexDoctorReport:
     #: under the matcher an earlier release wrote, which leaves out `fork`
     #: (#1812).
     stale_matchers: list[str] = field(default_factory=list[str])
+    #: Leftover PostToolUse `aelf-commit-ingest` handler commands written by
+    #: an earlier release before commit ingest moved to git `post-commit`
+    #: (#1907).
+    stale_commit_ingest_handlers: list[str] = field(default_factory=list[str])
     #: (event, program, count) for each aelfrice program whose command
     #: Codex starts more than once on one fire of an event, because more
     #: than one `command` handler there has, in the field Codex runs on this
@@ -2110,6 +2166,13 @@ class CodexDoctorReport:
                 "that an earlier release wrote, which leaves out `fork`, so "
                 "a forked thread gets no baseline; run `aelf setup --host "
                 "codex` again",
+            )
+        if self.stale_commit_ingest_handlers:
+            reasons.append(
+                "PostToolUse runs aelf-commit-ingest, which an earlier "
+                "release wrote; commit ingest moved to the git post-commit "
+                "hook (#1907) — run `aelf setup --host codex` again to "
+                "remove it",
             )
         if self.missing_events:
             reasons.append(
@@ -4696,6 +4759,15 @@ def doctor_codex(
                                 for k in _names_in(command)
                             )
                     for key in sorted(named.keys() - {run}):
+                        if (
+                            tag == "json"
+                            and event == "PostToolUse"
+                            and key == "aelf-commit-ingest"
+                            and _handler_is_owned(item, windows=windows)
+                        ):
+                            # Flagged explicitly in tampering() as stale (#1907).
+                            accounted.add((tag, path, key))
+                            continue
                         maybe.setdefault((event, key), []).append(
                             (values, named[key], where, replaced, path),
                         )
@@ -4730,6 +4802,12 @@ def doctor_codex(
                         or command_launcher_key(cmd, windows=windows)
                     )
                     found_keys.setdefault(event, set()).add(own_key)
+                    if (
+                        event == "PostToolUse"
+                        and own_key == "aelf-commit-ingest"
+                        and cmd not in report.stale_commit_ingest_handlers
+                    ):
+                        report.stale_commit_ingest_handlers.append(cmd)
                     if is_unquoted_spaced_command(cmd, windows=windows):
                         if cmd not in report.unquoted_commands:
                             report.unquoted_commands.append(cmd)
