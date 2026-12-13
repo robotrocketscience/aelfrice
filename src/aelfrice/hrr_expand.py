@@ -41,6 +41,7 @@ locked #605 determinism philosophy and is routed to a re-opened #897.
 """
 from __future__ import annotations
 
+from collections.abc import Set as AbstractSet
 from typing import TYPE_CHECKING, Final
 
 import numpy as np
@@ -240,6 +241,8 @@ def expand_seeds(
     top_k: int = DEFAULT_EXPAND_TOP_K,
     sim_floor: float = DEFAULT_SIM_FLOOR,
     kinds: tuple[str, ...] | None = None,
+    exclude_ids: AbstractSet[str] = frozenset(),
+    excluded_out: set[str] | None = None,
 ) -> list["Belief"]:
     """Single-hop HRR expansion of the FTS5 seeds into extra candidates.
 
@@ -251,6 +254,9 @@ def expand_seeds(
 
     ``kinds`` names the edge kinds to probe. ``None`` falls back to
     :data:`probe_kinds_override`, and then to :func:`hrr_expand_edge_types`.
+    When ``exclude_ids`` is given (#1960), widens ``per_probe_k`` in bounded
+    rounds to retain up to ``top_k`` unseen neighbours and records skipped ids
+    in ``excluded_out``.
     """
     seeds = [s for s in seed_ids[:seed_cap] if s]
     if not seeds or index.struct.size == 0 or top_k <= 0:
@@ -259,32 +265,46 @@ def expand_seeds(
     if kinds is None:
         kinds = probe_kinds_override
 
-    # Probe the index directly. Merge across seeds keeping the strongest
-    # similarity per neighbour, deterministic tie-break.
     id_matrix = _id_matrix(index)
-    best: dict[str, float] = {}
-    for seed_id in seeds:
-        for nid, _etype, _dir, sim in neighbor_rows(
-            index, seed_id,
-            id_matrix=id_matrix, kinds=kinds,
-            per_probe_k=per_probe_k, sim_floor=sim_floor,
-        ):
-            if sim > best.get(nid, float("-inf")):
-                best[nid] = sim
-    neighbor_ids = [
-        nid for nid, _sim in sorted(
-            best.items(), key=lambda p: (-p[1], p[0]),
-        )
-    ]
-
+    max_rounds = 8 if exclude_ids else 1
+    probe_k = per_probe_k
+    prev_total = -1
     out: list["Belief"] = []
-    for nid in neighbor_ids:
-        if nid in seed_set:
-            continue
-        belief = store.get_belief(nid)
-        if belief is None or belief.valid_to is not None:
-            continue
-        out.append(belief)
-        if len(out) >= top_k:
+    for _round in range(max_rounds):
+        best: dict[str, float] = {}
+        for seed_id in seeds:
+            for nid, _etype, _dir, sim in neighbor_rows(
+                index, seed_id,
+                id_matrix=id_matrix, kinds=kinds,
+                per_probe_k=probe_k, sim_floor=sim_floor,
+            ):
+                if sim > best.get(nid, float("-inf")):
+                    best[nid] = sim
+        neighbor_ids = [
+            nid for nid, _sim in sorted(
+                best.items(), key=lambda p: (-p[1], p[0]),
+            )
+        ]
+        out = []
+        for nid in neighbor_ids:
+            if nid in seed_set:
+                continue
+            if nid in exclude_ids:
+                if excluded_out is not None:
+                    excluded_out.add(nid)
+                continue
+            belief = store.get_belief(nid)
+            if belief is None or belief.valid_to is not None:
+                continue
+            out.append(belief)
+            if len(out) >= top_k:
+                return out
+        if (
+            not exclude_ids
+            or len(best) <= prev_total
+            or probe_k >= len(index.belief_ids)
+        ):
             break
+        prev_total = len(best)
+        probe_k *= 2
     return out

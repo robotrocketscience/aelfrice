@@ -131,6 +131,8 @@ def wired(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setenv("AELFRICE_DB", str(db))
     # Default-OFF since 2026-08-19, so the feature must be switched ON here.
     monkeypatch.setenv("AELFRICE_TURN_DIFFERENTIAL", "1")
+    # Isolate #1382 turn-differential assertions from #1960 seen-belief skipping.
+    monkeypatch.setenv("AELFRICE_SKIP_SEEN_BELIEFS", "0")
     monkeypatch.delenv("AELFRICE_MEMORY_BLOCK", raising=False)
     return tmp_path
 
@@ -192,6 +194,7 @@ def test_the_reference_is_bounded_where_the_saving_comes_from(
     _seed(db, [_mk("HIT01", long_content)])
     monkeypatch.setenv("AELFRICE_DB", str(db))
     monkeypatch.setenv("AELFRICE_TURN_DIFFERENTIAL", "1")
+    monkeypatch.setenv("AELFRICE_SKIP_SEEN_BELIEFS", "0")
     monkeypatch.delenv("AELFRICE_MEMORY_BLOCK", raising=False)
 
     q = "how many barrels and casks are in the cellar door inventory"
@@ -229,6 +232,7 @@ def test_session_start_replaces_the_epoch(
     _seed(db, [_mk("LOCK01", "never push directly to main", LOCK_USER)])
     monkeypatch.setenv("AELFRICE_DB", str(db))
     monkeypatch.setenv("AELFRICE_TURN_DIFFERENTIAL", "1")
+    monkeypatch.setenv("AELFRICE_SKIP_SEEN_BELIEFS", "0")
     monkeypatch.delenv("AELFRICE_MEMORY_BLOCK", raising=False)
 
     (tmp_path / ledger_mod.LEDGER_FILENAME).write_text(
@@ -289,6 +293,7 @@ def test_the_feature_is_off_by_default(
     _seed(db, [_mk("HIT01", _CONTENT)])
     monkeypatch.setenv("AELFRICE_DB", str(db))
     monkeypatch.delenv("AELFRICE_TURN_DIFFERENTIAL", raising=False)
+    monkeypatch.setenv("AELFRICE_SKIP_SEEN_BELIEFS", "0")
     monkeypatch.delenv("AELFRICE_MEMORY_BLOCK", raising=False)
 
     assert '<belief id="HIT01"' in _fire()
@@ -311,6 +316,7 @@ def test_the_off_switch_restores_verbatim_rendering(
     _seed(db, [_mk("HIT01", _CONTENT)])
     monkeypatch.setenv("AELFRICE_DB", str(db))
     monkeypatch.setenv("AELFRICE_TURN_DIFFERENTIAL", "0")
+    monkeypatch.setenv("AELFRICE_SKIP_SEEN_BELIEFS", "0")
     monkeypatch.delenv("AELFRICE_MEMORY_BLOCK", raising=False)
 
     assert '<belief id="HIT01"' in _fire()

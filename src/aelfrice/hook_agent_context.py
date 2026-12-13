@@ -282,6 +282,10 @@ def _do_inject(
         # dispatch, so an empty block would be pure noise.
         return False
 
+    from pathlib import Path  # noqa: PLC0415
+
+    cwd_obj = payload.get("cwd")
+    payload_cwd = Path(cwd_obj) if isinstance(cwd_obj, str) and cwd_obj else None
     store = MemoryStore(str(p))
     feature_sites.join_store()
     try:
@@ -293,7 +297,10 @@ def _do_inject(
         )
 
         hits = l0_lock_set(
-            store, user_locks=read_user_locks(store.db_path, stderr=stderr),
+            store,
+            user_locks=read_user_locks(
+                store.db_path, stderr=stderr, project_dir=payload_cwd,
+            ),
         )
         from aelfrice.lock_triggers import (  # noqa: PLC0415
             LockTrigger,

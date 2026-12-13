@@ -621,9 +621,10 @@ _ENVLESS_TABLES: dict[str, set[str]] = {
     # `AELFRICE_MEMORY_BLOCK` is the `[memory_block]` switch, not a
     # `[hook_audit]` key: `memory_block_enabled` moved here from `hook.py`
     # (#1631) so `aelf doctor` can read it without importing the hook.
-    # CONFIG.md documents it under `[memory_block]`. `[hook_audit]` still
-    # has only its on/off switch.
-    "hook_audit": {"AELFRICE_HOOK_AUDIT", "AELFRICE_MEMORY_BLOCK"},
+    # CONFIG.md documents it under `[memory_block]`, and `AELFRICE_SKIP_SEEN_BELIEFS`
+    # lives in `hook_audit.py` as well (#1960). `[hook_audit]` still has only
+    # its on/off switch.
+    "hook_audit": {"AELFRICE_HOOK_AUDIT", "AELFRICE_MEMORY_BLOCK", "AELFRICE_SKIP_SEEN_BELIEFS"},
     "relationship_detector": {"AELFRICE_AUTO_RELATIONSHIPS"},
     # `load_rebuilder_config` lives here (#1527). The one name is the
     # `[rebuild_log]` switch; no `[rebuilder]` budget has an override.

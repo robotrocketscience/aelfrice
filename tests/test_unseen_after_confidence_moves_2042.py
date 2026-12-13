@@ -84,6 +84,8 @@ def _mk(bid: str, content: str, *, lock: str = LOCK_NONE) -> Belief:
 
 def test_prompt_hook_tries_unseen_memory_only_after_feedback(tmp_path: Path) -> None:
     env = _temp_env(tmp_path)
+    # Isolate #2042 confidence-gated exploration across repeated identical prompts from #1960.
+    env["AELFRICE_SKIP_SEEN_BELIEFS"] = "0"
     store = MemoryStore(env["AELFRICE_DB"])
     matching_a = _mk("m1", "The billing worker retries a failed charge three times.")
     matching_b = _mk("m2", "The billing worker waits ten minutes between retries.")

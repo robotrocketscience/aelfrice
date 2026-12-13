@@ -226,6 +226,7 @@ MUTABLE_FIELDS: tuple[str, ...] = (
     "lock_tier",
     "lock_expires_at",
     "lock_trigger",
+    "lock_project",
     "last_confirmed_at",
     "valid_to",
     "corroboration_count",

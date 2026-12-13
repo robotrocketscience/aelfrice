@@ -496,8 +496,8 @@
       "test": "tests/test_cli.py::test_locked_lists_inserted_lock",
       "mutant": {
         "file": "src/aelfrice/cli.py",
-        "old": "    store = _open_store_for_report(\"locked\")\n    try:\n        locked = store.list_locked_beliefs()",
-        "new": "    store = _open_store_for_report(\"locked\")\n    try:\n        locked = []"
+        "old": "        store = _open_store_for_report(\"locked\")\n        try:\n            locked = store.list_locked_beliefs()",
+        "new": "        store = _open_store_for_report(\"locked\")\n        try:\n            locked = []"
       }
     },
     {
@@ -1862,6 +1862,28 @@
         "file": "src/aelfrice/edge_rerank.py",
         "old": "        if EDGE_POTENTIALLY_STALE in cfg and store.edge_log_to_in_scope(\n            hop.belief.id, hop.owning_scope, type_=EDGE_POTENTIALLY_STALE,\n        ):\n            firing.add(EDGE_POTENTIALLY_STALE)",
         "new": "        if False and EDGE_POTENTIALLY_STALE in cfg:\n            firing.add(EDGE_POTENTIALLY_STALE)"
+      }
+    },
+    {
+      "id": "L91-session-dedup-excludes-seen-and-refills",
+      "source": "CHANGELOG/unreleased/feat-session-dedup-and-project-locks-1960-1959.md",
+      "claim": "On UserPromptSubmit, the prompt hook excludes non-locked belief IDs already emitted earlier in the same session, refills freed budget slots with the next-ranked unseen candidates across retrieval lanes, and resets session_seen_beliefs.json on SessionStart, PreCompact, PostCompact, and session_id changes (#1960).",
+      "test": "tests/test_skip_seen_beliefs_1960.py::test_turn2_skips_seen_hits_refills_unseen_and_keeps_locks_every_turn",
+      "mutant": {
+        "file": "src/aelfrice/hook.py",
+        "old": "    if not enabled or not session_id:\n        return enabled, frozenset()",
+        "new": "    if True:\n        return enabled, frozenset()"
+      }
+    },
+    {
+      "id": "L92-user-lock-project-filter",
+      "source": "CHANGELOG/unreleased/feat-session-dedup-and-project-locks-1960-1959.md",
+      "claim": "User-scope locks (aelf lock --user) now take repeatable --project FILTER and --clear-project filters stored in beliefs.lock_project, so aelfrice hooks, retrieval, aelf doctor, and aelf locked match by repository name (including linked git worktrees) or path prefix while keeping unfiltered user locks global (#1959).",
+      "test": "tests/test_user_lock_project_filter_1959.py::test_hooks_inject_only_matching_user_locks_across_repos_and_subagent_and_search_tool",
+      "mutant": {
+        "file": "src/aelfrice/user_locks.py",
+        "old": "    if include_unmatched_projects:\n        return active\n    if not any(getattr(b, \"lock_project\", None) for b in active):",
+        "new": "    if True:\n        return active\n    if not any(getattr(b, \"lock_project\", None) for b in active):"
       }
     }
   ],

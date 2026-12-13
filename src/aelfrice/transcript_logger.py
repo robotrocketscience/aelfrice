@@ -1239,6 +1239,17 @@ def _append_stop_reply(payload: dict[str, object]) -> None:
     _append_turn(line)
 
 
+def _reset_seen_beliefs_on_compaction() -> None:
+    """Clear #1960's per-session seen-beliefs record at a compaction boundary."""
+    try:
+        from aelfrice.injection_ledger import reset_seen_beliefs  # noqa: PLC0415
+
+        reset_seen_beliefs()
+    except Exception:
+        # Best-effort compaction reset; never fail the PreCompact hook.
+        pass
+
+
 def _handle_pre_compact(payload: dict[str, object]) -> None:
     """Rotate turns.jsonl into archive/, spawn ingest detached.
 
@@ -1247,6 +1258,7 @@ def _handle_pre_compact(payload: dict[str, object]) -> None:
     lock held elsewhere adds at most `_TURN_LOCK_TIMEOUT_SECONDS`.
     """
     _ = payload  # currently unused; reserved for compaction metadata
+    _reset_seen_beliefs_on_compaction()
     tdir = transcripts_dir()
     src = tdir / TURNS_FILENAME
     archive_dir = tdir / ARCHIVE_DIRNAME
@@ -1274,6 +1286,7 @@ def _handle_pre_compact(payload: dict[str, object]) -> None:
 
 def _handle_post_compact(payload: dict[str, object]) -> None:
     _ = payload
+    _reset_seen_beliefs_on_compaction()
     tdir = transcripts_dir()
     tdir.mkdir(parents=True, exist_ok=True)
     target = tdir / TURNS_FILENAME

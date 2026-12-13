@@ -429,6 +429,9 @@ def test_rotation_at_max_bytes(
     (tmp_path / ".aelfrice.toml").write_text(
         "[hook_audit]\nmax_bytes = 2048\n", encoding="utf-8",
     )
+    # Isolate byte-size rotation check from #1960 seen-belief skipping across
+    # identical prompts in the same session.
+    monkeypatch.setenv("AELFRICE_SKIP_SEEN_BELIEFS", "0")
     monkeypatch.chdir(tmp_path)
     audit_path = _audit_path_for_db(db)
     rotated = audit_path.with_name(audit_path.name + AUDIT_ROTATED_SUFFIX)

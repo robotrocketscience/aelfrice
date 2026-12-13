@@ -54,6 +54,7 @@ from __future__ import annotations
 import os
 import sys
 import traceback
+from collections.abc import Set as AbstractSet
 from datetime import datetime, timezone
 from typing import IO, Callable, Final, Iterable
 
@@ -110,6 +111,7 @@ def search_for_prompt(
     stderr: IO[str] | None = None,
     record_exposure: bool = True,
     belief_cost_fn: Callable[[Belief], int] | None = None,
+    exclude_ids: AbstractSet[str] = frozenset(),
 ) -> list[Belief]:
     """Retrieve hits for a hook prompt, optionally recording the exposure.
 
@@ -148,6 +150,7 @@ def search_for_prompt(
         store, prompt, token_budget=token_budget,
         manifest_reference_locks=True,
         belief_cost_fn=belief_cost_fn,
+        exclude_ids=exclude_ids,
     )
     if record_exposure:
         record_retrieval(store, hits, stderr=stderr)

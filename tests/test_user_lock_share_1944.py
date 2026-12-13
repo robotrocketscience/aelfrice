@@ -529,6 +529,7 @@ def test_the_share_holds_when_the_user_store_changes_after_the_render(
     repo, user = stores
     _seed(repo, _repo_beliefs())
     _seed(user, _user_locks())
+    monkeypatch.setenv("AELFRICE_SKIP_SEEN_BELIEFS", "0")
     _user_store_gone_after(monkeypatch, "_format_hits", tmp_path / "gone.db")
     # Turn two: no session-start block, so `_format_hits` renders the hits.
     _prompt(tmp_path, "widget calibration step order")

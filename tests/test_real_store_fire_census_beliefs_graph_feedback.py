@@ -485,8 +485,8 @@ def test_a024_a034_positive_sentiment(ps: PlantedStore) -> None:
     check(ps, "A024", "fired", 1, audit_positive_applied=1)
     check(ps, "A034", "fired", 1, strong_1_5=1, base_1_0=0, store_rows_abs_1_5=1)
     check(ps, "A033", "fired", 1, propagation_rows=0, groups_summing_one_unit=1)
-    assert ups(ps, SENT_QUERY) == 0
-    assert ups(ps, "thanks") == 0
+    assert ups(ps, SENT_QUERY, session="s2") == 0
+    assert ups(ps, "thanks", session="s2") == 0
     check(ps, "A034", "fired", 2, strong_1_5=1, base_1_0=1)
     check(ps, "A024", "fired", 2)
 
@@ -513,8 +513,8 @@ def test_a022_negative_disabled_then_enabled(ps: PlantedStore,
     assert ups(ps, "that's wrong") == 0
     check(ps, "A022", "fired", 1, audit_negative_disabled=1, store_negative_rows=0)
     monkeypatch.setenv("AELFRICE_FEEDBACK_SENTIMENT_NEGATIVE", "1")
-    assert ups(ps, SENT_QUERY) == 0
-    assert ups(ps, "that's wrong") == 0
+    assert ups(ps, SENT_QUERY, session="s2") == 0
+    assert ups(ps, "that's wrong", session="s2") == 0
     check(ps, "A022", "fired", 2, audit_negative_disabled=1, store_negative_rows=1,
           audit_negative_other=1)
     check(ps, "A024", "silent", 0)

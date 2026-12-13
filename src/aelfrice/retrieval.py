@@ -58,11 +58,11 @@ import re
 import sys
 import time
 import tomllib
-from collections.abc import Mapping
+from collections.abc import Mapping, Set as AbstractSet
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import IO, TYPE_CHECKING, Any, Callable, Final, Sequence
+from typing import IO, TYPE_CHECKING, Any, Callable, Final, Sequence, TypeVar
 
 from aelfrice.lock_triggers import (
     current_prompt_override,
@@ -2790,6 +2790,8 @@ def _route_structural_query(
     user_locks: Sequence[Belief] = (),
     trigger_prompt: str | None = None,
     action_payload: Mapping[str, object] | None = None,
+    exclude_ids: AbstractSet[str] = frozenset(),
+    excluded_out: set[str] | None = None,
 ) -> RetrievalResult | None:
     """Probe the HRR structural lane and pack results to budget.
 
@@ -2828,8 +2830,14 @@ def _route_structural_query(
     if cache is None:
         cache = _store_scoped_hrr_struct_cache(store)
     idx = cache.get()
-    hits = idx.probe(kind, target_id, top_k=top_k)
-    if not hits:
+    hits = _widen_excluding_ids(
+        lambda lim: idx.probe(kind, target_id, top_k=lim),
+        limit=top_k,
+        item_id=lambda pair: pair[0],
+        exclude_ids=exclude_ids,
+        excluded_out=excluded_out,
+    ) if exclude_ids else idx.probe(kind, target_id, top_k=top_k)
+    if not hits and not (exclude_ids and excluded_out):
         # Marker parsed but the (kind, target) pair is unknown to the
         # index (no edges of that type touch target_id). Fall through
         # so the caller can try the textual lane on the literal
@@ -2847,6 +2855,8 @@ def _route_structural_query(
         store.list_locked_beliefs(), user_locks,
     )
     locked_ids: set[str] = {b.id for b in all_locked}
+    if excluded_out is not None:
+        excluded_out -= locked_ids
     locked: list[Belief] = (
         filter_active_locks(
             all_locked,
@@ -3222,6 +3232,8 @@ class LaneTelemetry:
     zeta_rerank_scored: int = 0
     fan_effect_hits_consumed: int = 0
     hrr_structural_hit: bool = False
+    # #1960 per-session seen-belief exclusion count.
+    seen_beliefs_excluded: int = 0
 
 
 # Per-process snapshot of the most recent retrieval call. Test-
@@ -3485,6 +3497,8 @@ def _l25_hits(
     use_origin_tiebreak: bool = False,
     use_fan_effect: bool = False,
     cost_fn: Callable[[Belief], int] | None = None,
+    exclude_ids: AbstractSet[str] = frozenset(),
+    excluded_out: set[str] | None = None,
 ) -> list[Belief]:
     """Run L2.5: query-side extraction, entity lookup, materialise
     beliefs, dedupe vs L0, trim to `l25_token_subbudget`.
@@ -3521,9 +3535,16 @@ def _l25_hits(
     if not q_entities:
         return []
     keys = [e.lower for e in q_entities]
-    hits = store.lookup_entities(
-        keys, limit=l25_limit, origin_tiebreak=use_origin_tiebreak,
-        fan_effect=use_fan_effect,
+    hits = _widen_excluding_ids(
+        lambda lim: store.lookup_entities(
+            keys, limit=lim, origin_tiebreak=use_origin_tiebreak,
+            fan_effect=use_fan_effect,
+        ),
+        limit=l25_limit,
+        item_id=lambda pair: pair[0],
+        exclude_ids=exclude_ids,
+        protected_ids=locked_ids,
+        excluded_out=excluded_out,
     )
     if use_fan_effect:
         _fsites.step_ran("L10")
@@ -3819,6 +3840,44 @@ def bm25f_cache_for_lane(store: MemoryStore, *, now_ts: int) -> BM25IndexCache:
 # reads a floor as a measurement on exactly the corpus slice where
 # supersession is most active.
 SUPERSESSION_REFETCH_ROUNDS: Final[int] = 8
+SEEN_REFETCH_ROUNDS: Final[int] = 8
+
+_T = TypeVar("_T")
+
+
+def _widen_excluding_ids(
+    fetch: Callable[[int], Sequence[_T]],
+    *,
+    limit: int,
+    item_id: Callable[[_T], str],
+    exclude_ids: AbstractSet[str],
+    protected_ids: AbstractSet[str] = frozenset(),
+    excluded_out: set[str] | None = None,
+    rounds: int = SEEN_REFETCH_ROUNDS,
+) -> list[_T]:
+    """Fetch up to `limit` items not in `exclude_ids`, widening in bounded rounds (#1960)."""
+    if limit <= 0:
+        return []
+    if not exclude_ids:
+        return list(fetch(limit))
+    cur_limit = limit
+    kept: list[_T] = []
+    for _ in range(rounds):
+        rows = list(fetch(cur_limit))
+        if not rows:
+            return []
+        kept = []
+        for row in rows:
+            rid = item_id(row)
+            if rid in exclude_ids and rid not in protected_ids:
+                if excluded_out is not None:
+                    excluded_out.add(rid)
+                continue
+            kept.append(row)
+        if len(kept) >= limit or len(rows) < cur_limit:
+            return kept[:limit]
+        cur_limit *= 2
+    return kept[:limit]
 
 
 def _fetch_excluding_superseded(
@@ -3884,6 +3943,9 @@ def _l1_hits(
     supersession_factor: float = SUPERSESSION_DEMOTE_FACTOR,
     utterance_prior_weight: float = 0.0,
     now_ts: int | None = None,
+    exclude_ids: AbstractSet[str] = frozenset(),
+    locked_ids: AbstractSet[str] = frozenset(),
+    excluded_out: set[str] | None = None,
 ) -> list[Belief]:
     """Run L1: FTS5 BM25 search (default) or BM25F sparse-matvec
     (v1.5.0 opt-in), optionally reranked by partial-Bayesian score.
@@ -4028,15 +4090,28 @@ def _l1_hits(
         def _bm25f_candidates(top_k: int) -> list[tuple[Belief, float]]:
             """Materialise the top-`top_k` BM25F hits as (belief, raw).
 
-            Factored out so the #1187 exclusion arm can widen `top_k`
-            and refetch instead of filtering a fixed-size slice. At
-            `top_k == l1_limit` it reuses the scores already computed
-            above rather than re-scoring the index.
+            Factored out so the #1187 exclusion arm and #1960 seen-belief
+            exclusion can widen `top_k` and refetch instead of filtering a
+            fixed-size slice. At `top_k == l1_limit` it reuses the scores
+            already computed above rather than re-scoring the index.
             """
-            pairs = (
-                scored_pairs if top_k == l1_limit
-                else index.score(query, top_k=top_k)
-            )
+            if exclude_ids:
+                pairs = _widen_excluding_ids(
+                    lambda lim: (
+                        scored_pairs if lim == l1_limit
+                        else index.score(query, top_k=lim)
+                    ),
+                    limit=top_k,
+                    item_id=lambda pair: pair[0],
+                    exclude_ids=exclude_ids,
+                    protected_ids=locked_ids,
+                    excluded_out=excluded_out,
+                )
+            else:
+                pairs = (
+                    scored_pairs if top_k == l1_limit
+                    else index.score(query, top_k=top_k)
+                )
             out: list[tuple[Belief, float]] = []
             for bid, raw in pairs:
                 b = store.get_belief(bid)
@@ -4165,12 +4240,29 @@ def _l1_hits(
         and not use_supersession_demote
         and utterance_prior_weight == 0.0
     ):
-        return store.search_beliefs(
-            query, limit=l1_limit, origin_tiebreak=use_origin_tiebreak,
+        return _widen_excluding_ids(
+            lambda lim: store.search_beliefs(
+                query, limit=lim, origin_tiebreak=use_origin_tiebreak,
+            ),
+            limit=l1_limit,
+            item_id=lambda b: b.id,
+            exclude_ids=exclude_ids,
+            protected_ids=locked_ids,
+            excluded_out=excluded_out,
         )
-    scored = store.search_beliefs_scored(
-        query, limit=l1_limit, origin_tiebreak=use_origin_tiebreak,
-    )
+    def _fts_scored(lim: int) -> list[tuple[Belief, float]]:
+        return _widen_excluding_ids(
+            lambda inner_lim: store.search_beliefs_scored(
+                query, limit=inner_lim, origin_tiebreak=use_origin_tiebreak,
+            ),
+            limit=lim,
+            item_id=lambda pair: pair[0].id,
+            exclude_ids=exclude_ids,
+            protected_ids=locked_ids,
+            excluded_out=excluded_out,
+        )
+
+    scored = _fts_scored(l1_limit)
     if not scored:
         return []
     # #1187: as on the BM25F path, resolve and apply exclusion before the
@@ -4183,9 +4275,7 @@ def _l1_hits(
             # `_fetch_excluding_superseded`.
             scored, sup = _fetch_excluding_superseded(
                 store,
-                lambda lim: store.search_beliefs_scored(
-                    query, limit=lim, origin_tiebreak=use_origin_tiebreak,
-                ),
+                _fts_scored,
                 l1_limit,
             )
             if not scored:
@@ -4298,6 +4388,7 @@ def retrieve(
     user_locks: Sequence[Belief] | None = None,
     trigger_prompt: str | None = None,
     action_payload: Mapping[str, object] | None = None,
+    exclude_ids: AbstractSet[str] = frozenset(),
 ) -> list[Belief]:
     """Return L0 locked + L2.5 entity + L1 BM25 + L3 BFS expansions.
 
@@ -4436,6 +4527,7 @@ def retrieve(
         use_hrr_expand=False,
         trigger_prompt=trigger_prompt,
         action_payload=action_payload,
+        exclude_ids=exclude_ids,
     ).beliefs
     # v1.6.0 #191: enqueue one retrieval_exposure row per surfaced belief
     # for the deferred-feedback sweeper. Default-OFF since #1162; opt-in via
@@ -4505,6 +4597,7 @@ def retrieve_with_tiers(
     user_locks: Sequence[Belief] = (),
     trigger_prompt: str | None = None,
     action_payload: Mapping[str, object] | None = None,
+    exclude_ids: AbstractSet[str] = frozenset(),
 ) -> tuple[
     list[Belief], list[str], list[str], list[str], list[list[str]],
 ]:
@@ -4701,6 +4794,11 @@ def retrieve_with_tiers(
     )
     locked_ids_list: list[str] = [b.id for b in locked]
 
+    effective_exclude: frozenset[str] = (
+        frozenset(exclude_ids) - locked_ids if exclude_ids else frozenset()
+    )
+    excluded_seen: set[str] = set()
+
     # #1271: the legacy downgrade is for "nobody asked", not "the number
     # happens to be the default". Keying on the value silently turned an
     # explicit `token_budget=2400` into 2000 while 2399 and 2401 both
@@ -4754,6 +4852,8 @@ def retrieve_with_tiers(
             use_fan_effect=use_fan_effect,
             # #1526: the sub-pack charges the caller's line shape too.
             cost_fn=belief_cost_fn,
+            exclude_ids=effective_exclude,
+            excluded_out=excluded_seen,
         )
     else:
         l25 = []
@@ -4782,6 +4882,9 @@ def retrieve_with_tiers(
                 utterance_prior_weight,
             ),
             now_ts=effective_now_ts,
+            exclude_ids=effective_exclude,
+            locked_ids=locked_ids,
+            excluded_out=excluded_seen,
         )
         l1 = [
             b for b in raw_l1
@@ -4882,6 +4985,8 @@ def retrieve_with_tiers(
             store,
             hrr_struct_index_cache.get(),
             [b.id for b in l1_packed],
+            exclude_ids=effective_exclude,
+            excluded_out=excluded_seen,
         ):
             if b.id in seen_pre:
                 continue
@@ -4933,6 +5038,8 @@ def retrieve_with_tiers(
             node_budget=resolve_temporal_spine_budget(
                 temporal_spine_node_budget,
             ),
+            exclude_ids=effective_exclude,
+            excluded_out=excluded_seen,
         )
         n_spine_candidates = len(spine_hits)
         seen_spine: set[str] = (
@@ -4964,6 +5071,8 @@ def retrieve_with_tiers(
                 nodes_per_hop=bfs_nodes_per_hop,
                 total_budget=bfs_total_budget_nodes,
                 min_path_score=bfs_min_path_score,
+                exclude_ids=effective_exclude,
+                excluded_out=excluded_seen,
             )
             seen_ids: set[str] = (
                 locked_ids | l25_ids | set(l1_ids_list)
@@ -5012,6 +5121,7 @@ def retrieve_with_tiers(
         gamma_rerank_scored=_lane_fired("gamma_rerank_scored"),
         zeta_rerank_scored=_lane_fired("zeta_rerank_scored"),
         fan_effect_hits_consumed=_lane_fired("fan_effect_hits_consumed"),
+        seen_beliefs_excluded=len(excluded_seen),
     )
     return out, locked_ids_list, l25_ids_list, l1_ids_list, bfs_chains
 
@@ -5066,6 +5176,7 @@ def retrieve_v2(
     user_locks: Sequence[Belief] = (),
     trigger_prompt: str | None = None,
     action_payload: Mapping[str, object] | None = None,
+    exclude_ids: AbstractSet[str] = frozenset(),
 ) -> RetrievalResult:
     """Lab-compatible retrieval wrapper for academic-suite adapters.
 
@@ -5180,6 +5291,7 @@ def retrieve_v2(
         # `retrieve_with_tiers` does its own reset, and on a hit it
         # returns without ever reaching that reset.
         _reset_lane_firings()
+        struct_excluded: set[str] = set()
         struct_result = _route_structural_query(
             store, query, hrr_struct_index_cache,
             top_k=l1_limit,
@@ -5189,6 +5301,8 @@ def retrieve_v2(
             user_locks=user_locks,
             trigger_prompt=trigger_prompt,
             action_payload=action_payload,
+            exclude_ids=exclude_ids,
+            excluded_out=struct_excluded,
         )
         if struct_result is not None:
             # #1366: the structural lane took the whole call, so
@@ -5200,6 +5314,7 @@ def retrieve_v2(
             _reset_last_telemetry(LaneTelemetry(
                 locked=len(struct_result.locked_ids),
                 hrr_structural_hit=_lane_fired("hrr_structural_hit") > 0,
+                seen_beliefs_excluded=len(struct_excluded),
             ))
             _fsites.tag(
                 "L05",
@@ -5284,6 +5399,7 @@ def retrieve_v2(
         user_locks=user_locks,
         trigger_prompt=trigger_prompt,
         action_payload=action_payload,
+        exclude_ids=exclude_ids,
     )
     retrieve_elapsed = time.perf_counter() - retrieve_start
     if include_locked:

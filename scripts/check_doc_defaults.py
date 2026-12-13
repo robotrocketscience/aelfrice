@@ -85,6 +85,9 @@ CONFIG_RESOLVERS: dict[tuple[str, str], tuple[str, tuple[object, ...]]] = {
     ("hot_path", "record_touches"): (
         "hot_path:is_hot_path_touches_enabled", (),
     ),
+    ("user_prompt_submit_hook", "skip_seen_beliefs_enabled"): (
+        "hook_audit:is_skip_seen_beliefs_enabled", (),
+    ),
 }
 
 

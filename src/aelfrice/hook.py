@@ -120,8 +120,12 @@ from aelfrice.hook_audit import (
 from aelfrice.hook_audit import (
     DEFAULT_CONV_AWARE_WINDOW as DEFAULT_CONV_AWARE_WINDOW,
 )
+from aelfrice.hook_audit import ENV_SKIP_SEEN_BELIEFS
 from aelfrice.hook_audit import MAX_CONV_AWARE_WEIGHT as MAX_CONV_AWARE_WEIGHT
 from aelfrice.hook_audit import UserPromptSubmitConfig as UserPromptSubmitConfig
+from aelfrice.hook_audit import (
+    is_skip_seen_beliefs_enabled as is_skip_seen_beliefs_enabled,
+)
 from aelfrice.hook_audit import (
     load_user_prompt_submit_config as load_user_prompt_submit_config,
 )
@@ -2626,6 +2630,7 @@ def _write_hook_audit_record(
     order_policy: str | None = None,
     sidecar_outcome: str | None = None,
     source: str | None = None,
+    seen_beliefs_excluded: int | None = None,
     config: HookAuditConfig | None = None,
     stderr: IO[str] | None = None,
 ) -> bool:
@@ -2718,6 +2723,8 @@ def _write_hook_audit_record(
     # absent key — record only a real trigger.
     if source:
         record["source"] = source
+    if seen_beliefs_excluded is not None:
+        record["seen_beliefs_excluded"] = int(seen_beliefs_excluded)
     _append_audit(audit_path, record, cfg.max_bytes, stderr=stderr)
     return True
 
@@ -3332,6 +3339,82 @@ def _write_command_outcome_record(
     append_command_outcome(p, record, cfg.max_bytes, stderr=stderr)
 
 
+def _load_ups_seen_beliefs(
+    payload_cwd: Path | None,
+    session_id: str,
+    *,
+    explicit: bool,
+    stderr: IO[str],
+) -> tuple[bool, frozenset[str]]:
+    """Resolve #1960 toggle and read seen non-locked IDs for this session."""
+    if (
+        explicit
+        and os.environ.get(ENV_SKIP_SEEN_BELIEFS) is None
+        and _turn_differential_enabled()
+    ):
+        return False, frozenset()
+    enabled = is_skip_seen_beliefs_enabled(
+        start=payload_cwd,
+        stderr=stderr,
+        explicit=explicit,
+    )
+    if not enabled or not session_id:
+        return enabled, frozenset()
+    try:
+        from aelfrice.injection_ledger import (  # noqa: PLC0415
+            read_seen_beliefs,
+        )
+
+        return enabled, read_seen_beliefs(session_id)
+    except Exception:
+        return enabled, frozenset()
+
+
+def _filter_seen_beliefs(
+    hits: list[Belief],
+    seen_belief_ids: frozenset[str],
+    *,
+    enabled: bool,
+) -> tuple[list[Belief], int]:
+    """Drop non-locked hits whose IDs are in ``seen_belief_ids`` (#1960)."""
+    if not enabled or not seen_belief_ids or not hits:
+        return hits, 0
+    filtered: list[Belief] = []
+    dropped = 0
+    for h in hits:
+        if h.lock_level != LOCK_USER and h.id in seen_belief_ids:
+            dropped += 1
+            continue
+        filtered.append(h)
+    return filtered, dropped
+
+
+def _persist_ups_seen_beliefs(
+    session_id: str,
+    emitted_hits: Sequence[Belief],
+    *,
+    emit_memory_block: bool,
+    enabled: bool,
+) -> None:
+    """Record actually emitted non-locked belief IDs for this session (#1960)."""
+    if not emit_memory_block or not enabled or not session_id:
+        return
+    try:
+        from aelfrice.injection_ledger import (  # noqa: PLC0415
+            record_seen_beliefs,
+        )
+
+        seen_to_record = frozenset(
+            h.id
+            for h in emitted_hits
+            if getattr(h, "id", None) and h.lock_level != LOCK_USER
+        )
+        if seen_to_record:
+            record_seen_beliefs(session_id, seen_to_record)
+    except Exception:  # fail-soft: costs a repeat, never a drop
+        pass
+
+
 @config_discovery_scope()
 def user_prompt_submit(
     *,
@@ -3384,6 +3467,7 @@ def user_prompt_submit(
     kind_compression_token: Token[bool | None] | None = None
     # #1944: the user-lock share this fire pinned, released in `finally`.
     share_token: Token[Any] | None = None
+    proj_token: Token[Any] | None = None
     try:
         # TTL-gated background update check, completely detached, never
         # blocks the hook. Statusline reads the cache it writes.
@@ -3619,12 +3703,15 @@ def user_prompt_submit(
         # with no user lock reads no configuration.
         try:
             from aelfrice.user_locks import (  # noqa: PLC0415
+                pin_user_lock_project,
                 pin_user_lock_share,
             )
 
             share_token = pin_user_lock_share(payload_cwd, serr)
+            proj_token = pin_user_lock_project(payload_cwd)
         except Exception:  # fail-soft: an unpinned read uses the default chain
             share_token = None
+            proj_token = None
         # #1630: the store resolves from the PROCESS cwd, not `payload_cwd`,
         # and so do the executor, the outcome row and the session-state
         # files above. The host runs this hook in the session's current
@@ -3772,6 +3859,9 @@ def user_prompt_submit(
         kind_compression_token = _HOOK_KIND_COMPRESSION_OVERRIDE.set(
             config.kind_compression
         )
+        skip_seen_enabled = False
+        seen_belief_ids: frozenset[str] = frozenset()
+        seen_beliefs_excluded = 0
         # #1359: user off-switch for the injected block. Resolved from the
         # payload's cwd for the same project-relative reason as `config`.
         # Read here rather than at each write site so both emit paths ask
@@ -3812,6 +3902,12 @@ def user_prompt_submit(
         if gate_skip:
             hits = []
         else:
+            skip_seen_enabled, seen_belief_ids = _load_ups_seen_beliefs(
+                payload_cwd,
+                session_id,
+                explicit=config.skip_seen_beliefs_enabled,
+                stderr=serr,
+            )
             # Reset the process-level LaneTelemetry before retrieval so
             # that `last_lane_telemetry()` read after this call always
             # reflects the current turn. Without this reset, stale
@@ -3890,7 +3986,23 @@ def user_prompt_submit(
                 _fs.reset_belief_tags()
                 _l13_tagging = retrieval_query != prompt
             with prompt_override_scope(prompt):
-                hits = _retrieve(retrieval_query, budget, store=ups_store)
+                if seen_belief_ids:
+                    hits = _retrieve(
+                        retrieval_query,
+                        budget,
+                        store=ups_store,
+                        exclude_ids=seen_belief_ids,
+                    )
+                else:
+                    hits = _retrieve(retrieval_query, budget, store=ups_store)
+            try:
+                from aelfrice.retrieval import (  # noqa: PLC0415
+                    last_lane_telemetry as _read_tel_pre,
+                )
+
+                seen_beliefs_excluded = _read_tel_pre().seen_beliefs_excluded
+            except Exception:
+                seen_beliefs_excluded = 0
             if _l13_tagging:
                 # The conversation-aware query replaced the prompt, so it
                 # chose every belief retrieval returned past the locks.
@@ -3925,6 +4037,10 @@ def user_prompt_submit(
             hits, category_focus = _apply_category_boost(
                 hits, prompt, payload_cwd, session_id, serr,
             )
+            hits, cat_dropped = _filter_seen_beliefs(
+                hits, seen_belief_ids, enabled=skip_seen_enabled,
+            )
+            seen_beliefs_excluded += cat_dropped
         # #1639: the phantom notes are written after the envelope but priced
         # before it, so the envelope's room is known when it is trimmed.
         # Both depend only on the hit count and store state, not on what
@@ -4013,6 +4129,8 @@ def user_prompt_submit(
                 pre_already_rendered = _session_start_dedupe_ids(
                     session_start_block
                 )
+                if seen_belief_ids:
+                    pre_already_rendered = pre_already_rendered | seen_belief_ids
                 if _turn_differential_enabled():
                     from aelfrice.injection_ledger import (  # noqa: PLC0415
                         read_rendered,
@@ -4276,6 +4394,7 @@ def user_prompt_submit(
                 prompt_shape_gate_skip=gate_reason,
                 order_policy=_audit_order_policy(),
                 sidecar_outcome=_last_sidecar_outcome(),
+                seen_beliefs_excluded=seen_beliefs_excluded,
                 stderr=serr,
             )
             # #740: record the per-turn injected belief ids in the
@@ -4416,6 +4535,12 @@ def user_prompt_submit(
             # a `seen` pointer with the element it names. So a surviving
             # pointer's referent is always in this envelope, and a cut or
             # dropped id never reaches `emitted_hits`.
+            _persist_ups_seen_beliefs(
+                session_id,
+                emitted_hits,
+                emit_memory_block=emit_memory_block,
+                enabled=skip_seen_enabled,
+            )
             if emit_memory_block and _turn_differential_enabled():
                 try:
                     from aelfrice.injection_ledger import (  # noqa: PLC0415
@@ -4552,6 +4677,7 @@ def user_prompt_submit(
                 # Still None on the ordinary skip, so absence keeps meaning
                 # "not measured".
                 sidecar_outcome=_last_sidecar_outcome(),
+                seen_beliefs_excluded=0,
                 stderr=serr,
             )
         else:
@@ -4595,8 +4721,20 @@ def user_prompt_submit(
                 # it: a zero-hit fire can still have paid a full rebuild,
                 # and that is the fire #1380 is priced on.
                 sidecar_outcome=_last_sidecar_outcome(),
+                seen_beliefs_excluded=seen_beliefs_excluded,
                 stderr=serr,
             )
+            # #1359 / #1960: when skip-seen filters every hit to 0, still bump
+            # `next_fire_idx` with an empty id list so cadence counters advance.
+            try:
+                _ring_append_ids(
+                    session_id,
+                    [],
+                    locked_ids=set(),
+                    stderr=serr,
+                )
+            except Exception:  # fail-soft: ring is noise reduction only
+                pass
         # #980 phantom-opportunity trigger (it generates nothing): surface a
         # phantom-opportunity note when a deterministic trigger fires and
         # the opt-in flag is on. Skipped on gate_skip turns — a prompt the
@@ -4653,6 +4791,12 @@ def user_prompt_submit(
             )
 
             unpin_user_lock_share(share_token)
+        if proj_token is not None:
+            from aelfrice.user_locks import (  # noqa: PLC0415
+                unpin_user_lock_project,
+            )
+
+            unpin_user_lock_project(proj_token)
     return 0
 
 
@@ -5357,6 +5501,7 @@ def _retrieve(
     token_budget: int,
     *,
     store: MemoryStore | None = None,
+    exclude_ids: Iterable[str] | None = None,
 ) -> list[Belief]:
     """Run retrieval for the given prompt and return the raw hit list.
 
@@ -5382,15 +5527,20 @@ def _retrieve(
     # different cost function from the open-per-call fallback.
     owned = _open_store() if store is None else None
     try:
-        return search(
-            store if store is not None else owned,
-            prompt,
-            token_budget=token_budget,
-            record_exposure=False,
+        kwargs: dict[str, object] = {
+            "token_budget": token_budget,
+            "record_exposure": False,
             # #1551: this lane renders `_belief_element_line`, whose
             # content is capped, not the uncapped element
             # `retrieval._belief_tokens` charges. See `_ups_belief_line_cost`.
-            belief_cost_fn=_ups_belief_line_cost,
+            "belief_cost_fn": _ups_belief_line_cost,
+        }
+        if exclude_ids:
+            kwargs["exclude_ids"] = frozenset(exclude_ids)
+        return search(
+            store if store is not None else owned,
+            prompt,
+            **kwargs,
         )
     finally:
         if owned is not None:
@@ -5534,6 +5684,21 @@ def _begin_injection_epoch(
                 file=stderr if stderr is not None else sys.stderr,
             )
     except Exception:  # fail-soft: costs a repeat, never a drop
+        pass
+
+
+def _reset_seen_beliefs(*, stderr: IO[str] | None = None) -> None:
+    """Reset the #1960 per-session seen-beliefs record at a context boundary."""
+    try:
+        from aelfrice.injection_ledger import reset_seen_beliefs  # noqa: PLC0415
+
+        if not reset_seen_beliefs():
+            print(
+                "aelfrice: could not clear the seen-beliefs record at a context "
+                "boundary; set AELFRICE_SKIP_SEEN_BELIEFS=0 to disable.",
+                file=stderr if stderr is not None else sys.stderr,
+            )
+    except Exception:  # fail-soft: never break the hook
         pass
 
 
@@ -7520,6 +7685,7 @@ def pre_compact(
         # resets it too, but only when its baseline renders — a store with no
         # locked beliefs emits nothing there, which is the hole this closes.
         _begin_injection_epoch(_extract_session_id(raw), stderr=serr)
+        _reset_seen_beliefs(stderr=serr)
         payload = _parse_pre_compact_payload(raw)
         if payload is None:
             return 0
@@ -7961,6 +8127,7 @@ def _session_start_impl(
     ) - (len(lock_gap_line) + 1 if lock_gap_line else 0)
     home_config_line: str | None = None
     stale_onboard_line: str | None = None
+    ss_proj_token: Token[Any] | None = None
     try:
         # Drain stdin so the hook protocol is honored. We read the
         # session_id (audit cross-reference) and, on a post-compaction
@@ -7978,9 +8145,20 @@ def _session_start_impl(
         payload = _parse_pre_compact_payload(raw) or {}
         source_obj = payload.get(_SOURCE_KEY)
         source = source_obj if isinstance(source_obj, str) else ""
+        cwd_obj = payload.get(_CWD_KEY)
+        payload_cwd = (
+            Path(cwd_obj) if isinstance(cwd_obj, str) and cwd_obj else None
+        )
         if tally is not None:
-            cwd_obj = payload.get(_CWD_KEY)
             tally.cwd = cwd_obj if isinstance(cwd_obj, str) and cwd_obj else None
+        try:
+            from aelfrice.user_locks import (  # noqa: PLC0415
+                pin_user_lock_project,
+            )
+
+            ss_proj_token = pin_user_lock_project(payload_cwd)
+        except Exception:
+            ss_proj_token = None
         # #1652: a `$HOME/.aelfrice.toml` that #1582 stopped reading. Not on
         # a post-compaction fire, which would only repeat it; resolved from
         # the agent's cwd, the project whose config applies. Printed last on
@@ -8010,6 +8188,7 @@ def _session_start_impl(
         # Clearing first is safe in the other direction too: the worst outcome
         # is an empty ledger, which renders everything verbatim.
         _begin_injection_epoch(session_id, stderr=serr)
+        _reset_seen_beliefs(stderr=serr)
         retrieve_start = time.monotonic()
         # Preserve SessionStart partial-install reporting when numpy is absent
         # without eagerly importing numpy on UserPromptSubmit (#1913, #1934).
@@ -8136,6 +8315,13 @@ def _session_start_impl(
         _print_exc(serr)
         if tally is not None:
             tally.failed = type(exc).__name__
+    finally:
+        if ss_proj_token is not None:
+            from aelfrice.user_locks import (  # noqa: PLC0415
+                unpin_user_lock_project,
+            )
+
+            unpin_user_lock_project(ss_proj_token)
     if lock_gap_line:
         try:
             print(lock_gap_line, file=sout)

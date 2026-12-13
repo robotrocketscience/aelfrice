@@ -61,10 +61,12 @@ from __future__ import annotations
 
 import json
 import os
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any, Final, cast
 
 LEDGER_FILENAME: Final[str] = "session_injection_ledger.json"
+SEEN_BELIEFS_FILENAME: Final[str] = "session_seen_beliefs.json"
 
 TURN_DIFFERENTIAL_ENV_VAR: Final[str] = "AELFRICE_TURN_DIFFERENTIAL"
 """Set to a truthy value (1/true/yes/on) to enable the turn-differential; the
@@ -136,6 +138,83 @@ def ledger_path() -> Path | None:
     return p.parent / LEDGER_FILENAME
 
 
+def seen_beliefs_path() -> Path | None:
+    """Sibling of `memory.db` holding non-locked belief ids seen this session (#1960)."""
+    lp = ledger_path()
+    if lp is None:
+        return None
+    return lp.parent / SEEN_BELIEFS_FILENAME
+
+
+def _read_session_set(
+    session_id: str | None,
+    *,
+    field: str,
+    path: Path | None,
+) -> frozenset[str]:
+    if not session_id:
+        return frozenset()
+    if path is None or not path.exists():
+        return frozenset()
+    try:
+        data: Any = json.loads(path.read_text(encoding="utf-8"))
+    except (ValueError, OSError):
+        # ValueError, not JSONDecodeError: non-UTF-8 bytes raise
+        # UnicodeDecodeError out of read_text, a sibling of JSONDecodeError
+        # under ValueError rather than of OSError.
+        return frozenset()
+    if not isinstance(data, dict):
+        return frozenset()
+    obj = cast(dict[str, object], data)
+    if obj.get("session_id") != session_id:
+        return frozenset()  # a different epoch/session record is not ours to trust
+    raw = obj.get(field)
+    if not isinstance(raw, list):
+        return frozenset()
+    items = cast(list[object], raw)
+    return frozenset(s for s in items if isinstance(s, str) and s)
+
+
+def _write_session_set(
+    session_id: str,
+    ids: frozenset[str],
+    *,
+    field: str,
+    path: Path | None,
+) -> None:
+    if path is None:
+        return
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+        tmp.write_text(
+            json.dumps(
+                # Sorted so the file is byte-stable across runs with the same
+                # content — an unstable ordering makes every turn look like a
+                # change to anything diffing or checksumming it.
+                {"session_id": session_id, field: sorted(ids)},
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        os.replace(tmp, path)
+    except OSError:
+        # Non-blocking hook contract: an unwritable record costs redundant
+        # injections next turn, which is the safe direction.
+        return
+
+
+def _unlink_record(path: Path | None) -> bool:
+    if path is None:
+        return True
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        return False
+    return True
+
+
 def read_rendered(
     session_id: str | None, *, path: Path | None = None
 ) -> frozenset[str]:
@@ -145,58 +224,13 @@ def read_rendered(
     under a different `session_id` — all of which mean "render verbatim", the
     behaviour that predates this file.
     """
-    if not session_id:
-        return frozenset()
     p = path if path is not None else ledger_path()
-    if p is None or not p.exists():
-        return frozenset()
-    try:
-        data: Any = json.loads(p.read_text(encoding="utf-8"))
-    except (ValueError, OSError):
-        # ValueError, not JSONDecodeError: non-UTF-8 bytes raise
-        # UnicodeDecodeError out of read_text, a sibling of JSONDecodeError
-        # under ValueError rather than of OSError.
-        return frozenset()
-    if not isinstance(data, dict):
-        return frozenset()
-    # Annotated rather than inferred: `json.loads` returns `Any`, so every
-    # `.get` off it is partially unknown under strict type checking and the
-    # module lands four errors in the #1503 baseline. A new module should not
-    # add to that. The cast asserts nothing the isinstance guard above has not
-    # already established.
-    obj = cast(dict[str, object], data)
-    if obj.get("session_id") != session_id:
-        return frozenset()  # a different epoch's ledger is not ours to trust
-    raw = obj.get("rendered")
-    if not isinstance(raw, list):
-        return frozenset()
-    items = cast(list[object], raw)
-    return frozenset(s for s in items if isinstance(s, str) and s)
+    return _read_session_set(session_id, field="rendered", path=p)
 
 
 def _write(session_id: str, ids: frozenset[str], path: Path | None) -> None:
     p = path if path is not None else ledger_path()
-    if p is None:
-        return
-    try:
-        p.parent.mkdir(parents=True, exist_ok=True)
-        tmp = p.with_suffix(p.suffix + ".tmp")
-        tmp.write_text(
-            json.dumps(
-                # Sorted so the file is byte-stable across runs with the same
-                # content — an unstable ordering makes every turn look like a
-                # change to anything diffing or checksumming it.
-                {"session_id": session_id, "rendered": sorted(ids)},
-                indent=2,
-            )
-            + "\n",
-            encoding="utf-8",
-        )
-        os.replace(tmp, p)
-    except OSError:
-        # Non-blocking hook contract: an unwritable ledger costs redundant
-        # verbatim injections next turn, which is the safe direction.
-        return
+    _write_session_set(session_id, ids, field="rendered", path=p)
 
 
 def begin_epoch(
@@ -232,13 +266,7 @@ def invalidate(*, path: Path | None = None) -> bool:
     surfaces it on stderr.
     """
     p = path if path is not None else ledger_path()
-    if p is None:
-        return True  # nothing to remove: no on-disk ledger can suppress
-    try:
-        p.unlink(missing_ok=True)
-    except OSError:
-        return False
-    return True
+    return _unlink_record(p)
 
 
 def record_rendered(
@@ -254,13 +282,57 @@ def record_rendered(
     _write(session_id, read_rendered(session_id, path=path) | frozenset(ids), path)
 
 
+def read_seen_beliefs(
+    session_id: str | None, *, path: Path | None = None
+) -> frozenset[str]:
+    """Non-locked belief ids already emitted by UserPromptSubmit in this session (#1960).
+
+    Returns empty when the record is missing, unreadable, malformed, or belongs
+    to another `session_id`.
+    """
+    p = path if path is not None else seen_beliefs_path()
+    return _read_session_set(session_id, field="seen", path=p)
+
+
+def record_seen_beliefs(
+    session_id: str | None, ids: Iterable[str], *, path: Path | None = None
+) -> None:
+    """Union emitted non-locked belief ids into the current session's record (#1960)."""
+    clean = frozenset(s for s in ids if s)
+    if not session_id or not clean:
+        return
+    p = path if path is not None else seen_beliefs_path()
+    _write_session_set(
+        session_id,
+        read_seen_beliefs(session_id, path=p) | clean,
+        field="seen",
+        path=p,
+    )
+
+
+def reset_seen_beliefs(*, path: Path | None = None) -> bool:
+    """Reset the per-session seen-beliefs record to empty (#1960).
+
+    Called at SessionStart (all sources), PreCompact, and PostCompact before
+    any store read. Removes the record file so any `session_id` (known or
+    absent) starts from empty. Returns whether the file is now gone.
+    """
+    p = path if path is not None else seen_beliefs_path()
+    return _unlink_record(p)
+
+
 __all__ = [
     "LEDGER_FILENAME",
+    "SEEN_BELIEFS_FILENAME",
     "invalidate",
     "TURN_DIFFERENTIAL_ENV_VAR",
     "begin_epoch",
     "is_turn_differential_enabled",
     "ledger_path",
     "read_rendered",
+    "read_seen_beliefs",
     "record_rendered",
+    "record_seen_beliefs",
+    "reset_seen_beliefs",
+    "seen_beliefs_path",
 ]

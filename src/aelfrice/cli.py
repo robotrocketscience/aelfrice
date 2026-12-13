@@ -2468,12 +2468,19 @@ def _other_scope_lock_pairs(other_is_user: bool) -> list[tuple[str, str]]:
     if str(path) == ":memory:" or not store_file_present(path):
         return []
     return _read_active_lock_pairs(
-        str(path), datetime.now(timezone.utc).isoformat(),
+        str(path),
+        datetime.now(timezone.utc).isoformat(),
+        match_repo_db_path=str(db_path()) if other_is_user else None,
     )
 
 
 def _warn_other_scope_copies(
-    lock_id: str, content: str, *, user_scope: bool, out: object,
+    lock_id: str,
+    content: str,
+    *,
+    user_scope: bool,
+    out: object,
+    lock_project: str | None = None,
 ) -> None:
     """Warn when the other scope holds this lock or a near-duplicate (#1947).
 
@@ -2490,6 +2497,12 @@ def _warn_other_scope_copies(
     import sqlite3
 
     from aelfrice.dedup import near_duplicate_locks_among
+    from aelfrice.lock_project import project_matches
+
+    if user_scope and lock_project and not project_matches(
+        lock_project, repo_db_path=str(db_path()),
+    ):
+        return
 
     label = "repository store" if user_scope else "user lock store"
     try:
@@ -2573,6 +2586,14 @@ _PROMOTE_USER_REJECTED_LOCK_FLAGS: Final[tuple[tuple[str, str, str], ...]] = (
     (
         "list_proposals", "--proposals",
         "cannot list proposals during --promote-user",
+    ),
+    (
+        "lock_projects", "--project",
+        "cannot set a project filter during --promote-user",
+    ),
+    (
+        "clear_project", "--clear-project",
+        "cannot clear a project filter during --promote-user",
     ),
 )
 
@@ -3121,6 +3142,11 @@ _PROPOSAL_NON_LOCK_REJECTED_FLAGS: Final[tuple[tuple[str, str], ...]] = (
 
 def _cmd_lock(args: argparse.Namespace, out: object) -> int:
     from aelfrice.lock_expiry import LockExpiryError, parse_for, parse_until
+    from aelfrice.lock_project import (
+        LockProjectFilterError,
+        format_project_filter,
+        parse_project_filters,
+    )
     from aelfrice.lock_triggers import (
         LockTriggerError,
         format_trigger,
@@ -3171,6 +3197,21 @@ def _cmd_lock(args: argparse.Namespace, out: object) -> int:
 
     # #1681: refuse a flag the user scope cannot honour BEFORE anything is
     # resolved or opened, so a rejected command writes nothing.
+    lock_projects_raw: object = getattr(args, "lock_projects", None)
+    clear_project = bool(getattr(args, "clear_project", False))
+    if not user_scope:
+        if lock_projects_raw is not None:
+            print(
+                "aelf lock: --project requires --user (#1959).",
+                file=sys.stderr,
+            )
+            return 1
+        if clear_project:
+            print(
+                "aelf lock: --clear-project requires --user (#1959).",
+                file=sys.stderr,
+            )
+            return 1
     if user_scope:
         for attr, flag, why in _USER_SCOPE_REJECTED_LOCK_FLAGS:
             if getattr(args, attr, None):
@@ -3181,6 +3222,15 @@ def _cmd_lock(args: argparse.Namespace, out: object) -> int:
                 return 1
         if _user_store_is_repo_store():
             print(_user_scope_conflict_message("lock"), file=sys.stderr)
+            return 1
+
+    parsed_project_json: str | None = None
+    if isinstance(lock_projects_raw, list):
+        proj_specs = [str(s) for s in cast("list[object]", lock_projects_raw)]
+        try:
+            parsed_project_json = parse_project_filters(proj_specs).to_json()
+        except LockProjectFilterError as exc:
+            print(f"aelf lock: {exc}", file=sys.stderr)
             return 1
 
     # #2043 (IB-29): parse and validate trigger specs BEFORE opening the store.
@@ -3445,17 +3495,17 @@ def _cmd_lock(args: argparse.Namespace, out: object) -> int:
                     # #1681: said here so a user knows where the lock went and why
                     # a repository might inject its own wording instead.
                     messages_out.append(f"  scope: user ({user_db_path()})")
-                    messages_out.append(
-                        "  note: user locks are injected in every repository; where "
-                        "a repository lock says nearly the same thing, the "
-                        "repository copy is injected instead (#1681)."
-                    )
 
-                # #1016-B layered locks, #1314 window, #2043 trigger: all written
-                # inside the same immediate transaction as the lock itself so no
-                # reader can observe a triggered lock without its trigger.
+                # #1016-B layered locks, #1314 window, #2043 trigger, #1959 project:
+                # all written inside the same immediate transaction as the lock
+                # itself so no reader can observe a lock without its metadata.
                 desired_tier = getattr(args, "lock_tier", None)
                 meta_belief = store.get_belief(actual_id, include_retired=True)
+                effective_lock_project = (
+                    getattr(meta_belief, "lock_project", None)
+                    if meta_belief is not None
+                    else None
+                )
                 if meta_belief is not None:
                     meta_dirty = False
                     if desired_tier is not None and meta_belief.lock_tier != desired_tier:
@@ -3489,8 +3539,34 @@ def _cmd_lock(args: argparse.Namespace, out: object) -> int:
                             messages_out.append(
                                 f"  trigger: {format_trigger(new_trigger)}"
                             )
+                    if parsed_project_json is not None or clear_project:
+                        new_project = None if clear_project else parsed_project_json
+                        if meta_belief.lock_project != new_project:
+                            meta_belief.lock_project = new_project
+                            meta_dirty = True
+                        effective_lock_project = new_project
+                        if new_project is None:
+                            messages_out.append("  project: cleared (global)")
+                        else:
+                            messages_out.append(
+                                f"  project: {format_project_filter(new_project)}"
+                            )
+                    elif user_scope and effective_lock_project:
+                        messages_out.append(
+                            f"  project: {format_project_filter(effective_lock_project)}"
+                        )
                     if meta_dirty:
                         store.update_belief(meta_belief)
+                if user_scope:
+                    where_note = (
+                        "matching repositories" if effective_lock_project
+                        else "every repository"
+                    )
+                    messages_out.append(
+                        f"  note: user locks are injected in {where_note}; where "
+                        "a repository lock says nearly the same thing, the "
+                        "repository copy is injected instead (#1681)."
+                    )
 
                 if approved_proposal is not None:
                     store.resolve_trigger_proposal(
@@ -3550,7 +3626,11 @@ def _cmd_lock(args: argparse.Namespace, out: object) -> int:
                 file=out,
             )
         _warn_other_scope_copies(
-            actual_id, verified.content, user_scope=user_scope, out=out,
+            actual_id,
+            verified.content,
+            user_scope=user_scope,
+            out=out,
+            lock_project=effective_lock_project,
         )
 
         # #435 doc-linker manual anchor. Idempotent on (belief_id,
@@ -3618,12 +3698,21 @@ def _list_user_locks() -> list[Belief]:
 
 def _cmd_locked(args: argparse.Namespace, out: object) -> int:
     from aelfrice.lock_expiry import format_remaining
+    from aelfrice.lock_project import (
+        LockProjectFilter as _LockProjectFilter,
+        format_project_filter,
+        project_matches,
+    )
 
-    store = _open_store_for_report("locked")
-    try:
-        locked = store.list_locked_beliefs()
-    finally:
-        store.close()
+    user_only = bool(getattr(args, "user_scope", False))
+    if user_only:
+        locked: list[Belief] = []
+    else:
+        store = _open_store_for_report("locked")
+        try:
+            locked = store.list_locked_beliefs()
+        finally:
+            store.close()
     # #1681: both scopes, repository locks first, then user locks, each
     # in the store's own order (`locked_at` DESC, then id). The order is
     # fixed so two runs over the same stores print the same listing.
@@ -3637,9 +3726,16 @@ def _cmd_locked(args: argparse.Namespace, out: object) -> int:
     # the statement locked. Identical text is one dict lookup per lock;
     # the merge's near-duplicate test over every pair is left to
     # `aelf doctor`, which lists those.
-    user_ids = {u.id for u in user_locked}
+    repo_db = str(db_path()) if locked else None
+    matching_user = [
+        u for u in user_locked
+        if repo_db is not None and project_matches(
+            getattr(u, "lock_project", None), repo_db_path=repo_db,
+        )
+    ]
+    user_ids = {u.id for u in matching_user}
     user_by_text: dict[str, list[str]] = {}
-    for u in user_locked:
+    for u in matching_user:
         user_by_text.setdefault(u.content, []).append(u.id)
     both_pairs: list[tuple[str, str]] = []
     for r in locked:
@@ -3663,6 +3759,12 @@ def _cmd_locked(args: argparse.Namespace, out: object) -> int:
                 "actions": list(parsed.actions),
             }
 
+        def _project_list(raw: object) -> list[str] | None:
+            parsed = _LockProjectFilter.from_json(
+                raw if isinstance(raw, str) else None,
+            )
+            return list(parsed.patterns) if parsed is not None else None
+
         rows: list[dict[str, object]] = [
             {
                 "id": b.id,
@@ -3672,6 +3774,7 @@ def _cmd_locked(args: argparse.Namespace, out: object) -> int:
                 "locked_at": b.locked_at,
                 "lock_expires_at": getattr(b, "lock_expires_at", None),
                 "lock_trigger": _trigger_dict(b.lock_trigger),
+                "lock_project": _project_list(getattr(b, "lock_project", None)),
                 "in_both_scopes": (scope, b.id) in in_both,
             }
             for scope, b in scoped
@@ -3706,9 +3809,11 @@ def _cmd_locked(args: argparse.Namespace, out: object) -> int:
         tag = " [user]" if scope == "user" else ""
         if (scope, b.id) in in_both:
             tag += " [also locked in the other scope]"
+        proj_text = format_project_filter(getattr(b, "lock_project", None))
+        proj_tag = f" [project: {proj_text}]" if proj_text else ""
         trig_text = format_trigger(getattr(b, "lock_trigger", None))
         trig_tag = f" [trigger: {trig_text}]" if trig_text else ""
-        print(f"{b.id}{tag}{marker}{trig_tag} [{window}]: {b.content}", file=out)  # type: ignore[arg-type]
+        print(f"{b.id}{tag}{marker}{proj_tag}{trig_tag} [{window}]: {b.content}", file=out)  # type: ignore[arg-type]
     for rid, uid in both_pairs:
         which = (
             f"{rid} is locked in both scopes" if rid == uid
@@ -4246,6 +4351,13 @@ def _print_show_record(b: Belief, where: str | None, out: object) -> None:
         trig_text = format_trigger(raw_trigger)
         if trig_text:
             print(f"trigger: {trig_text}", file=out)  # type: ignore[arg-type]
+    raw_project = getattr(b, "lock_project", None)
+    if raw_project:
+        from aelfrice.lock_project import format_project_filter
+
+        proj_text = format_project_filter(raw_project)
+        if proj_text:
+            print(f"project: {proj_text}", file=out)  # type: ignore[arg-type]
     print(f"retention: {b.retention_class}", file=out)  # type: ignore[arg-type]
     print(
         f"posterior: {posterior_mean(b.alpha, b.beta):.3f} "
@@ -13041,6 +13153,24 @@ def build_parser(*, show_advanced: bool = False) -> argparse.ArgumentParser:
             "--for, --until, or trigger flags."
         ),
     )
+    lock_project_group = p_lock.add_mutually_exclusive_group()
+    lock_project_group.add_argument(
+        "--project", dest="lock_projects", action="append", default=None,
+        metavar="FILTER",
+        help=(
+            "restrict a --user lock to matching projects (#1959): a repository "
+            "name (e.g. 'aelfrice') or a path prefix (e.g. '~/work'). "
+            "Repeatable; requires --user."
+        ),
+    )
+    lock_project_group.add_argument(
+        "--clear-project", dest="clear_project", action="store_true",
+        default=False,
+        help=(
+            "clear any project filter on a --user lock so it applies globally "
+            "again (#1959)."
+        ),
+    )
     lock_trigger_group = p_lock.add_mutually_exclusive_group()
     lock_trigger_group.add_argument(
         "--trigger", dest="triggers", action="append", default=None,
@@ -13090,6 +13220,10 @@ def build_parser(*, show_advanced: bool = False) -> argparse.ArgumentParser:
     p_lock.set_defaults(func=_cmd_lock)
 
     p_locked = sub.add_parser("locked", help="list locked beliefs")
+    p_locked.add_argument(
+        "--user", dest="user_scope", action="store_true", default=False,
+        help="list only user-scope locks (#1959)",
+    )
     p_locked.add_argument(
         "--json", action="store_true", default=False,
         help=(

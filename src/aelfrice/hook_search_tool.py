@@ -1286,6 +1286,8 @@ def _emit_action_triggers_only(
     if not isinstance(tool_obj, str) or not tool_obj.strip():
         return
     tool_name = tool_obj.strip()
+    cwd_obj = payload.get("cwd")
+    payload_cwd = Path(cwd_obj) if isinstance(cwd_obj, str) and cwd_obj else None
     try:
         import sqlite3  # noqa: PLC0415
 
@@ -1313,7 +1315,9 @@ def _emit_action_triggers_only(
 
     p = db_path()
     now_iso = datetime.now(timezone.utc).isoformat()
-    user_locks = read_user_locks(str(p), now=now_iso, stderr=stderr)
+    user_locks = read_user_locks(
+        str(p), now=now_iso, stderr=stderr, project_dir=payload_cwd,
+    )
     repo_locks = []
     if str(p) != ":memory:" and store_file_present(p):
         try:
@@ -1542,6 +1546,8 @@ def _do_search(
     )
     store = MemoryStore(str(p))
     feature_sites.join_store()
+    cwd_obj = payload.get("cwd")
+    payload_cwd = Path(cwd_obj) if isinstance(cwd_obj, str) and cwd_obj else None
     try:
         # #1681: user-scope locks are L0 here too. Read once and passed to
         # `retrieve()`, so the `[L0]` tag and the packed set agree.
@@ -1549,7 +1555,9 @@ def _do_search(
             merge_lock_sets,
             read_user_locks,
         )
-        user_locks = read_user_locks(store.db_path, stderr=stderr)
+        user_locks = read_user_locks(
+            store.db_path, stderr=stderr, project_dir=payload_cwd,
+        )
         locked = merge_lock_sets(store.list_locked_beliefs(), user_locks)
         locked_ids = {b.id for b in locked}
         beliefs = retrieve(
@@ -1727,9 +1735,11 @@ def _check_action_lock_violation_reason(
             stderr.write(
                 f"aelfrice: repo lock read failed (checking user locks): {exc}\n"
             )
+    cwd_obj = payload.get("cwd")
+    payload_cwd = Path(cwd_obj) if isinstance(cwd_obj, str) and cwd_obj else None
     try:
         user_locks = (
-            read_user_locks(str(p), stderr=stderr)
+            read_user_locks(str(p), stderr=stderr, project_dir=payload_cwd)
             if str(p) != ":memory:"
             else []
         )

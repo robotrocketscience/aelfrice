@@ -143,8 +143,11 @@ def test_prompt_id_dedup_across_intervening_session_rotation_and_delay_2000(
 
 
 def test_dropped_prompt_writes_joinable_marker_without_polluting_rebuilder_1998(
-    isolated_logger_env: tuple[Path, Path], tmp_path: Path,
+    isolated_logger_env: tuple[Path, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setenv("AELFRICE_SKIP_SEEN_BELIEFS", "0")
     db_path, tdir = isolated_logger_env
     seed_content = "cellar door barrels casks storage rule must stay durable"
     store = MemoryStore(str(db_path))

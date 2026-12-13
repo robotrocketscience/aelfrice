@@ -177,13 +177,24 @@ class UserLockDuplicateReport:
 
 
 _ACTIVE_LOCKS_SQL: Final[str] = (
+    "SELECT id, content, lock_expires_at, lock_project FROM beliefs "
+    "WHERE lock_level = 'user' AND valid_to IS NULL "
+    "ORDER BY locked_at DESC, id ASC"
+)
+
+_ACTIVE_LOCKS_SQL_LEGACY: Final[str] = (
     "SELECT id, content, lock_expires_at FROM beliefs "
     "WHERE lock_level = 'user' AND valid_to IS NULL "
     "ORDER BY locked_at DESC, id ASC"
 )
 
 
-def _read_active_lock_pairs(path: str, now: str) -> list[tuple[str, str]]:
+def _read_active_lock_pairs(
+    path: str,
+    now: str,
+    *,
+    match_repo_db_path: str | None = None,
+) -> list[tuple[str, str]]:
     """`(id, content)` of the unexpired locks in the store at `path`.
 
     A `mode=ro` connection, not a `MemoryStore`: opening a store runs its
@@ -192,21 +203,40 @@ def _read_active_lock_pairs(path: str, now: str) -> list[tuple[str, str]]:
     'user'` on disk, so it is filtered here with the comparison the
     sweep makes, as `user_locks.read_user_locks` does.
 
+    When `match_repo_db_path` is given, user locks with a `lock_project`
+    filter that doesn't match that repository are excluded (#1959).
+
     This reader's URI comes from `store.read_only_uri`, which
     percent-encodes the path: pasted in raw, a `#` or `?` in it would cut
     the path short and drop `mode=ro`, creating an empty file at the
     prefix (#1416, #1947).
     """
+    from aelfrice.lock_project import project_matches
     from aelfrice.store import read_only_uri
 
     conn = sqlite3.connect(read_only_uri(path), uri=True)
     try:
-        rows = conn.execute(_ACTIVE_LOCKS_SQL).fetchall()
+        try:
+            rows = conn.execute(_ACTIVE_LOCKS_SQL).fetchall()
+        except sqlite3.OperationalError as exc:
+            if "lock_project" not in str(exc).lower():
+                raise
+            rows = [
+                (r[0], r[1], r[2], None)
+                for r in conn.execute(_ACTIVE_LOCKS_SQL_LEGACY).fetchall()
+            ]
     finally:
         conn.close()
     return [
-        (str(i), str(c)) for i, c, exp in rows
-        if exp is None or str(exp) > now
+        (str(i), str(c)) for i, c, exp, proj in rows
+        if (exp is None or str(exp) > now)
+        and (
+            match_repo_db_path is None
+            or project_matches(
+                None if proj is None else str(proj),
+                repo_db_path=match_repo_db_path,
+            )
+        )
     ]
 
 
@@ -280,7 +310,9 @@ def diagnose_user_lock_duplicates(
             unknown_reason=f"the repository store could not be read: {exc}",
         )
     try:
-        user_locks = _read_active_lock_pairs(user_path, ts)
+        user_locks = _read_active_lock_pairs(
+            user_path, ts, match_repo_db_path=store_path,
+        )
     except (sqlite3.Error, OSError) as exc:
         return UserLockDuplicateReport(
             known=False, user_store=user_path, user_store_present=True,
@@ -378,6 +410,8 @@ def diagnose_user_lock_share(
             pass
     ts = now if now is not None else datetime.now(timezone.utc).isoformat()
     try:
+        from aelfrice.lock_project import project_matches  # noqa: PLC0415
+
         store = MemoryStore(
             user_path, project_context_default="", read_only=True,
             busy_timeout_ms=USER_STORE_BUSY_TIMEOUT_MS,
@@ -387,6 +421,11 @@ def diagnose_user_lock_share(
                 b for b in store.list_locked_beliefs()
                 if b.lock_level == LOCK_USER
                 and (b.lock_expires_at is None or b.lock_expires_at > ts)
+                and project_matches(
+                    getattr(b, "lock_project", None),
+                    cwd=project_root,
+                    repo_db_path=store_path,
+                )
             ]
         finally:
             store.close()

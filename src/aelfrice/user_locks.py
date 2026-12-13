@@ -182,6 +182,8 @@ def read_user_locks(
     now: str | None = None,
     stderr: IO[str] | None = None,
     fallback: str = FALLBACK_INJECT,
+    project_dir: Path | None = None,
+    include_unmatched_projects: bool = False,
 ) -> list[Belief]:
     """Active, unexpired user-scope locks, or [] when there are none.
 
@@ -256,9 +258,24 @@ def read_user_locks(
             del _CACHE[next(iter(_CACHE))]
     ts = now if now is not None else datetime.now(timezone.utc).isoformat()
     # The #1314 sweep's predicate, inverted: due when at or before now.
-    return [
+    active = [
         b for b in rows
         if b.lock_expires_at is None or b.lock_expires_at > ts
+    ]
+    if include_unmatched_projects:
+        return active
+    if not any(getattr(b, "lock_project", None) for b in active):
+        return active
+    from aelfrice.lock_project import project_matches  # noqa: PLC0415
+
+    effective_dir = project_dir if project_dir is not None else _PINNED_PROJECT.get()
+    return [
+        b for b in active
+        if project_matches(
+            getattr(b, "lock_project", None),
+            cwd=effective_dir,
+            repo_db_path=repo_db_path,
+        )
     ]
 
 
@@ -350,6 +367,19 @@ class _SharePin:
 _PINNED_SHARE: ContextVar[_SharePin | None] = ContextVar(
     "aelfrice_user_lock_share", default=None,
 )
+
+_PINNED_PROJECT: ContextVar[Path | None] = ContextVar(
+    "aelfrice_user_lock_project", default=None,
+)
+
+
+def pin_user_lock_project(project_dir: Path | None) -> Token[Path | None]:
+    """Pin `project_dir` for every `read_user_locks` call until unpinned (#1959)."""
+    return _PINNED_PROJECT.set(project_dir)
+
+
+def unpin_user_lock_project(token: Token[Path | None]) -> None:
+    _PINNED_PROJECT.reset(token)
 
 
 def pin_user_lock_share(
@@ -539,15 +569,19 @@ def l0_lock_set(
     *,
     user_locks: Sequence[Belief] | None = None,
     fallback: str = FALLBACK_INJECT,
+    project_dir: Path | None = None,
 ) -> list[Belief]:
     """Every lock an injection path injects: the store's, then the user's.
 
     `user_locks=None` reads the user-scope store; pass a list (or `()`)
     to use locks the caller has already read. `fallback` ends the
-    warning an unreadable user store prints.
+    warning an unreadable user store prints. `project_dir` scopes
+    project-filtered user locks (#1959).
     """
     if user_locks is None:
-        user_locks = read_user_locks(store.db_path, fallback=fallback)
+        user_locks = read_user_locks(
+            store.db_path, fallback=fallback, project_dir=project_dir,
+        )
     return merge_lock_sets(store.list_locked_beliefs(), user_locks)
 
 

@@ -106,7 +106,7 @@ This file doesn't affect locks, apart from `[store]` choosing the store they liv
 
 Rule 1 bounds the directories above your starting point, not the machine. It fires when your home directory is one of them, which is the case for every project you keep under your home directory. If you start somewhere outside your home directory — `/opt/eng/proj/sub`, say — your home directory is never on the way up, rule 1 can't fire, and outside a git work tree rule 4 is the only remaining stop. The walk then crosses every intermediate directory to the filesystem root, so it can read a `.aelfrice.toml` that sits above the level your home directory is at. It still never reads your own `~/.aelfrice.toml`. `AELFRICE_DB` doesn't move the walk either — it names the store to open, not the project the configuration belongs to.
 
-There is no global configuration and no per-user configuration: every file aelfrice reads is an ancestor of the directory you're working in, and never your own `~/.aelfrice.toml`. If you keep one today, aelfrice no longer reads it. Copy the keys you want into the `.aelfrice.toml` at the root of each project. For most keys that's the only remedy, because only some keys have a matching `AELFRICE_*` environment variable. The `[retrieval]`, `[cadence]`, and `[implicit_feedback]` keys have one, and it outranks the file. `[noise]`, `[dedup]`, and `[rebuilder]` read no environment variable at all, and `[hook_audit]` and `[relationship_detector]` have only an on/off switch — `AELFRICE_HOOK_AUDIT` and `AELFRICE_AUTO_RELATIONSHIPS` — which can't carry `max_bytes`, a budget, or a threshold. Before this change, a project checked out under your home directory inherited your home-level settings and the same project checked out under `/tmp` didn't, so two copies of one repository resolved different configuration and neither file recorded why.
+There is no global configuration and no per-user configuration: every file aelfrice reads is an ancestor of the directory you're working in, and never your own `~/.aelfrice.toml`. If you keep one today, aelfrice no longer reads it. Copy the keys you want into the `.aelfrice.toml` at the root of each project. For most keys that's the only remedy, because only some keys have a matching `AELFRICE_*` environment variable. The `[retrieval]`, `[cadence]`, and `[implicit_feedback]` keys have one, and it outranks the file. `[noise]`, `[dedup]`, and `[rebuilder]` read no environment variable at all, and `[hook_audit]`, `[relationship_detector]`, and `[user_prompt_submit_hook]` have only on/off switches — `AELFRICE_HOOK_AUDIT`, `AELFRICE_AUTO_RELATIONSHIPS`, and `AELFRICE_SKIP_SEEN_BELIEFS` — which can't carry `max_bytes`, a budget, or a threshold. Before this change, a project checked out under your home directory inherited your home-level settings and the same project checked out under `/tmp` didn't, so two copies of one repository resolved different configuration and neither file recorded why.
 
 **Aelfrice flags an ignored `~/.aelfrice.toml` (#1652).** If `~/.aelfrice.toml` exists and the project you're working in has no `.aelfrice.toml` of its own, the SessionStart hook adds one line to the agent's context when a session starts, naming the file and the fix, so the agent can tell you. It doesn't repeat after a compaction. Run `aelf doctor` to see it yourself: doctor shows the same thing as a warning, and the warning doesn't change its exit code. Once the project has its own file, both go quiet.
 
@@ -586,6 +586,11 @@ conversation_aware_prompt_weight = 3
 # limit stays empty). Override via `AELFRICE_HOOK_KIND_COMPRESSION=0` or
 # set `false` here to restore verbatim rendering for all kinds.
 kind_compression = true
+# #1960. Default `true`. Skips non-locked beliefs already injected in
+# the current session's `UserPromptSubmit` hook and refills the pack
+# with the next-ranked unseen beliefs up to the prompt token budget.
+# Override via `AELFRICE_SKIP_SEEN_BELIEFS=0` or set `false` here.
+skip_seen_beliefs_enabled = true
 
 [federation]
 # #1917. Default `false`. Writes per-row version vectors to
@@ -1893,6 +1898,11 @@ Controls the `UserPromptSubmit` hook (`src/aelfrice/hook.py`, loader in `src/ael
 | `conversation_aware_turn_window` | int (`>= 0`) | `4` | Trailing turns appended once to the composed query. |
 | `conversation_aware_prompt_weight` | int (`1`–`8`) | `3` | Number of times the current prompt is repeated in the composed query. |
 | `kind_compression` | bool | `true` | Keep `requirement`, `preference`, and user locks verbatim while shrinking looser kinds to first sentence + ID (#2038; `AELFRICE_HOOK_KIND_COMPRESSION=0` disables). |
+| `skip_seen_beliefs_enabled` | bool | `true` | Skip non-locked beliefs already injected earlier in the active session and refill with next-ranked unseen beliefs (#1960; `AELFRICE_SKIP_SEEN_BELIEFS=0` disables). |
+
+### `skip_seen_beliefs_enabled`
+
+Boolean, default `true` (#1960). Excludes non-locked beliefs previously injected by `UserPromptSubmit` in the same `session_id` (stored in `session_seen_beliefs.json` beside `memory.db`, resetting on `SessionStart`, `PreCompact`, `PostCompact`, and `session_id` changes) and refills the freed slots from deeper retrieval candidates within the same token budget. Locks (`L0`) are never recorded or excluded, and ceiling/payload-trimmed beliefs are not marked seen. Precedence: `AELFRICE_SKIP_SEEN_BELIEFS` (`1`/`true`/`yes`/`on` vs `0`/`false`/`no`/`off`) > `[user_prompt_submit_hook] skip_seen_beliefs_enabled` in `.aelfrice.toml` > `true`.
 
 **How `conversation_aware_prompt_weight` works on the hook path:** At the shipped default `[retrieval] bm25_k3 = 0.0`, `BM25Index.score()` weights every matched term by `(k3 + 1) * qf / (k3 + qf) = 1.0`, so repeating the prompt has no effect on L1 BM25F scores unless `[retrieval] bm25_k3` (or `AELFRICE_BM25_K3`) is raised above `0.0`. **Even at `bm25_k3 = 0.0`, changing `conversation_aware_prompt_weight` still changes the injected belief set on the `UserPromptSubmit` hook path:** `extract_entities(query, max_entities=16)` in L2.5 (`_l25_hits`) scans the composed query without deduplicating in pattern-bank order (`file_path`, `url`, `error_code`, `version`, `branch`, `identifier`, `noun_phrase`) and stops at `DEFAULT_QUERY_ENTITY_CAP = 16`. Repeating the prompt fills more of that 16-entity cap with repeated prompt entities, pushing out recent-turn entities and lower-priority entity kinds. When `bfs_enabled = true` and `expansion_gate_enabled = true`, repeating the prompt can also push the query past `BROAD_PROMPT_TOKEN_THRESHOLD = 80`.
 
@@ -1984,6 +1994,7 @@ Every `AELFRICE_*`, `AELF_*`, and related environment variable read by `src/aelf
 | `AELFRICE_HOOK_BLOCK_CEILING` | `6000` | Token ceiling on assembled `<aelfrice-memory>` envelope (`0` disables trimming). |
 | `AELFRICE_SESSION_START_CORE_BUDGET` | `1500` | Token budget for `<core>` beliefs appended on `SessionStart` (`source == "compact"`). |
 | `AELFRICE_HOOK_KIND_COMPRESSION` | `true` | Overrides `[user_prompt_submit_hook] kind_compression`. |
+| `AELFRICE_SKIP_SEEN_BELIEFS` | `true` | Overrides `[user_prompt_submit_hook] skip_seen_beliefs_enabled`. |
 | `AELFRICE_PROVENANCE_RENDER` | `false` | Overrides `[hook] provenance_render`. |
 | `AELFRICE_HOOK_SUMMARY_LINE` | `false` | Overrides `[hook] summary_line` (Codex SessionStart UI summary). |
 | `AELFRICE_TURN_DIFFERENTIAL` | `false` | `1`/truthy replaces already-shown locks with `seen` manifest lines. |

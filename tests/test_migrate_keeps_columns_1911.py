@@ -331,6 +331,7 @@ def _beliefs(draw: st.DrawFn) -> list[tuple[Belief, list[_CorroborationDraw]]]:
             # only a future one, or none, round-trips unchanged.
             "lock_expires_at": draw(st.none() | _FUTURE_ISO),
             "lock_trigger": draw(st.none() | st.just('{"actions":["Bash"],"keywords":["deploy"]}')),
+            "lock_project": draw(st.none() | _TEXT),
         }
         assert set(kwargs) == {f.name for f in dataclasses.fields(Belief)}
         corroborations = draw(st.lists(_CORROBORATION, max_size=3))

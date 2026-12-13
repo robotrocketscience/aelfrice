@@ -40,12 +40,13 @@ reimplements the constituent-key hash of `wonder.lifecycle` inline, and the comm
 understates how often the code works around the ordering. The converse also holds: not every deferred import
 is an inversion. `store.py` defers `federation` only for the cost of the import, and the comment at that site
 records that `federation` is a leaf module that imports nothing from `store`. That deferral keeps
-`subprocess` and `json` out of every consumer of the store. The table is also a curated subset: it holds 36
-modules against the 156 `.py` files under `src/aelfrice/`, so it isn't an exhaustive map.
+`subprocess` and `json` out of every consumer of the store. The table is also a curated subset: it holds 37
+modules against the 157 `.py` files under `src/aelfrice/`, so it isn't an exhaustive map.
 
 | Module | Responsibility |
 |---|---|
 | `models.py` | Defines the `Belief`, `Edge`, `FeedbackEvent`, and `OnboardSession` dataclasses, along with the constants for type, lock, and origin. Does no I/O. |
+| `lock_project.py` | Repository-name and path-prefix filter parser/matcher for project-filtered user locks (`aelf lock --user --project`, [#1959](https://github.com/robotrocketscience/aelfrice/issues/1959)). |
 | `scoring.py` | `posterior_mean`, `partial_bayesian_score`, and the gamma and zeta posterior rerank scorers, all imported by retrieval. It defines **no posterior decay**. It used to carry a Jeffreys-targeted ager, a type half-life lookup and a half-life table, described here as designed but not wired ([#1218](https://github.com/robotrocketscience/aelfrice/issues/1218)); no module under `src/` ever called them, and [#1369](https://github.com/robotrocketscience/aelfrice/issues/1369) deleted them, discharging the disposition [#1162](https://github.com/robotrocketscience/aelfrice/issues/1162) held open. Nothing moves a stored `(α, β)` toward a prior. |
 | `store.py` | SQLite with write-ahead logging (WAL), full-text search version 5 (FTS5), and the create, read, update, and delete (CRUD) operations. `propagate_valence` runs a breadth-first search (BFS) attenuated by broker confidence, and `apply_feedback` fires it on every direct feedback event. To turn it off, set `AELFRICE_VALENCE_PROPAGATION=0`. |
 | `cites_log.py` | Deterministic whole-token 16-hex `CITES` candidate matcher and `edge_log` writer invoked during ingest (`applied = 0`, no `edges` row, [#2027](https://github.com/robotrocketscience/aelfrice/issues/2027)). |

@@ -43,7 +43,7 @@ from aelfrice.config_discovery import discover_config
 from aelfrice.models import EDGE_TEMPORAL_NEXT, Belief, Edge
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Sequence
+    from collections.abc import Iterable, Sequence, Set as AbstractSet
 
 
 class SpineStore(Protocol):
@@ -603,6 +603,8 @@ def spine_neighbors(
     *,
     depth: int = DEFAULT_SPINE_DEPTH,
     node_budget: int = DEFAULT_SPINE_NODE_BUDGET,
+    exclude_ids: AbstractSet[str] = frozenset(),
+    excluded_out: "set[str] | None" = None,
 ) -> list["Belief"]:
     """Chronological neighbours of ``seed_ids`` over TEMPORAL_NEXT edges.
 
@@ -667,6 +669,11 @@ def spine_neighbors(
                 # which correctly stops the walk.
                 belief = store.get_belief(nid, include_retired=True)
                 if belief is None:
+                    continue
+                if nid in exclude_ids:
+                    if excluded_out is not None:
+                        excluded_out.add(nid)
+                    next_frontier.append(nid)
                     continue
                 if belief.valid_to is not None:
                     # skip-but-continue: traverse through GC'd segments.

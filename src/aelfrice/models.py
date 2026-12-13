@@ -625,6 +625,11 @@ class Belief:
     unconditional (always injected when locked). Non-NULL restricts the
     lock to fire only when its trigger matches; approved by the user
     before it is written here.
+
+    `lock_project` (#1959) is an optional JSON blob describing a project
+    name or path-prefix filter for user-scope locks. NULL means global
+    (injected in every repository). Non-NULL restricts injection to
+    sessions whose project matches.
     """
 
     id: str
@@ -648,6 +653,7 @@ class Belief:
     lock_tier: str = DEFAULT_LOCK_TIER
     lock_expires_at: str | None = None
     lock_trigger: str | None = None
+    lock_project: str | None = None
 
 
 ANCHOR_TEXT_MAX_LEN: Final[int] = 1000

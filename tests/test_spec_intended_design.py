@@ -932,11 +932,13 @@ def test_memories_that_stop_helping_fade_and_locked_rules_never_do(tmp_path: Pat
         raise SetupError(f"the fading memory doesn't start above the other: {before}")
     # Session two: both are retrieved three times; only the first one helps,
     # once, so on use counts alone the second one still leads, 3 to 2.
-    seen = [_prompt(env, "spec-two", query) for _ in range(3)]
+    # #1960 would skip repeated non-locked hits within one session before _stop counts them.
+    s2_env = {**env, "AELFRICE_SKIP_SEEN_BELIEFS": "0"}
+    seen = [_prompt(s2_env, "spec-two", query) for _ in range(3)]
     if not all(faded in out and kept in out for out in seen):
         raise SetupError("session two didn't retrieve both memories")
     _ok(_run(env, "aelf", "feedback", ids[kept], "used"))
-    _stop(env, "spec-two")
+    _stop(s2_env, "spec-two")
     after = ranking()
     _held(after.index(rule) == before.index(rule), "the locked rule changed rank")
     assert after.index(faded) > after.index(kept)
@@ -1027,11 +1029,11 @@ def test_unseen_memories_are_tried_only_after_confidence_moves(tmp_path: Path) -
         **dict.fromkeys(matching, "factual"), unseen: "factual",
     })
     prompt = "How does the billing worker retry a charge?"
-    still = [_prompt(env, "spec-explore", prompt) for _ in range(2)]
+    still = [_prompt(env, f"spec-explore-{i}", prompt) for i in range(2)]
     if not any(matching[0] in out for out in still):
         raise SetupError("the prompt retrieved none of the matching memories")
     _ok(_run(env, "aelf", "feedback", ids[matching[0]], "used"))
-    moved = _prompt(env, "spec-explore", prompt)
+    moved = _prompt(env, "spec-explore-after", prompt)
     assert (any(unseen in out for out in still), unseen in moved) == (False, True)
 
 

@@ -26,6 +26,7 @@ behind a default-off flag at v1.3.0 (`AELFRICE_BFS=1` or
 """
 from __future__ import annotations
 
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from typing import Final
 
@@ -147,6 +148,8 @@ def expand_bfs(
     min_path_score: float = DEFAULT_MIN_PATH_SCORE,
     seed_scopes: dict[str, str | None] | None = None,
     rerank: bool = True,
+    exclude_ids: AbstractSet[str] = frozenset(),
+    excluded_out: set[str] | None = None,
 ) -> list[ScoredHop]:
     """Walk the edge graph from `seeds`, returning ranked expansions.
 
@@ -258,9 +261,16 @@ def expand_bfs(
                 if e.type in REVERSE_TRAVERSED_EDGE_TYPES
             ]
             # Determinism: rank by (-edge-type-weight, -edge.weight,
-            # neighbour id). Filter already-visited ids BEFORE ranking so
-            # the top-k slice is over genuinely-novel candidates.
-            candidates = [n for n in neighbours if n[0] not in visited]
+            # neighbour id). Filter already-visited and excluded ids BEFORE
+            # ranking so the top-k slice is over genuinely-novel candidates.
+            if exclude_ids and excluded_out is not None:
+                for n in neighbours:
+                    if n[0] not in visited and n[0] in exclude_ids:
+                        excluded_out.add(n[0])
+            candidates = [
+                n for n in neighbours
+                if n[0] not in visited and n[0] not in exclude_ids
+            ]
             ordered = sorted(
                 candidates,
                 key=lambda n: (

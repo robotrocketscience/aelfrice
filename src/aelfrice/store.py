@@ -727,7 +727,10 @@ _SCHEMA: tuple[str, ...] = (
         lock_expires_at     TEXT,
         -- #2043 (IB-29) lock triggers. Canonical JSON of prompt-word /
         -- next-action triggers. NULL = unconditional lock.
-        lock_trigger        TEXT
+        lock_trigger        TEXT,
+        -- #1959 project/path filter for user-scope locks. Canonical JSON
+        -- of repository names / path prefixes. NULL = global (every repo).
+        lock_project        TEXT
     )
     """,
     """
@@ -1529,7 +1532,8 @@ SCHEMA_META_TEMPORAL_SPINE_BACKFILL: Final[str] = (
 # whether a lock was actually ended.
 _CLEAR_LOCK_SQL: Final[str] = (
     "UPDATE beliefs SET lock_level = ?, locked_at = NULL, "
-    "lock_expires_at = NULL, lock_trigger = NULL WHERE id = ? AND lock_level != ?"
+    "lock_expires_at = NULL, lock_trigger = NULL, lock_project = NULL "
+    "WHERE id = ? AND lock_level != ?"
 )
 
 # v1.0 -> v1.2 column additions. Each ALTER runs after _SCHEMA. ALTERs
@@ -1842,6 +1846,9 @@ def _row_to_belief(row: sqlite3.Row) -> Belief:
     lock_trigger = (
         row["lock_trigger"] if "lock_trigger" in keys else None
     )
+    lock_project = (
+        row["lock_project"] if "lock_project" in keys else None
+    )
     return Belief(
         id=row["id"],
         content=row["content"],
@@ -1864,6 +1871,7 @@ def _row_to_belief(row: sqlite3.Row) -> Belief:
         lock_tier=lock_tier,
         lock_expires_at=lock_expires_at,
         lock_trigger=lock_trigger,
+        lock_project=lock_project,
     )
 
 
@@ -2539,33 +2547,37 @@ class MemoryStore:
         self._peer_deps: list = []  # list[federation.PeerDep]; lazy fill
         self._peer_handles: dict[str, sqlite3.Connection] = {}
         self._peer_deps_loaded: bool = False
-        # #2043: lazy schema helpers keep open-time statement counts at zero.
-        self._lock_trigger_column_checked: bool = False
+        # #2043 / #1959: lazy schema helpers keep open-time statement counts at zero.
+        self._lock_columns_checked: bool = False
         self._lock_trigger_proposals_ensured: bool = False
         self._edge_log_ensured: bool = False
 
-    def _ensure_lock_trigger_column(self) -> bool:
-        """Ensure ``beliefs.lock_trigger`` exists on a writable store (#2043).
+    def _ensure_lock_columns(self) -> bool:
+        """Ensure ``beliefs.lock_trigger`` and ``beliefs.lock_project`` exist (#2043, #1959).
 
-        Fresh stores include ``lock_trigger`` directly in ``_SCHEMA``; this
-        lazy upgrade only runs when writing to a legacy store created before
-        #2043, keeping ``MemoryStore.__init__`` statement counts unchanged.
+        Fresh stores include both columns directly in ``_SCHEMA``; this lazy
+        upgrade only runs when writing to a legacy store, keeping
+        ``MemoryStore.__init__`` statement counts unchanged.
         """
         if self._read_only:
             return False
-        if self._lock_trigger_column_checked:
+        if self._lock_columns_checked:
             return True
         cols = {
             str(r[1])
             for r in self._conn.execute("PRAGMA table_info(beliefs)").fetchall()
         }
-        if "lock_trigger" not in cols:
-            _execute_reprepare(
-                self._conn,
-                "ALTER TABLE beliefs ADD COLUMN lock_trigger TEXT",
-            )
-        self._lock_trigger_column_checked = True
+        for col_name in ("lock_trigger", "lock_project"):
+            if col_name not in cols:
+                _execute_reprepare(
+                    self._conn,
+                    f"ALTER TABLE beliefs ADD COLUMN {col_name} TEXT",
+                )
+        self._lock_columns_checked = True
         return True
+
+    def _ensure_lock_trigger_column(self) -> bool:
+        return self._ensure_lock_columns()
 
     def _ensure_lock_trigger_proposals_table(self) -> None:
         """Create ``lock_trigger_proposals`` lazily on first proposal write."""
@@ -2671,13 +2683,15 @@ class MemoryStore:
         try:
             return self._conn.execute(sql, params)
         except sqlite3.OperationalError as exc:
-            if "lock_trigger" not in str(exc).lower():
+            msg = str(exc).lower()
+            if "lock_trigger" not in msg and "lock_project" not in msg:
                 raise
-            if self._ensure_lock_trigger_column():
+            if self._ensure_lock_columns():
                 return self._conn.execute(sql, params)
-            return self._conn.execute(
-                sql.replace(", lock_trigger = NULL", ""), params,
+            fallback_sql = sql.replace(", lock_trigger = NULL", "").replace(
+                ", lock_project = NULL", "",
             )
+            return self._conn.execute(fallback_sql, params)
 
     def _apply_open_schema(self) -> str:
         """Run the open-time DDL + seed + backfill window; return scope id.
@@ -4363,7 +4377,7 @@ class MemoryStore:
             b.created_at, b.last_retrieved_at, b.session_id, b.origin,
             b.retention_class, b.valid_to, b.scope, project_context,
             b.last_confirmed_at, b.lock_tier, b.lock_expires_at,
-            b.lock_trigger,
+            b.lock_trigger, b.lock_project,
         )
         for attempt in range(2):
             try:
@@ -4374,17 +4388,19 @@ class MemoryStore:
                         lock_level, locked_at,
                         created_at, last_retrieved_at, session_id, origin,
                         retention_class, valid_to, scope, project_context,
-                        last_confirmed_at, lock_tier, lock_expires_at, lock_trigger
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        last_confirmed_at, lock_tier, lock_expires_at,
+                        lock_trigger, lock_project
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     insert_params,
                 )
                 break
             except sqlite3.OperationalError as exc:
+                msg = str(exc).lower()
                 if (
                     attempt != 0
-                    or "lock_trigger" not in str(exc).lower()
-                    or not self._ensure_lock_trigger_column()
+                    or ("lock_trigger" not in msg and "lock_project" not in msg)
+                    or not self._ensure_lock_columns()
                 ):
                     raise
         self._conn.execute(
@@ -4578,7 +4594,7 @@ class MemoryStore:
             b.origin,
             b.retention_class, b.valid_to, b.scope, b.project_context,
             b.last_confirmed_at, b.lock_tier, b.lock_expires_at,
-            b.lock_trigger, b.id,
+            b.lock_trigger, b.lock_project, b.id,
         )
         for attempt in range(2):
             try:
@@ -4603,17 +4619,19 @@ class MemoryStore:
                         last_confirmed_at = ?,
                         lock_tier = ?,
                         lock_expires_at = ?,
-                        lock_trigger = ?
+                        lock_trigger = ?,
+                        lock_project = ?
                     WHERE id = ?
                     """,
                     update_params,
                 )
                 break
             except sqlite3.OperationalError as exc:
+                msg = str(exc).lower()
                 if (
                     attempt != 0
-                    or "lock_trigger" not in str(exc).lower()
-                    or not self._ensure_lock_trigger_column()
+                    or ("lock_trigger" not in msg and "lock_project" not in msg)
+                    or not self._ensure_lock_columns()
                 ):
                     raise
         self._conn.execute("DELETE FROM beliefs_fts WHERE id = ?", (b.id,))
@@ -8753,11 +8771,11 @@ class MemoryStore:
         if not due:
             return 0
         marks = ",".join("?" * len(due))
-        # Flip `lock_level` and clear `lock_trigger` (#2043) so re-locking
-        # an expired lock without trigger flags does not resurrect an old
-        # trigger; `locked_at` and `lock_expires_at` stay as the audit trace.
+        # Flip `lock_level` and clear `lock_trigger` / `lock_project` (#2043, #1959)
+        # so re-locking an expired lock without those flags does not resurrect
+        # old filters; `locked_at` and `lock_expires_at` stay as the audit trace.
         self._execute_clear_lock(
-            f"UPDATE beliefs SET lock_level = ?, lock_trigger = NULL "
+            f"UPDATE beliefs SET lock_level = ?, lock_trigger = NULL, lock_project = NULL "
             f"WHERE id IN ({marks})",
             (LOCK_NONE, *due),
         )

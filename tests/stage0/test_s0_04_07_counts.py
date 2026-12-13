@@ -112,13 +112,22 @@ def scen_prompt(c: s.Case, k: int) -> tuple[ex.Expect, set[str]]:
     ]
     e.set("F01", ran=len(rows), delivered=len(pos))
     e.set("F05", ran=got["f05_ran"], delivered=got["f05_dl"])
-    e.set(
-        "L09",
-        ran=sum(1 for r in rows[7:] if not ex.gate_skipped(r)),
-        delivered=int(s.db_query(c.db, "select count(*) from exploration_events")[0][0]),
+    fired = {"H01", "F01", "F05", *DEFAULT_ON_K01}
+    moved = int(
+        s.db_query(
+            c.db,
+            "select count(*) from schema_meta where key = 'confidence_moved' and value = '1'",
+        )[0][0]
     )
+    if moved:
+        e.set(
+            "L09",
+            ran=sum(1 for r in rows[7:] if not ex.gate_skipped(r)),
+            delivered=int(s.db_query(c.db, "select count(*) from exploration_events")[0][0]),
+        )
+        fired.add("L09")
     s.setup_ok(len(s.delivering(rows)) < len(prompts), "H01 delivered below ran")
-    return e, {"H01", "F01", "F05", "L09", *DEFAULT_ON_K01}
+    return e, fired
 
 
 OFF_STEP_ROWS = [
@@ -568,7 +577,8 @@ def _scope_arm(
     c = run.case(name).seeded()
     prompts = [f"/aelf:scope-out {pattern}", *SCOPE_PROMPTS]
     for i, text in enumerate(prompts):
-        c.ups(text, sid="sx", prompt_id=f"sx-{i}")
+        # Isolate the A03 cross-turn differential oracle from #1960 seen-belief skipping.
+        c.ups(text, sid="sx", prompt_id=f"sx-{i}", over={"AELFRICE_SKIP_SEEN_BELIEFS": "0"})
     rows = ex.prompt_rows(c.store_dir)
     s.setup_ok(len(rows) == len(prompts), f"{name}: one audit row per prompt")
     return c, rows

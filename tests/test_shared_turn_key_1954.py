@@ -285,8 +285,10 @@ _PROMPT_ID_B = "9a1c4e7b-2f3d-4b8a-8c6e-5d0f1a2b3c4d"
 
 def test_same_text_under_two_prompt_ids_logs_both_user_lines(
     roots: tuple[Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     db, tdir = roots
+    monkeypatch.setenv("AELFRICE_SKIP_SEEN_BELIEFS", "0")
     for pid in (_PROMPT_ID, _PROMPT_ID_B):
         payload = _payload(prompt_id=pid)
         _fire_hook(payload)

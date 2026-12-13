@@ -838,9 +838,9 @@ def test_a_lock_that_fits_only_without_its_frame_is_cut_first(
     finally:
         store.close()
     _seed(db, n_locks=5, lock_chars=150, n_hits=30)
-    _fire_ups(tmp_path, db, monkeypatch)
+    _fire_ups(tmp_path, db, monkeypatch, session_id="s1")
     out, _ = _fire_ups(tmp_path, db, monkeypatch,
-                       prompt="what else about the banana fact")
+                       prompt="what else about the banana fact", session_id="s2")
     assert len(out) <= _LIMIT, len(out)
     assert "aelfrice: 1 user lock(s) did not fit" in out
     assert f'<belief id="H{0:031d}"' in out

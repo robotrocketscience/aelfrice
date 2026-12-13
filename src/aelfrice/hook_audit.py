@@ -642,10 +642,12 @@ _MEMORY_BLOCK_ENV_TRUTHY: Final[frozenset[str]] = frozenset(
 )
 
 
-def _env_memory_block_override(env: dict[str, str] | None = None) -> bool | None:
-    """Return the `AELFRICE_MEMORY_BLOCK` override, or None to fall through."""
+def _env_bool_override(
+    env_var: str, env: dict[str, str] | None = None,
+) -> bool | None:
+    """Return a tristate bool override for `env_var`, or None to fall through."""
     env_map = env if env is not None else dict(os.environ)
-    raw = env_map.get(ENV_MEMORY_BLOCK)
+    raw = env_map.get(env_var)
     if raw is None:
         return None
     norm = raw.strip().lower()
@@ -654,6 +656,11 @@ def _env_memory_block_override(env: dict[str, str] | None = None) -> bool | None
     if norm in _MEMORY_BLOCK_ENV_TRUTHY:
         return True
     return None
+
+
+def _env_memory_block_override(env: dict[str, str] | None = None) -> bool | None:
+    """Return the `AELFRICE_MEMORY_BLOCK` override, or None to fall through."""
+    return _env_bool_override(ENV_MEMORY_BLOCK, env)
 
 
 def memory_block_enabled(
@@ -776,6 +783,9 @@ _CONV_AWARE_KEY: Final[str] = "conversation_aware_query_enabled"
 _CONV_AWARE_WINDOW_KEY: Final[str] = "conversation_aware_turn_window"
 _CONV_AWARE_WEIGHT_KEY: Final[str] = "conversation_aware_prompt_weight"
 _KIND_COMPRESSION_KEY: Final[str] = "kind_compression"
+_SKIP_SEEN_BELIEFS_KEY: Final[str] = "skip_seen_beliefs_enabled"
+ENV_SKIP_SEEN_BELIEFS: Final[str] = "AELFRICE_SKIP_SEEN_BELIEFS"
+DEFAULT_SKIP_SEEN_BELIEFS_ENABLED: Final[bool] = True
 # Default ON: this is the fix for #909, opt-out via config. Window kept
 # small; weight repeats the current prompt's tokens to keep its BM25
 # term-frequency contribution dominant over the appended turn text.
@@ -805,6 +815,7 @@ class UserPromptSubmitConfig:
     conversation_aware_turn_window: int = DEFAULT_CONV_AWARE_WINDOW
     conversation_aware_prompt_weight: int = DEFAULT_CONV_AWARE_WEIGHT
     kind_compression: bool = True
+    skip_seen_beliefs_enabled: bool = DEFAULT_SKIP_SEEN_BELIEFS_ENABLED
 
 
 def load_user_prompt_submit_config(
@@ -912,6 +923,16 @@ def load_user_prompt_submit_config(
                 file=serr,
             )
             kind_compression_obj = True
+        skip_seen_obj: Any = section.get(
+            _SKIP_SEEN_BELIEFS_KEY, DEFAULT_SKIP_SEEN_BELIEFS_ENABLED,
+        )
+        if not isinstance(skip_seen_obj, bool):
+            print(
+                f"aelfrice hook: ignoring [{_UPS_SECTION}] "
+                f"{_SKIP_SEEN_BELIEFS_KEY} in {candidate} (expected bool)",
+                file=serr,
+            )
+            skip_seen_obj = DEFAULT_SKIP_SEEN_BELIEFS_ENABLED
         return UserPromptSubmitConfig(
             collapse_duplicate_hashes=collapse_obj,
             prompt_shape_gate_enabled=gate_obj,
@@ -919,8 +940,34 @@ def load_user_prompt_submit_config(
             conversation_aware_turn_window=window_obj,
             conversation_aware_prompt_weight=weight_obj,
             kind_compression=kind_compression_obj,
+            skip_seen_beliefs_enabled=skip_seen_obj,
         )
     return UserPromptSubmitConfig()
+
+
+def is_skip_seen_beliefs_enabled(
+    start: Path | None = None,
+    *,
+    env: dict[str, str] | None = None,
+    stderr: IO[str] | None = None,
+    explicit: bool | None = None,
+) -> bool:
+    """Resolve whether UserPromptSubmit drops seen non-locked beliefs (#1960).
+
+    Precedence:
+    1. `AELFRICE_SKIP_SEEN_BELIEFS` env var (overrides TOML in both directions).
+    2. Explicit `explicit` override.
+    3. `[user_prompt_submit_hook] skip_seen_beliefs_enabled` in `.aelfrice.toml`.
+    4. Default `True`.
+    """
+    override = _env_bool_override(ENV_SKIP_SEEN_BELIEFS, env)
+    if override is not None:
+        return override
+    if explicit is not None:
+        return explicit
+    return load_user_prompt_submit_config(
+        start=start, stderr=stderr,
+    ).skip_seen_beliefs_enabled
 
 
 
