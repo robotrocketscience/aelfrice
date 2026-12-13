@@ -361,12 +361,17 @@ jobs:
             printf '%s\n' "$leftover" | sed 's/^/  /'
             fail=1
           fi
-          if grep -qE "v?${head_ver}\s*\|\s*(next|planned)\b" README.md; then
+          escaped_ver="${head_ver//./\\.}"
+          if [ -f README.md ] && grep -qE "v?${escaped_ver}[[:space:]]*\|[[:space:]]*(next|planned)\b" README.md; then
             echo "::error file=README.md::Roadmap row for v${head_ver} still says 'next' or 'planned'. Flip status to 'shipped' before cutting the release."
             fail=1
           fi
-          if [ -f docs/concepts/ROADMAP.md ] && ! grep -qE "v${head_ver}" docs/concepts/ROADMAP.md; then
-            echo "::warning file=docs/concepts/ROADMAP.md::No mention of v${head_ver}. Consider adding a section (non-blocking)."
+          if [ ! -f docs/concepts/ROADMAP.md ]; then
+            echo "::error file=docs/concepts/ROADMAP.md::Missing docs/concepts/ROADMAP.md. Restore it and add a 'shipped' row for v${head_ver}."
+            fail=1
+          elif ! grep -qE "^\|[[:space:]]*(\*\*)?v?${escaped_ver}(\*\*)?[[:space:]]*\|[[:space:]]*shipped([[:space:]|(]|$)" docs/concepts/ROADMAP.md; then
+            echo "::error file=docs/concepts/ROADMAP.md::Missing a 'shipped' roadmap row for v${head_ver} in docs/concepts/ROADMAP.md (expected '| **v${head_ver}** | shipped ... |')."
+            fail=1
           fi
           exit "$fail"
 

@@ -159,6 +159,25 @@ pythonVersion = "3.12"
 typeCheckingMode = "strict"
 reportMissingTypeStubs = false
 
+# Settings for the code-quality gates in `scripts/check_quality.sh`, which
+# runs on `src/` only and reads this file with `--config`, so the target
+# version and the thresholds below apply to every gate. Each gate's rule
+# set and ignore list live in the script, because a command-line
+# `--select` or `--extend-select` adds back rules an `ignore` list here
+# would remove.
+[tool.ruff]
+target-version = "py312"
+src = ["src"]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 20
+
+[tool.ruff.lint.pylint]
+max-returns = 8
+max-args = 7
+max-statements = 66
+max-nested-blocks = 5
+
 [tool.mutmut]
 # mutmut 3 takes its configuration from here, not from CLI flags. `mutation.yml`
 # passed `--paths-to-mutate` / `--tests-dir`, which mutmut 3 removed, so every

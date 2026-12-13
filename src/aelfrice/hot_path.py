@@ -145,6 +145,7 @@ def _read_toml(start: Path | None, stderr: IO[str]) -> bool | None:
                 file=stderr,
             )
         except OSError:
+            # Best-effort stderr warning; broken stderr must not fail callers.
             pass
         return None
     if candidate is None:
@@ -161,6 +162,7 @@ def _read_toml(start: Path | None, stderr: IO[str]) -> bool | None:
                 file=stderr,
             )
         except OSError:
+            # Best-effort stderr warning; broken stderr must not fail callers.
             pass
         return None
     section_obj: Any = parsed.get(SECTION, {})
@@ -175,6 +177,7 @@ def _read_toml(start: Path | None, stderr: IO[str]) -> bool | None:
                 file=stderr,
             )
         except OSError:
+            # Best-effort stderr warning; broken stderr must not fail callers.
             pass
         return None
     return val if isinstance(val, bool) else None

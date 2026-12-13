@@ -168,6 +168,52 @@ def test_a_dry_run_leaves_both_the_file_and_the_directory_alone(
     assert changelog.read_text(encoding="utf-8") == _changelog()
 
 
+def test_cut_refuses_when_version_section_already_exists(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A partial retry or duplicate cut must not insert a second section or delete entries."""
+    directory = tmp_path / "unreleased"
+    directory.mkdir()
+    name, text = _file(101)
+    (directory / name).write_text(text, encoding="utf-8")
+    changelog = tmp_path / "v4.md"
+    before = _changelog()
+    changelog.write_text(before, encoding="utf-8")
+
+    with pytest.raises(CollationError, match=r"already has a '## \[4\.2\.0\]'"):
+        cut(changelog, directory, "4.2.0", "2026-08-10")
+
+    with pytest.raises(CollationError, match=r"already has a '## \[4\.2\.0\]'"):
+        cut(changelog, directory, "4.2.0", "2026-08-10", dry_run=True)
+
+    code = main([
+        "collate_changelog.py", "--version", "4.2.0", "--date",
+        "2026-08-10", "--changelog", str(changelog), "--unreleased",
+        str(directory),
+    ])
+    assert code == 1
+    assert "4.2.0" in capsys.readouterr().err
+    assert changelog.read_text(encoding="utf-8") == before
+    assert [p.name for p in entry_files(directory)] == [name]
+
+
+def test_cut_existing_section_check_does_not_confuse_similar_versions(
+    tmp_path: Path,
+) -> None:
+    """`4.2` or `4.20.0` or literal-dot regex matches must not collide with `4.2.0`."""
+    directory = tmp_path / "unreleased"
+    directory.mkdir()
+    name, text = _file(101)
+    (directory / name).write_text(text, encoding="utf-8")
+    changelog = tmp_path / "v4.md"
+    changelog.write_text(_changelog(), encoding="utf-8")
+
+    out = cut(changelog, directory, "4x2x0", "2026-08-10", dry_run=True)
+    assert "## [4x2x0] - 2026-08-10" in out
+    out_prefix = cut(changelog, directory, "4.2", "2026-08-10", dry_run=True)
+    assert "## [4.2] - 2026-08-10" in out_prefix
+
+
 # ---------------------------------------------------------------------------
 # Determinism and byte-exactness.
 # ---------------------------------------------------------------------------

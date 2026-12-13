@@ -59,6 +59,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import re
 import sys
 from pathlib import Path
 
@@ -353,16 +354,30 @@ def collate(
     return "\n".join(lines[:start] + replacement + lines[end:])
 
 
+def has_version_section(changelog_text: str, version: str) -> bool:
+    """Return True when `changelog_text` already has a `## [<version>]` section."""
+    pattern = re.compile(rf"^## \[{re.escape(version)}\](?:[ \t]|$)")
+    return any(
+        pattern.match(line.rstrip("\r")) for line in changelog_text.split("\n")
+    )
+
+
 def cut(
     changelog: Path, directory: Path, version: str, date: str,
     dry_run: bool = False,
 ) -> str:
     """Collate and, unless `dry_run`, write the file and empty the dir."""
     paths = entry_files(directory)
+    changelog_text = changelog.read_text(encoding="utf-8")
+    if has_version_section(changelog_text, version):
+        raise CollationError(
+            f"{changelog}: already has a '## [{version}]' section. "
+            f"Refusing to insert a duplicate section or delete '{directory}' "
+            f"entries — if a prior cut failed partway through, remove any "
+            f"already-collated entry files or revert the section first."
+        )
     files = [(p.name, p.read_text(encoding="utf-8")) for p in paths]
-    text = collate(
-        changelog.read_text(encoding="utf-8"), files, version, date
-    )
+    text = collate(changelog_text, files, version, date)
     if not dry_run:
         changelog.write_text(text, encoding="utf-8")
         # Unconditional: an entry file left behind is re-collated into

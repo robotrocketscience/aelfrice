@@ -1,0 +1,8 @@
+# Advisory ids that `scripts/check_quality.sh deps` tells pip-audit to skip,
+# one per line. Add an id only for an advisory that has no fixed version
+# yet, and put a `# #N: reason` line directly above it, where N is the open
+# issue that tracks the advisory. The script refuses an id with no such line.
+#
+# Example:
+#   # #1234: no fixed release yet; the affected code path is never called
+#   GHSA-xxxx-xxxx-xxxx

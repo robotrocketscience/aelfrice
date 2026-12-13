@@ -1409,6 +1409,7 @@ def _read_version_vectors_toml(start: Path | None = None) -> bool | None:
                 file=sys.stderr,
             )
         except OSError:
+            # Best-effort stderr warning; broken stderr must not fail callers.
             pass
         return None
     if candidate is None:
@@ -1425,6 +1426,7 @@ def _read_version_vectors_toml(start: Path | None = None) -> bool | None:
                 file=sys.stderr,
             )
         except OSError:
+            # Best-effort stderr warning; broken stderr must not fail callers.
             pass
         return None
     section_obj: Any = parsed.get(VERSION_VECTORS_SECTION, {})
@@ -1439,6 +1441,7 @@ def _read_version_vectors_toml(start: Path | None = None) -> bool | None:
                 file=sys.stderr,
             )
         except OSError:
+            # Best-effort stderr warning; broken stderr must not fail callers.
             pass
         return None
     return val if isinstance(val, bool) else None
