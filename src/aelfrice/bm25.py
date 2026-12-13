@@ -43,6 +43,7 @@ import io
 import math
 import os
 import re
+import struct
 import sys
 import tempfile
 import unicodedata
@@ -50,11 +51,30 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
-from typing import Final
+from typing import TYPE_CHECKING, Any, Final
 
-import numpy as np
-import scipy.sparse as sp
-import snowballstemmer
+if TYPE_CHECKING:
+    import numpy as np
+    import scipy.sparse as sp
+else:
+    class _LazyModuleProxy:
+        """Defer numpy/scipy imports until attribute access (e.g. get_type_hints)."""
+
+        __slots__ = ("_mod", "_module_name")
+
+        def __init__(self, module_name: str) -> None:
+            self._module_name = module_name
+            self._mod: Any = None
+
+        def __getattr__(self, item: str) -> Any:
+            if self._mod is None:
+                import importlib  # noqa: PLC0415
+
+                self._mod = importlib.import_module(self._module_name)
+            return getattr(self._mod, item)
+
+    np = _LazyModuleProxy("numpy")
+    sp = _LazyModuleProxy("scipy.sparse")
 
 from aelfrice.models import Belief
 from aelfrice.sidecar_outcome import (
@@ -72,9 +92,19 @@ from aelfrice.store import MemoryStore
 # "porter" implementation is the original Porter (1980) algorithm,
 # which matches SQLite FTS5's `tokenize='porter unicode61'` behavior
 # closely enough that q="banana" against content "bananas" hits in
-# both lanes. Constructed once at module load (cheap) and shared
-# across `tokenize_stemmed()` calls.
-_PORTER_STEMMER = snowballstemmer.stemmer("porter")
+# both lanes. Lazily constructed on first `_stem()` call so lightweight
+# imports (`from aelfrice.bm25 import tokenize`, `sidecar_anchor_weight`)
+# avoid importing snowballstemmer / numpy / scipy (#1913).
+_porter_stemmer_instance: Any = None
+
+
+def _get_porter_stemmer() -> Any:
+    global _porter_stemmer_instance
+    if _porter_stemmer_instance is None:
+        import snowballstemmer  # noqa: PLC0415
+
+        _porter_stemmer_instance = snowballstemmer.stemmer("porter")
+    return _porter_stemmer_instance
 
 
 @lru_cache(maxsize=65_536)
@@ -104,7 +134,7 @@ def _stem(token: str) -> str:
     n_bytes = len(token.encode("utf-8"))
     if n_bytes < 3 or n_bytes > 64:
         return token
-    return _PORTER_STEMMER.stemWord(token)
+    return _get_porter_stemmer().stemWord(token)
 
 # Default weight for the incoming-anchor token stream, per the #148
 # spec. Synthetic-graph evaluation at N=50k under a 15%-vocab-shifted
@@ -210,14 +240,29 @@ _FTS5_TOKEN_PATTERN: Final[re.Pattern[str]] = re.compile(
 # in-vocabulary query token remains. Negation ("not"), pronouns ("it"),
 # and modal verbs stay intact (#2042).
 _HALF_CORPUS_IDF: Final[float] = math.log(2.0) + 1e-6
-_HIGH_DF_STOPWORD_STEMS: Final[frozenset[str]] = frozenset(
-    _stem(w)
-    for w in (
-        "a", "an", "the", "is", "are", "was", "were", "be", "been",
-        "being", "am", "do", "does", "did", "how", "what", "which",
-        "who", "whom", "whose", "when", "where", "why",
-    )
+_high_df_stopword_stems_cache: frozenset[str] | None = None
+_HIGH_DF_STOPWORD_WORDS: Final[tuple[str, ...]] = (
+    "a", "an", "the", "is", "are", "was", "were", "be", "been",
+    "being", "am", "do", "does", "did", "how", "what", "which",
+    "who", "whom", "whose", "when", "where", "why",
 )
+
+
+def _high_df_stopword_stems() -> frozenset[str]:
+    global _high_df_stopword_stems_cache
+    if _high_df_stopword_stems_cache is None:
+        _high_df_stopword_stems_cache = frozenset(
+            _stem(w) for w in _HIGH_DF_STOPWORD_WORDS
+        )
+    return _high_df_stopword_stems_cache
+
+
+def __getattr__(name: str) -> Any:
+    if name == "_PORTER_STEMMER":
+        return _get_porter_stemmer()
+    if name == "_HIGH_DF_STOPWORD_STEMS":
+        return _high_df_stopword_stems()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 # Serialisation magic + version. Bumped if the on-disk layout
 # changes incompatibly. The format is documented in
@@ -472,6 +517,8 @@ def _gather_csr_rows(
     intermediate CSR per call and copy the data twice; this returns the
     gather index so the caller concatenates once.
     """
+    import numpy as np  # noqa: PLC0415
+
     if rows.size == 0:
         return (
             np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int64),
@@ -553,6 +600,9 @@ def _build_stream(
     depressed for exactly the terms BM25F is meant to reward
     (Robertson, Zaragoza & Taylor 2004 §3).
     """
+    import numpy as np  # noqa: PLC0415
+    import scipy.sparse as sp  # noqa: PLC0415
+
     rows_idx: list[int] = []
     cols_idx: list[int] = []
     data: list[int] = []
@@ -712,6 +762,8 @@ class BM25Index:
             raise ValueError("k3 must be >= 0")
         if b_anchor < 0.0:
             raise ValueError("b_anchor must be >= 0")
+
+        import numpy as np  # noqa: PLC0415
 
         rows = store.list_beliefs_for_indexing()
         belief_ids: list[str] = [bid for bid, _ in rows]
@@ -893,6 +945,9 @@ class BM25Index:
         n_docs: int = len(belief_ids)
         if n_docs == 0 or len(base.belief_ids) == 0:
             return None
+
+        import numpy as np  # noqa: PLC0415
+        import scipy.sparse as sp  # noqa: PLC0415
 
         incoming: dict[str, list[str]] = {bid: [] for bid in belief_ids}
         if anchor_weight > 0:
@@ -1085,6 +1140,8 @@ class BM25Index:
 
     def _row_index(self, mat: sp.csr_matrix) -> np.ndarray:
         """Per-nonzero row index for `mat`, expanded from its indptr."""
+        import numpy as np  # noqa: PLC0415
+
         return np.repeat(
             np.arange(mat.shape[0], dtype=np.int64), np.diff(mat.indptr),
         )
@@ -1099,6 +1156,8 @@ class BM25Index:
         """
         if avgdl > 0.0:
             return (1.0 - b) + b * (dl / avgdl)
+        import numpy as np  # noqa: PLC0415
+
         return np.ones_like(dl)
 
     def _saturated_per_field(self) -> sp.csr_matrix:
@@ -1129,6 +1188,9 @@ class BM25Index:
         magnitudes that `scoring.partial_bayesian_score` feeds to
         `log()`.
         """
+        import numpy as np  # noqa: PLC0415
+        import scipy.sparse as sp  # noqa: PLC0415
+
         content_norm = self._length_norm(self.dl, self.avgdl, self.b)
         weighted = self.tf.copy()
         if weighted.nnz:
@@ -1189,6 +1251,10 @@ class BM25Index:
         q_tokens = tokenize_stemmed(query)
         if not q_tokens:
             return []
+        import numpy as np  # noqa: PLC0415
+        import scipy.sparse as sp  # noqa: PLC0415
+
+        stopword_stems = _high_df_stopword_stems()
         # Build the query weight vector in dense form (n_terms is small
         # enough that this is faster than the alternative sparse
         # construction).
@@ -1205,7 +1271,7 @@ class BM25Index:
                 continue
             qf[j] = qf.get(j, 0) + 1
             if not (
-                t in _HIGH_DF_STOPWORD_STEMS
+                t in stopword_stems
                 and float(self.idf[j]) <= _HALF_CORPUS_IDF
             ):
                 non_stop_qf[j] = non_stop_qf.get(j, 0) + 1
@@ -1349,6 +1415,8 @@ class BM25Index:
         they digest the source text, which a tokenizer change leaves
         untouched. See `_SERIALIZE_VERSION`.
         """
+        import numpy as np  # noqa: PLC0415
+
         buf = io.BytesIO()
         buf.write(_SERIALIZE_MAGIC)
         buf.write(np.uint32(_SERIALIZE_VERSION).tobytes())
@@ -1428,6 +1496,9 @@ class BM25Index:
         """Inverse of `serialize`. Raises `ValueError` on a corrupt
         or version-mismatched payload.
         """
+        import numpy as np  # noqa: PLC0415
+        import scipy.sparse as sp  # noqa: PLC0415
+
         view = memoryview(blob)
         if len(view) < len(_SERIALIZE_MAGIC) + 4:
             raise ValueError("BM25Index payload too short")
@@ -1456,11 +1527,11 @@ class BM25Index:
         n_docs = int(_read(np.dtype(np.uint64), 1)[0])
         n_terms = int(_read(np.dtype(np.uint64), 1)[0])
 
+        _unpack_u32 = struct.Struct("=I").unpack_from
+
         def _read_string() -> str:
             nonlocal offset
-            length = int(np.frombuffer(
-                view, dtype=np.uint32, count=1, offset=offset,
-            )[0])
+            length = _unpack_u32(view, offset)[0]
             offset += 4
             data = bytes(view[offset:offset + length])
             offset += length
@@ -1608,12 +1679,9 @@ def sidecar_anchor_weight(store: MemoryStore) -> int | None:
             if head[: len(_SIDECAR_MAGIC)] != _SIDECAR_MAGIC:
                 return None
             off = len(_SIDECAR_MAGIC)
-            if int(np.frombuffer(head, np.uint32, 1, off)[0]) != _SIDECAR_VERSION:
+            version, generation, scope_len = struct.unpack_from("=IQI", head, off)
+            if version != _SIDECAR_VERSION:
                 return None
-            off += 4
-            generation = int(np.frombuffer(head, np.uint64, 1, off)[0])
-            off += 8
-            scope_len = int(np.frombuffer(head, np.uint32, 1, off)[0])
             scope = fh.read(scope_len)
             if len(scope) < scope_len:
                 return None
@@ -1627,9 +1695,10 @@ def sidecar_anchor_weight(store: MemoryStore) -> int | None:
             if inner[: len(_SERIALIZE_MAGIC)] != _SERIALIZE_MAGIC:
                 return None
             ioff = len(_SERIALIZE_MAGIC)
-            if int(np.frombuffer(inner, np.uint32, 1, ioff)[0]) != _SERIALIZE_VERSION:
+            serialize_version, anchor_weight = struct.unpack_from("=Ii", inner, ioff)
+            if serialize_version != _SERIALIZE_VERSION:
                 return None
-            return int(np.frombuffer(inner, np.int32, 1, ioff + 4)[0])
+            return int(anchor_weight)
     except Exception:  # noqa: BLE001 — an unreadable sidecar just means "resolve normally"
         return None
 
@@ -1778,14 +1847,10 @@ class BM25IndexCache:
             if blob[: len(_SIDECAR_MAGIC)] != _SIDECAR_MAGIC:
                 return None
             off = len(_SIDECAR_MAGIC)
-            version = int(np.frombuffer(blob, np.uint32, 1, off)[0])
+            version, generation, scope_len = struct.unpack_from("=IQI", blob, off)
             if version != _SIDECAR_VERSION:
                 return None
-            off += 4
-            generation = int(np.frombuffer(blob, np.uint64, 1, off)[0])
-            off += 8
-            scope_len = int(np.frombuffer(blob, np.uint32, 1, off)[0])
-            off += 4
+            off += 16
             scope = blob[off:off + scope_len].decode("utf-8")
             off += scope_len
             # Scope id catches a swapped-in different DB at the same
@@ -1842,9 +1907,7 @@ class BM25IndexCache:
             scope = self.store.local_scope_id.encode("utf-8")
             buf = io.BytesIO()
             buf.write(_SIDECAR_MAGIC)
-            buf.write(np.uint32(_SIDECAR_VERSION).tobytes())
-            buf.write(np.uint64(generation).tobytes())
-            buf.write(np.uint32(len(scope)).tobytes())
+            buf.write(struct.pack("=IQI", _SIDECAR_VERSION, generation, len(scope)))
             buf.write(scope)
             buf.write(index.serialize())
             fd, tmp_name = tempfile.mkstemp(

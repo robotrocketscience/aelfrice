@@ -2817,6 +2817,8 @@ def _route_structural_query(
     strict no-op — byte-identical packing — whenever the locks already
     leave at least that much room.
     """
+    if ":" not in query:
+        return None
     from aelfrice.hrr_index import parse_structural_marker  # noqa: PLC0415
 
     parsed = parse_structural_marker(query)
@@ -3632,6 +3634,23 @@ def _entity_persist_penalty(
     return penalty
 
 
+def _resolve_utterance_prior_weight_fast(explicit: float | None = None) -> float:
+    """Resolve utterance prior weight without importing `utterance_prior` at 0.0 (#1913)."""
+    env_raw = os.environ.get("AELFRICE_UTTERANCE_PRIOR_WEIGHT")
+    if env_raw is not None and env_raw.strip():
+        try:
+            env_val = float(env_raw)
+        except ValueError:
+            env_val = None
+        if env_val is not None and math.isfinite(env_val) and env_val == 0.0:
+            return 0.0
+    elif explicit is None or explicit == 0.0:
+        return 0.0
+    from aelfrice.utterance_prior import resolve_utterance_prior_weight  # noqa: PLC0415
+
+    return resolve_utterance_prior_weight(explicit)
+
+
 def _store_scoped_utterance_prior(store: MemoryStore) -> UtterancePrior:
     """One process-lifetime utterance prior per store (#1174 item 3).
 
@@ -3915,21 +3934,17 @@ def _l1_hits(
     heat-off contract. AC4 / AC8 of #151 are preserved by this fall-
     through.
     """
-    from aelfrice.utterance_prior import utterance_prior_penalty  # noqa: PLC0415
-
-    from aelfrice.graph_spectral import (  # noqa: PLC0415
-        DEFAULT_HEAT_KERNEL_WEIGHT,
-        DEFAULT_POSTERIOR_LOG_WEIGHT,
-        HEAT_SCORE_FLOOR,
-        combine_log_scores,
-    )
-
     heat_active = (
         heat_kernel_on
         and eigenbasis_cache is not None
         and not eigenbasis_cache.is_stale()
         and eigenbasis_cache.eigvals is not None
     )
+    up_penalty_fn = None
+    if utterance_prior_weight != 0.0:
+        from aelfrice.utterance_prior import utterance_prior_penalty  # noqa: PLC0415
+
+        up_penalty_fn = utterance_prior_penalty
     # #1162. Default the reachability signal to False for this call;
     # the two heat-map sites below overwrite it once they know whether
     # propagation produced anything. `heat_active` alone is not the
@@ -4084,14 +4099,16 @@ def _l1_hits(
         keyed: list[tuple[float, str, Belief]] = []
         for b, raw in beliefs:
             if heat_map is not None:
-                s = combine_log_scores(
+                from aelfrice import graph_spectral as _gs  # noqa: PLC0415
+
+                s = _gs.combine_log_scores(
                     bm25f=max(float(raw), 1e-9),
-                    heat=heat_map.get(b.id, HEAT_SCORE_FLOOR),
+                    heat=heat_map.get(b.id, _gs.HEAT_SCORE_FLOOR),
                     posterior=posterior_mean(b.alpha, b.beta),
-                    heat_weight=DEFAULT_HEAT_KERNEL_WEIGHT,
+                    heat_weight=_gs.DEFAULT_HEAT_KERNEL_WEIGHT,
                     posterior_weight=(
                         posterior_weight if posterior_weight > 0.0
-                        else DEFAULT_POSTERIOR_LOG_WEIGHT
+                        else _gs.DEFAULT_POSTERIOR_LOG_WEIGHT
                     ),
                 )
             elif gamma_temperature is not None:
@@ -4118,9 +4135,10 @@ def _l1_hits(
             s = _hash_n_boosted(s, b.content, hash_n_literals)
             s += _entity_persist_penalty(ep, b.id)
             s += _supersession_penalty(sup, b.id, supersession_factor)
-            s += utterance_prior_penalty(
-                up, b.content, utterance_prior_weight,
-            )
+            if up_penalty_fn is not None:
+                s += up_penalty_fn(
+                    up, b.content, utterance_prior_weight,
+                )
             keyed.append((s, b.id, b))
         if use_origin_tiebreak:
             keyed.sort(
@@ -4196,14 +4214,16 @@ def _l1_hits(
     keyed: list[tuple[float, str, Belief]] = []
     for b, bm25_raw in scored:
         if heat_map is not None:
-            s = combine_log_scores(
+            from aelfrice import graph_spectral as _gs  # noqa: PLC0415
+
+            s = _gs.combine_log_scores(
                 bm25f=max(-bm25_raw, 1e-9),
-                heat=heat_map.get(b.id, HEAT_SCORE_FLOOR),
+                heat=heat_map.get(b.id, _gs.HEAT_SCORE_FLOOR),
                 posterior=posterior_mean(b.alpha, b.beta),
-                heat_weight=DEFAULT_HEAT_KERNEL_WEIGHT,
+                heat_weight=_gs.DEFAULT_HEAT_KERNEL_WEIGHT,
                 posterior_weight=(
                     posterior_weight if posterior_weight > 0.0
-                    else DEFAULT_POSTERIOR_LOG_WEIGHT
+                    else _gs.DEFAULT_POSTERIOR_LOG_WEIGHT
                 ),
             )
         elif gamma_temperature is not None:
@@ -4228,9 +4248,10 @@ def _l1_hits(
         s = _hash_n_boosted(s, b.content, hash_n_literals)
         s += _entity_persist_penalty(ep, b.id)
         s += _supersession_penalty(sup, b.id, supersession_factor)
-        s += utterance_prior_penalty(
-            up, b.content, utterance_prior_weight,
-        )
+        if up_penalty_fn is not None:
+            s += up_penalty_fn(
+                up, b.content, utterance_prior_weight,
+            )
         keyed.append((s, b.id, b))
     # Higher score = more relevant. Tie-break on id ASC for
     # determinism (matches the convention in bfs_multihop and L2.5).
@@ -4514,8 +4535,6 @@ def retrieve_with_tiers(
     `use_type_aware_compression`: both arms account in the same
     currency (raw token estimate or compressed `rendered_tokens`).
     """
-    from aelfrice.utterance_prior import resolve_utterance_prior_weight  # noqa: PLC0415
-
     global _LAST_TELEMETRY, _bfs_meta_on
     # Stage 0: L18's tag applies to this call only when `retrieve_v2`'s
     # resolver just set it; read and clear it so a later direct call
@@ -4759,7 +4778,7 @@ def retrieve_with_tiers(
             use_supersession_demote=use_supersession_demote,
             supersession_treatment=supersession_treatment,
             supersession_factor=supersession_factor,
-            utterance_prior_weight=resolve_utterance_prior_weight(
+            utterance_prior_weight=_resolve_utterance_prior_weight_fast(
                 utterance_prior_weight,
             ),
             now_ts=effective_now_ts,

@@ -1797,6 +1797,17 @@
         "old": "    from aelfrice.auto_install import (  # noqa: PLC0415 - see above\n        read_opt_outs,\n    )\n\n    return _SESSIONSTART_RECAP_OPT_OUT not in read_opt_outs()",
         "new": "    return True"
       }
+    },
+    {
+      "id": "L85-perf-hook-cold-start-1913-1934",
+      "source": "CHANGELOG/unreleased/perf-hook-cold-start-1913-1934.md",
+      "claim": "Skip unused numeric/regex imports on the UserPromptSubmit hook path and join corroborations in the first-prompt core scan (#1913, #1934). aelfrice decouples bm25 tokenization and stemming (tokenize, tokenize_stemmed, sidecar_anchor_weight) from numpy and scipy.sparse and guards utterance_prior imports in retrieval when the prior weight is 0.0, so UserPromptSubmit with AELFRICE_BM25F=0 imports neither numpy nor scipy.",
+      "test": "tests/test_hook_cold_start_1913_1934.py::test_bm25f_off_ups_fire_imports_no_numpy_scipy_or_bm25",
+      "mutant": {
+        "file": "src/aelfrice/retrieval.py",
+        "old": "    env_raw = os.environ.get(\"AELFRICE_UTTERANCE_PRIOR_WEIGHT\")\n    if env_raw is not None and env_raw.strip():\n        try:\n            env_val = float(env_raw)\n        except ValueError:\n            env_val = None\n        if env_val is not None and math.isfinite(env_val) and env_val == 0.0:\n            return 0.0\n    elif explicit is None or explicit == 0.0:\n        return 0.0",
+        "new": "    if False:\n        return 0.0"
+      }
     }
   ],
   "non_claims": [

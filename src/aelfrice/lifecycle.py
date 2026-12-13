@@ -31,8 +31,6 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
-from urllib.error import URLError
-from urllib.request import Request, urlopen
 
 from aelfrice.config_discovery import safe_home
 
@@ -151,6 +149,9 @@ def _fetch_pypi_json(url: str = PYPI_JSON_URL) -> dict | None:
     timeout) yields None. Callers must treat None as "no info, keep
     last cached state".
     """
+    from urllib.error import URLError  # noqa: PLC0415
+    from urllib.request import Request, urlopen  # noqa: PLC0415
+
     try:
         req = Request(url, headers={"User-Agent": USER_AGENT})
         with urlopen(req, timeout=HTTP_TIMEOUT_SECONDS) as resp:  # noqa: S310

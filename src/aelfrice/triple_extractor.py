@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from typing import Final
+from typing import Any, Final
 
 # `np_pattern` is a leaf module (no aelfrice imports) so
 # `entity_extractor` can share the NP regex without closing a
@@ -85,7 +85,7 @@ class _RelationPattern:
     template: str
 
 
-def _build_pattern(
+def _compile_pattern(
     template: str,
     edge_type: str,
     *,
@@ -107,7 +107,17 @@ def _build_pattern(
     )
 
 
-_PATTERNS: Final[tuple[_RelationPattern, ...]] = (
+def _build_pattern(
+    template: str,
+    edge_type: str,
+    *,
+    swap: bool = False,
+) -> tuple[str, str, bool]:
+    """Return a lazy pattern spec compiled on demand by `extract_triples` (#1934)."""
+    return (template, edge_type, swap)
+
+
+_PATTERN_SPECS: Final[tuple[tuple[str, str, bool], ...]] = (
     _build_pattern("supports", EDGE_SUPPORTS),
     _build_pattern("is supported by", EDGE_SUPPORTS, swap=True),
     _build_pattern("cites", EDGE_CITES),
@@ -148,6 +158,45 @@ _PATTERNS: Final[tuple[_RelationPattern, ...]] = (
     _build_pattern("is test of", _RELATION_TESTS),
     _build_pattern("covers", _RELATION_TESTS),
 )
+
+_PATTERN_CACHE: list[_RelationPattern | None] = [None] * len(_PATTERN_SPECS)
+_patterns_all: tuple[_RelationPattern, ...] | None = None
+_verb_prefilter_re: re.Pattern[str] | None = None
+_VERB_ITEM_RES: list[re.Pattern[str] | None] = [None] * len(_PATTERN_SPECS)
+
+
+def _verb_regex_source(template: str) -> str:
+    return r"\s+".join(re.escape(t) for t in template.split())
+
+
+def _get_verb_prefilter() -> re.Pattern[str]:
+    global _verb_prefilter_re
+    if _verb_prefilter_re is None:
+        alts = "|".join(_verb_regex_source(t) for t, _, _ in _PATTERN_SPECS)
+        _verb_prefilter_re = re.compile(rf"\b(?:{alts})\b", re.IGNORECASE)
+    return _verb_prefilter_re
+
+
+def _get_pattern(idx: int) -> _RelationPattern:
+    pat = _PATTERN_CACHE[idx]
+    if pat is None:
+        template, edge_type, swap = _PATTERN_SPECS[idx]
+        pat = _compile_pattern(template, edge_type, swap=swap)
+        _PATTERN_CACHE[idx] = pat
+    return pat
+
+
+def _get_all_patterns() -> tuple[_RelationPattern, ...]:
+    global _patterns_all
+    if _patterns_all is None:
+        _patterns_all = tuple(_get_pattern(i) for i in range(len(_PATTERN_SPECS)))
+    return _patterns_all
+
+
+def __getattr__(name: str) -> Any:
+    if name == "_PATTERNS":
+        return _get_all_patterns()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 # --- Extraction -----------------------------------------------------------
@@ -191,8 +240,20 @@ def extract_triples(text: str) -> list[Triple]:
     """
     if not text:
         return []
+    if _get_verb_prefilter().search(text) is None:
+        return []
     triples: list[Triple] = []
-    for pat in _PATTERNS:
+    for idx in range(len(_PATTERN_SPECS)):
+        verb_re = _VERB_ITEM_RES[idx]
+        if verb_re is None:
+            verb_re = re.compile(
+                rf"\b{_verb_regex_source(_PATTERN_SPECS[idx][0])}\b",
+                re.IGNORECASE,
+            )
+            _VERB_ITEM_RES[idx] = verb_re
+        if verb_re.search(text) is None:
+            continue
+        pat = _get_pattern(idx)
         for m in pat.regex.finditer(text):
             subj_raw = m.group("subject")
             obj_raw = m.group("object")

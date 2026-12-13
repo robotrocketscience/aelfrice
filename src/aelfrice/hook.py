@@ -21,20 +21,15 @@ flows here automatically.
 """
 from __future__ import annotations
 
-import argparse
 import hashlib
 import io
 import json
 import os
 import re
-import secrets
 import string
-import subprocess
 import sys
 import tempfile
 import time
-import tomllib
-import traceback
 from contextlib import contextmanager
 from contextvars import ContextVar, Token
 from dataclasses import dataclass, field
@@ -259,6 +254,13 @@ _LAZY_RETRIEVAL_NAMES: Final[dict[str, str]] = {
     "retrieve": "aelfrice.retrieval",
     "search_for_prompt": "aelfrice.hook_search",
 }
+
+
+def _print_exc(file: IO[str]) -> None:
+    """Lazy-import traceback only on rare error paths (#1934)."""
+    import traceback  # noqa: PLC0415
+
+    traceback.print_exc(file=file)
 
 
 def _report_incomplete_install(exc: BaseException | None, serr: IO[str]) -> int:
@@ -3385,12 +3387,17 @@ def user_prompt_submit(
     try:
         # TTL-gated background update check, completely detached, never
         # blocks the hook. Statusline reads the cache it writes.
-        try:
-            from aelfrice.lifecycle import maybe_check_for_update_async
+        if (
+            os.environ.get("AELF_NO_UPDATE_CHECK", "").strip().lower()
+            not in {"1", "true", "yes", "on"}
+        ):
+            try:
+                from aelfrice.lifecycle import maybe_check_for_update_async
 
-            maybe_check_for_update_async()
-        except Exception:
-            pass
+                maybe_check_for_update_async()
+            except Exception:
+                # Non-blocking update check must never interrupt prompt submission.
+                pass
         raw = read_payload_text(sin, serr) or ""
         prompt = _extract_prompt(raw)
         if prompt is None:
@@ -3741,7 +3748,7 @@ def user_prompt_submit(
             # the trace so misconfigurations are not silently invisible
             # — mirrors the traceback in the outer except at end of
             # user_prompt_submit. CodeRabbit / Sourcery feedback on PR #874.
-            traceback.print_exc(file=serr)
+            _print_exc(serr)
         # Not routed through `_write_memory_block`: this block is bounded
         # on its own, packed to the payload room above (#1639). Its length
         # is charged to `payload_used`, so the envelope below is trimmed to
@@ -3854,7 +3861,7 @@ def user_prompt_submit(
                         )
                 except Exception:
                     # Fail-soft: surface the trace, retrieve on prompt.
-                    traceback.print_exc(file=serr)
+                    _print_exc(serr)
                     retrieval_query = prompt
             # #1359 / #1551: the fourth exposure writer does not run
             # here. `search_for_prompt` writes one `feedback_history` row
@@ -4619,7 +4626,7 @@ def user_prompt_submit(
         # shape is uniform rather than load-bearing -- which is the point.
         _ = _report_incomplete_install(exc, serr)
     except Exception:  # non-blocking: surface but do not fail
-        traceback.print_exc(file=serr)
+        _print_exc(serr)
     finally:
         if kind_compression_token is not None:
             _HOOK_KIND_COMPRESSION_OVERRIDE.reset(kind_compression_token)
@@ -4799,7 +4806,7 @@ def _new_injection_event_turn_id() -> str:
     return (
         datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
         + "-"
-        + secrets.token_hex(4)
+        + os.urandom(4).hex()
     )
 
 
@@ -6150,11 +6157,13 @@ def _load_aelfrice_toml(
             )
             return {}
         try:
+            import tomllib  # noqa: PLC0415
+
             return cast(
                 dict[str, Any],
                 tomllib.loads(raw.decode("utf-8", errors="replace")),
             )
-        except tomllib.TOMLDecodeError as exc:
+        except Exception as exc:
             print(
                 f"aelfrice hook: malformed TOML in {candidate}: {exc}",
                 file=serr,
@@ -6619,6 +6628,8 @@ def _git_text(args: list[str], cwd: Path | None) -> str | None:
     subprocess shape used in `aelfrice.db_paths._git_common_dir` and
     `project_warm._git_resolve`.
     """
+    import subprocess  # noqa: PLC0415
+
     try:
         result = subprocess.run(
             ["git", *args],
@@ -6939,8 +6950,6 @@ def _select_core_candidates(
 ) -> list["Belief"]:
     """Select, gate, rank, and budget-pack load-bearing unlocked beliefs."""
     core_candidates: list[Belief] = []
-    episodes = store.corroboration_episodes()
-    feedback_counts = store.posterior_feedback_counts()
     candidates_fn = getattr(store, "list_unlocked_core_candidates", None)
     if callable(candidates_fn):
         raw_candidates = cast(
@@ -6951,6 +6960,10 @@ def _select_core_candidates(
                 min_alpha_beta=_CORE_MIN_ALPHA_BETA,
             ),
         )
+        if not raw_candidates:
+            return []
+        episodes = store.corroboration_episodes()
+        feedback_counts = store.posterior_feedback_counts()
         for b in raw_candidates:
             if b.id in locked_ids or b.lock_level != LOCK_NONE:
                 continue
@@ -6959,6 +6972,8 @@ def _select_core_candidates(
             ):
                 core_candidates.append(b)
     else:
+        episodes = store.corroboration_episodes()
+        feedback_counts = store.posterior_feedback_counts()
         for bid in store.list_belief_ids():
             if bid in locked_ids:
                 continue
@@ -7129,7 +7144,7 @@ def _build_session_start_subblock(
     # 'none'`, so every belief here is L0 and the cap's `locked=` exemption
     # would be True on every row. Calling it would read like a bound and
     # apply none.
-    from aelfrice.retrieval import (  # noqa: PLC0415
+    from aelfrice.lock_manifest import (  # noqa: PLC0415
         is_reference_lock,
         lock_manifest_line,
     )
@@ -7519,7 +7534,7 @@ def pre_compact(
         # making `load_rebuilder_config` raise.
         _ = _report_incomplete_install(exc, serr)
     except Exception:  # non-blocking: surface but do not fail
-        traceback.print_exc(file=serr)
+        _print_exc(serr)
     return 0
 
 
@@ -7849,7 +7864,7 @@ def session_start(
                         context, system_message=f"{msg}\n{banner}",
                     )
         except Exception:
-            traceback.print_exc(file=serr)
+            _print_exc(serr)
         if codex_output is None:
             codex_output = format_codex_session_start(
                 context, system_message=banner or None,
@@ -7928,7 +7943,7 @@ def _session_start_impl(
             # A read failure drops both `session_id` (audit) and the
             # `source`/`cwd` fields the compact-rebuild path needs, so
             # surface it on stderr instead of swallowing silently.
-            traceback.print_exc(file=serr)
+            _print_exc(serr)
         session_id = _extract_session_id(raw)
         payload = _parse_pre_compact_payload(raw) or {}
         source_obj = payload.get(_SOURCE_KEY)
@@ -7966,6 +7981,12 @@ def _session_start_impl(
         # is an empty ledger, which renders everything verbatim.
         _begin_injection_epoch(session_id, stderr=serr)
         retrieve_start = time.monotonic()
+        # Preserve SessionStart partial-install reporting when numpy is absent
+        # without eagerly importing numpy on UserPromptSubmit (#1913, #1934).
+        import importlib.util  # noqa: PLC0415
+
+        if importlib.util.find_spec("numpy") is None:
+            raise ImportError("No module named 'numpy'", name="numpy")
         # #1681: see `_prime_user_locks`.
         _prime_user_locks(serr)
         hits, body = (
@@ -8046,7 +8067,7 @@ def _session_start_impl(
                 rebuild_block = _build_rebuild_block_from_payload(payload)
             except Exception as exc:  # non-blocking: surface but do not fail
                 rebuild_block = ""
-                traceback.print_exc(file=serr)
+                _print_exc(serr)
                 if tally is not None:
                     tally.failed = type(exc).__name__
             finally:
@@ -8082,7 +8103,7 @@ def _session_start_impl(
         if tally is not None:
             tally.failed = type(exc).__name__
     except Exception as exc:  # non-blocking: surface but do not fail
-        traceback.print_exc(file=serr)
+        _print_exc(serr)
         if tally is not None:
             tally.failed = type(exc).__name__
     if lock_gap_line:
@@ -10302,7 +10323,7 @@ def _maybe_run_wonder_autogc(stderr: IO[str]) -> None:
                 file=stderr,
             )
     except Exception:  # non-blocking: never break SessionStart
-        traceback.print_exc(file=stderr)
+        _print_exc(stderr)
 
 
 def _recap_last_ts_path() -> Path | None:
@@ -10448,6 +10469,8 @@ def _parse_hook_args(
         if resolved not in SUPPORTED_HOSTS:
             raise SystemExit(2)
         return None, resolved
+    import argparse  # noqa: PLC0415
+
     parser = argparse.ArgumentParser(add_help=False)
     if allow_subcommand:
         parser.add_argument(

@@ -10284,15 +10284,21 @@ class MemoryStore:
         cur = self._conn.execute(
             f"""
             SELECT b.*,
-                   (SELECT COUNT(*) FROM belief_corroborations bc
-                    WHERE bc.belief_id = b.id) AS corroboration_count
+                   COALESCE(bc.cnt, 0) AS corroboration_count
             FROM beliefs b
+            LEFT JOIN (
+                SELECT bc_inner.belief_id, COUNT(*) AS cnt
+                FROM belief_corroborations bc_inner
+                JOIN beliefs b_elig ON b_elig.id = bc_inner.belief_id
+                WHERE b_elig.valid_to IS NULL
+                  AND b_elig.lock_level = 'none'
+                GROUP BY bc_inner.belief_id
+            ) bc ON bc.belief_id = b.id
             WHERE b.valid_to IS NULL
               AND b.lock_level = 'none'
               AND (
                 (b.alpha + b.beta >= ? AND (b.alpha / (b.alpha + b.beta)) >= ?)
-                OR (SELECT COUNT(*) FROM belief_corroborations bc2
-                    WHERE bc2.belief_id = b.id) >= ?
+                OR COALESCE(bc.cnt, 0) >= ?
               )
               {ctx_sql}
             ORDER BY b.id ASC

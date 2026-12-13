@@ -42,23 +42,74 @@ import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Final
+from typing import TYPE_CHECKING, Any, Final
 
-import numpy as np
+if TYPE_CHECKING:
+    import numpy as np
+    from aelfrice.hrr import (
+        Vector,
+        bind as bind,
+        random_vector as random_vector,
+        top_k_rows as top_k_rows,
+    )
+else:
+    class _LazyModuleProxy:
+        """Defer numpy import until attribute access (e.g. get_type_hints)."""
+
+        __slots__ = ("_mod", "_module_name")
+
+        def __init__(self, module_name: str) -> None:
+            self._module_name = module_name
+            self._mod: Any = None
+
+        def __getattr__(self, item: str) -> Any:
+            if self._mod is None:
+                import importlib  # noqa: PLC0415
+
+                self._mod = importlib.import_module(self._module_name)
+            return getattr(self._mod, item)
+
+    np = _LazyModuleProxy("numpy")
+    Vector = Any
+
+
+_HRR_LAZY_EXPORTS: Final[frozenset[str]] = frozenset(
+    {"bind", "random_vector", "top_k_rows"}
+)
+
+
+def _hrr_attr(name: str) -> Any:
+    """Resolve an `aelfrice.hrr` symbol through module globals for monkeypatching."""
+    val = globals().get(name)
+    if val is None:
+        from aelfrice import hrr as _hrr  # noqa: PLC0415
+
+        val = getattr(_hrr, name)
+        globals()[name] = val
+    return val
+
+
+def __getattr__(name: str) -> Any:
+    if name in _HRR_LAZY_EXPORTS:
+        return _hrr_attr(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 _logger = logging.getLogger(__name__)
 _legacy_deprecation_logged = False
 _ephemeral_disable_logged: bool = False
 
-from aelfrice.hrr import (
-    DEFAULT_DIM,
-    Vector,
-    bind,
-    random_vector,
-    top_k_rows,
-)
+# Mirrors `aelfrice.hrr.DEFAULT_DIM` (512) without importing `numpy` at
+# module load when only `parse_structural_marker` or cache types are needed.
+DEFAULT_DIM: Final[int] = 512
+
 from aelfrice.models import EDGE_TYPES
 from aelfrice.store import MemoryStore
+
+
+def _empty_struct() -> np.ndarray:
+    import numpy as np  # noqa: PLC0415
+
+    return np.zeros((0, 0), dtype=np.float64)
 
 # ---------------------------------------------------------------------------
 # Build-stats slot (#696): wall-clock duration of the most recent
@@ -177,9 +228,7 @@ class HRRStructIndex:
     dim: int = DEFAULT_DIM
     seed: int = 0
     belief_ids: list[str] = field(default_factory=lambda: [])
-    struct: np.ndarray = field(
-        default_factory=lambda: np.zeros((0, 0), dtype=np.float64),
-    )
+    struct: np.ndarray = field(default_factory=_empty_struct)
     id_vecs: dict[str, Vector] = field(default_factory=lambda: {})
     role_vecs: dict[str, Vector] = field(default_factory=lambda: {})
     _index: dict[str, int] = field(default_factory=lambda: {}, init=False)
@@ -213,6 +262,11 @@ class HRRStructIndex:
         """
         _t0 = time.perf_counter()
 
+        import numpy as np  # noqa: PLC0415
+
+        bind_fn = _hrr_attr("bind")
+        random_vector_fn = _hrr_attr("random_vector")
+
         if seed is None and store_path is not None:
             seed = _seed_from_path(store_path)
         if seed is not None:
@@ -235,11 +289,11 @@ class HRRStructIndex:
         id_rng = np.random.default_rng(self.seed)
         role_rng = np.random.default_rng(self.seed ^ 0xA5A5A5A5)
 
-        self.id_vecs = {bid: random_vector(self.dim, id_rng) for bid in bids}
+        self.id_vecs = {bid: random_vector_fn(self.dim, id_rng) for bid in bids}
         # Role vectors are sorted by edge-type name so the build is
         # deterministic across Python dict-iteration orderings.
         self.role_vecs = {
-            kind: random_vector(self.dim, role_rng)
+            kind: random_vector_fn(self.dim, role_rng)
             for kind in sorted(EDGE_TYPES)
         }
 
@@ -255,7 +309,7 @@ class HRRStructIndex:
                 iv = self.id_vecs.get(e.dst)
                 if rv is None or iv is None:
                     continue
-                terms.append(bind(rv, iv))
+                terms.append(bind_fn(rv, iv))
             if terms:
                 struct[i] = np.sum(np.stack(terms, axis=0), axis=0)
                 zero_rows[i] = False
@@ -280,14 +334,17 @@ class HRRStructIndex:
         """
         if self.struct.size == 0 or top_k <= 0:
             return []
+        bind_fn = _hrr_attr("bind")
+        top_k_rows_fn = _hrr_attr("top_k_rows")
+
         rv = self.role_vecs.get(kind)
         iv = self.id_vecs.get(target_id)
         if rv is None or iv is None:
             return []
-        probe_vec = bind(rv, iv)
+        probe_vec = bind_fn(rv, iv)
         # Rows follow `belief_ids`, which `build` takes from
         # `list_belief_ids()` in ascending id order.
-        order, scores = top_k_rows(
+        order, scores = top_k_rows_fn(
             self.struct, probe_vec, top_k, self._all_zero_rows,
         )
         return [
@@ -302,6 +359,8 @@ class HRRStructIndex:
         which ``build`` and ``load`` replace rather than edit in place."""
         mask = self._zero_rows
         if mask is None or self._zero_rows_of is not self.struct:
+            import numpy as np  # noqa: PLC0415
+
             mask = np.logical_not(np.asarray(self.struct).any(axis=1))
             self._zero_rows = mask
             self._zero_rows_of = self.struct
@@ -311,7 +370,9 @@ class HRRStructIndex:
         """Expected per-bound-pair orthogonal-noise magnitude
         (``~1/sqrt(dim)``). AC5: probe scores below this floor
         carry no signal."""
-        return 1.0 / float(np.sqrt(self.dim))
+        import math  # noqa: PLC0415
+
+        return 1.0 / math.sqrt(self.dim)
 
     # --- persistence ------------------------------------------------
 
@@ -330,6 +391,8 @@ class HRRStructIndex:
         """
         d = Path(path)
         d.mkdir(parents=True, exist_ok=True)
+
+        import numpy as np  # noqa: PLC0415
 
         struct_final = d / _STRUCT_FILENAME
         meta_final = d / _META_FILENAME
@@ -410,6 +473,8 @@ class HRRStructIndex:
 
     @classmethod
     def _load_split(cls, d: Path, *, mmap: bool) -> "HRRStructIndex":
+        import numpy as np  # noqa: PLC0415
+
         mmap_mode = "r" if mmap else None
         struct = np.load(d / _STRUCT_FILENAME, mmap_mode=mmap_mode)
         with np.load(d / _META_FILENAME, allow_pickle=True) as meta:
@@ -442,6 +507,8 @@ class HRRStructIndex:
                 p,
             )
             _legacy_deprecation_logged = True
+        import numpy as np  # noqa: PLC0415
+
         z = np.load(p, allow_pickle=True)
         idx = cls(dim=int(z["dim"][0]), seed=int(z["seed"][0]))
         idx.belief_ids = [str(x) for x in z["belief_ids"].tolist()]
