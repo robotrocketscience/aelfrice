@@ -1,0 +1,8 @@
+### Added
+
+- **Phase 0 gated lock delivery on `UserPromptSubmit` ([#1931](https://github.com/robotrocketscience/aelfrice/issues/1931)).** `UserPromptSubmit` keeps all unconditional locks on the session's first prompt while `SessionStart` emits them at startup and compaction, and on prompt 2+ (`[user_prompt_submit_hook] gated_locks = true` or `AELFRICE_GATED_LOCKS=1`) pins an unconditional lock only when the raw prompt shares at least two rare Porter stems (at least 3 characters, document frequency at most 10% of active repository beliefs when `N` is at least 10) or matches an enabled category's keyword trigger while letting unmatched unconditional locks compete in retrieval lanes (`#2043` triggered locks remain governed by `lock_trigger`, and `PreToolUse`, `SubagentStart`, `rebuild_v14`, and `aelf search` are unchanged).
+
+  - On by default: no (`[user_prompt_submit_hook] gated_locks = false`, `AELFRICE_GATED_LOCKS=1` enables).
+  - Reached from the hook path: yes (`UserPromptSubmit` on prompt 2+ via `aelfrice.hook.user_prompt_submit` -> `aelfrice.retrieval.retrieve` -> `aelfrice.gated_locks.partition_locks`).
+  - Measured on: #1931 pre-registered study (70 test sessions / 905 test turns, 190 round-7 prompts, 99 targets / 193 pairs; H1a `d = +0.015` CI `[-0.063, +0.089]`, H1b `d = +0.042` CI `[-0.061, +0.140]`, H2 freed share `0.785` CI `[0.737, 0.836]`, H3 `+3.5%` consensus-relevant beliefs `p = 0.0086`) and `tests/test_gated_locks_1931.py`.
+  - Precision: not a classifier; deterministic Porter-stem DF gating (`<= 10%` at `N >= 10`) and keyword-trigger matching (grader agreement in #1931: Cohen's kappa `0.659`).

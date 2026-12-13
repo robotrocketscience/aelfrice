@@ -1940,6 +1940,17 @@
         "old": "    if not _resolve_used_memory_capture(\n        start=start_dir, env=env, stderr=stderr,\n    ):\n        return None",
         "new": "    return None"
       }
+    },
+    {
+      "id": "L98-feat-gated-locks-phase0-1931",
+      "source": "CHANGELOG/unreleased/feat-gated-locks-phase0-1931.md",
+      "claim": "UserPromptSubmit keeps all unconditional locks on the session's first prompt while SessionStart emits them at startup and compaction, and on prompt 2+ ([user_prompt_submit_hook] gated_locks = true or AELFRICE_GATED_LOCKS=1) pins an unconditional lock only when the raw prompt shares at least two rare Porter stems (at least 3 characters, document frequency at most 10% of active repository beliefs when N is at least 10) or matches an enabled category's keyword trigger while letting unmatched unconditional locks compete in retrieval lanes (#2043 triggered locks remain governed by lock_trigger, and PreToolUse, SubagentStart, rebuild_v14, and aelf search are unchanged).",
+      "test": "tests/test_gated_locks_1931.py::test_user_prompt_submit_prompt1_vs_prompt2_and_other_callers_unchanged",
+      "mutant": {
+        "file": "src/aelfrice/hook.py",
+        "old": "        gated_locks_active = (\n            not first_prompt\n            and is_gated_locks_enabled(\n                payload_cwd,\n                explicit=config.gated_locks,\n                stderr=serr,\n            )\n        )",
+        "new": "        gated_locks_active = False"
+      }
     }
   ],
   "non_claims": [

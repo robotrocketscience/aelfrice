@@ -33,7 +33,7 @@ import json
 import os
 import sys
 import tomllib
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -786,6 +786,8 @@ _KIND_COMPRESSION_KEY: Final[str] = "kind_compression"
 _SKIP_SEEN_BELIEFS_KEY: Final[str] = "skip_seen_beliefs_enabled"
 ENV_SKIP_SEEN_BELIEFS: Final[str] = "AELFRICE_SKIP_SEEN_BELIEFS"
 DEFAULT_SKIP_SEEN_BELIEFS_ENABLED: Final[bool] = True
+_GATED_LOCKS_KEY: Final[str] = "gated_locks"
+ENV_GATED_LOCKS: Final[str] = "AELFRICE_GATED_LOCKS"
 # Default ON: this is the fix for #909, opt-out via config. Window kept
 # small; weight repeats the current prompt's tokens to keep its BM25
 # term-frequency contribution dominant over the appended turn text.
@@ -816,6 +818,7 @@ class UserPromptSubmitConfig:
     conversation_aware_prompt_weight: int = DEFAULT_CONV_AWARE_WEIGHT
     kind_compression: bool = True
     skip_seen_beliefs_enabled: bool = DEFAULT_SKIP_SEEN_BELIEFS_ENABLED
+    gated_locks: bool = False
 
 
 def load_user_prompt_submit_config(
@@ -933,6 +936,14 @@ def load_user_prompt_submit_config(
                 file=serr,
             )
             skip_seen_obj = DEFAULT_SKIP_SEEN_BELIEFS_ENABLED
+        gated_locks_obj: Any = section.get(_GATED_LOCKS_KEY, False)
+        if not isinstance(gated_locks_obj, bool):
+            print(
+                f"aelfrice hook: ignoring [{_UPS_SECTION}] "
+                f"{_GATED_LOCKS_KEY} in {candidate} (expected bool)",
+                file=serr,
+            )
+            gated_locks_obj = False
         return UserPromptSubmitConfig(
             collapse_duplicate_hashes=collapse_obj,
             prompt_shape_gate_enabled=gate_obj,
@@ -941,6 +952,7 @@ def load_user_prompt_submit_config(
             conversation_aware_prompt_weight=weight_obj,
             kind_compression=kind_compression_obj,
             skip_seen_beliefs_enabled=skip_seen_obj,
+            gated_locks=gated_locks_obj,
         )
     return UserPromptSubmitConfig()
 
@@ -968,6 +980,34 @@ def is_skip_seen_beliefs_enabled(
     return load_user_prompt_submit_config(
         start=start, stderr=stderr,
     ).skip_seen_beliefs_enabled
+
+
+def is_gated_locks_enabled(
+    start: Path | None = None,
+    *,
+    explicit: bool | None = None,
+    env: Mapping[str, str] | None = None,
+    stderr: IO[str] | None = None,
+) -> bool:
+    """Resolve whether UserPromptSubmit gates locks on prompt match (#1931).
+
+    Precedence:
+      1. ``AELFRICE_GATED_LOCKS`` env var (truthy/falsy normalized).
+      2. Explicit ``explicit`` kwarg from the caller.
+      3. ``[user_prompt_submit_hook] gated_locks`` in ``.aelfrice.toml``.
+      4. Default ``False``.
+    """
+    env_map = env if env is not None else os.environ
+    raw = env_map.get(ENV_GATED_LOCKS)
+    if raw is not None:
+        norm = raw.strip().lower()
+        if norm in _MEMORY_BLOCK_ENV_TRUTHY:
+            return True
+        if norm in _MEMORY_BLOCK_ENV_FALSY:
+            return False
+    if explicit is not None:
+        return explicit
+    return load_user_prompt_submit_config(start=start, stderr=stderr).gated_locks
 
 
 

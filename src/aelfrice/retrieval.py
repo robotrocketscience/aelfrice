@@ -2792,6 +2792,8 @@ def _route_structural_query(
     action_payload: Mapping[str, object] | None = None,
     exclude_ids: AbstractSet[str] = frozenset(),
     excluded_out: set[str] | None = None,
+    gate_locks: bool = False,
+    category_config: Mapping[str, object] | None = None,
 ) -> RetrievalResult | None:
     """Probe the HRR structural lane and pack results to budget.
 
@@ -2854,18 +2856,39 @@ def _route_structural_query(
     all_locked: list[Belief] = merge_lock_sets(
         store.list_locked_beliefs(), user_locks,
     )
-    locked_ids: set[str] = {b.id for b in all_locked}
+    if include_locked and gate_locks:
+        from aelfrice.gated_locks import partition_locks  # noqa: PLC0415
+
+        _override = current_prompt_override()
+        effective_prompt: str = (
+            trigger_prompt
+            if trigger_prompt is not None
+            else (_override if _override is not None else query)
+        )
+        part = partition_locks(
+            store,
+            all_locked,
+            effective_prompt=effective_prompt,
+            query_nonempty=bool(query.strip()),
+            action_payload=action_payload,
+            gate_locks=True,
+            category_config=category_config,
+        )
+        locked = part.pinned
+        locked_ids = part.excluded_ids
+    else:
+        locked_ids = {b.id for b in all_locked}
+        locked = (
+            filter_active_locks(
+                all_locked,
+                query=query,
+                trigger_prompt=trigger_prompt,
+                action_payload=action_payload,
+            )
+            if include_locked else []
+        )
     if excluded_out is not None:
         excluded_out -= locked_ids
-    locked: list[Belief] = (
-        filter_active_locks(
-            all_locked,
-            query=query,
-            trigger_prompt=trigger_prompt,
-            action_payload=action_payload,
-        )
-        if include_locked else []
-    )
     # #1944: user locks are charged up to their share of the budget.
     locked_used: int = l0_charge(
         locked,
@@ -3946,6 +3969,7 @@ def _l1_hits(
     exclude_ids: AbstractSet[str] = frozenset(),
     locked_ids: AbstractSet[str] = frozenset(),
     excluded_out: set[str] | None = None,
+    unpinned_user_locks: Sequence[Belief] = (),
 ) -> list[Belief]:
     """Run L1: FTS5 BM25 search (default) or BM25F sparse-matvec
     (v1.5.0 opt-in), optionally reranked by partial-Bayesian score.
@@ -4029,6 +4053,18 @@ def _l1_hits(
     # when the caller pins `now_ts` — the anchor-weight resolver and
     # the bm25_l0_ratio signal write see the same timestamp.
     effective_now_ts = now_ts if now_ts is not None else int(time.time())
+
+    user_lock_candidates: list[tuple[Belief, float]] = []
+    if unpinned_user_locks:
+        from aelfrice.hook_payload import score_lock_relevance  # noqa: PLC0415
+
+        rel_scores = score_lock_relevance(
+            query, [(b.id, b.content) for b in unpinned_user_locks],
+        )
+        for ul in unpinned_user_locks:
+            rel_val = rel_scores.get(ul.id, 0.0)
+            if rel_val > 0.0:
+                user_lock_candidates.append((ul, rel_val))
 
     if use_bm25f_anchors:
         # The cache lazy-builds the index on first call and is
@@ -4121,6 +4157,8 @@ def _l1_hits(
             return out
 
         beliefs: list[tuple[Belief, float]] = _bm25f_candidates(l1_limit)
+        if not beliefs and not user_lock_candidates:
+            return []
         # γ / ζ are opt-in; when either is set it forces the rerank
         # loop so the byte-identical short-circuit can't bypass the
         # posterior reweighting.
@@ -4133,6 +4171,7 @@ def _l1_hits(
             and not use_entity_persist_demote
             and not use_supersession_demote
             and utterance_prior_weight == 0.0
+            and not user_lock_candidates
         ):
             return [b for b, _ in beliefs]
         # BM25F scores are non-negative; the rerank uses `raw` as the
@@ -4143,7 +4182,7 @@ def _l1_hits(
         # candidate set, so the exclusion arm also keeps superseded beliefs
         # out of the heat-kernel seeds rather than only out of the ranking.
         sup: frozenset[str] | None = None
-        if use_supersession_demote:
+        if beliefs and use_supersession_demote:
             if supersession_treatment == SUPERSESSION_TREATMENT_EXCLUDE:
                 # Widen and retry rather than filtering in place, so the
                 # pack backfills from below the cutoff instead of
@@ -4151,7 +4190,7 @@ def _l1_hits(
                 beliefs, sup = _fetch_excluding_superseded(
                     store, _bm25f_candidates, l1_limit,
                 )
-                if not beliefs:
+                if not beliefs and not user_lock_candidates:
                     return []
             else:
                 sup = frozenset(
@@ -4160,19 +4199,19 @@ def _l1_hits(
         bm25_pos_by_id: dict[str, float] = {b.id: float(raw) for b, raw in beliefs}
         heat_map = (
             _heat_by_id(eigenbasis_cache, bm25_pos_by_id)  # type: ignore[arg-type]
-            if heat_active else None
+            if heat_active and beliefs else None
         )
         _record_heat_used(heat_map is not None)
         ep = (
             store.entity_persistence_scores([b.id for b, _ in beliefs])
-            if use_entity_persist_demote else None
+            if use_entity_persist_demote and beliefs else None
         )
         up = (
             _store_scoped_utterance_prior(store)
             if utterance_prior_weight != 0.0 else None
         )
         keyed: list[tuple[float, str, Belief]] = []
-        for b, raw in beliefs:
+        for b, raw in [*beliefs, *user_lock_candidates]:
             if heat_map is not None:
                 from aelfrice import graph_spectral as _gs  # noqa: PLC0415
 
@@ -4228,7 +4267,7 @@ def _l1_hits(
             )
         else:
             keyed.sort(key=lambda x: (-x[0], x[1]))
-        return [b for _, _, b in keyed]
+        return [b for _, _, b in keyed[:l1_limit]]
 
     if (
         posterior_weight == 0.0
@@ -4239,6 +4278,7 @@ def _l1_hits(
         and not use_entity_persist_demote
         and not use_supersession_demote
         and utterance_prior_weight == 0.0
+        and not user_lock_candidates
     ):
         return _widen_excluding_ids(
             lambda lim: store.search_beliefs(
@@ -4263,12 +4303,12 @@ def _l1_hits(
         )
 
     scored = _fts_scored(l1_limit)
-    if not scored:
+    if not scored and not user_lock_candidates:
         return []
     # #1187: as on the BM25F path, resolve and apply exclusion before the
     # candidate set is read downstream.
     sup: frozenset[str] | None = None
-    if use_supersession_demote:
+    if scored and use_supersession_demote:
         if supersession_treatment == SUPERSESSION_TREATMENT_EXCLUDE:
             # Widen and retry rather than filtering in place, so the pack
             # backfills from below the cutoff instead of shrinking. See
@@ -4278,7 +4318,7 @@ def _l1_hits(
                 _fts_scored,
                 l1_limit,
             )
-            if not scored:
+            if not scored and not user_lock_candidates:
                 return []
         else:
             sup = frozenset(
@@ -4290,19 +4330,23 @@ def _l1_hits(
     bm25_pos_by_id = {b.id: max(-bm25_raw, 1e-9) for b, bm25_raw in scored}
     heat_map = (
         _heat_by_id(eigenbasis_cache, bm25_pos_by_id)  # type: ignore[arg-type]
-        if heat_active else None
+        if heat_active and scored else None
     )
     _record_heat_used(heat_map is not None)
     ep = (
         store.entity_persistence_scores([b.id for b, _ in scored])
-        if use_entity_persist_demote else None
+        if use_entity_persist_demote and scored else None
     )
     up = (
         _store_scoped_utterance_prior(store)
         if utterance_prior_weight != 0.0 else None
     )
     keyed: list[tuple[float, str, Belief]] = []
-    for b, bm25_raw in scored:
+    merged_fts: list[tuple[Belief, float]] = [
+        *scored,
+        *[(b, -rel_val) for b, rel_val in user_lock_candidates],
+    ]
+    for b, bm25_raw in merged_fts:
         if heat_map is not None:
             from aelfrice import graph_spectral as _gs  # noqa: PLC0415
 
@@ -4358,7 +4402,7 @@ def _l1_hits(
         )
     else:
         keyed.sort(key=lambda x: (-x[0], x[1]))
-    return [b for _, _, b in keyed]
+    return [b for _, _, b in keyed[:l1_limit]]
 
 
 @_memoize_config_discovery
@@ -4389,6 +4433,8 @@ def retrieve(
     trigger_prompt: str | None = None,
     action_payload: Mapping[str, object] | None = None,
     exclude_ids: AbstractSet[str] = frozenset(),
+    gate_locks: bool = False,
+    category_config: Mapping[str, object] | None = None,
 ) -> list[Belief]:
     """Return L0 locked + L2.5 entity + L1 BM25 + L3 BFS expansions.
 
@@ -4528,6 +4574,8 @@ def retrieve(
         trigger_prompt=trigger_prompt,
         action_payload=action_payload,
         exclude_ids=exclude_ids,
+        gate_locks=gate_locks,
+        category_config=category_config,
     ).beliefs
     # v1.6.0 #191: enqueue one retrieval_exposure row per surfaced belief
     # for the deferred-feedback sweeper. Default-OFF since #1162; opt-in via
@@ -4598,6 +4646,8 @@ def retrieve_with_tiers(
     trigger_prompt: str | None = None,
     action_payload: Mapping[str, object] | None = None,
     exclude_ids: AbstractSet[str] = frozenset(),
+    gate_locks: bool = False,
+    category_config: Mapping[str, object] | None = None,
 ) -> tuple[
     list[Belief], list[str], list[str], list[str], list[list[str]],
 ]:
@@ -4785,13 +4835,48 @@ def retrieve_with_tiers(
     )
     # Keep ALL locks (including non-firing triggered locks) in `locked_ids`
     # so L2.5/L1/BFS never surface a triggered lock when its trigger missed.
-    locked_ids: set[str] = {b.id for b in all_locked}
-    locked: list[Belief] = filter_active_locks(
-        all_locked,
-        query=query,
-        trigger_prompt=trigger_prompt,
-        action_payload=action_payload,
-    )
+    unpinned_user_locks: list[Belief] = []
+    if gate_locks:
+        from aelfrice.gated_locks import (  # noqa: PLC0415
+            KEYWORD_SMALL_STORE_FLOOR,
+            partition_locks,
+        )
+
+        _override = current_prompt_override()
+        effective_prompt: str = (
+            trigger_prompt
+            if trigger_prompt is not None
+            else (_override if _override is not None else query)
+        )
+        gate_cache = bm25f_cache
+        if (
+            gate_cache is None
+            and query.strip()
+            and effective_prompt.strip()
+            and store.count_active_beliefs() >= KEYWORD_SMALL_STORE_FLOOR
+        ):
+            gate_cache = bm25f_cache_for_lane(store, now_ts=effective_now_ts)
+        part = partition_locks(
+            store,
+            all_locked,
+            effective_prompt=effective_prompt,
+            query_nonempty=bool(query.strip()),
+            action_payload=action_payload,
+            gate_locks=True,
+            bm25f_cache=gate_cache,
+            category_config=category_config,
+        )
+        locked = part.pinned
+        locked_ids = part.excluded_ids
+        unpinned_user_locks = part.unpinned_user_locks
+    else:
+        locked_ids = {b.id for b in all_locked}
+        locked = filter_active_locks(
+            all_locked,
+            query=query,
+            trigger_prompt=trigger_prompt,
+            action_payload=action_payload,
+        )
     locked_ids_list: list[str] = [b.id for b in locked]
 
     effective_exclude: frozenset[str] = (
@@ -4885,6 +4970,7 @@ def retrieve_with_tiers(
             exclude_ids=effective_exclude,
             locked_ids=locked_ids,
             excluded_out=excluded_seen,
+            unpinned_user_locks=unpinned_user_locks,
         )
         l1 = [
             b for b in raw_l1
@@ -5177,6 +5263,8 @@ def retrieve_v2(
     trigger_prompt: str | None = None,
     action_payload: Mapping[str, object] | None = None,
     exclude_ids: AbstractSet[str] = frozenset(),
+    gate_locks: bool = False,
+    category_config: Mapping[str, object] | None = None,
 ) -> RetrievalResult:
     """Lab-compatible retrieval wrapper for academic-suite adapters.
 
@@ -5303,6 +5391,8 @@ def retrieve_v2(
             action_payload=action_payload,
             exclude_ids=exclude_ids,
             excluded_out=struct_excluded,
+            gate_locks=gate_locks,
+            category_config=category_config,
         )
         if struct_result is not None:
             # #1366: the structural lane took the whole call, so
@@ -5400,6 +5490,8 @@ def retrieve_v2(
         trigger_prompt=trigger_prompt,
         action_payload=action_payload,
         exclude_ids=exclude_ids,
+        gate_locks=gate_locks,
+        category_config=category_config,
     )
     retrieve_elapsed = time.perf_counter() - retrieve_start
     if include_locked:

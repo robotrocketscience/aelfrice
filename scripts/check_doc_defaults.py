@@ -103,6 +103,9 @@ CONFIG_RESOLVERS: dict[tuple[str, str], tuple[str, tuple[object, ...]]] = {
     ("hook", "used_memory_capture"): (
         "used_memory_capture:is_used_memory_capture_enabled", (),
     ),
+    ("user_prompt_submit_hook", "gated_locks"): (
+        "hook_audit:is_gated_locks_enabled", (),
+    ),
 }
 
 

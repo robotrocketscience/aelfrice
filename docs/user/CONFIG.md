@@ -598,6 +598,12 @@ kind_compression = true
 # with the next-ranked unseen beliefs up to the prompt token budget.
 # Override via `AELFRICE_SKIP_SEEN_BELIEFS=0` or set `false` here.
 skip_seen_beliefs_enabled = true
+# #1931 (Phase 0). Default `false`. When true, `UserPromptSubmit` sends all
+# unconditional locks on prompt 1 (`<session-start>`), and on prompt 2+
+# pins an unconditional lock only when the raw prompt shares >= 2 rare stems
+# (or matches an enabled category keyword trigger); unmatched unconditional
+# locks compete in retrieval lanes. Override via `AELFRICE_GATED_LOCKS=1`.
+gated_locks = false
 
 [federation]
 # #1917. Default `false`. Writes per-row version vectors to
@@ -1944,10 +1950,15 @@ Controls the `UserPromptSubmit` hook (`src/aelfrice/hook.py`, loader in `src/ael
 | `conversation_aware_prompt_weight` | int (`1`–`8`) | `3` | Number of times the current prompt is repeated in the composed query. |
 | `kind_compression` | bool | `true` | Keep `requirement`, `preference`, and user locks verbatim while shrinking looser kinds to first sentence + ID (#2038; `AELFRICE_HOOK_KIND_COMPRESSION=0` disables). |
 | `skip_seen_beliefs_enabled` | bool | `true` | Skip non-locked beliefs already injected earlier in the active session and refill with next-ranked unseen beliefs (#1960; `AELFRICE_SKIP_SEEN_BELIEFS=0` disables). |
+| `gated_locks` | bool | `false` | On prompt 2+ of a session, pin only prompt-matched unconditional locks and let unmatched ones compete in retrieval lanes (#1931; `AELFRICE_GATED_LOCKS=1` enables). |
 
 ### `skip_seen_beliefs_enabled`
 
 Boolean, default `true` (#1960). Excludes non-locked beliefs previously injected by `UserPromptSubmit` in the same `session_id` (stored in `session_seen_beliefs.json` beside `memory.db`, resetting on `SessionStart`, `PreCompact`, `PostCompact`, and `session_id` changes) and refills the freed slots from deeper retrieval candidates within the same token budget. Locks (`L0`) are never recorded or excluded, and ceiling/payload-trimmed beliefs are not marked seen. Precedence: `AELFRICE_SKIP_SEEN_BELIEFS` (`1`/`true`/`yes`/`on` vs `0`/`false`/`no`/`off`) > `[user_prompt_submit_hook] skip_seen_beliefs_enabled` in `.aelfrice.toml` > `true`.
+
+### `gated_locks`
+
+Boolean, default `false` (#1931, Phase 0). When enabled, `UserPromptSubmit` sends all unconditional locks on the session's first prompt (`<session-start>`) while `SessionStart` (`<aelfrice-baseline>`) sends them at startup and compaction; on subsequent prompts (`prompt 2+`), an unconditional lock is pinned only when it shares at least two rare stems (at least 3 characters, document frequency at most 10% of active repository beliefs when `N` is at least 10) with the raw prompt or belongs to an enabled category whose keyword trigger matches (`Category.always_on` alone does not pin), while unmatched unconditional locks compete in retrieval lanes (user-scope locks via `score_lock_relevance` in L1, governed by `[retrieval] user_lock_share`). `#2043` triggered locks remain governed by their explicit `lock_trigger`, and `SessionStart`, `PreToolUse`, `SubagentStart`, `rebuild_v14`, and `aelf search` are unchanged. Precedence: `AELFRICE_GATED_LOCKS` (`1`/`true`/`yes`/`on` vs `0`/`false`/`no`/`off`) > `[user_prompt_submit_hook] gated_locks` in `.aelfrice.toml` > `false`.
 
 **How `conversation_aware_prompt_weight` works on the hook path:** At the shipped default `[retrieval] bm25_k3 = 0.0`, `BM25Index.score()` weights every matched term by `(k3 + 1) * qf / (k3 + qf) = 1.0`, so repeating the prompt has no effect on L1 BM25F scores unless `[retrieval] bm25_k3` (or `AELFRICE_BM25_K3`) is raised above `0.0`. **Even at `bm25_k3 = 0.0`, changing `conversation_aware_prompt_weight` still changes the injected belief set on the `UserPromptSubmit` hook path:** `extract_entities(query, max_entities=16)` in L2.5 (`_l25_hits`) scans the composed query without deduplicating in pattern-bank order (`file_path`, `url`, `error_code`, `version`, `branch`, `identifier`, `noun_phrase`) and stops at `DEFAULT_QUERY_ENTITY_CAP = 16`. Repeating the prompt fills more of that 16-entity cap with repeated prompt entities, pushing out recent-turn entities and lower-priority entity kinds. When `bfs_enabled = true` and `expansion_gate_enabled = true`, repeating the prompt can also push the query past `BROAD_PROMPT_TOKEN_THRESHOLD = 80`.
 
@@ -2040,6 +2051,7 @@ Every `AELFRICE_*`, `AELF_*`, and related environment variable read by `src/aelf
 | `AELFRICE_SESSION_START_CORE_BUDGET` | `1500` | Token budget for `<core>` beliefs appended on `SessionStart` (`source == "compact"`). |
 | `AELFRICE_HOOK_KIND_COMPRESSION` | `true` | Overrides `[user_prompt_submit_hook] kind_compression`. |
 | `AELFRICE_SKIP_SEEN_BELIEFS` | `true` | Overrides `[user_prompt_submit_hook] skip_seen_beliefs_enabled`. |
+| `AELFRICE_GATED_LOCKS` | `false` | Overrides `[user_prompt_submit_hook] gated_locks`. |
 | `AELFRICE_PROVENANCE_RENDER` | `false` | Overrides `[hook] provenance_render`. |
 | `AELFRICE_HOOK_SUMMARY_LINE` | `false` | Overrides `[hook] summary_line` (Codex SessionStart UI summary). |
 | `AELFRICE_USED_MEMORY_CAPTURE` | `false` | Overrides `[hook] used_memory_capture` (capture-only `AELF-USED:` reporting). |

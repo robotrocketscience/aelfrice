@@ -120,9 +120,13 @@ from aelfrice.hook_audit import (
 from aelfrice.hook_audit import (
     DEFAULT_CONV_AWARE_WINDOW as DEFAULT_CONV_AWARE_WINDOW,
 )
-from aelfrice.hook_audit import ENV_SKIP_SEEN_BELIEFS
+from aelfrice.hook_audit import ENV_GATED_LOCKS as ENV_GATED_LOCKS
+from aelfrice.hook_audit import ENV_SKIP_SEEN_BELIEFS as ENV_SKIP_SEEN_BELIEFS
 from aelfrice.hook_audit import MAX_CONV_AWARE_WEIGHT as MAX_CONV_AWARE_WEIGHT
 from aelfrice.hook_audit import UserPromptSubmitConfig as UserPromptSubmitConfig
+from aelfrice.hook_audit import (
+    is_gated_locks_enabled as is_gated_locks_enabled,
+)
 from aelfrice.hook_audit import (
     is_skip_seen_beliefs_enabled as is_skip_seen_beliefs_enabled,
 )
@@ -3898,6 +3902,14 @@ def user_prompt_submit(
         # `None` is also the correct value on that path: nothing was scored.
         # Every path that retrieves overwrites this before use, so nothing
         # observes the initialiser today.
+        gated_locks_active = (
+            not first_prompt
+            and is_gated_locks_enabled(
+                payload_cwd,
+                explicit=config.gated_locks,
+                stderr=serr,
+            )
+        )
         retrieval_query: str | None = None
         if gate_skip:
             hits = []
@@ -3986,15 +3998,21 @@ def user_prompt_submit(
                 _fs.reset_belief_tags()
                 _l13_tagging = retrieval_query != prompt
             with prompt_override_scope(prompt):
+                retrieve_kwargs: dict[str, Any] = {}
                 if seen_belief_ids:
-                    hits = _retrieve(
-                        retrieval_query,
-                        budget,
-                        store=ups_store,
-                        exclude_ids=seen_belief_ids,
+                    retrieve_kwargs["exclude_ids"] = seen_belief_ids
+                if gated_locks_active:
+                    toml_cfg = _load_aelfrice_toml(
+                        start=payload_cwd, stderr=serr,
                     )
-                else:
-                    hits = _retrieve(retrieval_query, budget, store=ups_store)
+                    retrieve_kwargs["gate_locks"] = True
+                    retrieve_kwargs["category_config"] = toml_cfg
+                hits = _retrieve(
+                    retrieval_query,
+                    budget,
+                    store=ups_store,
+                    **retrieve_kwargs,
+                )
             try:
                 from aelfrice.retrieval import (  # noqa: PLC0415
                     last_lane_telemetry as _read_tel_pre,
@@ -4035,7 +4053,12 @@ def user_prompt_submit(
             # fail-soft: on disable/no-fire/error, hits pass through
             # unchanged and category_focus stays empty.
             hits, category_focus = _apply_category_boost(
-                hits, prompt, payload_cwd, session_id, serr,
+                hits,
+                prompt,
+                payload_cwd,
+                session_id,
+                serr,
+                gate_locks=gated_locks_active,
             )
             hits, cat_dropped = _filter_seen_beliefs(
                 hits, seen_belief_ids, enabled=skip_seen_enabled,
@@ -5520,6 +5543,8 @@ def _retrieve(
     *,
     store: MemoryStore | None = None,
     exclude_ids: Iterable[str] | None = None,
+    gate_locks: bool = False,
+    category_config: Mapping[str, object] | None = None,
 ) -> list[Belief]:
     """Run retrieval for the given prompt and return the raw hit list.
 
@@ -5545,7 +5570,7 @@ def _retrieve(
     # different cost function from the open-per-call fallback.
     owned = _open_store() if store is None else None
     try:
-        kwargs: dict[str, object] = {
+        kwargs: dict[str, Any] = {
             "token_budget": token_budget,
             "record_exposure": False,
             # #1551: this lane renders `_belief_element_line`, whose
@@ -5555,6 +5580,10 @@ def _retrieve(
         }
         if exclude_ids:
             kwargs["exclude_ids"] = frozenset(exclude_ids)
+        if gate_locks:
+            kwargs["gate_locks"] = True
+            if category_config is not None:
+                kwargs["category_config"] = category_config
         return search(
             store if store is not None else owned,
             prompt,
@@ -6710,6 +6739,8 @@ def _apply_category_boost(
     payload_cwd: "Path | None",
     session_id: str | None,
     stderr: IO[str],
+    *,
+    gate_locks: bool = False,
 ) -> "tuple[list[Belief], list[str]]":
     """Rerank `hits` so fired-category members lead, and surface a bounded
     set of members retrieval missed.
@@ -6751,6 +6782,7 @@ def _apply_category_boost(
             )
 
             for cat in fired:
+                cat_kw_hit = catmod.keyword_hit(prompt, cat.trigger)
                 for member in store.get_beliefs_for_category(cat.name):
                     if member.id in seen:
                         continue
@@ -6762,8 +6794,15 @@ def _apply_category_boost(
                         )
                     ):
                         continue
-                    seen.add(member.id)
                     existing = hit_by_id.get(member.id)
+                    if (
+                        gate_locks
+                        and existing is None
+                        and member.lock_level == LOCK_USER
+                        and not cat_kw_hit
+                    ):
+                        continue
+                    seen.add(member.id)
                     if existing is not None:
                         promoted.append(existing)
                     else:

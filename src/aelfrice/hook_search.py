@@ -54,9 +54,10 @@ from __future__ import annotations
 import os
 import sys
 import traceback
+from collections.abc import Iterable, Mapping
 from collections.abc import Set as AbstractSet
 from datetime import datetime, timezone
-from typing import IO, Callable, Final, Iterable
+from typing import IO, Any, Callable, Final
 
 from aelfrice import feature_sites
 from aelfrice.feedback import apply_feedback
@@ -112,6 +113,8 @@ def search_for_prompt(
     record_exposure: bool = True,
     belief_cost_fn: Callable[[Belief], int] | None = None,
     exclude_ids: AbstractSet[str] = frozenset(),
+    gate_locks: bool = False,
+    category_config: Mapping[str, object] | None = None,
 ) -> list[Belief]:
     """Retrieve hits for a hook prompt, optionally recording the exposure.
 
@@ -146,11 +149,17 @@ def search_for_prompt(
     # reference-tier locks as a one-line manifest, so budget them at
     # manifest size (frees relevance budget; byte-identical until a lock
     # is demoted to reference).
+    extra_kwargs: dict[str, Any] = {}
+    if gate_locks:
+        extra_kwargs["gate_locks"] = True
+        if category_config is not None:
+            extra_kwargs["category_config"] = category_config
     hits: list[Belief] = retrieve(
         store, prompt, token_budget=token_budget,
         manifest_reference_locks=True,
         belief_cost_fn=belief_cost_fn,
         exclude_ids=exclude_ids,
+        **extra_kwargs,
     )
     if record_exposure:
         record_retrieval(store, hits, stderr=stderr)
