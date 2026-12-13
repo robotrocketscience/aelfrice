@@ -47,8 +47,9 @@ def test_hrr_cold_start_warm_load_under_one_second_at_50k(
     from aelfrice.hrr_index import HRRStructIndexCache
     from aelfrice.store import MemoryStore
 
-    # Ensure persistence is enabled (default; guard against env leakage).
-    monkeypatch.delenv("AELFRICE_HRR_PERSIST", raising=False)
+    # Pytest tmp_path lives under /tmp/, where #1893 auto-disables HRR
+    # persistence unless AELFRICE_HRR_PERSIST=1 is explicitly set.
+    monkeypatch.setenv("AELFRICE_HRR_PERSIST", "1")
 
     memory_db = tmp_path / "memory.db"
     store_path = str(memory_db)
