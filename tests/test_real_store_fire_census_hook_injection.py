@@ -559,7 +559,10 @@ def test_a097_exploration(ps: PlantedStore, monkeypatch: pytest.MonkeyPatch) -> 
     assert_fired(run(ps, "A097"), 1)
 
 
-def test_ups_writers_a098_a100_a102_a127_a129_a130(ps: PlantedStore) -> None:
+def test_ups_writers_a098_a100_a102_a127_a129_a130(
+    ps: PlantedStore, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AELFRICE_HOT_PATH_TOUCHES", "1")
     ps.lock(LOCK)
     seed_topic(ps)
     ups(ps, "how does the kumquat parser flush batches")
@@ -607,6 +610,16 @@ def test_a129_off_switch_is_not_counted(ps: PlantedStore,
     assert r.detail["suppressed_with_hits"] == 1
     assert run(ps, "A098").status == "silent"
     assert run(ps, "A102").status == "silent"
+
+
+def test_a100_silent_when_hot_path_touches_default_off(
+    ps: PlantedStore, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("AELFRICE_HOT_PATH_TOUCHES", raising=False)
+    ps.lock(LOCK)
+    seed_topic(ps)
+    ups(ps, "how does the kumquat parser flush batches")
+    assert run(ps, "A100").status == "silent"
 
 
 def test_a099_session_start_locked(ps: PlantedStore) -> None:

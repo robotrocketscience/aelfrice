@@ -73,7 +73,7 @@ This document is the reference for power users. Reach for it when your project h
 
   A suppressed fire deliberately records no evidence of exposure, because the model never saw those beliefs. It writes none of these records:
   - an `injection_events` row;
-  - a `belief_touches` row;
+  - a `belief_touches` row (when `[hot_path] record_touches` is enabled);
   - a ring entry for an injected id;
   - an `exploration_events` row. aelfrice skips the #1279 slot outright, including its counter, rather than drawing a belief into a pack that nobody reads.
   - a `feedback_history` row with `source='hook'`.
@@ -510,7 +510,7 @@ enabled = false
 # all keep working, and the session ring's next_fire_idx keeps
 # advancing so the cadence policies that read it (off by default)
 # still fire when enabled; a
-# suppressed fire records no injection_events / belief_touches /
+# suppressed fire records no injection_events / belief_touches (when enabled) /
 # injected-id ring entry / exploration_events row and no
 # source='hook' feedback_history row, since the model never saw
 # those beliefs. That last one also suppresses the belief's
@@ -586,6 +586,21 @@ conversation_aware_prompt_weight = 3
 # limit stays empty). Override via `AELFRICE_HOOK_KIND_COMPRESSION=0` or
 # set `false` here to restore verbatim rendering for all kinds.
 kind_compression = true
+
+[federation]
+# #1917. Default `false`. Writes per-row version vectors to
+# `belief_versions`, `edge_versions`, and `log_versions` and runs the
+# open-time backfills when enabled. Federation reconcile has not shipped,
+# so no reader consumes these tables by default.
+# AELFRICE_VERSION_VECTORS=1 overrides.
+version_vectors = false
+
+[hot_path]
+# #1917. Default `false`. Records per-(belief, session) `belief_touches`
+# rows on UserPromptSubmit injection. No retrieval consumer is wired
+# in v1 (#848), so writes are opt-in for future consumers or diagnostics
+# (`aelf doctor --hot-path`). AELFRICE_HOT_PATH_TOUCHES=1 overrides.
+record_touches = false
 ```
 
 aelfrice ignores unknown keys and unknown tables. The file is forward-compatible.
@@ -1645,6 +1660,22 @@ Precedence (the first decisive tier applies): the environment variable > the TOM
 
 With a stage off, its rows write no counter lines, and `aelf status` shows `never fired` for them. A hook still adds its store to the store list and runs the day's first trim whatever these settings say. Each setting also has its own row in the feature table, `C01` to `C12`.
 
+## `[federation]` (#1917)
+
+Controls optional forward-compatibility metadata for multi-writer federation (#204, #1917).
+
+### `version_vectors`
+
+Boolean, default `false`. When `false` (the default since #1917), `MemoryStore` keeps the `belief_versions`, `edge_versions`, and `log_versions` tables and their read getters (`get_belief_version_vector`, `get_edge_version_vector`, `get_log_version_vector`) intact for backward compatibility, but stops writing version-vector rows on every belief, edge, and `ingest_log` write and skips the open-time backfills (`_maybe_backfill_version_vectors`, `_maybe_backfill_log_version_vectors`). Set `[federation] version_vectors = true` or export `AELFRICE_VERSION_VECTORS=1` (`1`/`true`/`yes`/`on` vs `0`/`false`/`no`/`off`) to opt in. Precedence: `AELFRICE_VERSION_VECTORS` > explicit `MemoryStore(..., version_vectors=...)` argument > `[federation] version_vectors` > `false`.
+
+## `[hot_path]` (#816 / #1917)
+
+Controls per-(belief, session) hot-path touch tracking in `UserPromptSubmit` (`src/aelfrice/hot_path.py`, #816, #1917).
+
+### `record_touches`
+
+Boolean, default `false`. When `false` (the default since #1917), `UserPromptSubmit` skips writing `belief_touches` rows because no retrieval consumer has shipped (#848). Enable with `[hot_path] record_touches = true` or `AELFRICE_HOT_PATH_TOUCHES=1` (`1`/`true`/`yes`/`on` vs `0`/`false`/`no`/`off`) when running diagnostics such as `aelf doctor --hot-path` or testing a touch consumer. Precedence: `AELFRICE_HOT_PATH_TOUCHES` > explicit caller argument > `[hot_path] record_touches` > `false`.
+
 ## `[store]` (#1796)
 
 This table gives a folder its own store. Use it when one git repository holds several projects that shouldn't share beliefs, locks, or feedback, such as `monorepo/project-a/` and `monorepo/project-b/`. Without it, every folder in a repository uses the repository's one store.
@@ -1892,6 +1923,7 @@ Every `AELFRICE_*`, `AELF_*`, and related environment variable read by `src/aelf
 | `AELFRICE_DB` | resolved by marker/git/global | Override repository SQLite DB path (`memory.db`). |
 | `AELFRICE_USER_DB` | `~/.aelfrice/user/memory.db` | Override user-scope lock store path (#1681). |
 | `AELFRICE_KNOWLEDGE_DEPS` | `<git-toplevel>/knowledge_deps.json` | Override path to read-only federation `knowledge_deps.json`. |
+| `AELFRICE_VERSION_VECTORS` | `false` | Overrides `[federation] version_vectors` to enable version-vector writes and open-time backfills (#1917). |
 | `AELFRICE_TRANSCRIPTS_DIR` | beside store / `.git/aelfrice/transcripts/` | Override directory holding `turns.jsonl` transcript logs. |
 | `AELFRICE_PROJECT_CONTEXT` | unset (no filter) | Scope `UserPromptSubmit` retrieval to matching `project_context` rows (#858). |
 | `AELF_SESSION_ID` | unset (`NULL` + stderr warning) | Fallback `session_id` stamped on ingested rows and locks when omitted. |
@@ -1957,6 +1989,7 @@ Every `AELFRICE_*`, `AELF_*`, and related environment variable read by `src/aelf
 | `AELFRICE_TURN_DIFFERENTIAL` | `false` | `1`/truthy replaces already-shown locks with `seen` manifest lines. |
 | `AELFRICE_INJECTION_RING_MAX` | `200` | Positive int overriding rolling injected-ID dedup ring size. |
 | `AELFRICE_BELIEF_CATEGORIES` | `false` | Overrides `[belief_categories] enabled`. |
+| `AELFRICE_HOT_PATH_TOUCHES` | `false` | Overrides `[hot_path] record_touches` to write `belief_touches` on `UserPromptSubmit` (#1917). |
 | `AELFRICE_SEARCH_FIRST` | `true` | Overrides `[search_tool_hook] search_first`. |
 | `AELFRICE_AGENT_CONTEXT` | `true` | `0`/`false`/`no`/`off` disables the subagent PreToolUse context hook. |
 | `AELFRICE_NO_PRE_ISSUE_GUARD` | `false` | `1` disables `aelf-pre-issue-hook` on `gh issue create`. |

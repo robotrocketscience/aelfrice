@@ -353,12 +353,26 @@ def test_a287_content_hash_hit(ps: PlantedStore) -> None:
 # --- A289 version vectors ----------------------------------------------------
 
 
-def test_a289_version_vectors(ps: PlantedStore) -> None:
+def test_a289_version_vectors(
+    ps: PlantedStore, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AELFRICE_VERSION_VECTORS", "1")
+    ps.close()
     n = ps.ingest("We decided the store uses WAL journaling.", session_id="s1")
     assert n >= 1
     r = run("A289", store_ctx(ps))
     fired(r)
     assert r.detail["belief_versions"] >= n and r.detail["log_versions"] >= 1
+
+
+def test_a289_silent_when_version_vectors_default_off(
+    ps: PlantedStore, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("AELFRICE_VERSION_VECTORS", raising=False)
+    n = ps.ingest("We decided the store uses WAL journaling.", session_id="s1")
+    assert n >= 1
+    r = run("A289", store_ctx(ps))
+    assert r.status == "silent", r
 
 
 # --- A292 guarded migrations -------------------------------------------------

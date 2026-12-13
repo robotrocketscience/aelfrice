@@ -43,7 +43,21 @@ Locked decisions honored:
 
 from __future__ import annotations
 
-from typing import Final
+import os
+import sys
+import tomllib
+from collections.abc import Mapping
+from pathlib import Path
+from typing import IO, Any, Final, cast
+
+from aelfrice.config_discovery import discover_config
+
+ENV_HOT_PATH_TOUCHES: Final[str] = "AELFRICE_HOT_PATH_TOUCHES"
+SECTION: Final[str] = "hot_path"
+RECORD_TOUCHES_KEY: Final[str] = "record_touches"
+
+_ENV_TRUTHY: Final[frozenset[str]] = frozenset({"1", "true", "yes", "on"})
+_ENV_FALSY: Final[frozenset[str]] = frozenset({"0", "false", "no", "off"})
 
 DEFAULT_TOUCH_WINDOW_K: Final[int] = 50
 """Default K for the "touched in last K fires" predicate.
@@ -101,11 +115,106 @@ def is_hot(
     return last_fire_idx >= current_fire_idx - window_k
 
 
+def _env_override(env: Mapping[str, str] | None) -> bool | None:
+    """Return True/False if ``AELFRICE_HOT_PATH_TOUCHES`` holds a recognised
+    truthy/falsy value, else None."""
+    src = env if env is not None else os.environ
+    raw = src.get(ENV_HOT_PATH_TOUCHES)
+    if raw is None:
+        return None
+    norm = raw.strip().lower()
+    if norm in _ENV_TRUTHY:
+        return True
+    if norm in _ENV_FALSY:
+        return False
+    return None
+
+
+def _read_toml(start: Path | None, stderr: IO[str]) -> bool | None:
+    """Read ``[hot_path] record_touches`` from ``.aelfrice.toml``.
+
+    Returns None on missing file / section / key / malformed TOML /
+    non-bool value; never raises.
+    """
+    try:
+        candidate = discover_config(start)
+    except (OSError, ValueError) as exc:
+        try:
+            print(
+                f"aelfrice hot_path: cannot look for .aelfrice.toml: {exc}",
+                file=stderr,
+            )
+        except OSError:
+            pass
+        return None
+    if candidate is None:
+        return None
+    try:
+        parsed: dict[str, Any] = tomllib.loads(
+            candidate.read_bytes().decode("utf-8", errors="replace"),
+        )
+    except (OSError, tomllib.TOMLDecodeError, RecursionError) as exc:
+        try:
+            print(
+                f"aelfrice hot_path: cannot read {RECORD_TOUCHES_KEY} in "
+                f"{candidate}: {exc}",
+                file=stderr,
+            )
+        except OSError:
+            pass
+        return None
+    section_obj: Any = parsed.get(SECTION, {})
+    if not isinstance(section_obj, dict):
+        return None
+    val: Any = cast("dict[str, Any]", section_obj).get(RECORD_TOUCHES_KEY)
+    if val is not None and not isinstance(val, bool):
+        try:
+            print(
+                f"aelfrice hot_path: expected boolean [{SECTION}].{RECORD_TOUCHES_KEY} in "
+                f"{candidate}, got {type(val).__name__}; ignoring",
+                file=stderr,
+            )
+        except OSError:
+            pass
+        return None
+    return val if isinstance(val, bool) else None
+
+
+def is_hot_path_touches_enabled(
+    explicit: bool | None = None,
+    *,
+    start: Path | None = None,
+    env: Mapping[str, str] | None = None,
+    stderr: IO[str] | None = None,
+) -> bool:
+    """Resolve whether ``UserPromptSubmit`` writes ``belief_touches`` (#1917).
+
+    Precedence (first decisive wins):
+      1. ``AELFRICE_HOT_PATH_TOUCHES`` env var (truthy/falsy normalised).
+      2. Explicit ``explicit`` kwarg from the caller.
+      3. ``[hot_path] record_touches`` in ``.aelfrice.toml``.
+      4. Default: ``False`` (off since #1917; no retrieval consumer has
+         shipped).
+    """
+    override = _env_override(env)
+    if override is not None:
+        return override
+    if explicit is not None:
+        return explicit
+    serr = stderr if stderr is not None else sys.stderr
+    from_toml = _read_toml(start, serr)
+    return from_toml if from_toml is not None else False
+
+
 __all__ = [
     "DEFAULT_TOUCH_WINDOW_K",
+    "ENV_HOT_PATH_TOUCHES",
+    "RECORD_TOUCHES_KEY",
+    "SECTION",
     "TOUCH_EVENT_KIND_BFS_VISIT",
     "TOUCH_EVENT_KIND_INJECTION",
     "TOUCH_EVENT_KIND_RETRIEVE_HIT",
     "TOUCH_EVENT_KIND_USER_ACTION",
     "is_hot",
+    "is_hot_path_touches_enabled",
 ]

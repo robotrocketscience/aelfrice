@@ -79,6 +79,12 @@ CONFIG_RESOLVERS: dict[tuple[str, str], tuple[str, tuple[object, ...]]] = {
     ("search_tool_hook", "search_first"): (
         "hook_search_tool:is_search_first_enabled", (),
     ),
+    ("federation", "version_vectors"): (
+        "store:is_version_vectors_enabled", (),
+    ),
+    ("hot_path", "record_touches"): (
+        "hot_path:is_hot_path_touches_enabled", (),
+    ),
 }
 
 

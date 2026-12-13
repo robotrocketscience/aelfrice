@@ -855,7 +855,7 @@ def test_undo_leaves_only_the_audit_trail_behind(db: Path) -> None:
     after = dump()
     changed = {t for t in set(before) | set(after) if before.get(t) != after.get(t)}
     assert {t for t in changed if not t.startswith("beliefs_fts")} == {
-        "belief_versions", "feedback_history", "schema_meta",
+        "feedback_history", "schema_meta",
     }
     assert sources == sorted(
         [(SOURCE_RELAY_RETIRE, 0.0)] * len(retired)

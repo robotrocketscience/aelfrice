@@ -304,27 +304,36 @@ def test_nonempty_stale_ingest_log_is_left_alone(tmp_path: Path) -> None:
         MemoryStore(str(db))
 
 
-def test_record_ingest_stamps_version_vector(store: MemoryStore) -> None:
-    """Hypothesis: every record_ingest call writes one row to log_versions
-    keyed (log_id, local_scope_id) with counter == 1. Mirrors #204
-    behavior on beliefs/edges. Falsifiable if the VV is missing or
-    counter != 1 for a single-write log row."""
+def test_record_ingest_stamps_version_vector(tmp_path: Path) -> None:
+    """Hypothesis: when version_vectors is opted in, every record_ingest call
+    writes one row to log_versions keyed (log_id, local_scope_id) with
+    counter == 1. Mirrors #204 behavior on beliefs/edges."""
+    s = MemoryStore(str(tmp_path / "vv_ingest.db"), version_vectors=True)
+    try:
+        log_id = s.record_ingest(
+            source_kind=INGEST_SOURCE_FILESYSTEM, raw_text="x",
+        )
+        vv = s.get_log_version_vector(log_id)
+        assert len(vv) == 1
+        assert list(vv.values()) == [1]
+    finally:
+        s.close()
+
+
+def test_record_ingest_skips_version_vector_by_default(store: MemoryStore) -> None:
+    """#1917: default record_ingest writes no rows to log_versions."""
     log_id = store.record_ingest(
         source_kind=INGEST_SOURCE_FILESYSTEM, raw_text="x",
     )
-    vv = store.get_log_version_vector(log_id)
-    assert len(vv) == 1
-    assert list(vv.values()) == [1]
+    assert store.get_log_version_vector(log_id) == {}
 
 
 def test_log_version_backfill_stamps_existing_rows(tmp_path: Path) -> None:
-    """Hypothesis: opening a store that already contains ingest_log rows
-    without log_versions entries triggers a one-shot backfill that
-    stamps `{local_scope: 1}` on each row. Falsifiable if any
-    pre-existing log row remains without a version vector after open."""
-    import sqlite3
+    """Hypothesis: opening a store with version_vectors opted in that already
+    contains ingest_log rows without log_versions entries triggers a one-shot
+    backfill that stamps `{local_scope: 1}` on each row."""
     db = tmp_path / "backfill.db"
-    s = MemoryStore(str(db))
+    s = MemoryStore(str(db), version_vectors=True)
     log_id = s.record_ingest(
         source_kind=INGEST_SOURCE_FILESYSTEM, raw_text="x",
     )
@@ -336,8 +345,14 @@ def test_log_version_backfill_stamps_existing_rows(tmp_path: Path) -> None:
     )
     s._conn.commit()  # pyright: ignore[reportPrivateUsage]
     s.close()
-    # Re-open should backfill.
-    s2 = MemoryStore(str(db))
+    # Default re-open does not backfill (#1917).
+    s_default = MemoryStore(str(db))
+    try:
+        assert s_default.get_log_version_vector(log_id) == {}
+    finally:
+        s_default.close()
+    # Re-open with opt-in should backfill.
+    s2 = MemoryStore(str(db), version_vectors=True)
     try:
         vv = s2.get_log_version_vector(log_id)
         assert len(vv) == 1

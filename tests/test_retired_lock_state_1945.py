@@ -531,11 +531,12 @@ def test_migration_runs_before_the_expiry_sweep(isolated_db: Path) -> None:
     assert _sources(isolated_db, _BID) == [(FEEDBACK_SOURCE_LOCK_RETIRE, 0.0)]
 
 
+@pytest.mark.parametrize("version_vectors", [False, True])
 def test_clear_lock_bumps_belief_version_and_fires_invalidation(
-    isolated_db: Path,
+    isolated_db: Path, version_vectors: bool,
 ) -> None:
     bid = _seed_locked(isolated_db)
-    s = MemoryStore(str(isolated_db))
+    s = MemoryStore(str(isolated_db), version_vectors=version_vectors)
     try:
         def counter() -> int:
             row = s._conn.execute(  # noqa: SLF001
@@ -549,7 +550,8 @@ def test_clear_lock_bumps_belief_version_and_fires_invalidation(
         s.add_invalidation_callback(lambda: fired.append(1))
         before = counter()
         assert s.clear_lock(bid) is True
-        assert counter() == before + 1
+        expected = before + 1 if version_vectors else 0
+        assert counter() == expected
         assert fired == [1]
     finally:
         s.close()

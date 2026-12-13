@@ -1326,7 +1326,7 @@
       }
     },
     {
-            "id": "L43-antigravity-search-first-default",
+      "id": "L43-antigravity-search-first-default",
       "source": "CHANGELOG/unreleased/2135-antigravity-search-first.md",
       "claim": "Search-first ([search_tool_hook] search_first / AELFRICE_SEARCH_FIRST) defaults to true, and aelf setup --host antigravity installs all updated Antigravity matchers and handlers by default.",
       "test": "tests/test_search_first_2135.py::test_is_search_first_enabled_defaults_true_and_respects_env_and_toml",
@@ -1552,8 +1552,8 @@
       "test": "tests/test_upgrade_banner_host_parity.py::test_format_update_banner_by_host",
       "mutant": {
         "file": "src/aelfrice/lifecycle.py",
-        "old": "        slash_cmd = _UPGRADE_COMMAND_BY_HOST.get(host, \"/aelf:upgrade\")\n        return f\"⬆ aelfrice {latest} — run {slash_cmd}\"",
-        "new": "        return f\"⬆ aelfrice {latest} — run /aelf:upgrade\""
+        "old": "        slash_cmd = _UPGRADE_COMMAND_BY_HOST.get(host, \"/aelf:upgrade\")\n        return f\"\u2b06 aelfrice {latest} \u2014 run {slash_cmd}\"",
+        "new": "        return f\"\u2b06 aelfrice {latest} \u2014 run /aelf:upgrade\""
       }
     },
     {
@@ -1807,6 +1807,28 @@
         "file": "src/aelfrice/retrieval.py",
         "old": "    env_raw = os.environ.get(\"AELFRICE_UTTERANCE_PRIOR_WEIGHT\")\n    if env_raw is not None and env_raw.strip():\n        try:\n            env_val = float(env_raw)\n        except ValueError:\n            env_val = None\n        if env_val is not None and math.isfinite(env_val) and env_val == 0.0:\n            return 0.0\n    elif explicit is None or explicit == 0.0:\n        return 0.0",
         "new": "    if False:\n        return 0.0"
+      }
+    },
+    {
+      "id": "L86-perf-unused-version-vectors-1917",
+      "source": "CHANGELOG/unreleased/perf-unused-version-vectors-1917.md",
+      "claim": "UserPromptSubmit also gates belief_touches writes (hook._record_touches) behind hot_path.is_hot_path_touches_enabled() (default off; opt in via AELFRICE_HOT_PATH_TOUCHES=1 or [hot_path] record_touches = true), matching the shipped state where no retrieval consumer reads belief_touches (#848).",
+      "test": "tests/test_hot_path_touch_state.py::test_record_touches_default_off_writes_no_rows",
+      "mutant": {
+        "file": "src/aelfrice/hot_path.py",
+        "old": "    return from_toml if from_toml is not None else False",
+        "new": "    return from_toml if from_toml is not None else True"
+      }
+    },
+    {
+      "id": "L87-perf-unused-version-vectors-store-1917",
+      "source": "CHANGELOG/unreleased/perf-unused-version-vectors-1917.md",
+      "claim": "Aelfrice MemoryStore now skips per-write belief_versions, edge_versions, and log_versions updates and their two open-time backfills (_maybe_backfill_version_vectors, _maybe_backfill_log_version_vectors) by default while keeping the tables, indexes, local_scope_id, and get_*_version_vector getters intact for schema/migration backward compatibility.",
+      "test": "tests/test_version_vectors.py::test_default_writes_skip_version_vector_tables",
+      "mutant": {
+        "file": "src/aelfrice/store.py",
+        "old": "    toml_val = _read_version_vectors_toml(start)\n    if toml_val is not None:\n        return toml_val\n    return False",
+        "new": "    toml_val = _read_version_vectors_toml(start)\n    if toml_val is not None:\n        return toml_val\n    return True"
       }
     }
   ],

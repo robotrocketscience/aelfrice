@@ -369,11 +369,15 @@ def test_reopen_after_migration_is_noop(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_synth_rows_get_version_vector_stamped(tmp_path: Path) -> None:
-    """Hypothesis: synthesized log rows have a log_versions entry after
-    open, because _maybe_synthesize_legacy_log_rows runs before
+def test_synth_rows_get_version_vector_stamped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Hypothesis: when version vectors are opted in, synthesized log rows
+    have a log_versions entry after open, because
+    _maybe_synthesize_legacy_log_rows runs before
     _maybe_backfill_log_version_vectors. Falsifiable by any synth log row
     without a matching log_versions row."""
+    monkeypatch.setenv("AELFRICE_VERSION_VECTORS", "1")
     db = tmp_path / "vv.db"
     s = MemoryStore(str(db))
     for i in range(3):

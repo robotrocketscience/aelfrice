@@ -18,12 +18,14 @@ import os
 import re
 import secrets
 import sqlite3
+import sys
 from collections import deque
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import (
     TYPE_CHECKING,
+    Any,
     Callable,
     Final,
     Iterable,
@@ -42,6 +44,8 @@ if TYPE_CHECKING:
     from aelfrice.category import Category
     # The #435 doc-linker anchor type, for the same reason (#2023).
     from aelfrice.doc_linker_types import DocAnchor
+
+from aelfrice.config_discovery import discover_config
 
 from aelfrice.models import (
     ANCHOR_TEXT_MAX_LEN,
@@ -1343,16 +1347,119 @@ SCHEMA_META_USER_SCOPE_BACKFILL: Final[str] = (
 )
 # Marker for the v1.5.0 backfill that stamps `{local_scope: 1}`
 # on every pre-#204 belief and edge row. ISO timestamp on
-# completion; absence triggers the backfill on next open.
+# completion; absence triggers the backfill on next open when version
+# vectors are opted into (#1917).
 SCHEMA_META_VERSION_VECTOR_BACKFILL: Final[str] = (
     "version_vector_backfill_complete"
 )
 # v2.0 #205. Marker for the one-shot backfill that stamps
 # `{local_scope: 1}` on every pre-existing ingest_log row when a v2.0
-# binary first opens a store with the new ingest_log table populated.
+# binary first opens a store with the new ingest_log table populated
+# and version vectors opted into (#1917).
 SCHEMA_META_LOG_VERSION_VECTOR_BACKFILL: Final[str] = (
     "log_version_vector_backfill_complete"
 )
+
+# #1917: version-vector tables (`belief_versions`, `edge_versions`,
+# `log_versions`) have no shipped reader (federation reconcile #204
+# never shipped). Writes and open-time backfills are off by default
+# unless opted into via `AELFRICE_VERSION_VECTORS` or
+# `[federation] version_vectors = true`.
+ENV_VERSION_VECTORS: Final[str] = "AELFRICE_VERSION_VECTORS"
+VERSION_VECTORS_SECTION: Final[str] = "federation"
+VERSION_VECTORS_KEY: Final[str] = "version_vectors"
+_VV_TRUTHY: Final[frozenset[str]] = frozenset({"1", "true", "yes", "on"})
+_VV_FALSY: Final[frozenset[str]] = frozenset({"0", "false", "no", "off"})
+
+
+def _env_version_vectors_override() -> bool | None:
+    """Return True/False if ``AELFRICE_VERSION_VECTORS`` holds a recognised
+    truthy/falsy value, else None."""
+    raw = os.environ.get(ENV_VERSION_VECTORS)
+    if raw is None:
+        return None
+    norm = raw.strip().lower()
+    if norm in _VV_TRUTHY:
+        return True
+    if norm in _VV_FALSY:
+        return False
+    return None
+
+
+def _read_version_vectors_toml(start: Path | None = None) -> bool | None:
+    """Read ``[federation] version_vectors`` from ``.aelfrice.toml``.
+
+    Returns None on missing file / section / key / malformed TOML /
+    non-bool value; never raises.
+    """
+    import tomllib  # noqa: PLC0415
+
+    try:
+        candidate = discover_config(start)
+    except (OSError, ValueError) as exc:
+        try:
+            print(
+                f"aelfrice store: cannot look for .aelfrice.toml: {exc}",
+                file=sys.stderr,
+            )
+        except OSError:
+            pass
+        return None
+    if candidate is None:
+        return None
+    try:
+        parsed: dict[str, Any] = tomllib.loads(
+            candidate.read_bytes().decode("utf-8", errors="replace"),
+        )
+    except (OSError, tomllib.TOMLDecodeError, RecursionError) as exc:
+        try:
+            print(
+                f"aelfrice store: cannot read {VERSION_VECTORS_KEY} in "
+                f"{candidate}: {exc}",
+                file=sys.stderr,
+            )
+        except OSError:
+            pass
+        return None
+    section_obj: Any = parsed.get(VERSION_VECTORS_SECTION, {})
+    if not isinstance(section_obj, dict):
+        return None
+    val: Any = cast("dict[str, Any]", section_obj).get(VERSION_VECTORS_KEY)
+    if val is not None and not isinstance(val, bool):
+        try:
+            print(
+                f"aelfrice store: expected boolean [{VERSION_VECTORS_SECTION}].{VERSION_VECTORS_KEY} in "
+                f"{candidate}, got {type(val).__name__}; ignoring",
+                file=sys.stderr,
+            )
+        except OSError:
+            pass
+        return None
+    return val if isinstance(val, bool) else None
+
+
+def is_version_vectors_enabled(
+    explicit: bool | None = None,
+    *,
+    start: Path | None = None,
+) -> bool:
+    """Resolve whether version-vector writes and backfills run (#1917).
+
+    Precedence (first decisive wins):
+      1. ``AELFRICE_VERSION_VECTORS`` env var (truthy/falsy normalised).
+      2. Explicit ``explicit`` kwarg from the caller.
+      3. ``[federation] version_vectors`` in ``.aelfrice.toml``.
+      4. Default: ``False`` (off since #1917; no reader has shipped).
+    """
+    env = _env_version_vectors_override()
+    if env is not None:
+        return env
+    if explicit is not None:
+        return explicit
+    toml_val = _read_version_vectors_toml(start)
+    if toml_val is not None:
+        return toml_val
+    return False
 # v2.x #263. Marker for the one-shot migration that synthesizes a
 # `source_kind=legacy_unknown` ingest_log row for every pre-v2.0 belief
 # (i.e. beliefs with no log row pointing at them when the migration
@@ -2130,6 +2237,7 @@ class MemoryStore:
         read_only: bool = False,
         busy_timeout_ms: int = 5000,
         create: bool = True,
+        version_vectors: bool | None = None,
     ) -> None:
         """Open the store. `read_only=True` opens a diagnostic-safe handle.
 
@@ -2173,6 +2281,9 @@ class MemoryStore:
         validate_belief_scope(default_scope)
         self._default_scope: str = default_scope
         self._project_context_default: str = project_context_default
+        self._version_vectors_enabled: bool = (
+            False if read_only else is_version_vectors_enabled(version_vectors)
+        )
         # #1135 write-group batching. Non-zero depth suppresses the
         # per-call commits issued by mutation methods (via `_commit`);
         # `transaction()` commits once at outermost exit. Must exist
@@ -2308,10 +2419,9 @@ class MemoryStore:
         # store (no rows in beliefs yet) — the marker just stamps to
         # the current time so the next open is a no-op. Idempotent.
         self._run_guarded_migration(self._maybe_backfill_entity_index)
-        # v1.5.0 #204 version-vector backfill. Stamps
-        # `{local_scope: 1}` on every pre-existing belief and edge
-        # the first time a v1.5+ binary opens this DB. Idempotent.
-        self._run_guarded_migration(self._maybe_backfill_version_vectors)
+        # v1.5.0 #204 version-vector backfill (opt-in since #1917).
+        if self._version_vectors_enabled:
+            self._run_guarded_migration(self._maybe_backfill_version_vectors)
         # v3.x #970 project_context backfill. Stamps the repo identity
         # onto pre-existing eligible rows the first time a binary opens
         # this DB with a non-empty default. Idempotent; no-op when the
@@ -2327,9 +2437,9 @@ class MemoryStore:
         # version-vector backfill so synthesized rows are included in
         # the backfill's INSERT OR IGNORE pass on the same open.
         self._run_guarded_migration(self._maybe_synthesize_legacy_log_rows)
-        # v2.0 #205 ingest_log version-vector backfill. Same shape
-        # as #204 but for the parallel-write log table. Idempotent.
-        self._run_guarded_migration(self._maybe_backfill_log_version_vectors)
+        # v2.0 #205 ingest_log version-vector backfill (opt-in since #1917).
+        if self._version_vectors_enabled:
+            self._run_guarded_migration(self._maybe_backfill_log_version_vectors)
         # #762 retype `belief_corroborations.belief_id` INTEGER -> TEXT
         # on legacy DBs. Must run BEFORE _maybe_consolidate_content_hash_
         # duplicates because that pass writes synthetic corroboration
@@ -2907,15 +3017,23 @@ class MemoryStore:
         self.set_schema_meta(SCHEMA_META_LOCAL_SCOPE_ID, new_scope)
         return new_scope
 
+    @property
+    def version_vectors_enabled(self) -> bool:
+        """True when version-vector writes and backfills are enabled (#1917)."""
+        return self._version_vectors_enabled
+
     def _bump_belief_version(self, belief_id: str) -> None:
         """Increment `belief_versions[belief_id, local_scope_id]` by 1.
 
+        No-op unless version vectors are opted into (#1917).
         Called from every belief insert / update path. Local-write
         rule per the #204 spec: `vv[local_scope] += 1` on every
         write. Idempotent `INSERT ... ON CONFLICT DO UPDATE` (increment)
         on the composite PK keeps the row count bounded by
         `n_beliefs * n_scopes`.
         """
+        if not self._version_vectors_enabled:
+            return
         self._conn.execute(
             "INSERT INTO belief_versions (belief_id, scope_id, counter) "
             "VALUES (?, ?, 1) "
@@ -2927,10 +3045,13 @@ class MemoryStore:
     def _bump_log_version(self, log_id: str) -> None:
         """Increment `log_versions[log_id, local_scope_id]` by 1.
 
+        No-op unless version vectors are opted into (#1917).
         v2.0 #205. Mirrors `_bump_belief_version` so ingest_log rows
         carry the same federation-replication primitive as beliefs and
         edges.
         """
+        if not self._version_vectors_enabled:
+            return
         self._conn.execute(
             "INSERT INTO log_versions (log_id, scope_id, counter) "
             "VALUES (?, ?, 1) "
@@ -2952,7 +3073,12 @@ class MemoryStore:
         return {str(r["scope_id"]): int(r["counter"]) for r in cur.fetchall()}
 
     def _bump_edge_version(self, src: str, dst: str, type_: str) -> None:
-        """Increment `edge_versions[(src, dst, type), local_scope_id]`."""
+        """Increment `edge_versions[(src, dst, type), local_scope_id]`.
+
+        No-op unless version vectors are opted into (#1917).
+        """
+        if not self._version_vectors_enabled:
+            return
         self._conn.execute(
             "INSERT INTO edge_versions (src, dst, type, scope_id, counter) "
             "VALUES (?, ?, ?, ?, 1) "
@@ -2990,12 +3116,15 @@ class MemoryStore:
         """One-shot backfill stamping `{local_scope: 1}` on every
         pre-existing belief and edge that lacks a version row.
 
+        No-op unless version vectors are opted into (#1917).
         Idempotent: stamped marker short-circuits subsequent opens.
         Re-running by dropping the marker also no-ops because of
         `INSERT OR IGNORE` against the composite PK.
 
         Returns the count of rows inserted across both tables.
         """
+        if not self._version_vectors_enabled:
+            return 0
         if self.get_schema_meta(SCHEMA_META_VERSION_VECTOR_BACKFILL):
             return 0
         scope = self._local_scope_id
@@ -3075,12 +3204,15 @@ class MemoryStore:
     def _maybe_backfill_log_version_vectors(self) -> int:
         """Stamp `{local_scope: 1}` on every pre-existing ingest_log row.
 
+        No-op unless version vectors are opted into (#1917).
         v2.0 #205. Same shape as `_maybe_backfill_version_vectors`:
         idempotent via the schema-meta marker. Runs once when a v2.0
         binary first opens a store that already has ingest_log rows
         but no log_versions entries (e.g. after the parallel-write
         phase ships and stores accumulate log rows before federation).
         """
+        if not self._version_vectors_enabled:
+            return 0
         if self.get_schema_meta(SCHEMA_META_LOG_VERSION_VECTOR_BACKFILL):
             return 0
         scope = self._local_scope_id

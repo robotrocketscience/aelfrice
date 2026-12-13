@@ -1,6 +1,8 @@
-"""Tests for the v1.5.0 #204 version-vector forward-compat schema.
+"""Tests for the v1.5.0 #204 version-vector forward-compat schema and #1917 opt-in gate.
 
-Acceptance criteria from the issue:
+Acceptance criteria from #204 (exercised when opted in via
+``AELFRICE_VERSION_VECTORS=1``, ``[federation] version_vectors = true``, or
+``MemoryStore(..., version_vectors=True)``):
 
 1. New beliefs and edges carry a non-trivial vector after the change.
 2. `aelf:health` does not regress  (covered by the existing
@@ -8,24 +10,36 @@ Acceptance criteria from the issue:
 3. Migration applied to a v1.4 DB produces vectors `{<scope_id>: 1}`
    on all rows.
 
-Plus invariants the spec implies:
+Regression invariants from #1917 (default-OFF):
 
-- `local_scope_id` is stable across re-opens of the same DB.
-- Two distinct DB files have distinct `local_scope_id` values.
-- `vv[local_scope] += 1` on every write (insert AND update).
-- delete_belief / delete_edge cascade is unchanged (version rows
-  persist; reconcile at v3 will GC). The test here just guards the
-  belief-delete path against an accidental crash.
+- Default `MemoryStore` writes zero rows to `belief_versions`,
+  `edge_versions`, and `log_versions` on belief/edge/log writes.
+- Default `MemoryStore` skips the open-time version-vector backfills and
+  leaves `version_vector_backfill_complete` /
+  `log_version_vector_backfill_complete` unstamped.
+- `local_scope_id` is still generated, stable across reopens, and
+  distinct across DBs (used by BM25/HRR caches).
 """
 from __future__ import annotations
 
 from pathlib import Path
 
-from aelfrice.models import BELIEF_FACTUAL, LOCK_NONE, Belief, Edge
+import pytest
+
+from aelfrice.models import (
+    BELIEF_FACTUAL,
+    INGEST_SOURCE_FILESYSTEM,
+    LOCK_NONE,
+    LOCK_USER,
+    Belief,
+    Edge,
+)
 from aelfrice.store import (
     SCHEMA_META_LOCAL_SCOPE_ID,
+    SCHEMA_META_LOG_VERSION_VECTOR_BACKFILL,
     SCHEMA_META_VERSION_VECTOR_BACKFILL,
     MemoryStore,
+    is_version_vectors_enabled,
 )
 
 
@@ -80,14 +94,14 @@ def test_distinct_dbs_have_distinct_scope_ids(tmp_path: Path) -> None:
 
 
 def test_insert_belief_creates_version_one() -> None:
-    s = MemoryStore(":memory:")
+    s = MemoryStore(":memory:", version_vectors=True)
     s.insert_belief(_mk("b1"))
     vv = s.get_belief_version_vector("b1")
     assert vv == {s.local_scope_id: 1}
 
 
 def test_update_belief_increments_local_counter() -> None:
-    s = MemoryStore(":memory:")
+    s = MemoryStore(":memory:", version_vectors=True)
     b = _mk("b1", "first")
     s.insert_belief(b)
     b2 = _mk("b1", "second")
@@ -98,7 +112,7 @@ def test_update_belief_increments_local_counter() -> None:
 
 def test_three_updates_make_counter_four() -> None:
     """One insert + three updates -> counter == 4."""
-    s = MemoryStore(":memory:")
+    s = MemoryStore(":memory:", version_vectors=True)
     s.insert_belief(_mk("b1"))
     for _ in range(3):
         s.update_belief(_mk("b1", "next"))
@@ -109,7 +123,7 @@ def test_delete_belief_does_not_crash_with_version_row() -> None:
     """delete_belief leaves the version row alone (v3 reconcile will
     GC). The test only guards that the delete path itself does not
     raise."""
-    s = MemoryStore(":memory:")
+    s = MemoryStore(":memory:", version_vectors=True)
     s.insert_belief(_mk("b1"))
     s.delete_belief("b1")
     assert s.get_belief("b1") is None
@@ -119,7 +133,7 @@ def test_delete_belief_does_not_crash_with_version_row() -> None:
 
 
 def test_insert_edge_creates_version_one() -> None:
-    s = MemoryStore(":memory:")
+    s = MemoryStore(":memory:", version_vectors=True)
     s.insert_belief(_mk("b1"))
     s.insert_belief(_mk("b2"))
     s.insert_edge(Edge(src="b1", dst="b2", type="cites", weight=1.0,
@@ -129,7 +143,7 @@ def test_insert_edge_creates_version_one() -> None:
 
 
 def test_update_edge_increments_local_counter() -> None:
-    s = MemoryStore(":memory:")
+    s = MemoryStore(":memory:", version_vectors=True)
     s.insert_belief(_mk("b1"))
     s.insert_belief(_mk("b2"))
     e = Edge(src="b1", dst="b2", type="cites", weight=1.0, anchor_text=None)
@@ -145,10 +159,10 @@ def test_update_edge_increments_local_counter() -> None:
 
 def test_backfill_stamps_legacy_rows(tmp_path: Path) -> None:
     """Open a fresh DB, insert beliefs + edges, drop the
-    backfill marker AND the version rows, re-open. The backfill
-    should re-stamp `{scope: 1}` on every existing row."""
+    backfill marker AND the version rows, re-open with version_vectors=True.
+    The backfill should re-stamp `{scope: 1}` on every existing row."""
     db = str(tmp_path / "legacy.db")
-    s = MemoryStore(db)
+    s = MemoryStore(db, version_vectors=True)
     scope = s.local_scope_id
     s.insert_belief(_mk("legacy_b1"))
     s.insert_belief(_mk("legacy_b2"))
@@ -163,8 +177,8 @@ def test_backfill_stamps_legacy_rows(tmp_path: Path) -> None:
     )
     s._conn.commit()
     s.close()
-    # Re-open: backfill should run.
-    s = MemoryStore(db)
+    # Re-open with opt-in: backfill should run.
+    s = MemoryStore(db, version_vectors=True)
     assert s.get_belief_version_vector("legacy_b1") == {scope: 1}
     assert s.get_belief_version_vector("legacy_b2") == {scope: 1}
     assert s.get_edge_version_vector(
@@ -177,20 +191,19 @@ def test_backfill_stamps_legacy_rows(tmp_path: Path) -> None:
 def test_backfill_idempotent_on_second_open(tmp_path: Path) -> None:
     """Backfill marker present -> second open is a no-op."""
     db = str(tmp_path / "idempotent.db")
-    s = MemoryStore(db)
+    s = MemoryStore(db, version_vectors=True)
     s.insert_belief(_mk("b1"))
     s.close()
     # Second open: backfill marker already stamped, no extra writes.
-    s = MemoryStore(db)
+    s = MemoryStore(db, version_vectors=True)
     assert s.get_belief_version_vector("b1") == {s.local_scope_id: 1}
     s.close()
 
 
 def test_backfill_skipped_on_fresh_v15_store() -> None:
-    """A fresh v1.5+ store with no rows still stamps the marker so
-    later opens short-circuit, exactly like the entity-index
-    backfill semantics."""
-    s = MemoryStore(":memory:")
+    """When opted in, a fresh v1.5+ store with no rows still stamps the marker
+    so later opens short-circuit."""
+    s = MemoryStore(":memory:", version_vectors=True)
     assert s.get_schema_meta(SCHEMA_META_VERSION_VECTOR_BACKFILL)
     s.close()
 
@@ -211,8 +224,138 @@ def test_get_edge_version_vector_unknown_edge_returns_empty() -> None:
 def test_local_scope_id_is_only_scope_at_v15(tmp_path: Path) -> None:
     """Today's contract: the local scope id is the only key in any
     version vector. Federation lands at v3 with peer scope ids."""
-    s = MemoryStore(str(tmp_path / "single.db"))
+    s = MemoryStore(str(tmp_path / "single.db"), version_vectors=True)
     s.insert_belief(_mk("b1"))
     vv = s.get_belief_version_vector("b1")
     assert list(vv) == [s.local_scope_id]
     s.close()
+
+
+# --- #1917: default-OFF regression tests ---------------------------------
+
+
+def test_default_writes_skip_version_vector_tables(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#1917: default store operations write zero rows to belief_versions,
+    edge_versions, and log_versions."""
+    monkeypatch.delenv("AELFRICE_VERSION_VECTORS", raising=False)
+    monkeypatch.chdir(tmp_path)
+    s = MemoryStore(str(tmp_path / "default.db"))
+    try:
+        assert s.version_vectors_enabled is False
+        b1 = Belief(
+            id="b1",
+            content="first",
+            content_hash="h_b1",
+            alpha=1.0,
+            beta=1.0,
+            type=BELIEF_FACTUAL,
+            lock_level=LOCK_USER,
+            locked_at="2026-04-28T00:00:00Z",
+            created_at="2026-04-28T00:00:00Z",
+            last_retrieved_at=None,
+        )
+        s.insert_belief(b1)
+        s.insert_belief(_mk("b2", "second"))
+        s.update_belief(_mk("b2", "updated"))
+        s.clear_lock("b1")
+        s.insert_feedback_event("b2", 1.0, "test", "2026-04-28T00:00:00Z")
+        s.insert_edge(Edge(src="b1", dst="b2", type="cites", weight=1.0,
+                           anchor_text="a"))
+        s.update_edge(Edge(src="b1", dst="b2", type="cites", weight=0.5,
+                           anchor_text="b"))
+        log_id = s.record_ingest(
+            source_kind=INGEST_SOURCE_FILESYSTEM,
+            raw_text="first",
+            derived_belief_ids=["b1"],
+        )
+
+        for tbl in ("belief_versions", "edge_versions", "log_versions"):
+            n = s._conn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0]
+            assert n == 0, f"expected 0 rows in {tbl}, got {n}"
+        assert s.get_belief_version_vector("b1") == {}
+        assert s.get_belief_version_vector("b2") == {}
+        assert s.get_edge_version_vector("b1", "b2", "cites") == {}
+        assert s.get_log_version_vector(log_id) == {}
+    finally:
+        s.close()
+
+
+def test_default_open_skips_version_vector_backfills(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#1917: opening a populated DB with default settings skips both
+    version-vector backfills and leaves their schema_meta markers absent;
+    opting in later runs both backfills."""
+    monkeypatch.delenv("AELFRICE_VERSION_VECTORS", raising=False)
+    monkeypatch.chdir(tmp_path)
+    db = str(tmp_path / "populated.db")
+    s = MemoryStore(db)
+    s.insert_belief(_mk("b1"))
+    s.insert_belief(_mk("b2"))
+    s.insert_edge(Edge(src="b1", dst="b2", type="cites", weight=1.0,
+                       anchor_text=None))
+    log_id = s.record_ingest(
+        source_kind=INGEST_SOURCE_FILESYSTEM,
+        raw_text="b1",
+        derived_belief_ids=["b1"],
+    )
+    assert s.get_schema_meta(SCHEMA_META_VERSION_VECTOR_BACKFILL) is None
+    assert s.get_schema_meta(SCHEMA_META_LOG_VERSION_VECTOR_BACKFILL) is None
+    s.close()
+
+    # Re-open with defaults: still no backfill and no markers.
+    s2 = MemoryStore(db)
+    try:
+        assert s2.get_schema_meta(SCHEMA_META_VERSION_VECTOR_BACKFILL) is None
+        assert s2.get_schema_meta(SCHEMA_META_LOG_VERSION_VECTOR_BACKFILL) is None
+        assert s2._maybe_backfill_version_vectors() == 0
+        assert s2._maybe_backfill_log_version_vectors() == 0
+        for tbl in ("belief_versions", "edge_versions", "log_versions"):
+            assert s2._conn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0] == 0
+    finally:
+        s2.close()
+
+    # Opt in via env var: both backfills run on open and stamp markers.
+    monkeypatch.setenv("AELFRICE_VERSION_VECTORS", "1")
+    s3 = MemoryStore(db)
+    try:
+        assert s3.get_belief_version_vector("b1") == {s3.local_scope_id: 1}
+        assert s3.get_belief_version_vector("b2") == {s3.local_scope_id: 1}
+        assert s3.get_edge_version_vector("b1", "b2", "cites") == {
+            s3.local_scope_id: 1,
+        }
+        assert s3.get_log_version_vector(log_id) == {s3.local_scope_id: 1}
+        assert s3.get_schema_meta(SCHEMA_META_VERSION_VECTOR_BACKFILL) is not None
+        assert s3.get_schema_meta(SCHEMA_META_LOG_VERSION_VECTOR_BACKFILL) is not None
+    finally:
+        s3.close()
+
+
+def test_version_vectors_config_precedence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Precedence: AELFRICE_VERSION_VECTORS > explicit > TOML > False."""
+    monkeypatch.delenv("AELFRICE_VERSION_VECTORS", raising=False)
+    monkeypatch.chdir(tmp_path)
+    assert is_version_vectors_enabled() is False
+
+    (tmp_path / ".aelfrice.toml").write_text(
+        "[federation]\nversion_vectors = true\n",
+        encoding="utf-8",
+    )
+    assert is_version_vectors_enabled() is True
+    assert is_version_vectors_enabled(False) is False
+
+    monkeypatch.setenv("AELFRICE_VERSION_VECTORS", "0")
+    assert is_version_vectors_enabled() is False
+    assert is_version_vectors_enabled(True) is False
+
+    (tmp_path / ".aelfrice.toml").write_text(
+        "[federation]\nversion_vectors = false\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("AELFRICE_VERSION_VECTORS", "1")
+    assert is_version_vectors_enabled() is True
+    assert is_version_vectors_enabled(False) is True

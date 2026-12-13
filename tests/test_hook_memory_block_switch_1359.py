@@ -461,6 +461,7 @@ def test_suppressed_fire_records_no_exposure_evidence(
     on_db = on_dir / "memory.db"
     _seed(on_db)
     monkeypatch.delenv("AELFRICE_MEMORY_BLOCK", raising=False)
+    monkeypatch.setenv("AELFRICE_HOT_PATH_TOUCHES", "1")
     monkeypatch.setenv("AELFRICE_DB", str(on_db))
     sout = io.StringIO()
     assert user_prompt_submit(

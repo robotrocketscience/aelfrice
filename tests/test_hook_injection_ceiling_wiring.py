@@ -596,6 +596,7 @@ def test_ups_exposure_writes_omit_the_beliefs_the_ceiling_dropped(
     """
     db = tmp_path / "memory.db"
     session_id = "s-ring"
+    monkeypatch.setenv("AELFRICE_HOT_PATH_TOUCHES", "1")
     _seed(db, n_locks=60, lock_chars=150, n_hits=20, hit_chars=400)
     out, err = _fire_ups(tmp_path, db, monkeypatch, session_id=session_id)
     dropped = re.search(r"dropped (\d+) belief element", err)

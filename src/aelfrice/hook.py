@@ -4350,21 +4350,30 @@ def user_prompt_submit(
             # repository store holds an unlocked belief with the same text
             # (and so the same id), the foreign key passes and the touch
             # would be credited to a belief that was not what was shown.
-            from aelfrice.user_locks import (  # noqa: PLC0415
-                is_user_scope_lock as _is_user_lock,
-            )
-            touch_ids = [
-                h.id for h in emitted_hits
-                if getattr(h, "id", None) and not _is_user_lock(h)
-            ]
-            if emit_memory_block and _next_fire >= 1 and touch_ids:
-                _record_touches(
-                    session_id=session_id,
-                    belief_ids=touch_ids,
-                    fire_idx=_next_fire - 1,
-                    stderr=serr,
-                    store=ups_store,
+            # #1917: `belief_touches` writes are gated on an opt-in consumer
+            # flag (`[hot_path] record_touches` / `AELFRICE_HOT_PATH_TOUCHES`,
+            # default off) because no retrieval consumer has shipped.
+            if (
+                emit_memory_block
+                and _next_fire >= 1
+                and _hot_path_touches_enabled(start=payload_cwd, stderr=serr)
+            ):
+                from aelfrice.user_locks import (  # noqa: PLC0415
+                    is_user_scope_lock as _is_user_lock,
                 )
+                touch_ids = [
+                    h.id for h in emitted_hits
+                    if getattr(h, "id", None) and not _is_user_lock(h)
+                ]
+                if touch_ids:
+                    _record_touches(
+                        session_id=session_id,
+                        belief_ids=touch_ids,
+                        fire_idx=_next_fire - 1,
+                        stderr=serr,
+                        store=ups_store,
+                        start=payload_cwd,
+                    )
             # #1382: record what this fire rendered VERBATIM, so the next
             # turn can reference it instead of repeating it.
             #
@@ -4810,6 +4819,22 @@ def _new_injection_event_turn_id() -> str:
     )
 
 
+def _hot_path_touches_enabled(
+    *,
+    start: Path | None = None,
+    stderr: IO[str] | None = None,
+) -> bool:
+    """#1917 opt-in switch for ``belief_touches`` writes, resolved fail-soft."""
+    try:
+        from aelfrice.hot_path import (  # noqa: PLC0415
+            is_hot_path_touches_enabled,
+        )
+
+        return is_hot_path_touches_enabled(start=start, stderr=stderr)
+    except Exception:
+        return False
+
+
 def _record_touches(
     *,
     session_id: str | None,
@@ -4817,6 +4842,7 @@ def _record_touches(
     fire_idx: int,
     stderr: IO[str] | None = None,
     store: MemoryStore | None = None,
+    start: Path | None = None,
 ) -> None:
     """Append one ``belief_touches`` row per injected belief.
 
@@ -4828,10 +4854,12 @@ def _record_touches(
 
     v1 ships INJECTION-only events (DESIGN.md v1 §"Event kinds — H4
     FAIL → INJECTION-only"); only bit 0 of ``event_kinds_bitmask`` is
-    set. v1 writes but does not read this state — the
-    originally-modelled posterior-rerank touch-temperature multiplier
-    consumer is deferred-with-evidence post-R7c and is not scheduled
-    (see #848).
+    set. Gated off by default since #1917 unless opted in via
+    ``[hot_path] record_touches = true`` or
+    ``AELFRICE_HOT_PATH_TOUCHES=1``; v1 writes (when opted in) but does
+    not read this state — the originally-modelled posterior-rerank
+    touch-temperature multiplier consumer is deferred-with-evidence
+    post-R7c and is not scheduled (see #848).
 
     Fail-soft: path-resolution, store-open, or insert failure prints
     one line to stderr and never propagates. Touch state is
@@ -4850,6 +4878,8 @@ def _record_touches(
     """
     serr = stderr if stderr is not None else sys.stderr
     if not session_id or not belief_ids or fire_idx < 0:
+        return
+    if not _hot_path_touches_enabled(start=start, stderr=serr):
         return
     try:
         from aelfrice.hot_path import (  # noqa: PLC0415

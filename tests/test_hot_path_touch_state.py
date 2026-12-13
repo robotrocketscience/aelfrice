@@ -266,6 +266,7 @@ def test_record_touches_writes_current_turn_only_no_ring_backfill(
     """
     from aelfrice import hook, session_ring
 
+    monkeypatch.setenv("AELFRICE_HOT_PATH_TOUCHES", "1")
     db = tmp_path / "memory.db"
     monkeypatch.setattr(hook, "db_path", lambda: db)
     monkeypatch.setattr(session_ring, "db_path", lambda: db)
@@ -324,6 +325,7 @@ def test_record_touches_count_matches_actual_inject_count_across_fires(
     from aelfrice import hook, session_ring
     from aelfrice.session_ring import append_ids
 
+    monkeypatch.setenv("AELFRICE_HOT_PATH_TOUCHES", "1")
     db = tmp_path / "memory.db"
     monkeypatch.setattr(hook, "db_path", lambda: db)
     monkeypatch.setattr(session_ring, "db_path", lambda: db)
@@ -363,6 +365,7 @@ def test_record_touches_fail_soft_on_missing_db(
     """No DB on disk → no exception; one-line stderr warning."""
     from aelfrice import hook
 
+    monkeypatch.setenv("AELFRICE_HOT_PATH_TOUCHES", "1")
     # Path that doesn't exist and won't be created.
     bogus = tmp_path / "nonexistent" / "memory.db"
     monkeypatch.setattr(hook, "db_path", lambda: bogus)
@@ -371,3 +374,69 @@ def test_record_touches_fail_soft_on_missing_db(
     assert not bogus.parent.exists()
     err = capsys.readouterr().err
     assert "UPS belief_touches emit failed" in err
+
+
+def test_record_touches_default_off_writes_no_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture,
+) -> None:
+    """#1917: belief_touches writes are gated off by default."""
+    import io
+    from aelfrice import hook
+    from aelfrice.hot_path import is_hot_path_touches_enabled
+
+    monkeypatch.delenv("AELFRICE_HOT_PATH_TOUCHES", raising=False)
+    monkeypatch.chdir(tmp_path)
+    assert is_hot_path_touches_enabled() is False
+
+    db = tmp_path / "memory.db"
+    monkeypatch.setattr(hook, "db_path", lambda: db)
+    s = MemoryStore(str(db))
+    s.insert_belief(_new_belief("b1"))
+    s.close()
+
+    hook._record_touches(session_id="S", belief_ids=["b1"], fire_idx=1)
+    assert _read_touch_rows(db, "S") == {}
+
+    monkeypatch.setenv("AELFRICE_DB", str(db))
+    payload = json.dumps({
+        "prompt": "tell me about content-b1",
+        "session_id": "S-ups",
+        "cwd": str(tmp_path),
+    })
+    sout = io.StringIO()
+    serr = io.StringIO()
+    assert hook.user_prompt_submit(
+        stdin=io.StringIO(payload), stdout=sout, stderr=serr,
+    ) == 0
+    assert _read_touch_rows(db, "S-ups") == {}
+    assert capsys.readouterr().err == ""
+
+
+def test_hot_path_touches_config_precedence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Precedence: AELFRICE_HOT_PATH_TOUCHES > explicit > TOML > False."""
+    from aelfrice.hot_path import is_hot_path_touches_enabled
+
+    monkeypatch.delenv("AELFRICE_HOT_PATH_TOUCHES", raising=False)
+    monkeypatch.chdir(tmp_path)
+    assert is_hot_path_touches_enabled() is False
+
+    (tmp_path / ".aelfrice.toml").write_text(
+        "[hot_path]\nrecord_touches = true\n",
+        encoding="utf-8",
+    )
+    assert is_hot_path_touches_enabled(start=tmp_path) is True
+    assert is_hot_path_touches_enabled(False, start=tmp_path) is False
+
+    monkeypatch.setenv("AELFRICE_HOT_PATH_TOUCHES", "0")
+    assert is_hot_path_touches_enabled(start=tmp_path) is False
+    assert is_hot_path_touches_enabled(True, start=tmp_path) is False
+
+    (tmp_path / ".aelfrice.toml").write_text(
+        "[hot_path]\nrecord_touches = false\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("AELFRICE_HOT_PATH_TOUCHES", "1")
+    assert is_hot_path_touches_enabled(start=tmp_path) is True
+    assert is_hot_path_touches_enabled(False, start=tmp_path) is True

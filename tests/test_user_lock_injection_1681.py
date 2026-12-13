@@ -669,13 +669,14 @@ def test_levenshtein_just_below_the_floor_is_kept() -> None:
 
 @pytest.mark.timeout(60)
 def test_belief_touches_skip_a_user_lock_that_shares_a_repo_id(
-    stores: tuple[Path, Path], tmp_path: Path,
+    stores: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Same text in both stores, unlocked in the repository: one id, two rows.
 
     The user lock is what is injected, so no touch may be credited to the
     repository's unlocked row, which the foreign key would accept.
     """
+    monkeypatch.setenv("AELFRICE_HOT_PATH_TOUCHES", "1")
     repo, user = stores
     _seed(repo, [_plain("same", USER_RULE), _plain("p1", "the question tool")])
     _seed(user, [_lock("same", USER_RULE)])
