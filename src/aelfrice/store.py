@@ -8363,6 +8363,265 @@ class MemoryStore:
             )
         return rowid
 
+    # ----- #1236 used_memory_reports (capture-only) --------------------
+
+    def _has_used_memory_reports_table(self) -> bool:
+        """True when ``used_memory_reports`` already exists in this DB."""
+        row = self._conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' "
+            "AND name = 'used_memory_reports' LIMIT 1"
+        ).fetchone()
+        return row is not None
+
+    def _ensure_used_memory_reports_table(self) -> None:
+        """Lazily create ``used_memory_reports`` outside ``_SCHEMA``.
+
+        Kept out of ``_SCHEMA`` so ``MemoryStore.__init__`` adds zero DDL
+        statements on store open (store_open_cost).
+        """
+        self._conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS used_memory_reports (
+                id                    INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id            TEXT    NOT NULL,
+                prompt_id             TEXT,
+                turn_id               TEXT,
+                created_at            TEXT    NOT NULL,
+                marker_present        INTEGER NOT NULL,
+                reported_ids_json     TEXT    NOT NULL DEFAULT '[]',
+                shown_ids_json        TEXT    NOT NULL DEFAULT '[]',
+                fabricated_ids_json   TEXT    NOT NULL DEFAULT '[]',
+                all_injected_reported INTEGER NOT NULL DEFAULT 0
+            )
+            """
+        )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_used_memory_reports_session "
+            "ON used_memory_reports(session_id, created_at)"
+        )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_used_memory_reports_prompt "
+            "ON used_memory_reports(session_id, prompt_id)"
+        )
+
+    def _match_injection_events_for_report(
+        self,
+        *,
+        session_id: str,
+        prompt_id: str | None,
+        table_exists: bool,
+    ) -> list[tuple[int, str, str]]:
+        """Return ``(event_id, belief_id, turn_id)`` rows for this turn."""
+        if prompt_id is not None:
+            rows = self._conn.execute(
+                "SELECT id, belief_id, turn_id FROM injection_events "
+                "WHERE session_id = ? AND turn_id = ? ORDER BY id ASC",
+                (session_id, prompt_id),
+            ).fetchall()
+            return [(int(r[0]), str(r[1]), str(r[2])) for r in rows]
+
+        last_report_at: str | None = None
+        if table_exists:
+            last_row = self._conn.execute(
+                "SELECT MAX(created_at) FROM used_memory_reports "
+                "WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+            if last_row is not None and last_row[0] is not None:
+                last_report_at = str(last_row[0])
+
+        if last_report_at is not None:
+            rows = self._conn.execute(
+                "SELECT id, belief_id, turn_id FROM injection_events "
+                "WHERE session_id = ? AND referenced IS NULL "
+                "AND injected_at > ? ORDER BY id ASC",
+                (session_id, last_report_at),
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                "SELECT id, belief_id, turn_id FROM injection_events "
+                "WHERE session_id = ? AND referenced IS NULL "
+                "ORDER BY id ASC",
+                (session_id,),
+            ).fetchall()
+        return [(int(r[0]), str(r[1]), str(r[2])) for r in rows]
+
+    def record_used_memory_report(
+        self,
+        *,
+        session_id: str,
+        prompt_id: str | None,
+        marker_present: bool,
+        reported_ids: Sequence[str],
+        baseline_shown_ids: Iterable[str] = (),
+        now: str | None = None,
+    ) -> int | None:
+        """Record an ``AELF-USED:`` capture row and stamp ``injection_events``.
+
+        Capture-only (#1236, Core #5 Q1/Q2): records compliance telemetry in
+        ``used_memory_reports`` and updates ``injection_events.referenced`` /
+        ``referenced_at`` when ``marker_present`` is True, without ever
+        modifying ``beliefs.alpha``, ``beliefs.beta``, or ``feedback_history``.
+
+        Returns the inserted ``used_memory_reports`` rowid, or ``None`` when
+        skipped (empty ``session_id``, already captured for ``(session_id,
+        prompt_id)``, or neither ``marker_present`` nor matching
+        ``injection_events`` exist for this turn).
+        """
+        if not session_id:
+            return None
+
+        table_exists = self._has_used_memory_reports_table()
+        if table_exists and prompt_id is not None:
+            existing = self._conn.execute(
+                "SELECT 1 FROM used_memory_reports "
+                "WHERE session_id = ? AND prompt_id = ? LIMIT 1",
+                (session_id, prompt_id),
+            ).fetchone()
+            if existing is not None:
+                return None
+
+        if not marker_present:
+            pre_rows = self._match_injection_events_for_report(
+                session_id=session_id,
+                prompt_id=prompt_id,
+                table_exists=table_exists,
+            )
+            if not pre_rows:
+                return None
+
+        timestamp = now if now is not None else datetime.now(timezone.utc).isoformat()
+        with self.transaction(immediate=True):
+            self._ensure_used_memory_reports_table()
+            if prompt_id is not None:
+                existing = self._conn.execute(
+                    "SELECT 1 FROM used_memory_reports "
+                    "WHERE session_id = ? AND prompt_id = ? LIMIT 1",
+                    (session_id, prompt_id),
+                ).fetchone()
+                if existing is not None:
+                    return None
+
+            matched_rows = self._match_injection_events_for_report(
+                session_id=session_id,
+                prompt_id=prompt_id,
+                table_exists=True,
+            )
+            if not matched_rows and not marker_present:
+                return None
+
+            turn_injected_ids: list[str] = []
+            seen_turn_ids: set[str] = set()
+            for _eid, bid, _tid in matched_rows:
+                if bid not in seen_turn_ids:
+                    seen_turn_ids.add(bid)
+                    turn_injected_ids.append(bid)
+
+            reported_dedup: list[str] = []
+            seen_reported: set[str] = set()
+            for bid in reported_ids:
+                if bid and bid not in seen_reported:
+                    seen_reported.add(bid)
+                    reported_dedup.append(bid)
+
+            baseline_set = {str(bid) for bid in baseline_shown_ids if bid}
+            shown_ids = list(turn_injected_ids)
+            for bid in sorted(baseline_set):
+                if bid not in seen_turn_ids:
+                    shown_ids.append(bid)
+            shown_set = seen_turn_ids | baseline_set
+
+            fabricated_ids = [
+                bid for bid in reported_dedup if bid not in shown_set
+            ]
+            if len(turn_injected_ids) >= 2:
+                all_injected_reported = seen_turn_ids.issubset(seen_reported)
+            elif not turn_injected_ids and len(shown_set) >= 2:
+                all_injected_reported = shown_set.issubset(seen_reported)
+            else:
+                all_injected_reported = False
+
+            if marker_present and matched_rows:
+                for eid, bid, _tid in matched_rows:
+                    ref_val = 1 if bid in seen_reported else 0
+                    self._conn.execute(
+                        "UPDATE injection_events "
+                        "SET referenced = ?, referenced_at = ? "
+                        "WHERE id = ?",
+                        (ref_val, timestamp, eid),
+                    )
+
+            matched_turn_id: str | None = (
+                prompt_id
+                if prompt_id is not None
+                else (matched_rows[-1][2] if matched_rows else None)
+            )
+            cur = self._conn.execute(
+                """
+                INSERT INTO used_memory_reports (
+                    session_id, prompt_id, turn_id, created_at,
+                    marker_present, reported_ids_json, shown_ids_json,
+                    fabricated_ids_json, all_injected_reported
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    session_id,
+                    prompt_id,
+                    matched_turn_id,
+                    timestamp,
+                    1 if marker_present else 0,
+                    json.dumps(reported_dedup, separators=(",", ":")),
+                    json.dumps(shown_ids, separators=(",", ":")),
+                    json.dumps(fabricated_ids, separators=(",", ":")),
+                    1 if all_injected_reported else 0,
+                ),
+            )
+            rowid = cur.lastrowid
+            if rowid is None:
+                raise RuntimeError(
+                    "used_memory_reports insert returned no rowid"
+                )
+            return rowid
+
+    def list_used_memory_reports(
+        self, session_id: str | None = None,
+    ) -> list[dict[str, object]]:
+        """Return captured ``used_memory_reports`` rows, ordered by ``id`` ASC."""
+        if not self._has_used_memory_reports_table():
+            return []
+        if session_id is None:
+            rows = self._conn.execute(
+                "SELECT id, session_id, prompt_id, turn_id, created_at, "
+                "marker_present, reported_ids_json, shown_ids_json, "
+                "fabricated_ids_json, all_injected_reported "
+                "FROM used_memory_reports ORDER BY id ASC"
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                "SELECT id, session_id, prompt_id, turn_id, created_at, "
+                "marker_present, reported_ids_json, shown_ids_json, "
+                "fabricated_ids_json, all_injected_reported "
+                "FROM used_memory_reports WHERE session_id = ? "
+                "ORDER BY id ASC",
+                (session_id,),
+            ).fetchall()
+        out: list[dict[str, object]] = []
+        for r in rows:
+            out.append({
+                "id": int(r[0]),
+                "session_id": str(r[1]),
+                "prompt_id": str(r[2]) if r[2] is not None else None,
+                "turn_id": str(r[3]) if r[3] is not None else None,
+                "created_at": str(r[4]),
+                "marker_present": bool(r[5]),
+                "reported_ids": cast(list[str], json.loads(str(r[6]))),
+                "shown_ids": cast(list[str], json.loads(str(r[7]))),
+                "fabricated_ids": cast(list[str], json.loads(str(r[8]))),
+                "all_injected_reported": bool(r[9]),
+            })
+        return out
+
     # ----- #816 belief_touches (hot-path v1) -------------------------
     #
     # Sidecar to `injection_events` (#779). Where `injection_events`

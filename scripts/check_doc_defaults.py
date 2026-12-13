@@ -100,6 +100,9 @@ CONFIG_RESOLVERS: dict[tuple[str, str], tuple[str, tuple[object, ...]]] = {
     ("ingest", "log_user_reworded_support"): (
         "supports_log:is_user_reworded_support_log_enabled", (),
     ),
+    ("hook", "used_memory_capture"): (
+        "used_memory_capture:is_used_memory_capture_enabled", (),
+    ),
 }
 
 

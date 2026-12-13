@@ -394,6 +394,13 @@ provenance_render = false
 # (37 locked)". Default-OFF: with it off, the hook's stdout is unchanged.
 # AELFRICE_HOOK_SUMMARY_LINE overrides.
 summary_line = false
+# #1236. Default `false`. Opt-in capture of agent-reported `AELF-USED:`
+# belief IDs. When enabled, injected blocks ask the model to end its reply
+# with `AELF-USED: <ids|none>`, which is user-visible because Stop runs
+# post-stream. Capture-only: records telemetry and `injection_events.referenced`
+# without modifying belief posteriors (`alpha`/`beta`). Override via
+# `AELFRICE_USED_MEMORY_CAPTURE=1`.
+used_memory_capture = false
 
 [rebuilder]
 # v1.4+. Number of recent turns scanned by `aelf rebuild` and the
@@ -1278,6 +1285,20 @@ incremental contradiction audit over the beliefs that turn inserted. A value
 of the wrong type falls back to the default and writes a trace to stderr; it
 never raises.
 
+## `[hook]`
+
+### `used_memory_capture`
+
+Boolean, default `false` (`AELFRICE_USED_MEMORY_CAPTURE=1` overrides).
+
+Opt-in capture-only instrumentation for agent-reported used belief IDs (#1236, Core #5 Q1/Q2). When `true`:
+
+- `UserPromptSubmit` (`<aelfrice-memory>`) and `SessionStart` (`<aelfrice-baseline>`) blocks include a concise instruction asking the model to end its reply with `AELF-USED: <comma-separated ids>` (or `AELF-USED: none`). Subagent PreToolUse blocks (`<aelfrice-worker-context>`) do not carry this instruction.
+- Because the `Stop` hook runs after the assistant response has streamed, the trailing `AELF-USED:` line is user-visible while this flag is enabled. `AELF-USED:` lines are filtered out of belief ingestion.
+- On `Stop`, aelfrice extracts the trailing `AELF-USED:` line from `last_assistant_message` or the transcript, stamps `injection_events.referenced` (`1`/`0`), and logs turn compliance metrics (`marker_present`, `reported_ids_json`, `shown_ids_json`, `fabricated_ids_json`, `all_injected_reported`) to `used_memory_reports`. Belief posteriors (`alpha`/`beta`) are not modified.
+
+`AELFRICE_USED_MEMORY_CAPTURE` (`1`/`true`/`yes`/`on` vs `0`/`false`/`no`/`off`) overrides the TOML setting.
+
 ## `[hook] provenance_render` (v4.x+)
 
 This key adds trust-tier grouping and evidence attributes to each turn's
@@ -2021,6 +2042,7 @@ Every `AELFRICE_*`, `AELF_*`, and related environment variable read by `src/aelf
 | `AELFRICE_SKIP_SEEN_BELIEFS` | `true` | Overrides `[user_prompt_submit_hook] skip_seen_beliefs_enabled`. |
 | `AELFRICE_PROVENANCE_RENDER` | `false` | Overrides `[hook] provenance_render`. |
 | `AELFRICE_HOOK_SUMMARY_LINE` | `false` | Overrides `[hook] summary_line` (Codex SessionStart UI summary). |
+| `AELFRICE_USED_MEMORY_CAPTURE` | `false` | Overrides `[hook] used_memory_capture` (capture-only `AELF-USED:` reporting). |
 | `AELFRICE_TURN_DIFFERENTIAL` | `false` | `1`/truthy replaces already-shown locks with `seen` manifest lines. |
 | `AELFRICE_INJECTION_RING_MAX` | `200` | Positive int overriding rolling injected-ID dedup ring size. |
 | `AELFRICE_BELIEF_CATEGORIES` | `false` | Overrides `[belief_categories] enabled`. |

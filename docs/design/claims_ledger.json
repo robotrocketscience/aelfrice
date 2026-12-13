@@ -1929,6 +1929,17 @@
         "old": "    keep_for_claude = want_commit_ingest and _claude_host_has_any_hooks()",
         "new": "    keep_for_claude = False"
       }
+    },
+    {
+      "id": "L97-feat-used-memory-capture-1236",
+      "source": "CHANGELOG/unreleased/feat-used-memory-capture-1236.md",
+      "claim": "When [hook] used_memory_capture = true (AELFRICE_USED_MEMORY_CAPTURE=1, default off), UserPromptSubmit (aelfrice-memory) and SessionStart (aelfrice-baseline) blocks instruct the model to append a final AELF-USED: line with the relied-on belief IDs or none (excluding subagent worker-context blocks), and the Stop hook extracts that report from last_assistant_message or transcript_path, stamps injection_events.referenced (1/0), records turn compliance metrics (marker_present, reported_ids_json, shown_ids_json, fabricated_ids_json, all_injected_reported) in a lazily created used_memory_reports table without modifying belief posteriors (alpha/beta) or touching #2040 session fading, filters AELF-USED: lines out of belief ingestion, and surfaces capture metrics in aelf doctor.",
+      "test": "tests/test_used_memory_capture_1236.py::test_stop_capture_records_reports_without_modifying_posteriors",
+      "mutant": {
+        "file": "src/aelfrice/hook.py",
+        "old": "    if not _resolve_used_memory_capture(\n        start=start_dir, env=env, stderr=stderr,\n    ):\n        return None",
+        "new": "    return None"
+      }
     }
   ],
   "non_claims": [

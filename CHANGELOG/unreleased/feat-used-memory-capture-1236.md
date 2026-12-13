@@ -1,0 +1,8 @@
+### Added
+
+- **Opt-in capture-only agent-reported used-memory IDs ([#1236](https://github.com/robotrocketscience/aelfrice/issues/1236)).** When `[hook] used_memory_capture = true` (`AELFRICE_USED_MEMORY_CAPTURE=1`, default off), `UserPromptSubmit` (`aelfrice-memory`) and `SessionStart` (`aelfrice-baseline`) blocks instruct the model to append a final `AELF-USED:` line with the relied-on belief IDs or `none` (excluding subagent worker-context blocks), and the `Stop` hook extracts that report from `last_assistant_message` or `transcript_path`, stamps `injection_events.referenced` (`1`/`0`), records turn compliance metrics (`marker_present`, `reported_ids_json`, `shown_ids_json`, `fabricated_ids_json`, `all_injected_reported`) in a lazily created `used_memory_reports` table without modifying belief posteriors (`alpha`/`beta`) or touching `#2040` session fading, filters `AELF-USED:` lines out of belief ingestion, and surfaces capture metrics in `aelf doctor`.
+
+  - On by default: no (`[hook] used_memory_capture = false`; `AELFRICE_USED_MEMORY_CAPTURE=1` opts in).
+  - Reached from the hook path: yes (`UserPromptSubmit`, `SessionStart`, and `Stop` when `[hook] used_memory_capture` or `AELFRICE_USED_MEMORY_CAPTURE` is enabled).
+  - Measured on: `tests/test_used_memory_capture_1236.py` on `archon-ts` (real-session 14-day capture window pending; posteriors unchanged until grader check passes).
+  - Precision: deterministic `AELF-USED:` line parser and exact `(session_id, prompt_id)` / timestamp-bounded `injection_events` matching; synthetic single-fact compliance bar reported in `#1236` (`150/150` planted, `0` decoy, `0` fabricated).

@@ -240,6 +240,132 @@ def _read_active_lock_pairs(
     ]
 
 
+# ---------------------------------------------------------------------------
+# Opt-in AELF-USED memory capture telemetry (#1236)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class UsedMemoryCaptureStats:
+    """Capture-only compliance metrics from ``used_memory_reports`` (#1236)."""
+
+    captured_turns: int
+    reported_turns: int
+    total_reported_ids: int
+    fabricated_ids: int
+    all_injected_turns: int
+    distinct_reported_beliefs: int
+
+    @property
+    def report_rate(self) -> float:
+        """Fraction of captured turns that included an ``AELF-USED:`` line."""
+        return self.reported_turns / self.captured_turns if self.captured_turns else 0.0
+
+    @property
+    def fabricated_rate(self) -> float:
+        """Fraction of reported IDs that were not shown in turn or baseline."""
+        return (
+            self.fabricated_ids / self.total_reported_ids
+            if self.total_reported_ids
+            else 0.0
+        )
+
+    @property
+    def all_ids_rate(self) -> float:
+        """Fraction of captured turns that reported every injected ID."""
+        return (
+            self.all_injected_turns / self.captured_turns
+            if self.captured_turns
+            else 0.0
+        )
+
+
+def _decode_id_list(raw: object) -> list[str]:
+    if not isinstance(raw, str) or not raw:
+        return []
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        return []
+    if not isinstance(parsed, list):
+        return []
+    return [str(item) for item in cast(list[object], parsed) if item]
+
+
+def diagnose_used_memory_capture(
+    store_path: str, project_root: Path | None = None,
+) -> UsedMemoryCaptureStats | None:
+    """Read ``used_memory_reports`` metrics for ``store_path`` read-only (#1236).
+
+    Returns ``None`` when the store is absent/in-memory, on SQLite error, or
+    when ``used_memory_reports`` does not exist yet and capture is off.
+    """
+    if store_path == ":memory:" or not Path(store_path).exists():
+        return None
+    from aelfrice.store import read_only_uri  # noqa: PLC0415
+
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = sqlite3.connect(read_only_uri(store_path), uri=True)
+        has_table = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' "
+            "AND name = 'used_memory_reports' LIMIT 1"
+        ).fetchone()
+        if has_table is None:
+            from aelfrice.used_memory_capture import (  # noqa: PLC0415
+                is_used_memory_capture_enabled,
+            )
+
+            if not is_used_memory_capture_enabled(start=project_root):
+                return None
+            return UsedMemoryCaptureStats(
+                captured_turns=0,
+                reported_turns=0,
+                total_reported_ids=0,
+                fabricated_ids=0,
+                all_injected_turns=0,
+                distinct_reported_beliefs=0,
+            )
+        rows = conn.execute(
+            "SELECT marker_present, reported_ids_json, fabricated_ids_json, "
+            "all_injected_reported FROM used_memory_reports"
+        ).fetchall()
+    except sqlite3.Error:
+        return None
+    finally:
+        if conn is not None:
+            conn.close()
+
+    captured_turns = len(rows)
+    reported_turns = 0
+    total_reported_ids = 0
+    fabricated_ids = 0
+    all_injected_turns = 0
+    distinct_valid: set[str] = set()
+    for marker_present, rep_raw, fab_raw, all_rep in rows:
+        if marker_present:
+            reported_turns += 1
+        if all_rep:
+            all_injected_turns += 1
+        rep = _decode_id_list(rep_raw)
+        fab = _decode_id_list(fab_raw)
+        total_reported_ids += len(rep)
+        fabricated_ids += len(fab)
+        fab_set = set(fab)
+        for bid in rep:
+            if bid not in fab_set:
+                distinct_valid.add(bid)
+
+    return UsedMemoryCaptureStats(
+        captured_turns=captured_turns,
+        reported_turns=reported_turns,
+        total_reported_ids=total_reported_ids,
+        fabricated_ids=fabricated_ids,
+        all_injected_turns=all_injected_turns,
+        distinct_reported_beliefs=len(distinct_valid),
+    )
+
+
 def diagnose_user_lock_duplicates(
     store_path: str,
     user_store_path: str | None = None,
@@ -1184,6 +1310,10 @@ class DoctorReport:
     # store path was supplied, the store could not be read, or the log
     # is off.
     reworded_support_logged: int | None = None
+    # #1236: opt-in AELF-USED capture compliance stats. None when no store
+    # path was supplied, the store could not be read, or capture is off and
+    # no used_memory_reports table exists yet.
+    used_memory_capture: UsedMemoryCaptureStats | None = None
     # Runtime deps declared in pyproject.toml that are not importable
     # in the current environment (issue #236: stale uv tool env).
     missing_runtime_deps: list[str] = field(
@@ -1429,6 +1559,10 @@ def diagnose(
         report.ingest_rule_set = diagnose_ingest_rule_set(store_path)
         # #1650: logged reworded support, read-only, shown when the log is on.
         report.reworded_support_logged = diagnose_reworded_support_log(
+            store_path, project_root,
+        )
+        # #1236: AELF-USED capture compliance stats, read-only.
+        report.used_memory_capture = diagnose_used_memory_capture(
             store_path, project_root,
         )
         # #1622: unapplied typed locks, read-only, same policy. Guarded
@@ -2530,6 +2664,8 @@ def format_report(report: DoctorReport) -> str:
         _format_ingest_rule_set_section(report, lines)
         # #1650: store-derived, independent of settings.json.
         _format_reworded_support_section(report, lines)
+        # #1236: store-derived, independent of settings.json.
+        _format_used_memory_capture_section(report, lines)
         # #1359: config-derived, independent of settings.json.
         _format_memory_block_section(report, lines)
         # #1622: store- and audit-derived, independent of settings.json.
@@ -2624,6 +2760,7 @@ def format_report(report: DoctorReport) -> str:
     _format_edge_declarations_section(report, lines)
     _format_ingest_rule_set_section(report, lines)
     _format_reworded_support_section(report, lines)
+    _format_used_memory_capture_section(report, lines)
     _format_hrr_section(report, lines)
     _format_memory_block_section(report, lines)
     _format_lock_gaps_section(report, lines)
@@ -3595,6 +3732,33 @@ def _format_ingest_rule_set_section(
         f"  {st.missing} row(s) carry no digest "
         "(written before digests were recorded, synthesized for legacy "
         "beliefs, or written when no digest could be computed)"
+    )
+
+
+def _format_used_memory_capture_section(
+    report: DoctorReport, lines: list[str],
+) -> None:
+    """Append the ``AELF-USED`` capture compliance block to ``lines`` (#1236)."""
+    st = report.used_memory_capture
+    if st is None:
+        return
+    lines.append("")
+    lines.append("AELF-USED memory capture (#1236):")
+    lines.append(f"  captured turns:            {st.captured_turns}")
+    lines.append(
+        f"  report rate:               {st.reported_turns} of {st.captured_turns} "
+        f"({st.report_rate * 100:.1f}%)"
+    )
+    lines.append(
+        f"  fabricated/never-injected: {st.fabricated_ids} of {st.total_reported_ids} "
+        f"({st.fabricated_rate * 100:.1f}%)"
+    )
+    lines.append(
+        f"  all-ids turns:             {st.all_injected_turns} of {st.captured_turns} "
+        f"({st.all_ids_rate * 100:.1f}%)"
+    )
+    lines.append(
+        f"  distinct beliefs reported: {st.distinct_reported_beliefs}"
     )
 
 

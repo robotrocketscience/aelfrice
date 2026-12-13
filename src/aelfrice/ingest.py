@@ -55,6 +55,7 @@ from aelfrice.sentence_partition import (
     stored_sentences as stored_sentences,
 )
 from aelfrice.store import MemoryStore
+from aelfrice.used_memory_capture import is_used_memory_marker_line
 
 
 def _now_utc_iso() -> str:
@@ -623,6 +624,8 @@ def _is_pasted_output_line(line: str) -> bool:
     if not s:
         return False
     if _SHELL_PROMPT_RE.match(s) or _PASTED_OUTPUT_LINE_RE.match(s):
+        return True
+    if is_used_memory_marker_line(s):
         return True
     if _is_bare_token(s):
         return True

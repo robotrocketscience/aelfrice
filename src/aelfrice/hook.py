@@ -4199,14 +4199,22 @@ def user_prompt_submit(
                     h.id in already_rendered for h in hits
                 ):
                     _block_step("P12")
+            capture_used_memory = _resolve_used_memory_capture(
+                start=payload_cwd, stderr=serr,
+            )
             # #578: inject session-start sub-block on first prompt.
             if session_start_block:
                 body = _format_hits_with_session_start(
                     hits, session_start_block,
                     already_rendered=already_rendered,
+                    used_memory_capture=capture_used_memory,
                 )
             else:
-                body = _format_hits(hits, already_rendered=already_rendered)
+                body = _format_hits(
+                    hits,
+                    already_rendered=already_rendered,
+                    used_memory_capture=capture_used_memory,
+                )
             # #1126: label the rerank. When categories fired, the boosted
             # rules lead the block above; the note tells the model why they
             # are first and to treat them as the active rules for this
@@ -4620,15 +4628,25 @@ def user_prompt_submit(
                 # which disables the ceiling to measure what this branch
                 # emitted before the routing below.
                 # <!-- derived: scripts/measure_block_ceiling.py#gate_skip_tokens_300_locks_150 = 17201 -->
+                capture_used_memory = _resolve_used_memory_capture(
+                    start=payload_cwd, stderr=serr,
+                )
                 if session_start_block:
                     body = (
                         _format_hits_with_session_start(
                             gate_triggered, session_start_block,
+                            used_memory_capture=capture_used_memory,
                         )
                         + MEMORY_BLOCK_HINT
                     )
                 else:
-                    body = _format_hits(gate_triggered) + MEMORY_BLOCK_HINT
+                    body = (
+                        _format_hits(
+                            gate_triggered,
+                            used_memory_capture=capture_used_memory,
+                        )
+                        + MEMORY_BLOCK_HINT
+                    )
                 # Reassigned for the audit row below, as in the sibling
                 # branch. This branch writes no `beliefs[]` unless a
                 # triggered lock fired on the prompt; `rendered_block` is
@@ -6164,17 +6182,59 @@ def _verbatim_ids(
 
 
 def _format_hits(
-    hits: list[Belief], *, already_rendered: frozenset[str] = frozenset()
+    hits: list[Belief],
+    *,
+    already_rendered: frozenset[str] = frozenset(),
+    used_memory_capture: bool | None = None,
 ) -> str:
     belief_lines, manifest_lines = _split_belief_lines(
         hits, already_rendered=already_rendered
     )
+    if used_memory_capture is None:
+        used_memory_capture = _resolve_used_memory_capture()
     lines: list[str] = [OPEN_TAG, _framing_header_for(hits)]
     lines.extend(belief_lines)
     lines.extend(_manifest_block_lines(manifest_lines))
+    if used_memory_capture and (belief_lines or manifest_lines):
+        lines.append(_used_memory_instruction())
     lines.append(CLOSE_TAG)
     lines.append("")
     return "\n".join(lines)
+
+
+def _resolve_used_memory_capture(
+    *,
+    start: Path | None = None,
+    env: Mapping[str, str] | None = None,
+    stderr: IO[str] | None = None,
+) -> bool:
+    """Resolve the opt-in `#1236` used-memory capture flag."""
+    from aelfrice.used_memory_capture import (  # noqa: PLC0415
+        is_used_memory_capture_enabled,
+    )
+
+    return is_used_memory_capture_enabled(start=start, env=env, stderr=stderr)
+
+
+def _used_memory_instruction() -> str:
+    """Return the prompt instruction for `AELF-USED:` reporting (#1236)."""
+    from aelfrice.used_memory_capture import (  # noqa: PLC0415
+        USED_MEMORY_INSTRUCTION,
+    )
+
+    return USED_MEMORY_INSTRUCTION
+
+
+def _inject_used_memory_instruction(body: str, *, close_tag: str) -> str:
+    """Insert the `AELF-USED:` instruction right before `close_tag` if absent."""
+    instruction = _used_memory_instruction()
+    if not body or instruction in body or close_tag not in body:
+        return body
+    idx = body.rfind(close_tag)
+    prefix = body[:idx]
+    if prefix and not prefix.endswith("\n"):
+        prefix += "\n"
+    return f"{prefix}{instruction}\n{body[idx:]}"
 
 
 _PROV_LOCKED: Final[str] = "user-locked"
@@ -7392,6 +7452,7 @@ def _format_hits_with_session_start(
     session_start_block: str,
     *,
     already_rendered: frozenset[str] = frozenset(),
+    used_memory_capture: bool | None = None,
 ) -> str:
     """Format the <aelfrice-memory> envelope with an embedded session-start.
 
@@ -7439,11 +7500,18 @@ def _format_hits_with_session_start(
         hits, already_rendered=already_rendered
     )
     manifest_lines = _drop_duplicate_ref_lines(manifest_lines, lifted)
+    if used_memory_capture is None:
+        used_memory_capture = _resolve_used_memory_capture()
+    has_beliefs = bool(
+        belief_lines or manifest_lines or "<belief " in session_start_block
+    )
     lines: list[str] = [OPEN_TAG, _framing_header_for(hits)]
     if session_start_block:
         lines.append(session_start_block)
     lines.extend(belief_lines)
     lines.extend(_manifest_block_lines([*lifted, *manifest_lines]))
+    if used_memory_capture and has_beliefs:
+        lines.append(_used_memory_instruction())
     lines.append(CLOSE_TAG)
     lines.append("")
     return "\n".join(lines)
@@ -8203,6 +8271,15 @@ def _session_start_impl(
             if source == _SESSION_SOURCE_COMPACT
             else _retrieve_baseline_with_block()
         )
+        ss_cwd_obj = payload.get(_CWD_KEY)
+        ss_cwd = (
+            Path(ss_cwd_obj)
+            if isinstance(ss_cwd_obj, str) and ss_cwd_obj
+            else None
+        )
+        capture_used_memory = _resolve_used_memory_capture(
+            start=ss_cwd, stderr=serr,
+        )
         if source != _SESSION_SOURCE_COMPACT:
             # #2037 (IB-22): non-compaction session start carries the locked
             # rules first, then the most-trusted unlocked memories. Fail soft
@@ -8214,7 +8291,10 @@ def _session_start_impl(
                 )
                 if trusted_hits:
                     combined_hits = [*hits, *trusted_hits]
-                    combined_body = _format_baseline_hits(combined_hits)
+                    combined_body = _format_baseline_hits(
+                        combined_hits,
+                        used_memory_capture=capture_used_memory,
+                    )
                     hits = combined_hits
                     body = combined_body
             except Exception as exc:
@@ -8223,6 +8303,10 @@ def _session_start_impl(
                     f"(non-fatal): {exc}",
                     file=serr,
                 )
+        if body and capture_used_memory and hits:
+            body = _inject_used_memory_instruction(
+                body, close_tag=SESSION_START_CLOSE_TAG,
+            )
         if body:
             latency_ms = int((time.monotonic() - retrieve_start) * 1000)
             # #1551 / #1639 / #2037 / #2039: bound the emitted baseline block
@@ -8510,6 +8594,7 @@ def _format_baseline_hits(
     hits: list[Belief],
     *,
     core_candidates: list[Belief] | None = None,
+    used_memory_capture: bool | None = None,
 ) -> str:
     """Format SessionStart block.
 
@@ -8529,11 +8614,15 @@ def _format_baseline_hits(
     lines: list[str] = [SESSION_START_OPEN_TAG, _framing_header_for(all_hits)]
     lines.extend(belief_lines)
     lines.extend(_manifest_block_lines(manifest_lines))
+    if used_memory_capture is None:
+        used_memory_capture = _resolve_used_memory_capture()
     if core_candidates:
         lines.append(CORE_OPEN_TAG)
         for b in core_candidates:
             lines.append(_core_belief_line(b))
         lines.append(CORE_CLOSE_TAG)
+    if used_memory_capture and (belief_lines or manifest_lines or core_candidates):
+        lines.append(_used_memory_instruction())
     lines.append(SESSION_START_CLOSE_TAG)
     lines.append("")
     return "\n".join(lines)
@@ -9406,6 +9495,53 @@ def stop(
     return _stop_impl(stdin=stdin, stdout=stdout, stderr=stderr, env=env)
 
 
+def _capture_used_memory_on_stop(
+    store: MemoryStore,
+    payload: Mapping[str, object],
+    session_id: str,
+    *,
+    env: Mapping[str, str] | None = None,
+    stderr: IO[str] | None = None,
+) -> int | None:
+    """Capture agent-reported ``AELF-USED:`` belief IDs on Stop (#1236).
+
+    Capture-only behind ``[hook] used_memory_capture`` /
+    ``AELFRICE_USED_MEMORY_CAPTURE`` (default False): extracts the trailing
+    ``AELF-USED:`` line from the Stop payload or transcript, stamps
+    ``injection_events.referenced``, and records compliance telemetry in
+    ``used_memory_reports`` without modifying belief posteriors.
+    """
+    cwd = payload.get(_CWD_KEY)
+    start_dir = Path(cwd) if isinstance(cwd, str) and cwd else None
+    if not _resolve_used_memory_capture(
+        start=start_dir, env=env, stderr=stderr,
+    ):
+        return None
+    from aelfrice.transcript_logger import (  # noqa: PLC0415
+        extract_stop_assistant_text,
+    )
+    from aelfrice.used_memory_capture import (  # noqa: PLC0415
+        parse_used_memory_report,
+    )
+    from aelfrice.user_locks import l0_lock_set  # noqa: PLC0415
+
+    assistant_text = extract_stop_assistant_text(payload)
+    parsed = parse_used_memory_report(assistant_text)
+    prompt_id = payload_prompt_id(payload)
+
+    all_locked = l0_lock_set(store)
+    locked_ids = {b.id for b in all_locked}
+    core_candidates = _select_core_candidates(store, locked_ids)
+    baseline_shown_ids = locked_ids | {b.id for b in core_candidates}
+    return store.record_used_memory_report(
+        session_id=session_id,
+        prompt_id=prompt_id,
+        marker_present=parsed.marker_present,
+        reported_ids=parsed.reported_ids,
+        baseline_shown_ids=baseline_shown_ids,
+    )
+
+
 def _stop_impl(
     *,
     stdin: IO[str] | None = None,
@@ -9515,6 +9651,23 @@ def _stop_impl(
                 except Exception as exc:
                     print(
                         "aelfrice: core-gate session-end batch failed "
+                        f"(non-fatal): {exc}",
+                        file=serr,
+                    )
+                # #1236: opt-in capture-only used-memory ID reporting on Stop.
+                # Records compliance telemetry and stamps injection_events.referenced
+                # without modifying belief alpha/beta posteriors.
+                try:
+                    _capture_used_memory_on_stop(
+                        store,
+                        payload,
+                        session_id,
+                        env=env,
+                        stderr=serr,
+                    )
+                except Exception as exc:
+                    print(
+                        "aelfrice: used-memory capture failed "
                         f"(non-fatal): {exc}",
                         file=serr,
                     )

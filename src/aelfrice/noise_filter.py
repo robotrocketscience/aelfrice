@@ -93,6 +93,7 @@ from pathlib import Path
 from typing import IO, Any, Final, Mapping
 
 from aelfrice.config_discovery import discover_config
+from aelfrice.used_memory_capture import is_used_memory_marker_line
 
 # Markdown heading line: 1–6 leading hashes, whitespace, then at least
 # one non-whitespace character. Matches `# Title`, `### Sub`, but not
@@ -1394,6 +1395,9 @@ def is_noise(text: str, config: NoiseConfig | None = None) -> bool:
     """
     if not text or not text.strip():
         return True
+    non_empty_lines = [ln for ln in text.splitlines() if ln.strip()]
+    if non_empty_lines and all(is_used_memory_marker_line(ln) for ln in non_empty_lines):
+        return True
     cfg = _resolve(config)
     if cfg.drop_headings and is_heading_block(text, cfg):
         return True
@@ -1510,6 +1514,9 @@ def is_transcript_noise(sentence: str) -> bool:
     if not sentence or not sentence.strip():
         return False
 
+    if is_used_memory_marker_line(sentence):
+        return True
+
     if is_transcript_scaffolding(sentence):
         return True
 
@@ -1565,6 +1572,9 @@ def is_transcript_scaffolding(sentence: str) -> bool:
     """
     if not sentence or not sentence.strip():
         return False
+
+    if is_used_memory_marker_line(sentence):
+        return True
 
     # Category 1: shell-command shape.
     #
@@ -1637,6 +1647,9 @@ def is_stranded_capture_noise(sentence: str) -> bool:
     """
     if not sentence or not sentence.strip():
         return False
+
+    if is_used_memory_marker_line(sentence):
+        return True
     stripped = sentence.lstrip()
     if _STRANDED_HEADER_RE.match(stripped) is not None:
         return True

@@ -11,6 +11,7 @@ from typing import Final
 
 from aelfrice.extraction import sentence_forms
 from aelfrice.noise_filter import is_transcript_noise
+from aelfrice.used_memory_capture import is_used_memory_marker_line
 
 # #809 / #785 § 3: pattern-based subfloor-noise detector with
 # length-floor scope.
@@ -103,7 +104,7 @@ def partition_sentences(
     for form in sentence_forms(text):
         keep = keep_spans and len(form.whole) <= _KEPT_SENTENCE_MAX_CHARS
         sentence = form.whole if keep else form.holed
-        if is_transcript_noise(form.holed):
+        if is_used_memory_marker_line(form.whole) or is_transcript_noise(form.holed):
             continue
         if _looks_like_subfloor_noise(form.holed):
             pending_subfloor.append(sentence)

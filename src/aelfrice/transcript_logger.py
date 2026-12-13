@@ -45,7 +45,7 @@ import subprocess  # noqa: F401 — used by _spawn_background_ingest
 import sys
 import time
 import traceback
-from collections.abc import Generator, Sequence
+from collections.abc import Generator, Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import IO, Any, Callable, Final, cast
@@ -1214,18 +1214,29 @@ def _handle_stop(payload: dict[str, object]) -> None:
     _maybe_stop_flush(transcripts_dir())
 
 
-def _append_stop_reply(payload: dict[str, object]) -> None:
-    # Ordered adapter (#1051): the payload field wins when present,
-    # then the host transcript. Exactly one assistant row is written
-    # either way, so a payload field plus a readable rollout cannot
-    # duplicate the turn.
-    text = _stop_payload_assistant_text(payload)
+def extract_stop_assistant_text(payload: Mapping[str, object]) -> str | None:
+    """Return the assistant's reply text from a Stop hook payload, or None.
+
+    Checks ``last_assistant_message`` first (e.g., Codex CLI), then falls back
+    to scanning ``transcript_path`` for the latest assistant message in the
+    current turn.
+    """
+    text = _stop_payload_assistant_text(cast(dict[str, object], payload))
     if text is None:
         transcript_path = payload.get("transcript_path")
         text_path = (
             transcript_path if isinstance(transcript_path, str) else None
         )
         text = _last_assistant_text(text_path)
+    return text
+
+
+def _append_stop_reply(payload: dict[str, object]) -> None:
+    # Ordered adapter (#1051): the payload field wins when present,
+    # then the host transcript. Exactly one assistant row is written
+    # either way, so a payload field plus a readable rollout cannot
+    # duplicate the turn.
+    text = extract_stop_assistant_text(payload)
     if not text:
         # No accessible assistant text — write a stub line so the
         # rebuilder can still see a turn boundary. role='assistant'
