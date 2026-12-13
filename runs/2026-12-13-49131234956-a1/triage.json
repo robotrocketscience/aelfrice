@@ -1,0 +1,23 @@
+{
+ "canary_legs": [
+  "3.12",
+  "3.13"
+ ],
+ "candidates": [],
+ "collection_errors": [],
+ "drift_check": null,
+ "events": [],
+ "format": 1,
+ "last_green": {
+  "attempt": 1,
+  "date": "2026-12-12",
+  "path": "runs/2026-12-12-49000527829-a1",
+  "run_id": 49000527829,
+  "sha": "0091128487530f9b2949b8a3837542807b769ebc"
+ },
+ "mass_failure": false,
+ "new_failing": [],
+ "run_id": 49131234956,
+ "sha": "cf26a3742df8362682368f0d888268d748e59d4e",
+ "verdict": "green"
+}
