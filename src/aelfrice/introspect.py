@@ -142,7 +142,7 @@ def _status(store: object, belief_id: str) -> str:
     incoming = store.edges_to(belief_id)  # type: ignore[attr-defined]
     if any(e.type == EDGE_RESOLVES for e in incoming):
         return STATUS_DECIDED
-    if any(e.type == EDGE_POTENTIALLY_STALE for e in incoming):
+    if store.edge_log_to(belief_id, type_=EDGE_POTENTIALLY_STALE):  # type: ignore[attr-defined]
         return STATUS_STALE
     outgoing = store.edges_from(belief_id)  # type: ignore[attr-defined]
     if any(e.type == EDGE_RESOLVES for e in outgoing):

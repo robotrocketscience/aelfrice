@@ -94,7 +94,8 @@ def test_writer_emits_edges_for_sub_confidence_pairs(store: MemoryStore) -> None
 
     assert report.n_edges_written == 1
     assert report.n_sub_confidence == 1
-    assert _edge_count(store) == 1
+    assert _edge_count(store) == 0
+    assert store.count_edge_log_by_type(EDGE_POTENTIALLY_STALE) == {EDGE_POTENTIALLY_STALE: 1}
 
 
 def test_writer_skips_high_confidence_pairs(store: MemoryStore) -> None:
@@ -126,7 +127,8 @@ def test_writer_idempotent(store: MemoryStore) -> None:
     assert second.n_edges_written == 0
     assert second.n_edges_skipped_existing == 1
     # Total edge count unchanged after second call.
-    assert _edge_count(store) == 1
+    assert _edge_count(store) == 0
+    assert store.count_edge_log_by_type(EDGE_POTENTIALLY_STALE) == {EDGE_POTENTIALLY_STALE: 1}
 
 
 def test_writer_direction_newer_to_older(store: MemoryStore) -> None:
@@ -138,13 +140,15 @@ def test_writer_direction_newer_to_older(store: MemoryStore) -> None:
 
     write_potentially_stale_edges(store)
 
-    edge = store.get_edge(b2.id, b1.id, EDGE_POTENTIALLY_STALE)
-    assert edge is not None, "expected edge src=b2 (newer) → dst=b1 (older)"
+    edge = store.get_edge_log(b2.id, b1.id, EDGE_POTENTIALLY_STALE)
+    assert edge is not None, "expected log row src=b2 (newer) → dst=b1 (older)"
     assert edge.src == b2.id
     assert edge.dst == b1.id
     assert edge.weight == 1.0
+    assert edge.applied is False
+    assert _edge_count(store) == 0
     # Reverse direction must NOT exist.
-    assert store.get_edge(b1.id, b2.id, EDGE_POTENTIALLY_STALE) is None
+    assert store.get_edge_log(b1.id, b2.id, EDGE_POTENTIALLY_STALE) is None
 
 
 def test_writer_direction_tiebreak_on_id(store: MemoryStore) -> None:
@@ -157,9 +161,9 @@ def test_writer_direction_tiebreak_on_id(store: MemoryStore) -> None:
 
     write_potentially_stale_edges(store)
 
-    edge = store.get_edge(b_zzz.id, b_aaa.id, EDGE_POTENTIALLY_STALE)
-    assert edge is not None, "expected edge src=b_zzz → dst=b_aaa"
-    assert store.get_edge(b_aaa.id, b_zzz.id, EDGE_POTENTIALLY_STALE) is None
+    edge = store.get_edge_log(b_zzz.id, b_aaa.id, EDGE_POTENTIALLY_STALE)
+    assert edge is not None, "expected log row src=b_zzz → dst=b_aaa"
+    assert store.get_edge_log(b_aaa.id, b_zzz.id, EDGE_POTENTIALLY_STALE) is None
 
 
 def test_writer_skips_refines_and_unrelated(store: MemoryStore) -> None:

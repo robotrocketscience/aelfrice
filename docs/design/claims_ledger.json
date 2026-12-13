@@ -1830,6 +1830,39 @@
         "old": "    toml_val = _read_version_vectors_toml(start)\n    if toml_val is not None:\n        return toml_val\n    return False",
         "new": "    toml_val = _read_version_vectors_toml(start)\n    if toml_val is not None:\n        return toml_val\n    return True"
       }
+    },
+    {
+      "id": "L88-edge-declarations-and-doctor-2026",
+      "source": "CHANGELOG/unreleased/feat-graph-edge-checks-and-cites-log-2026-2027.md",
+      "claim": "Aelfrice declares allowed src and dst belief types and graph characteristics (symmetric, asymmetric, irreflexive, functional, acyclic) for every edge type in models.EDGE_TYPES with an import-time totality check, and aelf doctor reports edges that break their declaration with per-type counts without changing its exit code (#2026).",
+      "test": "tests/test_edge_declarations_and_log_2026_2027.py::test_find_edge_declaration_violations_covers_all_characteristics",
+      "mutant": {
+        "file": "src/aelfrice/doctor.py",
+        "old": "            if decl.acyclic and (src, dst) in cycle_edge_set:\n                reasons.append(\"part of directed cycle (violates acyclic)\")",
+        "new": "            if False and decl.acyclic and (src, dst) in cycle_edge_set:\n                reasons.append(\"part of directed cycle (violates acyclic)\")"
+      }
+    },
+    {
+      "id": "L89-cites-and-potentially-stale-edge-log-2027",
+      "source": "CHANGELOG/unreleased/feat-graph-edge-checks-and-cites-log-2026-2027.md",
+      "claim": "Aelfrice adds an edge_log table with applied defaulting to 0, records CITES candidates deterministically at ingest when an active non-phantom belief names another active non-phantom belief's 16-hex id as a whole token without writing CITES edges, and moves POTENTIALLY_STALE out of edges into edge_log while keeping edge_rerank, statusline, introspect, health, and graph/Obsidian exports reading the log (#2027).",
+      "test": "tests/test_edge_declarations_and_log_2026_2027.py::test_ingest_writes_cites_log_applied_zero_and_no_edge",
+      "mutant": {
+        "file": "src/aelfrice/cites_log.py",
+        "old": "        if store.record_edge_log(\n            src.id,\n            dst.id,\n            EDGE_CITES,\n            weight=1.0,\n            anchor_text=dst.id,\n            applied=False,\n            ts=ts,\n        ):",
+        "new": "        if False:"
+      }
+    },
+    {
+      "id": "L90-detect-stale-edge-log-rerank-2027",
+      "source": "CHANGELOG/unreleased/feat-graph-edge-checks-and-cites-log-2026-2027.md",
+      "claim": "On by default: yes (EDGE_TYPE_DECLARATIONS totality guard, aelf doctor edge-declaration reporting, and deterministic CITES log recording on ingest; aelf doctor --detect-stale remains opt-in and records POTENTIALLY_STALE in edge_log).",
+      "test": "tests/test_edge_declarations_and_log_2026_2027.py::test_detect_stale_writes_edge_log_and_readers_match_pre_move",
+      "mutant": {
+        "file": "src/aelfrice/edge_rerank.py",
+        "old": "        if EDGE_POTENTIALLY_STALE in cfg and store.edge_log_to_in_scope(\n            hop.belief.id, hop.owning_scope, type_=EDGE_POTENTIALLY_STALE,\n        ):\n            firing.add(EDGE_POTENTIALLY_STALE)",
+        "new": "        if False and EDGE_POTENTIALLY_STALE in cfg:\n            firing.add(EDGE_POTENTIALLY_STALE)"
+      }
     }
   ],
   "non_claims": [

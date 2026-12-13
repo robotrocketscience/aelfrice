@@ -43,9 +43,12 @@ from typing import Final, Iterable
 
 from aelfrice.bfs_multihop import ScoredHop
 from aelfrice.models import (
+    EDGE_POTENTIALLY_STALE,
     EDGE_VALENCE,
     LOCK_USER,
     Belief,
+    Edge,
+    EdgeLogEntry,
 )
 from aelfrice.store import MemoryStore
 
@@ -204,7 +207,7 @@ def export_canvas(
     seeds: list[Belief],
     hops: list[ScoredHop],
     store: MemoryStore,
-) -> dict:
+) -> dict[str, list[dict[str, object]]]:
     """Build a JSON Canvas 1.0 document from seeds + BFS hops.
 
     Pure: reads the store only to materialise edge labels (one
@@ -264,7 +267,14 @@ def export_canvas(
     seen_edges: set[tuple[str, str, str]] = set()
     canvas_edges: list[CanvasEdge] = []
     for src_id in sorted(node_ids):
-        for e in store.edges_from(src_id):
+        candidates: list[Edge | EdgeLogEntry] = [
+            e for e in store.edges_from(src_id) if e.type != EDGE_POTENTIALLY_STALE
+        ]
+        candidates.extend(
+            store.edge_log_from(src_id, type_=EDGE_POTENTIALLY_STALE)
+        )
+        candidates.sort(key=lambda r: (r.dst, r.type))
+        for e in candidates:
             if e.dst not in node_ids:
                 continue
             key = (e.src, e.dst, e.type)
@@ -283,10 +293,10 @@ def export_canvas(
 
     # Serialise to JSON Canvas 1.0 shape. Nodes sorted by id for
     # determinism; edges sorted by (from, to, type).
-    json_nodes: list[dict] = []
+    json_nodes: list[dict[str, object]] = []
     for nid in sorted(nodes.keys()):
         n = nodes[nid]
-        row: dict = {
+        row: dict[str, object] = {
             "id": n.id,
             "type": "text",
             "text": n.text,
@@ -300,9 +310,9 @@ def export_canvas(
         json_nodes.append(row)
 
     canvas_edges.sort(key=lambda e: (e.from_node, e.to_node, e.label))
-    json_edges: list[dict] = []
+    json_edges: list[dict[str, object]] = []
     for e in canvas_edges:
-        row = {
+        edge_row: dict[str, object] = {
             "id": e.id,
             "fromNode": e.from_node,
             "toNode": e.to_node,
@@ -310,8 +320,8 @@ def export_canvas(
             "label": e.label,
         }
         if e.color:
-            row["color"] = e.color
-        json_edges.append(row)
+            edge_row["color"] = e.color
+        json_edges.append(edge_row)
 
     return {"nodes": json_nodes, "edges": json_edges}
 

@@ -393,7 +393,10 @@ def test_seeded_store_edges_by_type_counts_correctly() -> None:
         (EDGE_POTENTIALLY_STALE, *next(edge_iter)),
     ]
     for etype, src, dst in one_of_each:
-        s.insert_edge(Edge(src=src, dst=dst, type=etype, weight=1.0))
+        if etype == EDGE_POTENTIALLY_STALE:
+            s.record_edge_log(src, dst, etype, weight=1.0)
+        else:
+            s.insert_edge(Edge(src=src, dst=dst, type=etype, weight=1.0))
 
     f = compute_features(s)
     assert set(f.edges_by_type.keys()) == _FULL_EDGE_REGISTRY

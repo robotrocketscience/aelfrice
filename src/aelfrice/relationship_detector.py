@@ -840,19 +840,21 @@ def write_potentially_stale_edges(
     confidence_min: float = DEFAULT_CONFIDENCE_MIN,
     max_candidate_pairs: int = DEFAULT_MAX_CANDIDATE_PAIRS,
 ) -> PotentiallyStaleWriteReport:
-    """Emit POTENTIALLY_STALE edges for sub-confidence contradicting pairs.
+    """Emit POTENTIALLY_STALE marker rows into ``edge_log`` for sub-confidence
+    contradicting pairs (#387, #2027).
 
     For each ``contradicts`` pair whose score is strictly below
-    ``confidence_min``, insert one directed POTENTIALLY_STALE edge from
-    the **newer** belief to the **older** one. Direction semantics: the
-    newer belief casts doubt on the older one.
+    ``confidence_min``, record one directed POTENTIALLY_STALE row in
+    ``edge_log`` (never in ``edges``) from the **newer** belief to the
+    **older** one. Direction semantics: the newer belief casts doubt on
+    the older one.
 
     "Newer" is determined by lexicographic comparison of ``created_at``
     ISO strings.  Ties are broken by lex ``id`` order (greater id = src).
 
     The call is **idempotent**: before each insert the store is queried
-    for an existing edge of the same ``(src, dst, POTENTIALLY_STALE)``
-    triple; if found the pair is skipped without an error.
+    for an existing row of the same ``(src, dst, POTENTIALLY_STALE)``
+    triple in ``edge_log``; if found the pair is skipped without an error.
 
     The writer is **stdlib-only** and makes no LLM or embedding calls.
     It delegates candidate-pair detection entirely to
@@ -860,7 +862,9 @@ def write_potentially_stale_edges(
     so repeated calls on identical store contents produce identical
     insertion order.
     """
-    from aelfrice.models import Edge, EDGE_POTENTIALLY_STALE
+    from aelfrice.models import EDGE_POTENTIALLY_STALE
+
+    store.ensure_edge_log()
 
     report = relationships_audit(
         store,
@@ -896,13 +900,18 @@ def write_potentially_stale_edges(
             src_id, dst_id = a_id, b_id
         else:
             src_id, dst_id = b_id, a_id
-        if store.get_edge(src_id, dst_id, EDGE_POTENTIALLY_STALE) is not None:
+        if store.get_edge_log(src_id, dst_id, EDGE_POTENTIALLY_STALE) is not None:
             n_skipped += 1
             continue
-        store.insert_edge(
-            Edge(src=src_id, dst=dst_id, type=EDGE_POTENTIALLY_STALE, weight=1.0)
-        )
-        n_written += 1
+        if store.record_edge_log(
+            src_id,
+            dst_id,
+            EDGE_POTENTIALLY_STALE,
+            weight=1.0,
+            applied=False,
+            require_endpoints=True,
+        ):
+            n_written += 1
 
     return PotentiallyStaleWriteReport(
         n_pairs_audited=n_audited,

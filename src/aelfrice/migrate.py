@@ -55,6 +55,7 @@ from aelfrice.models import (
     CORROBORATION_SPEAKER_USER,
     CORROBORATION_SPEAKERS,
     DEFAULT_LOCK_TIER,
+    EDGE_POTENTIALLY_STALE,
     INGEST_SOURCE_LEGACY_UNKNOWN,
     LOCK_TIERS,
     LOCK_USER,
@@ -571,6 +572,25 @@ def migrate(
             for e in legacy_edges:
                 if e.src in valid_endpoints and e.dst in valid_endpoints:
                     with target.transaction(immediate=True):
+                        if e.type == EDGE_POTENTIALLY_STALE:
+                            # Migrate any legacy POTENTIALLY_STALE rows already
+                            # sitting in `target.edges` before checking `edge_log`.
+                            target.ensure_edge_log()
+                            if target.get_edge_log(
+                                e.src, e.dst, e.type, include_onboard=True
+                            ) is not None:
+                                continue
+                            if target.record_edge_log(
+                                e.src,
+                                e.dst,
+                                e.type,
+                                weight=e.weight,
+                                anchor_text=e.anchor_text,
+                                writer=e.writer,
+                                applied=False,
+                            ):
+                                inserted_edges += 1
+                            continue
                         if target.get_edge(e.src, e.dst, e.type) is not None:
                             continue
                         if target.insert_edge(e):

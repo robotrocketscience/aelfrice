@@ -218,6 +218,20 @@ def _collect_edges(
                 edge_type=e.type,
                 color=color,
             ))
+        if edge_types_filter is None or EDGE_POTENTIALLY_STALE in edge_types_filter:
+            for log_entry in store.edge_log_from(src_id, type_=EDGE_POTENTIALLY_STALE):
+                if log_entry.dst not in node_ids:
+                    continue
+                key = (log_entry.src, log_entry.dst, log_entry.type)
+                if key in seen:
+                    continue
+                seen.add(key)
+                rows.append(GraphEdge(
+                    src=log_entry.src,
+                    dst=log_entry.dst,
+                    edge_type=log_entry.type,
+                    color=EDGE_DOT_COLOR.get(log_entry.type, ""),
+                ))
     rows.sort(key=lambda r: (r.src, r.dst, r.edge_type))
     return rows
 
@@ -294,7 +308,7 @@ def export_graph_json(
     *,
     edge_types_filter: frozenset[str] | None = None,
     preview_chars: int = DEFAULT_PREVIEW_CHARS,
-) -> dict:
+) -> dict[str, list[dict[str, object]]]:
     """Emit a renderer-agnostic ``{nodes, edges}`` dict.
 
     Shape:
@@ -309,10 +323,10 @@ def export_graph_json(
         return {"nodes": [], "edges": []}
     nodes = _build_nodes(seeds, hops, preview_chars)
     edges = _collect_edges(nodes, store, edge_types_filter)
-    json_nodes: list[dict] = []
+    json_nodes: list[dict[str, object]] = []
     for nid in sorted(nodes.keys()):
         n = nodes[nid]
-        row: dict = {
+        row: dict[str, object] = {
             "id": n.id,
             "label": n.label,
             "locked": n.locked,
@@ -321,16 +335,16 @@ def export_graph_json(
         if n.color:
             row["color"] = n.color
         json_nodes.append(row)
-    json_edges: list[dict] = []
+    json_edges: list[dict[str, object]] = []
     for e in edges:
-        row = {
+        edge_row: dict[str, object] = {
             "src": e.src,
             "dst": e.dst,
             "type": e.edge_type,
         }
         if e.color:
-            row["color"] = e.color
-        json_edges.append(row)
+            edge_row["color"] = e.color
+        json_edges.append(edge_row)
     return {"nodes": json_nodes, "edges": json_edges}
 
 

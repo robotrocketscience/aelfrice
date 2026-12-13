@@ -182,6 +182,12 @@ class PlantedStore:
 
     def edge(self, src: str, dst: str, type: str, weight: float = 1.0,
              anchor_text: str | None = None) -> Any:
+        from aelfrice.models import EDGE_POTENTIALLY_STALE
+
+        if type == EDGE_POTENTIALLY_STALE:
+            return self.open().record_edge_log(
+                src, dst, type, weight=weight, anchor_text=anchor_text,
+            )
         return self.open().insert_edge(Edge(src, dst, type, weight, anchor_text))
 
     def commit_rows(self, subject: str, relation: str, obj: str, anchor_text: str, *,

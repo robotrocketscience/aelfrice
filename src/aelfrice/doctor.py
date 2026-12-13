@@ -36,6 +36,8 @@ import re
 import shutil
 import sqlite3
 import time
+from collections import Counter
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -52,7 +54,7 @@ from aelfrice.setup import (
 
 if TYPE_CHECKING:
     from aelfrice.lock_gaps import LockGapReport
-    from aelfrice.models import Belief
+    from aelfrice.models import Belief, EdgeTypeDeclaration
     from aelfrice.store import MemoryStore
 
 
@@ -582,6 +584,192 @@ def diagnose_supersession(store_path: str) -> SupersessionStats | None:
     )
 
 
+EDGE_DECLARATION_VIOLATIONS_SHOWN: Final[int] = 20
+
+
+@dataclass(frozen=True)
+class EdgeDeclarationViolation:
+    """One stored edge breaking its type's declaration (#2026)."""
+
+    src: str
+    dst: str
+    edge_type: str
+    reasons: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class EdgeDeclarationStats:
+    """Counts of stored edges breaking their type's declaration (#2026)."""
+
+    total: int
+    total_edges: int
+    by_type: tuple[tuple[str, int], ...] = ()
+    violations: tuple[EdgeDeclarationViolation, ...] = ()
+
+
+def _cycle_edges(pairs: Sequence[tuple[str, str]]) -> set[tuple[str, str]]:
+    """Return edges (src, dst) with src != dst that lie on a directed cycle."""
+    adj: dict[str, list[str]] = {}
+    rev: dict[str, list[str]] = {}
+    vertices: set[str] = set()
+    for src, dst in pairs:
+        vertices.add(src)
+        vertices.add(dst)
+        adj.setdefault(src, []).append(dst)
+        rev.setdefault(dst, []).append(src)
+
+    white, gray, black = 0, 1, 2
+    color: dict[str, int] = {}
+    order: list[str] = []
+    for start in sorted(vertices):
+        if color.get(start, white) != white:
+            continue
+        color[start] = gray
+        dfs_stack: list[tuple[str, Iterator[str]]] = [(start, iter(adj.get(start, ())))]
+        while dfs_stack:
+            node, children = dfs_stack[-1]
+            try:
+                nxt = next(children)
+            except StopIteration:
+                dfs_stack.pop()
+                color[node] = black
+                order.append(node)
+            else:
+                if color.get(nxt, white) == white:
+                    color[nxt] = gray
+                    dfs_stack.append((nxt, iter(adj.get(nxt, ()))))
+
+    visited_rev: set[str] = set()
+    scc_id: dict[str, int] = {}
+    comp = 0
+    for start in reversed(order):
+        if start in visited_rev:
+            continue
+        stack2 = [start]
+        visited_rev.add(start)
+        while stack2:
+            node = stack2.pop()
+            scc_id[node] = comp
+            for prev in rev.get(node, ()):
+                if prev not in visited_rev:
+                    visited_rev.add(prev)
+                    stack2.append(prev)
+        comp += 1
+
+    return {
+        (src, dst)
+        for src, dst in pairs
+        if src != dst and scc_id.get(src) == scc_id.get(dst)
+    }
+
+
+def find_edge_declaration_violations(
+    belief_types: Mapping[str, str],
+    edges: Sequence[tuple[str, str, str]],
+    declarations: Mapping[str, EdgeTypeDeclaration] | None = None,
+) -> EdgeDeclarationStats:
+    """Check each edge against its type's endpoint and graph declarations (#2026)."""
+    if declarations is None:
+        from aelfrice.models import EDGE_TYPE_DECLARATIONS  # noqa: PLC0415
+
+        decls: Mapping[str, EdgeTypeDeclaration] = EDGE_TYPE_DECLARATIONS
+    else:
+        decls = declarations
+
+    by_kind: dict[str, list[tuple[str, str]]] = {}
+    for src, dst, etype in edges:
+        by_kind.setdefault(etype, []).append((src, dst))
+
+    violations: list[EdgeDeclarationViolation] = []
+    counts: dict[str, int] = {}
+    for etype in sorted(by_kind):
+        pairs = sorted(by_kind[etype])
+        decl = decls.get(etype)
+        if decl is None:
+            for src, dst in pairs:
+                counts[etype] = counts.get(etype, 0) + 1
+                violations.append(
+                    EdgeDeclarationViolation(
+                        src=src,
+                        dst=dst,
+                        edge_type=etype,
+                        reasons=(f"undeclared edge type {etype!r}",),
+                    )
+                )
+            continue
+        pair_set = set(pairs)
+        out_degree: Counter[str] = (
+            Counter(src for src, _ in pairs) if decl.functional else Counter()
+        )
+        cycle_edge_set: set[tuple[str, str]] = (
+            _cycle_edges(pairs) if decl.acyclic else set()
+        )
+
+        for src, dst in pairs:
+            reasons: list[str] = []
+            if src in belief_types and belief_types[src] not in decl.src_types:
+                reasons.append(f"disallowed src type {belief_types[src]!r}")
+            if dst in belief_types and belief_types[dst] not in decl.dst_types:
+                reasons.append(f"disallowed dst type {belief_types[dst]!r}")
+            if decl.irreflexive and src == dst:
+                reasons.append("self-loop (violates irreflexive)")
+            if decl.symmetric and src > dst:
+                reasons.append("higher id first (violates symmetric canonical order)")
+            if decl.asymmetric and src != dst and (dst, src) in pair_set:
+                reasons.append("reverse edge exists (violates asymmetric)")
+            if decl.functional and out_degree.get(src, 0) > 1:
+                reasons.append(
+                    f"multiple outgoing edges from {src} (violates functional)"
+                )
+            if decl.acyclic and (src, dst) in cycle_edge_set:
+                reasons.append("part of directed cycle (violates acyclic)")
+            if reasons:
+                counts[etype] = counts.get(etype, 0) + 1
+                violations.append(
+                    EdgeDeclarationViolation(
+                        src=src,
+                        dst=dst,
+                        edge_type=etype,
+                        reasons=tuple(reasons),
+                    )
+                )
+
+    by_type = tuple(sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])))
+    return EdgeDeclarationStats(
+        total=len(violations),
+        total_edges=len(edges),
+        by_type=by_type,
+        violations=tuple(violations),
+    )
+
+
+def diagnose_edge_declarations(store_path: str) -> EdgeDeclarationStats | None:
+    """Return edge-declaration check counts for `store_path`, or None (#2026).
+
+    Read-only, via a plain sqlite connection so opening a store never
+    runs migrations. Fail-soft on missing files, `:memory:`, or sqlite
+    errors.
+    """
+    if store_path == ":memory:" or not Path(store_path).exists():
+        return None
+    from aelfrice.store import read_only_uri  # noqa: PLC0415
+
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = sqlite3.connect(read_only_uri(store_path), uri=True)
+        belief_rows = conn.execute("SELECT id, type FROM beliefs").fetchall()
+        edge_rows = conn.execute("SELECT src, dst, type FROM edges").fetchall()
+    except sqlite3.Error:
+        return None
+    finally:
+        if conn is not None:
+            conn.close()
+
+    belief_types = {str(bid): str(btype) for bid, btype in belief_rows}
+    edges = [(str(src), str(dst), str(etype)) for src, dst, etype in edge_rows]
+    return find_edge_declaration_violations(belief_types, edges)
+
+
 @dataclass(frozen=True)
 class IngestRuleSetStats:
     """How many `ingest_log` rows carry the current rule-set digest (#1658).
@@ -947,6 +1135,9 @@ class DoctorReport:
     # locked beliefs reached by live unlocked beliefs). Informational: never
     # changes exit code.
     supersession: SupersessionStats | None = None
+    # #2026: stored edges breaking their type's endpoint or graph-characteristic
+    # declaration. Informational: never changes exit code.
+    edge_declarations: EdgeDeclarationStats | None = None
     # #1658: ingest_log rows by rule-set digest. None when no store path
     # was supplied or the store could not be read.
     ingest_rule_set: IngestRuleSetStats | None = None
@@ -1193,6 +1384,8 @@ def diagnose(
         report.dangling_edges = diagnose_dangling_edges(store_path)
         # #2050: supersession graph counts, same read-only handle policy.
         report.supersession = diagnose_supersession(store_path)
+        # #2026: edge declaration checks, same read-only handle policy.
+        report.edge_declarations = diagnose_edge_declarations(store_path)
         # #1658: rule-set digest coverage, same read-only handle policy.
         report.ingest_rule_set = diagnose_ingest_rule_set(store_path)
         # #1650: logged reworded support, read-only, shown when the log is on.
@@ -2292,6 +2485,8 @@ def format_report(report: DoctorReport) -> str:
         _format_dangling_edges_section(report, lines)
         # #2050: store-derived, independent of settings.json.
         _format_supersession_section(report, lines)
+        # #2026: store-derived, independent of settings.json.
+        _format_edge_declarations_section(report, lines)
         # #1658: store-derived, independent of settings.json.
         _format_ingest_rule_set_section(report, lines)
         # #1650: store-derived, independent of settings.json.
@@ -2387,6 +2582,7 @@ def format_report(report: DoctorReport) -> str:
     _format_failed_migrations_section(report, lines)
     _format_dangling_edges_section(report, lines)
     _format_supersession_section(report, lines)
+    _format_edge_declarations_section(report, lines)
     _format_ingest_rule_set_section(report, lines)
     _format_reworded_support_section(report, lines)
     _format_hrr_section(report, lines)
@@ -3290,6 +3486,39 @@ def _format_supersession_section(
         "  locked beliefs reached by a live unlocked belief: "
         f"{st.locked_reached_by_unlocked}"
     )
+
+
+def _format_edge_declarations_section(
+    report: DoctorReport, lines: list[str],
+) -> None:
+    """Append the edge-declaration check block to `lines` (#2026).
+
+    Informational, never a failure: never changes `aelf doctor`'s exit
+    code. Rendered whenever the store could be read, including at zero.
+    """
+    st = report.edge_declarations
+    if st is None:
+        return
+    lines.append("")
+    lines.append("edge declarations:")
+    if st.total == 0:
+        lines.append(
+            f"  none of {st.total_edges} edge(s) break their declaration"
+        )
+        return
+    lines.append(
+        f"  {st.total} of {st.total_edges} edge(s) break their declaration:"
+    )
+    for edge_type, n in st.by_type:
+        lines.append(f"    {edge_type}: {n}")
+    shown = st.violations[:EDGE_DECLARATION_VIOLATIONS_SHOWN]
+    for v in shown:
+        lines.append(
+            f"      {v.edge_type} {v.src} -> {v.dst} ({'; '.join(v.reasons)})"
+        )
+    remainder = len(st.violations) - len(shown)
+    if remainder > 0:
+        lines.append(f"      ... and {remainder} more edge(s)")
 
 
 def _format_ingest_rule_set_section(

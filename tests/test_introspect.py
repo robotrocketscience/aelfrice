@@ -236,8 +236,8 @@ def test_status_stale_on_incoming_potentially_stale() -> None:
     try:
         s.insert_belief(_mk("a"))
         s.insert_belief(_mk("marker"))
-        s.insert_edge(
-            Edge(src="marker", dst="a", type=EDGE_POTENTIALLY_STALE, weight=0.0)
+        s.record_edge_log(
+            "marker", "a", EDGE_POTENTIALLY_STALE, weight=0.0
         )
         report = build_report(s)
     finally:

@@ -110,21 +110,27 @@ def apply_edge_type_rerank(
     # and a mixed walk is rare enough that paying the full loop for it is
     # the right trade.
     if all(hop.owning_scope is None for hop in hops) and not any(
-        store.has_edge_type(t) for t in cfg
+        (store.has_edge_log_type(t) if t == EDGE_POTENTIALLY_STALE else store.has_edge_type(t))
+        for t in cfg
     ):
         return sorted(hops, key=lambda h: (-h.score, h.belief.id))
+    non_log_keys = cfg.keys() - {EDGE_POTENTIALLY_STALE}
     rescored: list[ScoredHop] = []
     for hop in hops:
-        # Scope-aware read (#1207). This module predates federation
-        # (#690) and read `edges_to` unconditionally, which is local.
-        # A hop the walk stepped into a peer for carries that peer in
-        # `owning_scope`, and its marker edges live in the peer's DB —
-        # so the local read finds nothing and a stale belief in a peer
-        # store is silently never demoted. `edges_to_in_scope`
-        # delegates to `edges_to` when the scope is None, so the
-        # non-federated path is byte-identical.
-        incoming = store.edges_to_in_scope(hop.belief.id, hop.owning_scope)
-        firing = {e.type for e in incoming if e.type in cfg}
+        # Scope-aware read (#1207, #2027). POTENTIALLY_STALE lives in
+        # `edge_log` rather than `edges`, so read `edge_log_to_in_scope`
+        # for it and `edges_to_in_scope` for any structural edge type
+        # keyed in `cfg`.
+        firing: set[str] = set()
+        if EDGE_POTENTIALLY_STALE in cfg and store.edge_log_to_in_scope(
+            hop.belief.id, hop.owning_scope, type_=EDGE_POTENTIALLY_STALE,
+        ):
+            firing.add(EDGE_POTENTIALLY_STALE)
+        if non_log_keys:
+            incoming = store.edges_to_in_scope(hop.belief.id, hop.owning_scope)
+            for e in incoming:
+                if e.type in non_log_keys:
+                    firing.add(e.type)
         new_score = hop.score
         # `sorted` is load-bearing, not cosmetic (#1375). `firing` is a
         # `set[str]`, whose iteration order depends on the per-process

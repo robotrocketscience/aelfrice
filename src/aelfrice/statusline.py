@@ -179,22 +179,46 @@ def _count_badges(
                     "AND lock_level = 'none'"
                 ).fetchone()[0]
             dst_active = "dst.valid_to IS NULL" if "valid_to" in belief_cols else "1=1"
+            has_edge_log = (
+                conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'edge_log'"
+                ).fetchone()
+                is not None
+            )
+            stale_selects: list[str] = []
+            stale_params: list[object] = []
+            if has_edge_log:
+                log_cols = {row[1] for row in conn.execute("PRAGMA table_info(edge_log)")}
+                if "writer" in log_cols:
+                    stale_selects.append(
+                        "SELECT src, dst FROM edge_log WHERE type = ? AND writer IS NOT ?"
+                    )
+                    stale_params.extend((EDGE_POTENTIALLY_STALE, EDGE_WRITER_ONBOARD))
+                else:
+                    stale_selects.append(
+                        "SELECT src, dst FROM edge_log WHERE type = ?"
+                    )
+                    stale_params.append(EDGE_POTENTIALLY_STALE)
+            # Also include any unmigrated legacy POTENTIALLY_STALE rows in `edges`
+            # (deduped by (src, dst) via UNION) so stale counts never drop mid-upgrade.
             if "writer" in edge_cols:
-                stale = conn.execute(
-                    "SELECT COUNT(DISTINCT e.dst) "
-                    "FROM edges e "
-                    "JOIN beliefs dst ON dst.id = e.dst "
-                    f"WHERE e.type = ? AND {dst_active} AND e.writer IS NOT ?",
-                    (EDGE_POTENTIALLY_STALE, EDGE_WRITER_ONBOARD),
-                ).fetchone()[0]
+                stale_selects.append(
+                    "SELECT src, dst FROM edges WHERE type = ? AND writer IS NOT ?"
+                )
+                stale_params.extend((EDGE_POTENTIALLY_STALE, EDGE_WRITER_ONBOARD))
             else:
-                stale = conn.execute(
-                    "SELECT COUNT(DISTINCT e.dst) "
-                    "FROM edges e "
-                    "JOIN beliefs dst ON dst.id = e.dst "
-                    f"WHERE e.type = ? AND {dst_active}",
-                    (EDGE_POTENTIALLY_STALE,),
-                ).fetchone()[0]
+                stale_selects.append(
+                    "SELECT src, dst FROM edges WHERE type = ?"
+                )
+                stale_params.append(EDGE_POTENTIALLY_STALE)
+            stale_union = " UNION ".join(stale_selects)
+            stale = conn.execute(
+                "SELECT COUNT(DISTINCT u.dst) "
+                f"FROM ({stale_union}) u "
+                "JOIN beliefs dst ON dst.id = u.dst "
+                f"WHERE {dst_active}",
+                stale_params,
+            ).fetchone()[0]
         finally:
             conn.close()
     except (sqlite3.Error, OSError, ImportError):

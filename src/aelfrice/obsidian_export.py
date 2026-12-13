@@ -372,7 +372,17 @@ def write_vault(
     # Sort by id ASC so write order is deterministic; matters for
     # filesystems that surface inode creation order via readdir().
     for belief in sorted(beliefs, key=lambda b: b.id):
-        edges_out = store.edges_from(belief.id)
+        edges_out = store.edges_from(belief.id) + [
+            Edge(
+                src=entry.src,
+                dst=entry.dst,
+                type=entry.type,
+                weight=entry.weight,
+                anchor_text=entry.anchor_text,
+                writer=entry.writer,
+            )
+            for entry in store.edge_log_from(belief.id, type_=EDGE_POTENTIALLY_STALE)
+        ]
         note = render_note(belief, edges_out)
         (target / note_filename(belief)).write_text(note, encoding="utf-8")
 

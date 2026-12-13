@@ -131,7 +131,13 @@ def compute_features(store: MemoryStore) -> HealthFeatures:
     surface `insufficient_data`.
     """
     n_beliefs = store.count_beliefs()
-    edges_by_type = _zero_padded_edge_counts(store.count_edges_by_type())
+    raw_edge_counts = store.count_edges_by_type()
+    legacy_stale_in_edges = raw_edge_counts.get(EDGE_POTENTIALLY_STALE, 0)
+    stale_counts = store.count_edge_log_by_type(EDGE_POTENTIALLY_STALE)
+    merged_stale = stale_counts.get(EDGE_POTENTIALLY_STALE, 0)
+    if merged_stale > 0:
+        raw_edge_counts[EDGE_POTENTIALLY_STALE] = merged_stale
+    edges_by_type = _zero_padded_edge_counts(raw_edge_counts)
     if n_beliefs == 0:
         return HealthFeatures(
             n_beliefs=0,
@@ -147,7 +153,7 @@ def compute_features(store: MemoryStore) -> HealthFeatures:
     confidences = sorted(_confidence(a, b) for a, b in pairs)
     masses = [a + b for a, b in pairs]
 
-    n_edges = store.count_edges()
+    n_edges = store.count_edges() - legacy_stale_in_edges + merged_stale
     n_locked = store.count_locked()
 
     return HealthFeatures(

@@ -90,8 +90,8 @@ def test_a_stale_belief_is_demoted_through_expand_bfs(
         "below is indistinguishable from the paths differing"
     )
 
-    store.insert_edge(
-        Edge(src=_SEED, dst=_STALE, type=EDGE_POTENTIALLY_STALE, weight=1.0)
+    store.record_edge_log(
+        _SEED, _STALE, EDGE_POTENTIALLY_STALE, weight=1.0
     )
     after = _walk(store)
 
@@ -122,8 +122,8 @@ def test_demotion_reorders_the_returned_list(store: MemoryStore) -> None:
         "is not attributable to the demotion"
     )
 
-    store.insert_edge(
-        Edge(src=_SEED, dst=_STALE, type=EDGE_POTENTIALLY_STALE, weight=1.0)
+    store.record_edge_log(
+        _SEED, _STALE, EDGE_POTENTIALLY_STALE, weight=1.0
     )
     after = [h.belief.id for h in expand_bfs([seed], store)]
     assert after.index(_PLAIN) < after.index(_STALE)
@@ -162,8 +162,8 @@ def test_marker_edges_still_are_not_traversed(store: MemoryStore) -> None:
     """
     orphan = "B" + "9" * 15
     store.insert_belief(_mk(orphan))
-    store.insert_edge(
-        Edge(src=_SEED, dst=orphan, type=EDGE_POTENTIALLY_STALE, weight=1.0)
+    store.record_edge_log(
+        _SEED, orphan, EDGE_POTENTIALLY_STALE, weight=1.0
     )
     assert orphan not in _walk(store)
 
@@ -175,8 +175,8 @@ def test_the_hop_survives_the_pass_intact(store: MemoryStore) -> None:
     `belief_id_trail` and `owning_scope`. That was harmless while
     nothing called it; wiring it makes any recurrence a live defect.
     """
-    store.insert_edge(
-        Edge(src=_SEED, dst=_STALE, type=EDGE_POTENTIALLY_STALE, weight=1.0)
+    store.record_edge_log(
+        _SEED, _STALE, EDGE_POTENTIALLY_STALE, weight=1.0
     )
     seed = store.get_belief(_SEED)
     assert seed is not None
@@ -199,8 +199,8 @@ def test_rerank_false_returns_the_raw_expansion(store: MemoryStore) -> None:
     `rerank=False` is that control arm. It is not a production lane
     flag; `test_no_src_caller_disables_the_rerank` pins that.
     """
-    store.insert_edge(
-        Edge(src=_SEED, dst=_STALE, type=EDGE_POTENTIALLY_STALE, weight=1.0)
+    store.record_edge_log(
+        _SEED, _STALE, EDGE_POTENTIALLY_STALE, weight=1.0
     )
     seed = store.get_belief(_SEED)
     assert seed is not None
@@ -271,11 +271,11 @@ def test_no_marker_edges_anywhere_skips_the_per_hop_queries(
     assert hops, "fixture must produce hops, or zero calls is trivially true"
 
     calls: list[str] = []
-    original = MemoryStore.edges_to_in_scope
+    original = MemoryStore.edge_log_to_in_scope
     monkeypatch.setattr(
-        MemoryStore, "edges_to_in_scope",
-        lambda self, dst, scope: (
-            calls.append(dst), original(self, dst, scope)
+        MemoryStore, "edge_log_to_in_scope",
+        lambda self, dst, scope, *, type_=None: (
+            calls.append(dst), original(self, dst, scope, type_=type_)
         )[1],
     )
     apply_edge_type_rerank(hops, store)
@@ -292,18 +292,18 @@ def test_the_per_hop_queries_do_run_when_a_marker_exists(
     """
     from aelfrice.edge_rerank import apply_edge_type_rerank
 
-    store.insert_edge(
-        Edge(src=_SEED, dst=_STALE, type=EDGE_POTENTIALLY_STALE, weight=1.0)
+    store.record_edge_log(
+        _SEED, _STALE, EDGE_POTENTIALLY_STALE, weight=1.0
     )
     hops = expand_bfs(
         [_require(store.get_belief(_SEED))], store, rerank=False,
     )
     calls: list[str] = []
-    original = MemoryStore.edges_to_in_scope
+    original = MemoryStore.edge_log_to_in_scope
     monkeypatch.setattr(
-        MemoryStore, "edges_to_in_scope",
-        lambda self, dst, scope: (
-            calls.append(dst), original(self, dst, scope)
+        MemoryStore, "edge_log_to_in_scope",
+        lambda self, dst, scope, *, type_=None: (
+            calls.append(dst), original(self, dst, scope, type_=type_)
         )[1],
     )
     apply_edge_type_rerank(hops, store)
@@ -315,8 +315,8 @@ def test_the_fast_path_does_not_fire_once_a_marker_exists(
 ) -> None:
     """Negative control: the skip above must be the empty-table case,
     not the pass being switched off."""
-    store.insert_edge(
-        Edge(src=_SEED, dst=_STALE, type=EDGE_POTENTIALLY_STALE, weight=1.0)
+    store.record_edge_log(
+        _SEED, _STALE, EDGE_POTENTIALLY_STALE, weight=1.0
     )
     assert _walk(store)[_STALE] == pytest.approx(0.60 * DEFAULT_STALE_PENALTY)
 
@@ -330,11 +330,8 @@ def _peer_store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     peer = MemoryStore(str(peer_path))
     try:
         peer.insert_belief(_mk(_STALE))
-        peer.insert_edge(
-            Edge(
-                src=_SEED, dst=_STALE,
-                type=EDGE_POTENTIALLY_STALE, weight=1.0,
-            )
+        peer.record_edge_log(
+            _SEED, _STALE, EDGE_POTENTIALLY_STALE, weight=1.0,
         )
     finally:
         peer.close()
@@ -363,8 +360,8 @@ def test_a_marker_edge_in_a_peer_store_demotes(
     s = MemoryStore(str(tmp_path / "local.db"))
     try:
         s.insert_belief(_mk(_STALE))
-        assert s.edges_to(_STALE) == [], "the local store holds no marker edge"
-        peer_edges = s.edges_to_in_scope(_STALE, "peerA")
+        assert s.edge_log_to(_STALE) == [], "the local store holds no marker edge"
+        peer_edges = s.edge_log_to_in_scope(_STALE, "peerA")
         assert [e.type for e in peer_edges] == [EDGE_POTENTIALLY_STALE]
     finally:
         s.close()
@@ -388,7 +385,7 @@ def test_the_fast_path_does_not_swallow_a_federated_hop(
     s = MemoryStore(str(tmp_path / "local3.db"))
     try:
         s.insert_belief(_mk(_STALE))
-        assert not s.has_edge_type(EDGE_POTENTIALLY_STALE), (
+        assert not s.has_edge_log_type(EDGE_POTENTIALLY_STALE), (
             "the local store must hold no marker edge, or the fast path "
             "is not the thing under test"
         )
@@ -409,7 +406,7 @@ def test_local_read_would_miss_the_peer_marker(
 ) -> None:
     """Negative control for the test above.
 
-    If `edges_to` and `edges_to_in_scope` returned the same rows here,
+    If `edge_log_to` and `edge_log_to_in_scope` returned the same rows here,
     the scope-aware read would be untested — the assertion would pass
     on the local call too.
     """
@@ -417,6 +414,6 @@ def test_local_read_would_miss_the_peer_marker(
     s = MemoryStore(str(tmp_path / "local2.db"))
     try:
         s.insert_belief(_mk(_STALE))
-        assert s.edges_to(_STALE) != s.edges_to_in_scope(_STALE, "peerA")
+        assert s.edge_log_to(_STALE) != s.edge_log_to_in_scope(_STALE, "peerA")
     finally:
         s.close()

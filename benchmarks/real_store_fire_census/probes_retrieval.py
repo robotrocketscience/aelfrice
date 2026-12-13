@@ -700,13 +700,22 @@ def p_a254(ctx: cc.Ctx) -> Result:
                       "SELECT COUNT(*) FROM edges WHERE edge_type = ?", (POTENTIALLY_STALE,))
         return cc.silent(0, {"stale_edges": n, "legacy_schema": 1},
                          "pre-aelfrice edges schema; BFS cannot read it")
-    stale = ctx.count("SELECT COUNT(*) FROM edges WHERE type = ?", (POTENTIALLY_STALE,))
-    live = 0
-    if ctx.table_exists("beliefs"):
-        vt = "AND b.valid_to IS NULL" if ctx.column_exists("beliefs", "valid_to") else ""
-        live = ctx.count(
-            "SELECT COUNT(DISTINCT e.dst) FROM edges e JOIN beliefs b ON b.id = e.dst "
-            f"WHERE e.type = ? {vt}", (POTENTIALLY_STALE,))
+    if ctx.table_exists("edge_log"):
+        stale = ctx.count("SELECT COUNT(*) FROM edge_log WHERE type = ?", (POTENTIALLY_STALE,))
+        live = 0
+        if ctx.table_exists("beliefs"):
+            vt = "AND b.valid_to IS NULL" if ctx.column_exists("beliefs", "valid_to") else ""
+            live = ctx.count(
+                "SELECT COUNT(DISTINCT e.dst) FROM edge_log e JOIN beliefs b ON b.id = e.dst "
+                f"WHERE e.type = ? {vt}", (POTENTIALLY_STALE,))
+    else:
+        stale = ctx.count("SELECT COUNT(*) FROM edges WHERE type = ?", (POTENTIALLY_STALE,))
+        live = 0
+        if ctx.table_exists("beliefs"):
+            vt = "AND b.valid_to IS NULL" if ctx.column_exists("beliefs", "valid_to") else ""
+            live = ctx.count(
+                "SELECT COUNT(DISTINCT e.dst) FROM edges e JOIN beliefs b ON b.id = e.dst "
+                f"WHERE e.type = ? {vt}", (POTENTIALLY_STALE,))
     after = _count_if(ctx, "beliefs", "created_at",
                       "SELECT COUNT(*) FROM beliefs WHERE created_at >= ?", (STALE_RERANK_SHIP,))
     skip = sum(1 for row in _audit_rows(ctx)

@@ -1,0 +1,10 @@
+### Added
+
+- **Declare edge endpoint and graph invariants in `aelf doctor` and record unproven `CITES` and `POTENTIALLY_STALE` relations in `edge_log` ([#2026](https://github.com/robotrocketscience/aelfrice/issues/2026), [#2027](https://github.com/robotrocketscience/aelfrice/issues/2027)).**
+
+  Aelfrice declares allowed `src` and `dst` belief types and graph characteristics (`symmetric`, `asymmetric`, `irreflexive`, `functional`, `acyclic`) for every edge type in `models.EDGE_TYPES` with an import-time totality check, and `aelf doctor` reports edges that break their declaration with per-type counts without changing its exit code ([#2026](https://github.com/robotrocketscience/aelfrice/issues/2026)). Aelfrice adds an `edge_log` table with `applied` defaulting to `0`, records `CITES` candidates deterministically at ingest when an active non-phantom belief names another active non-phantom belief's 16-hex id as a whole token without writing `CITES` edges, and moves `POTENTIALLY_STALE` out of `edges` into `edge_log` while keeping `edge_rerank`, `statusline`, `introspect`, `health`, and graph/Obsidian exports reading the log ([#2027](https://github.com/robotrocketscience/aelfrice/issues/2027)).
+
+  - On by default: yes (`EDGE_TYPE_DECLARATIONS` totality guard, `aelf doctor` edge-declaration reporting, and deterministic `CITES` log recording on ingest; `aelf doctor --detect-stale` remains opt-in and records `POTENTIALLY_STALE` in `edge_log`).
+  - Reached from the hook path: yes (`expand_bfs` / `edge_rerank` and `statusline` read `POTENTIALLY_STALE` from `edge_log`; `CITES` logging runs during ingest derivation).
+  - Measured on: `tests/test_edge_declarations_and_log_2026_2027.py` and existing `edge_rerank`, `introspect`, `statusline`, `health`, and `relationship_detector` suites on `archon-ts`.
+  - Precision: deterministic exact-rule matching (whole-token 16-hex id lookup for `CITES`; graph-invariant checks for edge declarations); `CITES` remains log-only (`applied = 0`) pending a precision gate.

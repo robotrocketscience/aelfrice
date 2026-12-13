@@ -83,8 +83,8 @@ def _register_peer(
     peer = MemoryStore(str(peer_path))
     try:
         peer.insert_belief(_mk(dst))
-        peer.insert_edge(
-            Edge(src="SRC", dst=dst, type=EDGE_POTENTIALLY_STALE, weight=1.0)
+        peer.record_edge_log(
+            "SRC", dst, EDGE_POTENTIALLY_STALE, weight=1.0
         )
     finally:
         peer.close()
@@ -117,8 +117,8 @@ def test_empty_penalty_config_is_identity_resort(store: MemoryStore) -> None:
 def test_default_demotes_potentially_stale(store: MemoryStore) -> None:
     """A belief with one POTENTIALLY_STALE incoming edge is demoted
     by DEFAULT_STALE_PENALTY (0.5)."""
-    store.insert_edge(
-        Edge(src="SRC", dst="STALE", type=EDGE_POTENTIALLY_STALE, weight=1.0)
+    store.record_edge_log(
+        "SRC", "STALE", EDGE_POTENTIALLY_STALE, weight=1.0
     )
     hops = [
         _hop(store, "STALE", 0.8),
@@ -134,11 +134,11 @@ def test_default_demotes_potentially_stale(store: MemoryStore) -> None:
 def test_multiple_same_type_edges_fire_once(store: MemoryStore) -> None:
     """Two POTENTIALLY_STALE edges to the same dst apply ONE penalty
     factor, not two — the trigger is presence, not count."""
-    store.insert_edge(
-        Edge(src="A", dst="STALE", type=EDGE_POTENTIALLY_STALE, weight=1.0)
+    store.record_edge_log(
+        "A", "STALE", EDGE_POTENTIALLY_STALE, weight=1.0
     )
-    store.insert_edge(
-        Edge(src="B", dst="STALE", type=EDGE_POTENTIALLY_STALE, weight=1.0)
+    store.record_edge_log(
+        "B", "STALE", EDGE_POTENTIALLY_STALE, weight=1.0
     )
     hops = [_hop(store, "STALE", 0.8)]
     result = apply_edge_type_rerank(hops, store)
@@ -150,8 +150,8 @@ def test_multiple_distinct_edge_types_compose_multiplicatively(
 ) -> None:
     """Two distinct penalty-keyed edge types compose as the product
     of their penalty factors."""
-    store.insert_edge(
-        Edge(src="X", dst="DOUBLE", type=EDGE_POTENTIALLY_STALE, weight=1.0)
+    store.record_edge_log(
+        "X", "DOUBLE", EDGE_POTENTIALLY_STALE, weight=1.0
     )
     store.insert_edge(
         Edge(src="Y", dst="DOUBLE", type=EDGE_CONTRADICTS, weight=1.0)
@@ -180,8 +180,8 @@ def test_tiebreak_sort_by_belief_id_ascending(store: MemoryStore) -> None:
 
 def test_custom_penalty_overrides_default(store: MemoryStore) -> None:
     """Caller-supplied penalty overrides the module default."""
-    store.insert_edge(
-        Edge(src="X", dst="STALE", type=EDGE_POTENTIALLY_STALE, weight=1.0)
+    store.record_edge_log(
+        "X", "STALE", EDGE_POTENTIALLY_STALE, weight=1.0
     )
     hops = [_hop(store, "STALE", 0.8)]
     result = apply_edge_type_rerank(
@@ -193,8 +193,8 @@ def test_custom_penalty_overrides_default(store: MemoryStore) -> None:
 def test_zero_penalty_zeros_score(store: MemoryStore) -> None:
     """A 0.0 penalty zeroes the score; the belief survives in the
     output but ranks last (or ties with other zeroes by id)."""
-    store.insert_edge(
-        Edge(src="X", dst="STALE", type=EDGE_POTENTIALLY_STALE, weight=1.0)
+    store.record_edge_log(
+        "X", "STALE", EDGE_POTENTIALLY_STALE, weight=1.0
     )
     hops = [
         _hop(store, "STALE", 0.8),
@@ -223,8 +223,8 @@ def test_default_config_pins_potentially_stale_only() -> None:
 def test_determinism_byte_identical_repeat(store: MemoryStore) -> None:
     """Two passes over the same store with the same hops produce
     byte-identical output."""
-    store.insert_edge(
-        Edge(src="X", dst="STALE", type=EDGE_POTENTIALLY_STALE, weight=1.0)
+    store.record_edge_log(
+        "X", "STALE", EDGE_POTENTIALLY_STALE, weight=1.0
     )
     hops = [
         _hop(store, "STALE", 0.8),

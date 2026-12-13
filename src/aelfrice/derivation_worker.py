@@ -44,6 +44,7 @@ import os
 from dataclasses import dataclass, field
 from typing import Final, cast
 
+from aelfrice.cites_log import extract_cites_target_ids, log_cites_candidates
 from aelfrice.derivation import (
     DerivationInput,
     META_PASTED,
@@ -456,6 +457,9 @@ def _write_derived_row(
             anchor_type=ANCHOR_INGEST,
             position_hint=position_hint,
         )
+
+    if extract_cites_target_ids(out.belief.content):
+        log_cites_candidates(store, actual_id, ts=inp.ts or None)
 
     store.update_ingest_derived_ids(
         log_id,

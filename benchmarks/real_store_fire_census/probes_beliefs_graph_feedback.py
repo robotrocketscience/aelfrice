@@ -468,7 +468,13 @@ def p_a024(ctx: Ctx) -> Result:
 
 @_store_probe
 def p_a025(ctx: Ctx) -> Result:
-    """POTENTIALLY_STALE edges. A store without edges.type cannot hold the trace."""
+    """POTENTIALLY_STALE markers (edge_log, or legacy edges table)."""
+    if ctx.table_exists("edge_log"):
+        n = ctx.count("SELECT COUNT(*) FROM edge_log WHERE type = 'POTENTIALLY_STALE'")
+        w1 = ctx.count(
+            "SELECT COUNT(*) FROM edge_log WHERE type = 'POTENTIALLY_STALE' AND weight = 1.0"
+        )
+        return cc.from_count(n, {"weight_1": w1})
     if not ctx.table_exists("edges"):
         return cc.silent(0, note="no edges table")
     if not ctx.column_exists("edges", "type"):
@@ -545,7 +551,11 @@ def p_a027(ctx: Ctx) -> Result:
         return cc.silent(0, note="edges has no anchor_text")
     det_where = "type = 'CONTRADICTS' AND anchor_text IS NULL AND src < dst AND weight = 1.0"
     det = _edges(ctx, det_where)
-    stale = _edges(ctx, "type = 'POTENTIALLY_STALE'")
+    stale = (
+        ctx.count("SELECT COUNT(*) FROM edge_log WHERE type = 'POTENTIALLY_STALE'")
+        if ctx.table_exists("edge_log")
+        else _edges(ctx, "type = 'POTENTIALLY_STALE'")
+    )
     max_deg, at_cap = ctx.counts(
         "SELECT COALESCE(MAX(n), 0), COALESCE(SUM(n >= 8), 0) FROM ("
         f"SELECT x, COUNT(*) n FROM (SELECT src x FROM edges WHERE {det_where} "

@@ -84,11 +84,13 @@ from aelfrice.db_paths import (
 )
 from aelfrice.migrate import copy_belief
 from aelfrice.models import (
+    EDGE_POTENTIALLY_STALE,
     EDGE_SUPERSEDES,
     EDGE_WRITER_ONBOARD,
     LOCK_USER,
     Belief,
     Edge,
+    EdgeLogEntry,
     SupportEvidence,
 )
 from aelfrice.store import (
@@ -135,6 +137,7 @@ COPIED_KINDS: Final[tuple[str, ...]] = (
     "feedback",
     "corroborations",
     "edges",
+    "edge_log",
     "support_evidence",
     "pair_labels",
 )
@@ -222,6 +225,7 @@ class _SourceRows:
     feedback: list[_FeedbackRow]
     corroborations: list[_CorroborationRow]
     edges: list[Edge]
+    edge_log: list[EdgeLogEntry]
     evidence: list[SupportEvidence]
     pair_labels: list[_PairLabelRow]
     superseders: dict[str, set[str]]
@@ -234,6 +238,7 @@ class _Plan:
     feedback: list[_FeedbackRow]
     corroborations: list[_CorroborationRow]
     edges: list[Edge]
+    edge_log: list[EdgeLogEntry]
     evidence: list[SupportEvidence]
     pair_labels: list[_PairLabelRow]
     skipped: dict[str, int]
@@ -245,6 +250,7 @@ class _Plan:
             "feedback": len(self.feedback),
             "corroborations": len(self.corroborations),
             "edges": len(self.edges),
+            "edge_log": len(self.edge_log),
             "support_evidence": len(self.evidence),
             "pair_labels": len(self.pair_labels),
         }
@@ -872,6 +878,35 @@ def _read_rows(conn: sqlite3.Connection, ids: set[str]) -> _SourceRows:
             (cand, cand),
         ).fetchall()
     ]
+    has_edge_log = (
+        conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'edge_log'"
+        ).fetchone()
+        is not None
+    )
+    if has_edge_log:
+        edge_log = [
+            EdgeLogEntry(
+                src=str(r[0]),
+                dst=str(r[1]),
+                type=str(r[2]),
+                weight=float(r[3]),
+                anchor_text=None if r[4] is None else str(r[4]),
+                writer=None if r[5] is None else str(r[5]),
+                applied=bool(r[6]),
+                created_at=str(r[7]),
+            )
+            for r in conn.execute(
+                "SELECT src, dst, type, weight, anchor_text, writer, applied, created_at "
+                "FROM edge_log "
+                "WHERE src IN (SELECT value FROM json_each(?)) "
+                "OR dst IN (SELECT value FROM json_each(?)) "
+                "ORDER BY src, dst, type",
+                (cand, cand),
+            ).fetchall()
+        ]
+    else:
+        edge_log = []
     evidence = [
         SupportEvidence(
             supporter_id=str(r[0]), target_id=str(r[1]), kind=str(r[2]),
@@ -922,8 +957,8 @@ def _read_rows(conn: sqlite3.Connection, ids: set[str]) -> _SourceRows:
         ):
             superseders.setdefault(e.dst, set()).add(e.src)
     return _SourceRows(
-        beliefs, documents, feedback, corroborations, edges, evidence,
-        pair_labels, superseders,
+        beliefs, documents, feedback, corroborations, edges, edge_log,
+        evidence, pair_labels, superseders,
     )
 
 
@@ -948,6 +983,8 @@ def _plan(
     endpoints = set(ids)
     for e in rows.edges:
         endpoints.update((e.src, e.dst))
+    for le in rows.edge_log:
+        endpoints.update((le.src, le.dst))
     for v in rows.evidence:
         endpoints.update((v.supporter_id, v.target_id))
     pair_parts: set[str] = set()
@@ -1017,6 +1054,27 @@ def _plan(
             and (pl.pair_key, pl.kind) not in existing_labels
         )
 
+    # Merge edge_log rows with any legacy POTENTIALLY_STALE rows still in
+    # source `edges` so legacy markers land in target `edge_log` too.
+    edge_log_candidates = list(rows.edge_log)
+    seen_log_keys = {(le.src, le.dst, le.type) for le in edge_log_candidates}
+    for e in rows.edges:
+        if e.type == EDGE_POTENTIALLY_STALE and (e.src, e.dst, e.type) not in seen_log_keys:
+            seen_log_keys.add((e.src, e.dst, e.type))
+            edge_log_candidates.append(
+                EdgeLogEntry(
+                    src=e.src,
+                    dst=e.dst,
+                    type=e.type,
+                    weight=e.weight,
+                    anchor_text=e.anchor_text,
+                    writer=e.writer,
+                    applied=False,
+                    created_at="",
+                )
+            )
+    edge_log_candidates.sort(key=lambda le: (le.src, le.dst, le.type))
+
     return _Plan(
         beliefs=[copy[bid] for bid in sorted(copy)],
         documents=[d for d in rows.documents if d.belief_id in copy],
@@ -1024,8 +1082,19 @@ def _plan(
         corroborations=[c for c in rows.corroborations if c.belief_id in copy],
         edges=[
             e for e in rows.edges
-            if lands(e.src, e.dst)
+            if e.type != EDGE_POTENTIALLY_STALE
+            and lands(e.src, e.dst)
             and (target is None or target.get_edge(e.src, e.dst, e.type) is None)
+        ],
+        edge_log=[
+            le for le in edge_log_candidates
+            if lands(le.src, le.dst)
+            and (
+                target is None
+                or target.get_edge_log(
+                    le.src, le.dst, le.type, include_onboard=True,
+                ) is None
+            )
         ],
         evidence=[
             v for v in rows.evidence
@@ -1065,6 +1134,19 @@ def _write(target: MemoryStore, plan: _Plan) -> dict[str, int]:
             speaker=c.speaker,
         )
     edges = sum(1 for e in plan.edges if target.insert_edge(e))
+    edge_log_written = sum(
+        1 for le in plan.edge_log
+        if target.record_edge_log(
+            le.src,
+            le.dst,
+            le.type,
+            weight=le.weight,
+            anchor_text=le.anchor_text,
+            writer=le.writer,
+            applied=le.applied,
+            ts=le.created_at or None,
+        )
+    )
     evidence = sum(
         1 for v in plan.evidence
         if target.record_support_evidence(
@@ -1083,6 +1165,7 @@ def _write(target: MemoryStore, plan: _Plan) -> dict[str, int]:
             target.record_onboard_pair_labels(items, ts)
     counts = plan.counts()
     counts["edges"] = edges
+    counts["edge_log"] = edge_log_written
     counts["support_evidence"] = evidence
     return counts
 

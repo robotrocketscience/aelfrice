@@ -300,7 +300,7 @@ def test_count_badges_excludes_retired_beliefs_and_retired_stale_dst(
     s = MemoryStore(str(db))
     for i in (1, 2, 3):
         s.insert_belief(_mk_belief(f"b{i}"))
-    s.insert_edge(Edge(src="b1", dst="b2", type=EDGE_POTENTIALLY_STALE, weight=1.0))
+    s.record_edge_log("b1", "b2", EDGE_POTENTIALLY_STALE, weight=1.0)
     s.soft_delete_belief("b2")
     s.soft_delete_belief("b3")
     s.close()
@@ -335,9 +335,7 @@ def test_count_badges_stale_from_retired_src_to_active_dst_still_counts(
     s.insert_belief(_mk_belief("src_ret"))
     s.insert_belief(_mk_belief("dst_act"))
     s.insert_belief(_mk_belief("l0_ret", lock="user"))
-    s.insert_edge(
-        Edge(src="src_ret", dst="dst_act", type=EDGE_POTENTIALLY_STALE, weight=1.0)
-    )
+    s.record_edge_log("src_ret", "dst_act", EDGE_POTENTIALLY_STALE, weight=1.0)
     s.soft_delete_belief("src_ret")
     s.soft_delete_belief("l0_ret")
     s.close()
@@ -424,22 +422,18 @@ def test_count_badges_excludes_onboard_edges(tmp_path) -> None:
     s.insert_belief(_mk_belief("b1"))
     s.insert_belief(_mk_belief("b2"))
     s.insert_belief(_mk_belief("b3"))
-    s.insert_edge(
-        Edge(
-            src="b1",
-            dst="b2",
-            type=EDGE_POTENTIALLY_STALE,
-            weight=1.0,
-            writer=EDGE_WRITER_ONBOARD,
-        )
+    s.record_edge_log(
+        "b1",
+        "b2",
+        EDGE_POTENTIALLY_STALE,
+        weight=1.0,
+        writer=EDGE_WRITER_ONBOARD,
     )
-    s.insert_edge(
-        Edge(
-            src="b1",
-            dst="b3",
-            type=EDGE_POTENTIALLY_STALE,
-            weight=1.0,
-        )
+    s.record_edge_log(
+        "b1",
+        "b3",
+        EDGE_POTENTIALLY_STALE,
+        weight=1.0,
     )
     s.close()
 

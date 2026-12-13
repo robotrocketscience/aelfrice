@@ -7,6 +7,7 @@ deferred to a later release.
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping, Set as AbstractSet
 from dataclasses import dataclass
 from typing import Final
 
@@ -94,6 +95,93 @@ EDGE_VALENCE: Final[dict[str, float]] = {
 }
 
 EDGE_TYPES: Final[frozenset[str]] = frozenset(EDGE_VALENCE.keys())
+
+
+@dataclass(frozen=True)
+class EdgeTypeDeclaration:
+    """Allowed endpoint node types and graph characteristics for an edge type (#2026)."""
+
+    src_types: frozenset[str]
+    dst_types: frozenset[str]
+    symmetric: bool = False
+    asymmetric: bool = False
+    irreflexive: bool = False
+    functional: bool = False
+    acyclic: bool = False
+
+
+EDGE_TYPE_DECLARATIONS: Final[dict[str, EdgeTypeDeclaration]] = {
+    EDGE_SUPPORTS: EdgeTypeDeclaration(
+        src_types=BELIEF_TYPES,
+        dst_types=BELIEF_TYPES,
+        asymmetric=True,
+        irreflexive=True,
+        acyclic=True,
+    ),
+    EDGE_CITES: EdgeTypeDeclaration(
+        src_types=BELIEF_TYPES,
+        dst_types=BELIEF_TYPES,
+        irreflexive=True,
+    ),
+    EDGE_CONTRADICTS: EdgeTypeDeclaration(
+        src_types=BELIEF_TYPES,
+        dst_types=BELIEF_TYPES,
+        symmetric=True,
+        irreflexive=True,
+    ),
+    EDGE_SUPERSEDES: EdgeTypeDeclaration(
+        src_types=BELIEF_TYPES,
+        dst_types=BELIEF_TYPES,
+        asymmetric=True,
+        irreflexive=True,
+        acyclic=True,
+    ),
+    EDGE_RELATES_TO: EdgeTypeDeclaration(
+        src_types=BELIEF_TYPES,
+        dst_types=BELIEF_TYPES,
+        irreflexive=True,
+    ),
+    EDGE_DERIVED_FROM: EdgeTypeDeclaration(
+        src_types=BELIEF_TYPES,
+        dst_types=BELIEF_TYPES,
+        asymmetric=True,
+        irreflexive=True,
+        acyclic=True,
+    ),
+    EDGE_TEMPORAL_NEXT: EdgeTypeDeclaration(
+        src_types=BELIEF_TYPES,
+        dst_types=BELIEF_TYPES,
+        asymmetric=True,
+        irreflexive=True,
+        functional=True,
+        acyclic=True,
+    ),
+    EDGE_RESOLVES: EdgeTypeDeclaration(
+        src_types=BELIEF_TYPES,
+        dst_types=BELIEF_TYPES,
+        asymmetric=True,
+        irreflexive=True,
+        acyclic=True,
+    ),
+}
+
+
+def missing_edge_declarations(
+    declarations: Mapping[str, EdgeTypeDeclaration],
+    edge_types: AbstractSet[str],
+) -> frozenset[str]:
+    """Return edge types in `edge_types` without a declaration (#2026)."""
+    return frozenset(edge_types) - frozenset(declarations)
+
+
+_UNDECLARED_EDGE_TYPES: Final[frozenset[str]] = missing_edge_declarations(
+    EDGE_TYPE_DECLARATIONS, EDGE_TYPES
+)
+if _UNDECLARED_EDGE_TYPES:  # pragma: no cover - import-time invariant
+    raise RuntimeError(
+        "EDGE_TYPE_DECLARATIONS is not total over EDGE_TYPES; "
+        f"missing: {sorted(_UNDECLARED_EDGE_TYPES)}"
+    )
 
 # --- Edge writers ---
 # `edges.writer` names the writer of an edge row when that writer must be
@@ -646,6 +734,20 @@ class CoreGateBatch:
     items: tuple[CoreGateBatchItem, ...]
     created_at: str
     accepted_at: str | None
+
+
+@dataclass(frozen=True)
+class EdgeLogEntry:
+    """One `edge_log` row recording a candidate or marker relation (#2027)."""
+
+    src: str
+    dst: str
+    type: str
+    weight: float
+    anchor_text: str | None
+    writer: str | None
+    applied: bool
+    created_at: str
 
 
 @dataclass(frozen=True)

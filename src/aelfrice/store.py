@@ -50,6 +50,7 @@ from aelfrice.config_discovery import discover_config
 from aelfrice.models import (
     ANCHOR_TEXT_MAX_LEN,
     AUTO_WONDER_GENERATOR_FAMILY,
+    ANCHOR_TEXT_MAX_LEN,
     BELIEF_SCOPE_PROJECT,
     BELIEF_SCOPE_USER,
     BELIEF_SPECULATIVE,
@@ -73,6 +74,7 @@ from aelfrice.models import (
     CORROBORATION_SOURCES_NON_ASSERTING,
     CORROBORATION_SOURCES_USER_EXPLICIT,
     EDGE_DERIVED_FROM,
+    EDGE_POTENTIALLY_STALE,
     EDGE_RELATES_TO,
     EDGE_SUPERSEDES,
     EDGE_VALENCE,
@@ -101,6 +103,7 @@ from aelfrice.models import (
     CoreGateBatch,
     CoreGateBatchItem,
     Edge,
+    EdgeLogEntry,
     FeedbackEvent,
     LockTriggerProposal,
     OnboardSession,
@@ -1686,6 +1689,7 @@ _BACKFILL_STATEMENTS: tuple[str, ...] = (
 
 _SUPPORT_EVIDENCE_MISSING: Final[str] = "no such table: belief_support_evidence"
 _ONBOARD_PAIR_LABELS_MISSING: Final[str] = "no such table: onboard_pair_labels"
+_EDGE_LOG_MISSING: Final[str] = "no such table: edge_log"
 """The error a store without the #1650 table raises on a read of it."""
 
 _FTS5_RAREST_TERMS: Final[int] = 3
@@ -1885,6 +1889,32 @@ def _row_to_edge(row: sqlite3.Row, *, has_writer: bool = True) -> Edge:
         weight=row["weight"],
         anchor_text=row["anchor_text"],
         writer=row["writer"] if has_writer else None,
+    )
+
+
+def _row_to_edge_log(row: sqlite3.Row) -> EdgeLogEntry:
+    return EdgeLogEntry(
+        src=str(row["src"]),
+        dst=str(row["dst"]),
+        type=str(row["type"]),
+        weight=float(row["weight"]),
+        anchor_text=row["anchor_text"],
+        writer=row["writer"],
+        applied=bool(row["applied"]),
+        created_at=str(row["created_at"]),
+    )
+
+
+def _edge_to_log_entry(edge: Edge) -> EdgeLogEntry:
+    return EdgeLogEntry(
+        src=edge.src,
+        dst=edge.dst,
+        type=edge.type,
+        weight=edge.weight,
+        anchor_text=edge.anchor_text,
+        writer=edge.writer,
+        applied=False,
+        created_at="",
     )
 
 
@@ -2512,6 +2542,7 @@ class MemoryStore:
         # #2043: lazy schema helpers keep open-time statement counts at zero.
         self._lock_trigger_column_checked: bool = False
         self._lock_trigger_proposals_ensured: bool = False
+        self._edge_log_ensured: bool = False
 
     def _ensure_lock_trigger_column(self) -> bool:
         """Ensure ``beliefs.lock_trigger`` exists on a writable store (#2043).
@@ -2563,6 +2594,75 @@ class MemoryStore:
             "ON lock_trigger_proposals(status, created_at DESC)",
         )
         self._lock_trigger_proposals_ensured = True
+
+    def ensure_edge_log(self) -> None:
+        """Ensure ``edge_log`` exists and migrate legacy ``POTENTIALLY_STALE`` rows (#2027)."""
+        self._ensure_edge_log_table()
+
+    def _ensure_edge_log_table(self) -> None:
+        """Create ``edge_log`` lazily on first log write and migrate legacy
+        ``POTENTIALLY_STALE`` rows out of ``edges`` atomically (#2027).
+
+        Lazy creation keeps ``MemoryStore.__init__`` statement counts at zero.
+        """
+        if self._read_only or self._edge_log_ensured:
+            return
+        with self.transaction(immediate=True):
+            _execute_reprepare(
+                self._conn,
+                """
+                CREATE TABLE IF NOT EXISTS edge_log (
+                    src         TEXT NOT NULL,
+                    dst         TEXT NOT NULL,
+                    type        TEXT NOT NULL,
+                    weight      REAL NOT NULL DEFAULT 1.0,
+                    anchor_text TEXT,
+                    writer      TEXT,
+                    applied     INTEGER NOT NULL DEFAULT 0 CHECK (applied IN (0, 1)),
+                    created_at  TEXT NOT NULL,
+                    PRIMARY KEY (src, dst, type)
+                )
+                """,
+            )
+            _execute_reprepare(
+                self._conn,
+                "CREATE INDEX IF NOT EXISTS idx_edge_log_dst_type "
+                "ON edge_log(dst, type)",
+            )
+            _execute_reprepare(
+                self._conn,
+                "CREATE INDEX IF NOT EXISTS idx_edge_log_type_applied "
+                "ON edge_log(type, applied)",
+            )
+            legacy = self._conn.execute(
+                "SELECT src, dst, type, weight, anchor_text, writer "
+                "FROM edges WHERE type = ?",
+                (EDGE_POTENTIALLY_STALE,),
+            ).fetchall()
+            if legacy:
+                now = datetime.now(timezone.utc).isoformat()
+                for r in legacy:
+                    self._conn.execute(
+                        "INSERT OR IGNORE INTO edge_log "
+                        "(src, dst, type, weight, anchor_text, writer, applied, created_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, 0, ?)",
+                        (
+                            r["src"],
+                            r["dst"],
+                            r["type"],
+                            r["weight"],
+                            r["anchor_text"],
+                            r["writer"] if self._edges_has_writer else None,
+                            now,
+                        ),
+                    )
+                self._conn.execute(
+                    "DELETE FROM edges WHERE type = ?",
+                    (EDGE_POTENTIALLY_STALE,),
+                )
+                self._commit_mutation(structural=True)
+        if self._txn_depth == 0:
+            self._edge_log_ensured = True
 
     def _execute_clear_lock(
         self, sql: str, params: tuple[object, ...],
@@ -3757,6 +3857,23 @@ class MemoryStore:
                 "WHERE target_id = ? AND supporter_id NOT IN (?, ?)",
                 edge_rewrites,
             )
+            has_edge_log = (
+                self._conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'edge_log'"
+                ).fetchone()
+                is not None
+            )
+            if has_edge_log:
+                self._conn.executemany(
+                    "UPDATE OR IGNORE edge_log SET src = ? "
+                    "WHERE src = ? AND dst NOT IN (?, ?)",
+                    edge_rewrites,
+                )
+                self._conn.executemany(
+                    "UPDATE OR IGNORE edge_log SET dst = ? "
+                    "WHERE dst = ? AND src NOT IN (?, ?)",
+                    edge_rewrites,
+                )
 
             # belief_entities: same content → same entities extracted;
             # the canonical rows already exist. Drop duplicates to
@@ -3790,6 +3907,12 @@ class MemoryStore:
                     f"WHERE src IN ({ph}) OR dst IN ({ph})",
                     chunk + chunk,
                 )
+                if has_edge_log:
+                    self._conn.execute(
+                        f"DELETE FROM edge_log "
+                        f"WHERE src IN ({ph}) OR dst IN ({ph})",
+                        chunk + chunk,
+                    )
 
             # Synthetic corroboration rows: one per duplicate consumed.
             # Best-effort: log and skip on IntegrityError rather than
@@ -4737,6 +4860,14 @@ class MemoryStore:
                 "DELETE FROM edges WHERE src = ? OR dst = ?",
                 (belief_id, belief_id),
             )
+            try:
+                self._conn.execute(
+                    "DELETE FROM edge_log WHERE src = ? OR dst = ?",
+                    (belief_id, belief_id),
+                )
+            except sqlite3.OperationalError as exc:
+                if _EDGE_LOG_MISSING not in str(exc):
+                    raise
             self._conn.execute(
                 "DELETE FROM belief_entities WHERE belief_id = ?", (belief_id,)
             )
@@ -9715,6 +9846,11 @@ class MemoryStore:
         that found none through `get_edge` writes its own in that row.
         An onboard edge whose row is taken returns False.
         """
+        if e.type == EDGE_POTENTIALLY_STALE:
+            raise ValueError(
+                "POTENTIALLY_STALE belongs in edge_log, not edges; "
+                "use record_edge_log"
+            )
         if e.src == e.dst:
             return False
         self.assert_local_ownership(e.src)
@@ -9766,17 +9902,26 @@ class MemoryStore:
         self._commit_mutation()
 
     def delete_edge(self, src: str, dst: str, type_: str) -> None:
-        self._conn.execute(
-            "DELETE FROM edges WHERE src = ? AND dst = ? AND type = ?",
-            (src, dst, type_),
-        )
-        self._commit_mutation(structural=True)
+        with self.transaction(immediate=True):
+            self._conn.execute(
+                "DELETE FROM edges WHERE src = ? AND dst = ? AND type = ?",
+                (src, dst, type_),
+            )
+            try:
+                self._conn.execute(
+                    "DELETE FROM edge_log WHERE src = ? AND dst = ? AND type = ?",
+                    (src, dst, type_),
+                )
+            except sqlite3.OperationalError as exc:
+                if _EDGE_LOG_MISSING not in str(exc):
+                    raise
+            self._commit_mutation(structural=True)
 
     def delete_edges_by_type(self, type_: str) -> int:
-        """Delete every edge of ``type_``; return how many were removed.
+        """Delete every edge (and matching ``edge_log`` row) of ``type_``; return count.
 
-        Bulk counterpart to ``delete_edge`` — one statement, one commit.
-        Beliefs are untouched; only the edges are dropped.
+        Bulk counterpart to ``delete_edge`` — one transaction, one commit.
+        Beliefs are untouched; only matching edges and log rows are dropped.
 
         Type alone is *not* a provenance discriminator: a single edge
         type can have more than one writer. ``aelf spine clear`` used to
@@ -9785,12 +9930,21 @@ class MemoryStore:
         Keep this method for callers that really do mean "every row of
         this type".
         """
-        cur = self._conn.execute(
-            "DELETE FROM edges WHERE type = ?", (type_,)
-        )
-        removed = cur.rowcount
-        self._commit_mutation(structural=removed > 0)
-        return removed
+        with self.transaction(immediate=True):
+            cur = self._conn.execute(
+                "DELETE FROM edges WHERE type = ?", (type_,)
+            )
+            removed = cur.rowcount
+            try:
+                log_cur = self._conn.execute(
+                    "DELETE FROM edge_log WHERE type = ?", (type_,)
+                )
+                removed += log_cur.rowcount
+            except sqlite3.OperationalError as exc:
+                if _EDGE_LOG_MISSING not in str(exc):
+                    raise
+            self._commit_mutation(structural=removed > 0)
+            return removed
 
     def delete_spine_edges(self, type_: str, weight: float) -> int:
         """Delete the *spine-written* rows of ``type_``; return the count.
@@ -9822,6 +9976,346 @@ class MemoryStore:
         removed = cur.rowcount
         self._commit_mutation(structural=removed > 0)
         return removed
+
+    # --- Edge log CRUD (#2027) --------------------------------------------
+
+    @staticmethod
+    def _merge_edge_log_with_legacy(
+        entries: list[EdgeLogEntry],
+        legacy_edges: Sequence[Edge],
+        *,
+        sort_key: Callable[[EdgeLogEntry], tuple[str, str]],
+    ) -> list[EdgeLogEntry]:
+        """Merge ``edge_log`` entries with unmigrated legacy ``POTENTIALLY_STALE`` edges."""
+        merged: list[EdgeLogEntry] = list(entries)
+        seen = {(e.src, e.dst, e.type) for e in merged}
+        added = False
+        for edge in legacy_edges:
+            if edge.type != EDGE_POTENTIALLY_STALE:
+                continue
+            key = (edge.src, edge.dst, edge.type)
+            if key in seen:
+                continue
+            seen.add(key)
+            merged.append(_edge_to_log_entry(edge))
+            added = True
+        if added:
+            merged.sort(key=sort_key)
+        return merged
+
+    def _legacy_stale_edge_entry(
+        self, src: str, dst: str, *, include_onboard: bool = False,
+    ) -> EdgeLogEntry | None:
+        edge = self.get_edge(src, dst, EDGE_POTENTIALLY_STALE)
+        if edge is None and include_onboard:
+            row = self._conn.execute(
+                "SELECT * FROM edges WHERE src = ? AND dst = ? AND type = ?",
+                (src, dst, EDGE_POTENTIALLY_STALE),
+            ).fetchone()
+            edge = _row_to_edge(row, has_writer=self._edges_has_writer) if row else None
+        return _edge_to_log_entry(edge) if edge is not None else None
+
+    @staticmethod
+    def _legacy_peer_stale_edges(conn: sqlite3.Connection, dst: str) -> list[Edge]:
+        try:
+            cols = {
+                r[1] for r in conn.execute("PRAGMA table_info(edges)").fetchall()
+            }
+            cur = conn.execute(
+                "SELECT * FROM edges WHERE dst = ? AND type = ? ORDER BY src, type",
+                (dst, EDGE_POTENTIALLY_STALE),
+            )
+            return _in_use([
+                _row_to_edge(r, has_writer=("writer" in cols))
+                for r in cur.fetchall()
+            ])
+        except sqlite3.OperationalError:
+            return []
+
+    def record_edge_log(
+        self,
+        src: str,
+        dst: str,
+        type_: str,
+        *,
+        weight: float = 1.0,
+        anchor_text: str | None = None,
+        writer: str | None = None,
+        applied: bool = False,
+        ts: str | None = None,
+        require_endpoints: bool = False,
+    ) -> bool:
+        """Record one candidate or marker relation in ``edge_log`` (#2027).
+
+        Idempotent on ``(src, dst, type_)``. Self-loops return False.
+        Checks local ownership (and active endpoint existence when
+        ``require_endpoints=True``) and commits inside one IMMEDIATE
+        transaction, bumping generations when a consumer-visible row
+        is written.
+        """
+        if src == dst:
+            return False
+        if anchor_text is not None and len(anchor_text) > ANCHOR_TEXT_MAX_LEN:
+            anchor_text = anchor_text[:ANCHOR_TEXT_MAX_LEN]
+        created_at = ts if ts is not None else datetime.now(timezone.utc).isoformat()
+        with self.transaction(immediate=True):
+            self.assert_local_ownership(src)
+            self.assert_local_ownership(dst)
+            if require_endpoints:
+                row = self._conn.execute(
+                    "SELECT COUNT(DISTINCT id) AS n FROM beliefs "
+                    "WHERE id IN (?, ?) AND valid_to IS NULL",
+                    (src, dst),
+                ).fetchone()
+                if row is None or int(row["n"]) < 2:
+                    return False
+            self._ensure_edge_log_table()
+            if writer is None:
+                self._conn.execute(
+                    "DELETE FROM edge_log WHERE src = ? AND dst = ? AND type = ? AND writer = ?",
+                    (src, dst, type_, EDGE_WRITER_ONBOARD),
+                )
+            cur = self._conn.execute(
+                "INSERT OR IGNORE INTO edge_log "
+                "(src, dst, type, weight, anchor_text, writer, applied, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    src,
+                    dst,
+                    type_,
+                    float(weight),
+                    anchor_text,
+                    writer,
+                    1 if applied else 0,
+                    created_at,
+                ),
+            )
+            if cur.rowcount != 1:
+                return False
+            # Consumer-visible entries (POTENTIALLY_STALE or applied rows
+            # from non-onboard writers) invalidate generation-keyed caches.
+            if writer != EDGE_WRITER_ONBOARD and (
+                applied or type_ == EDGE_POTENTIALLY_STALE
+            ):
+                self._commit_mutation(structural=True)
+            return True
+
+    def get_edge_log(
+        self,
+        src: str,
+        dst: str,
+        type_: str,
+        *,
+        include_onboard: bool = False,
+    ) -> EdgeLogEntry | None:
+        """Return one ``edge_log`` row (falling back to legacy ``POTENTIALLY_STALE`` edges), or None."""
+        clause = "" if include_onboard else f" AND {_EDGE_IN_USE}"
+        try:
+            row = self._conn.execute(
+                f"SELECT * FROM edge_log WHERE src = ? AND dst = ? AND type = ?{clause}",
+                (src, dst, type_),
+            ).fetchone()
+        except sqlite3.OperationalError as exc:
+            if _EDGE_LOG_MISSING in str(exc):
+                if type_ == EDGE_POTENTIALLY_STALE:
+                    return self._legacy_stale_edge_entry(
+                        src, dst, include_onboard=include_onboard,
+                    )
+                return None
+            raise
+        if row is not None:
+            return _row_to_edge_log(row)
+        if type_ == EDGE_POTENTIALLY_STALE:
+            return self._legacy_stale_edge_entry(
+                src, dst, include_onboard=include_onboard,
+            )
+        return None
+
+    def has_edge_log_type(self, type_: str) -> bool:
+        """True when at least one in-use ``edge_log`` (or legacy ``POTENTIALLY_STALE``) row exists."""
+        try:
+            row = self._conn.execute(
+                f"SELECT 1 FROM edge_log WHERE type = ? AND {_EDGE_IN_USE} LIMIT 1",
+                (type_,),
+            ).fetchone()
+            if row is not None:
+                return True
+        except sqlite3.OperationalError as exc:
+            if _EDGE_LOG_MISSING not in str(exc):
+                raise
+        if type_ == EDGE_POTENTIALLY_STALE:
+            return self.has_edge_type(type_)
+        return False
+
+    def edge_log_to(
+        self, dst: str, *, type_: str | None = None,
+    ) -> list[EdgeLogEntry]:
+        """Return in-use ``edge_log`` rows targeting ``dst``, ordered by ``(src, type)``."""
+        try:
+            if type_ is None:
+                cur = self._conn.execute(
+                    f"SELECT * FROM edge_log WHERE dst = ? AND {_EDGE_IN_USE} "
+                    "ORDER BY src, type",
+                    (dst,),
+                )
+            else:
+                cur = self._conn.execute(
+                    f"SELECT * FROM edge_log WHERE dst = ? AND type = ? "
+                    f"AND {_EDGE_IN_USE} ORDER BY src, type",
+                    (dst, type_),
+                )
+            entries = [_row_to_edge_log(r) for r in cur.fetchall()]
+        except sqlite3.OperationalError as exc:
+            if _EDGE_LOG_MISSING not in str(exc):
+                raise
+            entries = []
+        if type_ in (None, EDGE_POTENTIALLY_STALE):
+            return self._merge_edge_log_with_legacy(
+                entries,
+                self.edges_to(dst),
+                sort_key=lambda e: (e.src, e.type),
+            )
+        return entries
+
+    def edge_log_to_in_scope(
+        self,
+        dst: str,
+        owning_scope: str | None,
+        *,
+        type_: str | None = None,
+    ) -> list[EdgeLogEntry]:
+        """Read-only ``edge_log_to`` against a named peer (or local)."""
+        if owning_scope is None:
+            return self.edge_log_to(dst, type_=type_)
+        conn = self._peer_conn(owning_scope)
+        if conn is None:
+            return []
+        try:
+            if type_ is None:
+                cur = conn.execute(
+                    f"SELECT * FROM edge_log WHERE dst = ? AND {_EDGE_IN_USE} "
+                    "ORDER BY src, type",
+                    (dst,),
+                )
+            else:
+                cur = conn.execute(
+                    f"SELECT * FROM edge_log WHERE dst = ? AND type = ? "
+                    f"AND {_EDGE_IN_USE} ORDER BY src, type",
+                    (dst, type_),
+                )
+            entries = [_row_to_edge_log(r) for r in cur.fetchall()]
+        except sqlite3.OperationalError as exc:
+            if _EDGE_LOG_MISSING not in str(exc):
+                return []
+            entries = []
+        if type_ in (None, EDGE_POTENTIALLY_STALE):
+            return self._merge_edge_log_with_legacy(
+                entries,
+                self._legacy_peer_stale_edges(conn, dst),
+                sort_key=lambda e: (e.src, e.type),
+            )
+        return entries
+
+    def edge_log_from(
+        self, src: str, *, type_: str | None = None,
+    ) -> list[EdgeLogEntry]:
+        """Return in-use ``edge_log`` rows originating at ``src``, ordered by ``(dst, type)``."""
+        try:
+            if type_ is None:
+                cur = self._conn.execute(
+                    f"SELECT * FROM edge_log WHERE src = ? AND {_EDGE_IN_USE} "
+                    "ORDER BY dst, type",
+                    (src,),
+                )
+            else:
+                cur = self._conn.execute(
+                    f"SELECT * FROM edge_log WHERE src = ? AND type = ? "
+                    f"AND {_EDGE_IN_USE} ORDER BY dst, type",
+                    (src, type_),
+                )
+            entries = [_row_to_edge_log(r) for r in cur.fetchall()]
+        except sqlite3.OperationalError as exc:
+            if _EDGE_LOG_MISSING not in str(exc):
+                raise
+            entries = []
+        if type_ in (None, EDGE_POTENTIALLY_STALE):
+            return self._merge_edge_log_with_legacy(
+                entries,
+                self.edges_from(src),
+                sort_key=lambda e: (e.dst, e.type),
+            )
+        return entries
+
+    def count_edge_log_by_type(
+        self, type_: str | None = None, *, applied: bool | None = None,
+    ) -> dict[str, int]:
+        """Return ``{type: count}`` for rows in ``edge_log`` (including unmigrated legacy stale rows)."""
+        clauses: list[str] = []
+        params: list[object] = []
+        if type_ is not None:
+            clauses.append("type = ?")
+            params.append(type_)
+        if applied is not None:
+            clauses.append("applied = ?")
+            params.append(1 if applied else 0)
+        where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        has_table = True
+        try:
+            cur = self._conn.execute(
+                f"SELECT type, COUNT(*) AS n FROM edge_log{where} GROUP BY type",
+                params,
+            )
+            counts = {str(r["type"]): int(r["n"]) for r in cur.fetchall()}
+        except sqlite3.OperationalError as exc:
+            if _EDGE_LOG_MISSING not in str(exc):
+                raise
+            has_table = False
+            counts = {}
+        if type_ in (None, EDGE_POTENTIALLY_STALE) and applied is not True:
+            if has_table:
+                row = self._conn.execute(
+                    "SELECT COUNT(*) AS n FROM edges e "
+                    "WHERE e.type = ? AND NOT EXISTS ("
+                    "SELECT 1 FROM edge_log l "
+                    "WHERE l.src = e.src AND l.dst = e.dst AND l.type = e.type"
+                    ")",
+                    (EDGE_POTENTIALLY_STALE,),
+                ).fetchone()
+            else:
+                row = self._conn.execute(
+                    "SELECT COUNT(*) AS n FROM edges WHERE type = ?",
+                    (EDGE_POTENTIALLY_STALE,),
+                ).fetchone()
+            extra = int(row["n"]) if row is not None else 0
+            if extra > 0:
+                counts[EDGE_POTENTIALLY_STALE] = (
+                    counts.get(EDGE_POTENTIALLY_STALE, 0) + extra
+                )
+        return counts
+
+    def list_edge_log(
+        self, *, type_: str | None = None, applied: bool | None = None,
+    ) -> list[EdgeLogEntry]:
+        """List ``edge_log`` rows deterministically by ``(src, dst, type)``."""
+        clauses: list[str] = []
+        params: list[object] = []
+        if type_ is not None:
+            clauses.append("type = ?")
+            params.append(type_)
+        if applied is not None:
+            clauses.append("applied = ?")
+            params.append(1 if applied else 0)
+        where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        try:
+            cur = self._conn.execute(
+                f"SELECT * FROM edge_log{where} ORDER BY src, dst, type",
+                params,
+            )
+            return [_row_to_edge_log(r) for r in cur.fetchall()]
+        except sqlite3.OperationalError as exc:
+            if _EDGE_LOG_MISSING in str(exc):
+                return []
+            raise
 
     def edges_from(self, src: str) -> list[Edge]:
         """Outbound edges of `src`, in a total order.
@@ -11391,6 +11885,7 @@ class MemoryStore:
         "beliefs",
         "beliefs_fts",
         "edges",
+        "edge_log",
         "edge_versions",
         "belief_support_evidence",
         *_BELIEF_CHILD_TABLES,
@@ -11659,6 +12154,34 @@ class MemoryStore:
                     ),
                 )
 
+            # Snapshot & delete edge_log rows matching explicit edge_keys or deleted beliefs.
+            has_edge_log = (
+                self._conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'edge_log'"
+                ).fetchone()
+                is not None
+            )
+            sorted_edge_log: list[tuple[str, str, str]] = []
+            if has_edge_log:
+                edge_log_set: set[tuple[str, str, str]] = set(edge_keys)
+                for bid in unique_bids:
+                    cur = self._conn.execute(
+                        "SELECT src, dst, type FROM edge_log WHERE src = ? OR dst = ?",
+                        (bid, bid),
+                    )
+                    for r in cur.fetchall():
+                        edge_log_set.add((str(r["src"]), str(r["dst"]), str(r["type"])))
+                sorted_edge_log = sorted(edge_log_set)
+                for src, dst, etype in sorted_edge_log:
+                    self._snapshot_cursor_rows(
+                        "edge_log",
+                        "edge_log",
+                        self._conn.execute(
+                            "SELECT * FROM edge_log WHERE src = ? AND dst = ? AND type = ?",
+                            (src, dst, etype),
+                        ),
+                    )
+
             # Delete edges and edge_versions.
             for src, dst, etype in sorted_edges:
                 self._conn.execute(
@@ -11668,6 +12191,11 @@ class MemoryStore:
                 self._conn.execute(
                     "DELETE FROM edge_versions "
                     "WHERE src = ? AND dst = ? AND type = ?",
+                    (src, dst, etype),
+                )
+            for src, dst, etype in sorted_edge_log:
+                self._conn.execute(
+                    "DELETE FROM edge_log WHERE src = ? AND dst = ? AND type = ?",
                     (src, dst, etype),
                 )
 
@@ -11733,6 +12261,7 @@ class MemoryStore:
             belief_rows: list[tuple[str, str]] = []
             fts_rows: list[tuple[str, str]] = []
             edge_rows: list[tuple[str, str]] = []
+            edge_log_rows: list[tuple[str, str]] = []
             child_rows: list[tuple[str, str]] = []
             log_restores: list[str] = []
 
@@ -11744,6 +12273,8 @@ class MemoryStore:
                     belief_rows.append((tbl, raw_json))
                 elif kind == "edge":
                     edge_rows.append((tbl, raw_json))
+                elif kind == "edge_log":
+                    edge_log_rows.append((tbl, raw_json))
                 elif kind == "child":
                     if tbl == "beliefs_fts":
                         fts_rows.append((tbl, raw_json))
@@ -11784,6 +12315,9 @@ class MemoryStore:
             conflicts: list[str] = []
             identical_belief_ids: set[str] = set()
             identical_edge_keys: set[tuple[str, str, str]] = set()
+            identical_edge_log_keys: set[tuple[str, str, str]] = set()
+            if edge_log_rows:
+                self._ensure_edge_log_table()
             for tbl, raw_json in belief_rows:
                 exists, conflict = _check_existing(tbl, ("id",), raw_json)
                 if conflict is not None:
@@ -11816,6 +12350,26 @@ class MemoryStore:
                         )
                     )
                     identical_edge_keys.add((
+                        str(self._decode_sqlite_val(by_col["src"])),
+                        str(self._decode_sqlite_val(by_col["dst"])),
+                        str(self._decode_sqlite_val(by_col["type"])),
+                    ))
+            for tbl, raw_json in edge_log_rows:
+                exists, conflict = _check_existing(
+                    tbl, ("src", "dst", "type"), raw_json,
+                )
+                if conflict is not None:
+                    conflicts.append(conflict)
+                elif exists:
+                    payload = json.loads(raw_json)
+                    by_col = dict(
+                        zip(
+                            (str(c) for c in payload["cols"]),
+                            payload["vals"],
+                            strict=True,
+                        )
+                    )
+                    identical_edge_log_keys.add((
                         str(self._decode_sqlite_val(by_col["src"])),
                         str(self._decode_sqlite_val(by_col["dst"])),
                         str(self._decode_sqlite_val(by_col["type"])),
@@ -11890,6 +12444,24 @@ class MemoryStore:
                 if ekey in identical_edge_keys:
                     continue
                 restored_edges += _insert_saved(tbl, raw_json)
+            restored_edge_log = 0
+            for tbl, raw_json in edge_log_rows:
+                payload = json.loads(raw_json)
+                by_col = dict(
+                    zip(
+                        (str(c) for c in payload["cols"]),
+                        payload["vals"],
+                        strict=True,
+                    )
+                )
+                ekey = (
+                    str(self._decode_sqlite_val(by_col["src"])),
+                    str(self._decode_sqlite_val(by_col["dst"])),
+                    str(self._decode_sqlite_val(by_col["type"])),
+                )
+                if ekey in identical_edge_log_keys:
+                    continue
+                restored_edge_log += _insert_saved(tbl, raw_json)
             for tbl, raw_json in child_rows:
                 payload = json.loads(raw_json)
                 by_col = dict(
@@ -11917,7 +12489,11 @@ class MemoryStore:
             self._conn.execute(
                 f"DROP TABLE IF EXISTS {self._COMMIT_TRIPLE_UNDO_TABLE}"
             )
-            self._commit_mutation(structural=(restored_beliefs > 0 or restored_edges > 0))
+            self._commit_mutation(
+                structural=(
+                    restored_beliefs > 0 or restored_edges > 0 or restored_edge_log > 0
+                )
+            )
         return (restored_edges, restored_beliefs)
 
     def purge_commit_triple_undo(self) -> tuple[int, int]:

@@ -35,7 +35,7 @@ MIN_ROWS = 30  # public-tree floor; lab corpus is expected to exceed this
 
 
 def _build_store(tmp_path: Path, row: dict, arm: str):
-    from aelfrice.models import BELIEF_FACTUAL, Belief, Edge
+    from aelfrice.models import BELIEF_FACTUAL, EDGE_POTENTIALLY_STALE, Belief, Edge
     from aelfrice.store import MemoryStore
 
     db_path = tmp_path / f"{row['id']}-{arm}.db"
@@ -55,14 +55,22 @@ def _build_store(tmp_path: Path, row: dict, arm: str):
         )
         store.insert_belief(belief)
     for e in row["edges"]:
-        store.insert_edge(
-            Edge(
-                src=e["src"],
-                dst=e["dst"],
-                type=e["type"],
+        if e["type"] == EDGE_POTENTIALLY_STALE:
+            store.record_edge_log(
+                e["src"],
+                e["dst"],
+                e["type"],
                 weight=float(e["weight"]),
             )
-        )
+        else:
+            store.insert_edge(
+                Edge(
+                    src=e["src"],
+                    dst=e["dst"],
+                    type=e["type"],
+                    weight=float(e["weight"]),
+                )
+            )
     return store
 
 
