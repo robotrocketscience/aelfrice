@@ -32,6 +32,7 @@ Each architecture decision record (ADR) documents one technical decision: the co
 - [0026 — Shortening memories by kind](0026-shortening-memories-by-kind.md)
 - [0027 — Session start and compaction restore](0027-session-start-and-compaction-restore.md)
 - [0028 — Confidence is earned through use](0028-confidence-is-earned-through-use.md)
+- [0029 — Turn logger deduplicates by host prompt id](0029-turn-logger-dedupes-by-prompt-id.md)
 
 ## Format
 

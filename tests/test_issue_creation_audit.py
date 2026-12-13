@@ -117,50 +117,95 @@ def test_main_emits_nothing_on_clean_body(tmp_path: Path):
     assert result.stdout == ""
 
 
-def _have_main_with_vocab_bridge() -> bool:
-    """Skip the replay test when the local repo has no origin/main containing #433's ship."""
-    for ref in ("origin/main", "github/main", "main"):
-        r = subprocess.run(
-            ["git", "ls-tree", "-r", "--name-only", ref, "--", "src/aelfrice/vocab_bridge.py"],
-            capture_output=True, text=True, cwd=REPO_ROOT, check=False,
-                    timeout=30,
-)
-        if r.returncode == 0 and r.stdout.strip() == "src/aelfrice/vocab_bridge.py":
-            return True
-    return False
-
-
 def _resolve_main_ref() -> str:
     for ref in ("origin/main", "github/main", "main"):
         r = subprocess.run(
             ["git", "rev-parse", "--verify", "--quiet", ref],
             capture_output=True, text=True, cwd=REPO_ROOT, check=False,
-                    timeout=30,
-)
+            timeout=30,
+        )
         if r.returncode == 0:
             return ref
     return "HEAD"
 
 
+def _git_in(repo: Path, *args: str) -> None:
+    subprocess.run(
+        [
+            "git",
+            "-c", "user.name=Test",
+            "-c", "user.email=test@example.com",
+            "-c", "commit.gpgsign=false",
+            *args,
+        ],
+        capture_output=True,
+        text=True,
+        cwd=repo,
+        check=True,
+        timeout=30,
+    )
+
+
 @pytest.mark.timeout(30)
-@pytest.mark.skipif(not _have_main_with_vocab_bridge(),
-                    reason="origin/main does not contain #433 ship; replay test depends on shipped surface")
-def test_replay_issue_521_surfaces_known_artifacts():
+def test_replay_issue_521_surfaces_known_artifacts(tmp_path: Path):
     """Regression: the audit script must surface the known #433 artifacts when re-run against #521's body."""
     fixture = FIXTURES / "issue_521_body.md"
     assert fixture.is_file(), f"missing fixture {fixture}"
-    main_ref = _resolve_main_ref()
+
+    # Build a self-contained git tree matching #433's shipped surface so the
+    # frozen verbatim fixture replays on every checkout without depending on
+    # origin/main or removed modules.
+    repo = tmp_path / "repo"
+    (repo / "src" / "aelfrice").mkdir(parents=True)
+    (repo / "tests").mkdir()
+    (repo / "docs").mkdir()
+    (repo / "src" / "aelfrice" / "vocab_bridge.py").write_text(
+        "class VocabBridge:\n    def rewrite(self, query, store):\n        return query\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "test_vocab_bridge.py").write_text(
+        "def test_vocab_bridge():\n    assert True\n",
+        encoding="utf-8",
+    )
+    (repo / "docs" / "feature-hrr-vocab-bridge.md").write_text(
+        "# HRR Vocabulary Bridge\n",
+        encoding="utf-8",
+    )
+    _git_in(repo, "init")
+    _git_in(repo, "add", ".")
+    _git_in(repo, "commit", "-m", "feat: add vocab_bridge substrate (#433)")
+
     result = subprocess.run(
-        ["python3", str(SCRIPT_PATH), "--body-file", str(fixture), "--main-ref", main_ref],
-        capture_output=True, text=True, cwd=REPO_ROOT, check=False,
-            timeout=30,
-)
+        ["python3", str(SCRIPT_PATH), "--body-file", str(fixture), "--main-ref", "HEAD"],
+        capture_output=True, text=True, cwd=repo, check=False,
+        timeout=30,
+    )
     assert result.returncode == 0, result.stderr
     out = result.stdout
     assert "src/aelfrice/vocab_bridge.py" in out
     assert "VocabBridge" in out
     assert "tests/test_vocab_bridge.py" in out
     assert "docs/feature-hrr-vocab-bridge.md" in out
+
+
+@pytest.mark.timeout(30)
+def test_surfaces_shipped_artifacts_against_head(tmp_path: Path):
+    """Live-repo check: the audit script surfaces modules and classes shipped on HEAD."""
+    body = tmp_path / "body.md"
+    body.write_text(
+        "Adds `src/aelfrice/store.py` with `class MemoryStore` and `tests/test_issue_creation_audit.py`.\n",
+        encoding="utf-8",
+    )
+    result = subprocess.run(
+        ["python3", str(SCRIPT_PATH), "--body-file", str(body), "--main-ref", "HEAD"],
+        capture_output=True, text=True, cwd=REPO_ROOT, check=False,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    out = result.stdout
+    assert "src/aelfrice/store.py" in out
+    assert "MemoryStore" in out
+    assert "tests/test_issue_creation_audit.py" in out
 
 
 @pytest.mark.timeout(30)
