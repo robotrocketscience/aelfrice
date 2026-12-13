@@ -154,6 +154,7 @@ def test_desired_hooks_shape_and_events() -> None:
         "SessionStart",
         "PreInvocation",
         "PreToolUse",
+        "PostToolUse",
         "Stop",
     }
     assert len(desired["SessionStart"]) == 1  # type: ignore[arg-type]
@@ -192,6 +193,13 @@ def test_desired_hooks_shape_and_events() -> None:
     assert len(pre_tool[1]["hooks"]) == 1
     assert "--host antigravity" in str(pre_tool[1]["hooks"][0]["command"])
     assert "aelf-agent-context-hook" in str(pre_tool[1]["hooks"][0]["command"])
+
+    post_tool = desired["PostToolUse"]
+    assert isinstance(post_tool, list) and len(post_tool) == 1
+    assert post_tool[0]["matcher"] == ANTIGRAVITY_SUBAGENT_MATCHER
+    assert len(post_tool[0]["hooks"]) == 1
+    assert "--host antigravity" in str(post_tool[0]["hooks"][0]["command"])
+    assert "aelf-subagent-stop-hook" in str(post_tool[0]["hooks"][0]["command"])
 
 
 def test_install_preserves_other_named_hooks_and_is_idempotent(

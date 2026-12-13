@@ -389,6 +389,7 @@ _PROGRAM_NAMES: Final[frozenset[str]] = _OWNED_BASENAMES | frozenset({
     "aelf",
     "aelf-pre-compact-hook",
     "aelf-agent-context-hook",
+    "aelf-subagent-stop-hook",
     "aelf-claude-memory-mirror",
 })
 

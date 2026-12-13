@@ -730,7 +730,10 @@ _SCHEMA: tuple[str, ...] = (
         lock_trigger        TEXT,
         -- #1959 project/path filter for user-scope locks. Canonical JSON
         -- of repository names / path prefixes. NULL = global (every repo).
-        lock_project        TEXT
+        lock_project        TEXT,
+        -- #1964 subagent report capture. Subagent type that produced
+        -- this belief (e.g. 'Explore', 'research'), or NULL otherwise.
+        agent_type          TEXT
     )
     """,
     """
@@ -1852,6 +1855,9 @@ def _row_to_belief(row: sqlite3.Row) -> Belief:
     lock_project = (
         row["lock_project"] if "lock_project" in keys else None
     )
+    agent_type = (
+        row["agent_type"] if "agent_type" in keys else None
+    )
     return Belief(
         id=row["id"],
         content=row["content"],
@@ -1875,6 +1881,7 @@ def _row_to_belief(row: sqlite3.Row) -> Belief:
         lock_expires_at=lock_expires_at,
         lock_trigger=lock_trigger,
         lock_project=lock_project,
+        agent_type=agent_type,
     )
 
 
@@ -2550,8 +2557,9 @@ class MemoryStore:
         self._peer_deps: list = []  # list[federation.PeerDep]; lazy fill
         self._peer_handles: dict[str, sqlite3.Connection] = {}
         self._peer_deps_loaded: bool = False
-        # #2043 / #1959: lazy schema helpers keep open-time statement counts at zero.
+        # #2043 / #1959 / #1964: lazy schema helpers keep open-time statement counts at zero.
         self._lock_columns_checked: bool = False
+        self._agent_type_column_checked: bool = False
         self._lock_trigger_proposals_ensured: bool = False
         self._edge_log_ensured: bool = False
 
@@ -2581,6 +2589,39 @@ class MemoryStore:
 
     def _ensure_lock_trigger_column(self) -> bool:
         return self._ensure_lock_columns()
+
+    def _ensure_agent_type_column(self) -> bool:
+        """Ensure ``beliefs.agent_type`` exists on a writable store (#1964).
+
+        Fresh stores include ``agent_type`` directly in ``_SCHEMA``; this
+        lazy upgrade only runs when writing to a legacy store created before
+        #1964, keeping ``MemoryStore.__init__`` statement counts unchanged.
+        """
+        if self._read_only:
+            return False
+        if self._agent_type_column_checked:
+            return True
+        cols = {
+            str(r[1])
+            for r in self._conn.execute("PRAGMA table_info(beliefs)").fetchall()
+        }
+        if "agent_type" not in cols:
+            _execute_reprepare(
+                self._conn,
+                "ALTER TABLE beliefs ADD COLUMN agent_type TEXT",
+            )
+        self._agent_type_column_checked = True
+        return True
+
+    def _ensure_optional_belief_columns(self, exc: sqlite3.OperationalError) -> bool:
+        """Lazily add ``lock_trigger`` / ``lock_project`` / ``agent_type`` on legacy stores."""
+        msg = str(exc).lower()
+        upgraded = False
+        if ("lock_trigger" in msg or "lock_project" in msg) and self._ensure_lock_columns():
+            upgraded = True
+        if "agent_type" in msg and self._ensure_agent_type_column():
+            upgraded = True
+        return upgraded
 
     def _ensure_lock_trigger_proposals_table(self) -> None:
         """Create ``lock_trigger_proposals`` lazily on first proposal write."""
@@ -4288,6 +4329,121 @@ class MemoryStore:
         )
         return [str(r["id"]) for r in cur.fetchall()]
 
+    def list_repeated_user_rule_candidates(
+        self,
+        session_id: str,
+        user_origins: Iterable[str],
+    ) -> list[str]:
+        """Ids of earlier-session unlocked user-origin beliefs repeated in `session_id` (#1966).
+
+        Matches beliefs with `origin in user_origins`, `valid_to IS NULL`,
+        `lock_level != LOCK_USER`, and `(session_id IS NULL OR session_id != ?)`,
+        that have either:
+        - a user corroboration row in `session_id`, or
+        - a `belief_support_evidence` row with `supporter_session_id = ?`.
+        """
+        origins = tuple(sorted(set(user_origins)))
+        if not origins or not session_id:
+            return []
+        marks = ",".join("?" * len(origins))
+        try:
+            cur = self._conn.execute(
+                f"SELECT b.id FROM beliefs b "
+                f"WHERE b.valid_to IS NULL AND b.lock_level != ? "
+                f"AND b.origin IN ({marks}) "
+                f"AND (b.session_id IS NULL OR b.session_id != ?) "
+                f"AND ("
+                f"  EXISTS (SELECT 1 FROM belief_corroborations bc "
+                f"          WHERE bc.belief_id = b.id AND bc.session_id = ? "
+                f"          AND (bc.speaker = ? OR bc.source_type IN (?, ?))) "
+                f"  OR EXISTS (SELECT 1 FROM belief_support_evidence sup "
+                f"             WHERE sup.target_id = b.id AND sup.supporter_session_id = ?)"
+                f") "
+                f"ORDER BY b.rowid DESC",
+                (
+                    LOCK_USER,
+                    *origins,
+                    session_id,
+                    session_id,
+                    CORROBORATION_SPEAKER_USER,
+                    "cli_remember",
+                    "mcp_remember",
+                    session_id,
+                ),
+            )
+        except sqlite3.OperationalError as exc:
+            if _SUPPORT_EVIDENCE_MISSING not in str(exc):
+                raise
+            cur = self._conn.execute(
+                f"SELECT b.id FROM beliefs b "
+                f"WHERE b.valid_to IS NULL AND b.lock_level != ? "
+                f"AND b.origin IN ({marks}) "
+                f"AND (b.session_id IS NULL OR b.session_id != ?) "
+                f"AND EXISTS (SELECT 1 FROM belief_corroborations bc "
+                f"            WHERE bc.belief_id = b.id AND bc.session_id = ? "
+                f"            AND (bc.speaker = ? OR bc.source_type IN (?, ?))) "
+                f"ORDER BY b.rowid DESC",
+                (
+                    LOCK_USER,
+                    *origins,
+                    session_id,
+                    session_id,
+                    CORROBORATION_SPEAKER_USER,
+                    "cli_remember",
+                    "mcp_remember",
+                ),
+            )
+        return [str(r["id"]) for r in cur.fetchall()]
+
+    def count_user_sessions_for_beliefs(
+        self,
+        belief_ids: Sequence[str],
+        user_origins: Iterable[str],
+    ) -> dict[str, int]:
+        """Count distinct non-empty user sessions per belief id (#1966 Change A)."""
+        ids = [bid for bid in dict.fromkeys(belief_ids) if bid]
+        origins = set(user_origins)
+        if not ids:
+            return {}
+        sessions_by_id: dict[str, set[str]] = {bid: set() for bid in ids}
+        cand_json = json.dumps(ids)
+        for r in self._conn.execute(
+            "SELECT b.id, b.session_id, b.origin FROM beliefs b "
+            "JOIN json_each(?) AS c ON c.value = b.id",
+            (cand_json,),
+        ).fetchall():
+            sid = r["session_id"]
+            if isinstance(sid, str) and sid and r["origin"] in origins:
+                sessions_by_id[str(r["id"])].add(sid)
+        for r in self._conn.execute(
+            "SELECT bc.belief_id, bc.session_id, bc.speaker, bc.source_type "
+            "FROM belief_corroborations bc "
+            "JOIN json_each(?) AS c ON c.value = bc.belief_id "
+            "WHERE bc.session_id IS NOT NULL AND bc.session_id != ''",
+            (cand_json,),
+        ).fetchall():
+            if (
+                r["speaker"] == CORROBORATION_SPEAKER_USER
+                or r["source_type"] in ("cli_remember", "mcp_remember")
+            ):
+                sessions_by_id[str(r["belief_id"])].add(str(r["session_id"]))
+        try:
+            for r in self._conn.execute(
+                "SELECT sup.target_id, sup.supporter_session_id "
+                "FROM belief_support_evidence sup "
+                "JOIN json_each(?) AS c ON c.value = sup.target_id "
+                "WHERE sup.supporter_session_id IS NOT NULL "
+                "AND sup.supporter_session_id != ''",
+                (cand_json,),
+            ).fetchall():
+                sessions_by_id[str(r["target_id"])].add(
+                    str(r["supporter_session_id"]),
+                )
+        except sqlite3.OperationalError as exc:
+            if _SUPPORT_EVIDENCE_MISSING not in str(exc):
+                raise
+        return {bid: len(sids) for bid, sids in sessions_by_id.items()}
+
     def list_canonical_orphans(
         self,
         limit: int | None = None,
@@ -4380,9 +4536,9 @@ class MemoryStore:
             b.created_at, b.last_retrieved_at, b.session_id, b.origin,
             b.retention_class, b.valid_to, b.scope, project_context,
             b.last_confirmed_at, b.lock_tier, b.lock_expires_at,
-            b.lock_trigger, b.lock_project,
+            b.lock_trigger, b.lock_project, b.agent_type,
         )
-        for attempt in range(2):
+        for attempt in range(3):
             try:
                 self._conn.execute(
                     """
@@ -4392,18 +4548,16 @@ class MemoryStore:
                         created_at, last_retrieved_at, session_id, origin,
                         retention_class, valid_to, scope, project_context,
                         last_confirmed_at, lock_tier, lock_expires_at,
-                        lock_trigger, lock_project
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        lock_trigger, lock_project, agent_type
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     insert_params,
                 )
                 break
             except sqlite3.OperationalError as exc:
-                msg = str(exc).lower()
                 if (
-                    attempt != 0
-                    or ("lock_trigger" not in msg and "lock_project" not in msg)
-                    or not self._ensure_lock_columns()
+                    attempt >= 2
+                    or not self._ensure_optional_belief_columns(exc)
                 ):
                     raise
         self._conn.execute(
@@ -4597,9 +4751,9 @@ class MemoryStore:
             b.origin,
             b.retention_class, b.valid_to, b.scope, b.project_context,
             b.last_confirmed_at, b.lock_tier, b.lock_expires_at,
-            b.lock_trigger, b.lock_project, b.id,
+            b.lock_trigger, b.lock_project, b.agent_type, b.id,
         )
-        for attempt in range(2):
+        for attempt in range(3):
             try:
                 self._conn.execute(
                     """
@@ -4623,18 +4777,17 @@ class MemoryStore:
                         lock_tier = ?,
                         lock_expires_at = ?,
                         lock_trigger = ?,
-                        lock_project = ?
+                        lock_project = ?,
+                        agent_type = ?
                     WHERE id = ?
                     """,
                     update_params,
                 )
                 break
             except sqlite3.OperationalError as exc:
-                msg = str(exc).lower()
                 if (
-                    attempt != 0
-                    or ("lock_trigger" not in msg and "lock_project" not in msg)
-                    or not self._ensure_lock_columns()
+                    attempt >= 2
+                    or not self._ensure_optional_belief_columns(exc)
                 ):
                     raise
         self._conn.execute("DELETE FROM beliefs_fts WHERE id = ?", (b.id,))
@@ -7167,6 +7320,47 @@ class MemoryStore:
             + "ORDER BY bm25(beliefs_fts), b.id LIMIT ?",
             (expression, supporter_id, supporter_session_id,
              supporter_created_at, *origins, limit),
+        )
+        return [(str(r["id"]), str(r["content"])) for r in cur.fetchall()]
+
+    def support_user_rule_candidates(
+        self,
+        terms: Sequence[str],
+        *,
+        limit: int,
+        supporter_id: str,
+        supporter_session_id: str,
+        supporter_created_at: str,
+        include_origins: Iterable[str],
+    ) -> list[tuple[str, str]]:
+        """Earlier user-origin beliefs that may be restated by `terms` (#1966 Change B).
+
+        Uses an OR FTS5 match so rule paraphrases that swap one or two
+        words still surface as candidates for the deterministic matcher.
+        """
+        quoted = [_quote_fts5_token(t) for t in terms if t]
+        expression = " OR ".join(quoted)
+        origins = tuple(sorted(set(include_origins)))
+        if not expression or limit < 1 or not origins:
+            return []
+        marks = ",".join("?" * len(origins))
+        cur = self._conn.execute(
+            "SELECT b.id, b.content "
+            "FROM beliefs b JOIN beliefs_fts f ON f.id = b.id "
+            "WHERE beliefs_fts MATCH ? AND b.valid_to IS NULL "
+            "AND b.id != ? "
+            "AND (b.session_id IS NULL OR b.session_id != ?) "
+            "AND julianday(b.created_at) < julianday(?) "
+            f"AND b.origin IN ({marks}) "
+            "ORDER BY bm25(beliefs_fts), b.id LIMIT ?",
+            (
+                expression,
+                supporter_id,
+                supporter_session_id,
+                supporter_created_at,
+                *origins,
+                limit,
+            ),
         )
         return [(str(r["id"]), str(r["content"])) for r in cur.fetchall()]
 

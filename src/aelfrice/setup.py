@@ -344,6 +344,7 @@ PACKAGE_PROGRAM_NAMES: Final[frozenset[str]] = frozenset({
     "aelf-commit-ingest",
     "aelf-search-tool-hook",
     "aelf-agent-context-hook",
+    "aelf-subagent-stop-hook",
     "aelf-session-start-hook",
     "aelf-stop-hook",
     "aelf-pre-issue-hook",
@@ -1707,6 +1708,81 @@ def uninstall_agent_context_hook(
     entries[:] = kept
     if not kept:
         _prune_empty_event_key(data, AGENT_CONTEXT_EVENT)
+    _atomic_write(settings_path, data)
+    return UninstallResult(path=settings_path, removed=removed)
+
+
+# --- SubagentStop wiring (#1964) ---------------------------------------
+
+
+SUBAGENT_STOP_EVENT: Final[str] = "SubagentStop"
+SUBAGENT_STOP_SCRIPT_NAME: Final[str] = "aelf-subagent-stop-hook"
+
+
+def resolve_subagent_stop_hook_command(scope: SettingsScope) -> str:
+    """Pick the absolute aelf-subagent-stop-hook path for `scope`."""
+    return _resolve_script(SUBAGENT_STOP_SCRIPT_NAME, scope)
+
+
+def install_subagent_stop_hook(
+    settings_path: Path,
+    *,
+    command: str,
+    timeout: int | None = None,
+    status_message: str | None = None,
+) -> InstallResult:
+    """Add a SubagentStop hook entry running `command`. Idempotent."""
+    if not command:
+        raise ValueError("command must be a non-empty string")
+    data = _load_settings(settings_path)
+    entries = _get_event_list(data, SUBAGENT_STOP_EVENT, create=True)
+    if _install_or_replace_entry(
+        entries,
+        command=command,
+        timeout=timeout,
+        status_message=status_message,
+    ):
+        return InstallResult(
+            path=settings_path, installed=False, already_present=True,
+        )
+    _atomic_write(settings_path, data)
+    return InstallResult(
+        path=settings_path, installed=True, already_present=False,
+    )
+
+
+def uninstall_subagent_stop_hook(
+    settings_path: Path,
+    *,
+    command: str | None = None,
+    command_basename: str | None = None,
+) -> UninstallResult:
+    """Remove SubagentStop entries matching `command` or `command_basename`."""
+    if command is None and command_basename is None:
+        raise ValueError("provide command or command_basename")
+    if command is not None and command_basename is not None:
+        raise ValueError("command and command_basename are mutually exclusive")
+    if not settings_path.exists():
+        return UninstallResult(path=settings_path, removed=0)
+    data = _load_settings(settings_path)
+    entries = _get_event_list(data, SUBAGENT_STOP_EVENT, create=False)
+    if entries is None:
+        return UninstallResult(path=settings_path, removed=0)
+    before = len(entries)
+    if command is not None:
+        kept = [e for e in entries if not _entry_matches(e, command)]
+    else:
+        assert command_basename is not None
+        kept = [
+            e for e in entries
+            if not _entry_matches_basename(e, command_basename)
+        ]
+    removed = before - len(kept)
+    if removed == 0:
+        return UninstallResult(path=settings_path, removed=0)
+    entries[:] = kept
+    if not kept:
+        _prune_empty_event_key(data, SUBAGENT_STOP_EVENT)
     _atomic_write(settings_path, data)
     return UninstallResult(path=settings_path, removed=removed)
 

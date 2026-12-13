@@ -177,6 +177,7 @@ from aelfrice.setup import (
     install_slash_commands,
     install_statusline,
     install_stop_hook,
+    install_subagent_stop_hook,
     install_transcript_ingest_hooks,
     install_user_prompt_submit_hook,
     LOCK_GUARD_EDIT_SCRIPT_NAME,
@@ -194,6 +195,7 @@ from aelfrice.setup import (
     resolve_search_tool_command,
     resolve_session_start_hook_command,
     resolve_stop_hook_command,
+    resolve_subagent_stop_hook_command,
     resolve_transcript_logger_command,
     SEARCH_TOOL_BASH_SCRIPT_NAME,
     SEARCH_TOOL_SCRIPT_NAME,
@@ -203,6 +205,7 @@ from aelfrice.setup import (
     SettingsScope,
     stale_onboard_slash_files,
     STOP_HOOK_SCRIPT_NAME,
+    SUBAGENT_STOP_SCRIPT_NAME,
     TRANSCRIPT_LOGGER_SCRIPT_NAME,
     uninstall_agent_context_hook,
     uninstall_claude_memory_mirror_hook,
@@ -217,6 +220,7 @@ from aelfrice.setup import (
     uninstall_slash_commands,
     uninstall_statusline,
     uninstall_stop_hook,
+    uninstall_subagent_stop_hook,
     uninstall_transcript_ingest_hooks,
     uninstall_user_prompt_submit_hook,
     validate_settings_file,
@@ -4541,8 +4545,63 @@ def _cmd_feed(args: argparse.Namespace, out: object) -> int:
                 kept.append(row)
         rows = kept
 
+    agent_filter = getattr(args, "agent_type", None)
+    if agent_filter:
+        rows = [
+            row for row in rows
+            if str(row.get("agent_type") or "") == agent_filter
+        ]
+
     if args.limit and args.limit > 0:
         rows = rows[-args.limit:]
+
+    group_by = getattr(args, "by", None)
+    if group_by in ("agent", "session"):
+        field_key = "agent_type" if group_by == "agent" else "session_id"
+        empty_label = "(no agent)" if group_by == "agent" else "(no session)"
+        buckets: dict[str, list[dict[str, object]]] = {}
+        for row in rows:
+            raw_key = str(row.get(field_key) or "")
+            buckets.setdefault(raw_key, []).append(row)
+        if args.json:
+            import json as _json
+            payload = {
+                "group_by": group_by,
+                "groups": [
+                    {
+                        "key": raw_key,
+                        "label": raw_key or empty_label,
+                        "count": len(buckets[raw_key]),
+                        "rows": buckets[raw_key],
+                    }
+                    for raw_key in sorted(buckets, key=lambda k: (k == "", k))
+                ],
+            }
+            print(_json.dumps(payload, ensure_ascii=False), file=out)  # type: ignore[arg-type]
+            return 0
+        if not rows:
+            print("no feed entries", file=out)  # type: ignore[arg-type]
+            return 0
+        for raw_key in sorted(buckets, key=lambda k: (k == "", k)):
+            label = raw_key or empty_label
+            group_rows = buckets[raw_key]
+            print(f"[{label}] ({len(group_rows)})", file=out)  # type: ignore[arg-type]
+            for row in group_rows:
+                ts = str(row.get("ts", ""))[:19]
+                event = str(row.get("event", "?"))
+                bid = row.get("id") or row.get("belief_id") or ""
+                snippet = (str(row.get("snippet") or ""))[:60].replace("\n", " ")
+                extras: list[str] = []
+                for k, v in row.items():
+                    if k in {"ts", "event", "id", "belief_id", "snippet"}:
+                        continue
+                    extras.append(f"{k}={v}")
+                extra = (" " + " ".join(extras)) if extras else ""
+                print(  # type: ignore[arg-type]
+                    f"  {ts}  {event:24}  {str(bid)[:12]:12}  {snippet}{extra}",
+                    file=out,
+                )
+        return 0
 
     if args.json:
         import json as _json
@@ -5552,7 +5611,11 @@ def _emit_introspect_text(report: object, out: object) -> None:
     if report.total == 0:
         print("introspect: no active beliefs match", file=out)  # type: ignore[arg-type]
         return
-    scope = "session" if report.group_by == "session" else "project"
+    scope = {
+        "session": "session",
+        "project": "project",
+        "agent": "agent",
+    }.get(report.group_by, report.group_by)
     print(
         f"introspect: {report.total} active belief(s) across "
         f"{len(report.groups)} {scope}(s) — {report.noise_total} flagged noise",
@@ -5611,6 +5674,7 @@ def _introspect_report_to_json(report: object) -> dict:
                         "lock_level": b.lock_level,
                         "lock_tier": b.lock_tier,
                         "origin": b.origin,
+                        "agent_type": b.agent_type,
                     }
                     for b in g.beliefs
                 ],
@@ -5637,6 +5701,7 @@ def _cmd_introspect(args: argparse.Namespace, out: object) -> int:
             group_by=args.by,
             session=args.session,
             project=args.project,
+            agent_type=getattr(args, "agent_type", None),
             only_noise=args.only_noise,
             limit=limit,
         )
@@ -7027,6 +7092,7 @@ _CLAUDE_SETUP_HOOK_EVENTS: Final[tuple[str, ...]] = (
     "UserPromptSubmit",
     "SessionStart",
     "Stop",
+    "SubagentStop",
     "PreToolUse",
     "PostToolUse",
     "PreCompact",
@@ -7330,6 +7396,23 @@ def _reconcile_claude_settings(
                 f"{ac_result.path} (command={ac_command!r})",
                 file=out,  # type: ignore[arg-type]
             )
+    if getattr(args, "subagent_stop", True):
+        ss_stop_command = resolve_subagent_stop_hook_command(scope)
+        ss_stop_result = install_subagent_stop_hook(
+            path, command=ss_stop_command, timeout=timeout_for("subagent_stop"),
+        )
+        if ss_stop_result.already_present:
+            print(
+                f"subagent-stop hook already installed in {ss_stop_result.path} "
+                f"(command={ss_stop_command!r})",
+                file=out,  # type: ignore[arg-type]
+            )
+        else:
+            print(
+                f"installed subagent-stop SubagentStop hook in "
+                f"{ss_stop_result.path} (command={ss_stop_command!r})",
+                file=out,  # type: ignore[arg-type]
+            )
 
 
 def _cmd_setup_claude(args: argparse.Namespace, out: object) -> int:
@@ -7535,6 +7618,7 @@ _SETUP_FLAG_TO_HOOK_NAME: Final[dict[str, str]] = {
     "pre_issue_guard": "pre_issue_guard",
     "claude_memory_mirror": "claude_memory_mirror",
     "agent_context": "agent_context",
+    "subagent_stop": "subagent_stop",
 }
 
 
@@ -8696,6 +8780,21 @@ def _cmd_unsetup_claude(args: argparse.Namespace, out: object) -> int:
                 print(
                     f"removed {ac_result.removed} agent-context entr"
                     f"{'y' if ac_result.removed == 1 else 'ies'} from {ac_result.path}",
+                    file=out,  # type: ignore[arg-type]
+                )
+        if getattr(args, "subagent_stop", True):
+            ss_stop_result = uninstall_subagent_stop_hook(
+                path, command_basename=SUBAGENT_STOP_SCRIPT_NAME,
+            )
+            if ss_stop_result.removed == 0:
+                print(
+                    f"no subagent-stop hook in {ss_stop_result.path}",
+                    file=out,  # type: ignore[arg-type]
+                )
+            else:
+                print(
+                    f"removed {ss_stop_result.removed} subagent-stop entr"
+                    f"{'y' if ss_stop_result.removed == 1 else 'ies'} from {ss_stop_result.path}",
                     file=out,  # type: ignore[arg-type]
                 )
     slash_dest = getattr(args, "slash_commands_dir", None)
@@ -13385,6 +13484,14 @@ def build_parser(*, show_advanced: bool = False) -> argparse.ArgumentParser:
         "--json", action="store_true",
         help="emit raw JSONL rows verbatim",
     )
+    p_feed.add_argument(
+        "--by", choices=("agent", "session"), default=None,
+        help="group feed rows by agent or session",
+    )
+    p_feed.add_argument(
+        "--agent-type", default=None, dest="agent_type", metavar="TYPE",
+        help="restrict to feed rows matching one subagent agent_type",
+    )
     p_feed.set_defaults(func=_cmd_feed)
 
     # v3.5 (#936) — weekly review workflow. Generate a checkbox file with
@@ -13628,10 +13735,10 @@ def build_parser(*, show_advanced: bool = False) -> argparse.ArgumentParser:
     # stays in retire/lock/resolve (footer points at them).
     p_introspect = sub.add_parser(
         "introspect",
-        help="honest-signal view over stored beliefs, grouped by session/project and de-noised",
+        help="honest-signal view over stored beliefs, grouped by session/project/agent and de-noised",
     )
     p_introspect.add_argument(
-        "--by", choices=("session", "project"), default="session",
+        "--by", choices=("session", "project", "agent"), default="session",
         help="grouping key (default: session)",
     )
     p_introspect.add_argument(
@@ -13641,6 +13748,10 @@ def build_parser(*, show_advanced: bool = False) -> argparse.ArgumentParser:
     p_introspect.add_argument(
         "--project", default=None, metavar="CTX",
         help="restrict to one project_context",
+    )
+    p_introspect.add_argument(
+        "--agent-type", default=None, dest="agent_type", metavar="TYPE",
+        help="restrict to one subagent agent_type",
     )
     p_introspect.add_argument(
         "--only-noise", action="store_true", dest="only_noise",
@@ -14964,6 +15075,17 @@ def build_parser(*, show_advanced: bool = False) -> argparse.ArgumentParser:
         ),
     )
     p_setup.add_argument(
+        "--subagent-stop", dest="subagent_stop",
+        action=argparse.BooleanOptionalAction, default=True,
+        help=(
+            "wire the SubagentStop hook so dispatched subagent final reports "
+            "are captured as agent_inferred beliefs tagged with agent_type "
+            "and parent session_id (#1964). Default: ON. Pass "
+            "--no-subagent-stop to skip. Disable at runtime with "
+            "AELFRICE_CAPTURE_SUBAGENT_REPORTS=0."
+        ),
+    )
+    p_setup.add_argument(
         "--migrate-to-uv", dest="migrate_to_uv",
         action="store_true", default=False,
         help=(
@@ -15177,6 +15299,14 @@ def build_parser(*, show_advanced: bool = False) -> argparse.ArgumentParser:
         help=(
             "remove the PreToolUse:Agent agent-context hook entry. "
             "Default: ON. Pass --no-agent-context to leave it in place."
+        ),
+    )
+    p_unsetup.add_argument(
+        "--subagent-stop", dest="subagent_stop",
+        action=argparse.BooleanOptionalAction, default=True,
+        help=(
+            "remove the SubagentStop subagent-stop hook entry. "
+            "Default: ON. Pass --no-subagent-stop to leave it in place."
         ),
     )
     p_unsetup.set_defaults(func=_cmd_unsetup)

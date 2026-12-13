@@ -57,9 +57,10 @@ import re
 import sqlite3
 import stat
 import subprocess
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
-from typing import Any, Final
+from typing import Any, Final, cast
 
 try:  # POSIX
     import fcntl as _fcntl
@@ -166,7 +167,7 @@ _BELIEF_COLUMNS: Final[str] = (
     "b.lock_level, b.locked_at, b.created_at, b.last_retrieved_at, "
     "b.session_id, b.origin, b.retention_class, b.valid_to, b.scope, "
     "b.project_context, b.last_confirmed_at, b.lock_tier, b.lock_expires_at, "
-    "b.lock_trigger, b.lock_project"
+    "b.lock_trigger, b.lock_project, b.agent_type"
 )
 
 
@@ -794,62 +795,78 @@ def _route(
     return targets, not_copied
 
 
-def _row_belief(r: tuple[Any, ...]) -> Belief:
+def _row_belief(r: tuple[Any, ...], *, cols: Sequence[str] | None = None) -> Belief:
     def text(v: object) -> str | None:
         return None if v is None else str(v)
 
+    by_name: dict[str, object] = {}
+    if cols is not None:
+        by_name = {col.removeprefix("b."): r[i] for i, col in enumerate(cols) if i < len(r)}
+    else:
+        default_cols = [c.strip() for c in _BELIEF_COLUMNS.split(",")]
+        by_name = {
+            col.removeprefix("b."): r[i]
+            for i, col in enumerate(default_cols)
+            if i < len(r)
+        }
+
     return Belief(
-        id=str(r[0]), content=str(r[1]), content_hash=str(r[2]),
-        alpha=float(r[3]), beta=float(r[4]), type=str(r[5]),
-        lock_level=str(r[6]), locked_at=text(r[7]), created_at=str(r[8]),
-        last_retrieved_at=text(r[9]), session_id=text(r[10]),
-        origin=str(r[11]), retention_class=str(r[12]), valid_to=text(r[13]),
-        scope=str(r[14]), project_context=str(r[15] or ""),
-        last_confirmed_at=text(r[16]), lock_tier=str(r[17]),
-        lock_expires_at=text(r[18]),
-        lock_trigger=text(r[19]) if len(r) > 19 else None,
-        lock_project=text(r[20]) if len(r) > 20 else None,
+        id=str(by_name["id"]), content=str(by_name["content"]),
+        content_hash=str(by_name["content_hash"]),
+        alpha=float(cast(float, by_name["alpha"])),
+        beta=float(cast(float, by_name["beta"])),
+        type=str(by_name["type"]),
+        lock_level=str(by_name["lock_level"]),
+        locked_at=text(by_name.get("locked_at")),
+        created_at=str(by_name["created_at"]),
+        last_retrieved_at=text(by_name.get("last_retrieved_at")),
+        session_id=text(by_name.get("session_id")),
+        origin=str(by_name["origin"]),
+        retention_class=str(by_name["retention_class"]),
+        valid_to=text(by_name.get("valid_to")),
+        scope=str(by_name["scope"]),
+        project_context=str(by_name.get("project_context") or ""),
+        last_confirmed_at=text(by_name.get("last_confirmed_at")),
+        lock_tier=str(by_name["lock_tier"]),
+        lock_expires_at=text(by_name.get("lock_expires_at")),
+        lock_trigger=text(by_name.get("lock_trigger")),
+        lock_project=text(by_name.get("lock_project")),
+        agent_type=text(by_name.get("agent_type")),
     )
 
 
 def _read_rows(conn: sqlite3.Connection, ids: set[str]) -> _SourceRows:
     """Read the candidate beliefs and every row a copy may carry."""
     cand = json.dumps(sorted(ids))
-    try:
-        belief_rows = conn.execute(
-            f"SELECT {_BELIEF_COLUMNS} FROM beliefs b "
-            "JOIN json_each(?) AS c ON c.value = b.id",
-            (cand,),
-        ).fetchall()
-    except sqlite3.OperationalError as exc:
-        msg = str(exc).lower()
-        if "lock_trigger" not in msg and "lock_project" not in msg:
-            raise
-        cols = _BELIEF_COLUMNS
-        if "lock_project" in msg:
-            cols = cols.replace(", b.lock_project", "")
-        if "lock_trigger" in msg:
-            cols = cols.replace(", b.lock_trigger", "")
+    default_cols = [c.strip() for c in _BELIEF_COLUMNS.split(",")]
+    selected_cols = list(default_cols)
+    while True:
         try:
+            col_sql = ", ".join(selected_cols)
             belief_rows = conn.execute(
-                f"SELECT {cols} FROM beliefs b "
+                f"SELECT {col_sql} FROM beliefs b "
                 "JOIN json_each(?) AS c ON c.value = b.id",
                 (cand,),
             ).fetchall()
-        except sqlite3.OperationalError as exc2:
-            if "lock_trigger" not in str(exc2).lower() and "lock_project" not in str(exc2).lower():
+            break
+        except sqlite3.OperationalError as exc:
+            msg = str(exc).lower()
+            dropped = False
+            for opt_col in ("b.agent_type", "b.lock_project", "b.lock_trigger"):
+                short = opt_col.removeprefix("b.")
+                if opt_col in selected_cols and short in msg:
+                    selected_cols.remove(opt_col)
+                    dropped = True
+            if not dropped:
                 raise
-            legacy_cols = (
-                _BELIEF_COLUMNS
-                .replace(", b.lock_project", "")
-                .replace(", b.lock_trigger", "")
-            )
-            belief_rows = conn.execute(
-                f"SELECT {legacy_cols} FROM beliefs b "
-                "JOIN json_each(?) AS c ON c.value = b.id",
-                (cand,),
-            ).fetchall()
-    beliefs = {str(r[0]): _row_belief(tuple(r)) for r in belief_rows}
+    beliefs = {
+        str(r[0]): (
+            _row_belief(tuple(r))
+            if selected_cols == default_cols
+            else _row_belief(tuple(r), cols=selected_cols)
+        )
+        for r in belief_rows
+    }
     documents = [
         _DocRow(str(r[0]), str(r[1]), str(r[2]),
                 None if r[3] is None else str(r[3]), float(r[4]))

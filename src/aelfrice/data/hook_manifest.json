@@ -99,6 +99,15 @@
       "since": "4.0.0",
       "timeout": 15,
       "description": "PreToolUse:Agent worker-context injection: carry L0 locks into dispatched subagent prompts via updatedInput, except in auto mode or for a call a subagent makes (#1949); disable with AELFRICE_AGENT_CONTEXT=0 (#1068)."
+    },
+    {
+      "name": "subagent_stop",
+      "basename": "aelf-subagent-stop-hook",
+      "installer": "subagent_stop",
+      "default_on": true,
+      "since": "6.2.0",
+      "timeout": 30,
+      "description": "SubagentStop capture: ingest dispatched subagent final reports as agent_inferred beliefs tagged with agent_type and parent session_id (#1964); disable with AELFRICE_CAPTURE_SUBAGENT_REPORTS=0 or [hooks] capture_subagent_reports = false."
     }
   ]
 }

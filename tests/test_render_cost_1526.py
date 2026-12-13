@@ -101,6 +101,10 @@ _NOT_CONTENT_CAPS = frozenset(
         # memory envelope as a whole -- a share of the payload bound, not
         # a cap on any one belief's text.
         "aelfrice.hook.CADENCE_ENVELOPE_RESERVE_CHARS",
+        # #1966: upper bound on the BM25 query string built from bash/edit
+        # attributes when selecting L0 locks to reinject, not a cap on any
+        # rendered belief's content.
+        "aelfrice.hook_search_tool._REINJECT_QUERY_CHAR_CAP",
     }
 )
 

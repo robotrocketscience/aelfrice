@@ -27,6 +27,7 @@ from typing import Final, NamedTuple, cast
 
 from aelfrice.classification_core import INGEST_CLASSIFIER_VERSION, rule_set_hash
 from aelfrice.derivation import (
+    META_AGENT_TYPE,
     META_DERIVED_FROM,
     META_HOLED,
     META_PASTED,
@@ -202,6 +203,30 @@ def _ingest_turn_ids(
     ).inserted
 
 
+def ingest_turn_result(
+    store: MemoryStore,
+    text: str,
+    source: str,
+    session_id: str | None = None,
+    created_at: str | None = None,
+    *,
+    bulk: bool = False,
+    role: str | None = None,
+    agent_type: str | None = None,
+) -> TurnIngest:
+    """Public turn-ingest helper returning the full `TurnIngest` record."""
+    return _ingest_turn(
+        store,
+        text,
+        source,
+        session_id,
+        created_at,
+        bulk=bulk,
+        role=role,
+        agent_type=agent_type,
+    )
+
+
 def _ingest_turn(
     store: MemoryStore,
     text: str,
@@ -212,6 +237,7 @@ def _ingest_turn(
     bulk: bool = False,  # noqa: ARG001
     role: str | None = None,
     parts: SpeechParts | None = None,
+    agent_type: str | None = None,
 ) -> TurnIngest:
     """Ingest one turn; return both the inserted and the resolved views.
 
@@ -257,6 +283,12 @@ def _ingest_turn(
     }
     if role is not None:
         raw_meta["role"] = role
+    if (
+        isinstance(agent_type, str)
+        and agent_type.strip()
+        and not keep_spans
+    ):
+        raw_meta[META_AGENT_TYPE] = agent_type.strip()
     # #1602: fingerprint the whole turn so the worker can anchor each
     # sentence to the turn it came from rather than to the source label.
     # Only when the caller supplied both halves of the turn's identity: a
@@ -994,7 +1026,9 @@ def ingest_jsonl_with_counts(
     from aelfrice.inedible import is_inedible_path
     from aelfrice.supports_log import (
         is_reworded_support_log_enabled,
+        is_user_reworded_support_log_enabled,
         log_reworded_support,
+        log_user_reworded_support,
     )
 
     path = Path(jsonl_path)
@@ -1010,6 +1044,7 @@ def ingest_jsonl_with_counts(
     # session_id -> (last_belief_id_inserted, last_turn_text)
     capture_print_mode: bool | None = None
     log_support: bool | None = None
+    log_user_support: bool | None = None
 
     if not path.is_file():
         return IngestJsonlResult(0, 0, 0, 0, 0), 0, 0, 0
@@ -1054,6 +1089,10 @@ def ingest_jsonl_with_counts(
                     log_support = is_reworded_support_log_enabled()
                 if log_support:
                     log_reworded_support(store, turn.sources)
+                if log_user_support is None:
+                    log_user_support = is_user_reworded_support_log_enabled()
+                if log_user_support:
+                    log_user_reworded_support(store, turn.sources)
             # #1364: the chain anchors on the last belief this turn
             # RESOLVED to, not the last it newly inserted. Those differ
             # exactly when the turn corroborates, and reading the

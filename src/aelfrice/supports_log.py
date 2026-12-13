@@ -58,6 +58,7 @@ from aelfrice.models import (
     ORIGIN_USER_TRANSCRIPT,
     ORIGIN_USER_VALIDATED,
     SUPPORT_EVIDENCE_KIND_REWORDED,
+    SUPPORT_EVIDENCE_KIND_USER_RULE_PARAPHRASE,
 )
 from aelfrice.store import MemoryStore
 
@@ -66,8 +67,10 @@ if TYPE_CHECKING:
     from aelfrice.reworded_restatement import RewordedMatch
 
 ENV_LOG_REWORDED_SUPPORT: Final[str] = "AELFRICE_LOG_REWORDED_SUPPORT"
+ENV_LOG_USER_REWORDED_SUPPORT: Final[str] = "AELFRICE_LOG_USER_REWORDED_SUPPORT"
 SECTION: Final[str] = "ingest"
 LOG_REWORDED_SUPPORT_KEY: Final[str] = "log_reworded_support"
+LOG_USER_REWORDED_SUPPORT_KEY: Final[str] = "log_user_reworded_support"
 
 # --- Pinned constants (see detector_thresholds.py) -----------------------
 
@@ -92,8 +95,11 @@ _ENV_TRUTHY: Final[frozenset[str]] = frozenset({"1", "true", "yes", "on"})
 _ENV_FALSY: Final[frozenset[str]] = frozenset({"0", "false", "no", "off"})
 
 
-def _env_override(env: Mapping[str, str]) -> bool | None:
-    raw = env.get(ENV_LOG_REWORDED_SUPPORT)
+def _env_override(
+    env: Mapping[str, str],
+    var_name: str = ENV_LOG_REWORDED_SUPPORT,
+) -> bool | None:
+    raw = env.get(var_name)
     if raw is None:
         return None
     norm = raw.strip().lower()
@@ -104,8 +110,11 @@ def _env_override(env: Mapping[str, str]) -> bool | None:
     return None
 
 
-def _read_toml(start: Path | None) -> bool | None:
-    """`[ingest] log_reworded_support` from the nearest `.aelfrice.toml`.
+def _read_toml(
+    start: Path | None,
+    key: str = LOG_REWORDED_SUPPORT_KEY,
+) -> bool | None:
+    """`[ingest] <key>` from the nearest `.aelfrice.toml`.
 
     None on a missing file, section, or key, on an unreadable or
     unparsable file, and on a non-bool value. Never raises: ingest runs
@@ -126,7 +135,7 @@ def _read_toml(start: Path | None) -> bool | None:
         )
     except (OSError, tomllib.TOMLDecodeError, RecursionError) as exc:
         print(
-            f"aelfrice supports_log: cannot read {LOG_REWORDED_SUPPORT_KEY} "
+            f"aelfrice supports_log: cannot read {key} "
             f"in {candidate}: {exc}",
             file=serr,
         )
@@ -134,8 +143,24 @@ def _read_toml(start: Path | None) -> bool | None:
     section: Any = parsed.get(SECTION, {})
     if not isinstance(section, dict):
         return None
-    val: Any = cast("dict[str, Any]", section).get(LOG_REWORDED_SUPPORT_KEY)
+    val: Any = cast("dict[str, Any]", section).get(key)
     return val if isinstance(val, bool) else None
+
+
+def _is_ingest_flag_enabled(
+    *,
+    env_var: str,
+    toml_key: str,
+    start: Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> bool:
+    override = _env_override(env if env is not None else os.environ, env_var)
+    if override is not None:
+        return override
+    toml_value = _read_toml(start, toml_key)
+    if toml_value is not None:
+        return toml_value
+    return False
 
 
 def is_reworded_support_log_enabled(
@@ -149,13 +174,26 @@ def is_reworded_support_log_enabled(
     `os.environ`; pass a mapping to keep a caller off the ambient
     environment.
     """
-    override = _env_override(env if env is not None else os.environ)
-    if override is not None:
-        return override
-    toml_value = _read_toml(start)
-    if toml_value is not None:
-        return toml_value
-    return False
+    return _is_ingest_flag_enabled(
+        env_var=ENV_LOG_REWORDED_SUPPORT,
+        toml_key=LOG_REWORDED_SUPPORT_KEY,
+        start=start,
+        env=env,
+    )
+
+
+def is_user_reworded_support_log_enabled(
+    *,
+    start: Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> bool:
+    """Whether ingest logs user-origin rule paraphrase matches (#1966 Change B). Default False."""
+    return _is_ingest_flag_enabled(
+        env_var=ENV_LOG_USER_REWORDED_SUPPORT,
+        toml_key=LOG_USER_REWORDED_SUPPORT_KEY,
+        start=start,
+        env=env,
+    )
 
 
 def _user_typed(entry: Mapping[str, object] | None, belief_id: str) -> bool:
@@ -243,15 +281,66 @@ def iter_reworded_candidates(
             )
 
 
-def _log(store: MemoryStore, supporters: Iterable[tuple[str, str]]) -> int:
+def iter_user_rule_candidates(
+    store: MemoryStore, supporters: Iterable[tuple[str, str]],
+) -> Iterator[SupportCandidate]:
+    """Yield user-origin rule paraphrase candidates (#1966 Change B)."""
+    from aelfrice.reworded_restatement import (  # noqa: PLC0415
+        match_user_rule_paraphrase,
+        user_rule_candidate_terms,
+    )
+
+    for belief_id, log_id in supporters:
+        entry = store.get_ingest_log_entry(log_id)
+        if not _user_typed(entry, belief_id):
+            continue
+        session = cast("Mapping[str, object]", entry).get("session_id")
+        if not isinstance(session, str) or not session:
+            continue
+        supporter = store.get_belief(belief_id)
+        if supporter is None:
+            continue
+        typed = typed_text(
+            supporter.content,
+            cast("Mapping[str, Any]", entry).get("raw_meta"),
+        )
+        terms = user_rule_candidate_terms(typed)
+        if not terms:
+            continue
+        candidates = store.support_user_rule_candidates(
+            terms,
+            limit=REWORDED_CANDIDATE_TOP_K,
+            supporter_id=belief_id,
+            supporter_session_id=session,
+            supporter_created_at=supporter.created_at,
+            include_origins=USER_ORIGINS,
+        )
+        for target_id, content in candidates:
+            yield SupportCandidate(
+                supporter_id=belief_id,
+                supporter_text=supporter.content,
+                ingest_log_id=log_id,
+                session_id=session,
+                target_id=target_id,
+                target_text=content,
+                match=match_user_rule_paraphrase(typed, content),
+            )
+
+
+def _log_candidates(
+    store: MemoryStore,
+    candidates: Iterable[SupportCandidate],
+    *,
+    kind: str,
+) -> int:
     recorded = 0
     with store.transaction():
-        for cand in iter_reworded_candidates(store, supporters):
+        for cand in candidates:
             if cand.match is None:
                 continue
             if store.record_support_evidence(
                 cand.supporter_id, cand.target_id,
-                kind=SUPPORT_EVIDENCE_KIND_REWORDED,
+                kind=kind,
                 target_sentence_index=cand.match.target_sentence_index,
                 supporter_session_id=cand.session_id,
                 supporter_ingest_log_id=cand.ingest_log_id,
@@ -260,6 +349,14 @@ def _log(store: MemoryStore, supporters: Iterable[tuple[str, str]]) -> int:
             ):
                 recorded += 1
     return recorded
+
+
+def _log(store: MemoryStore, supporters: Iterable[tuple[str, str]]) -> int:
+    return _log_candidates(
+        store,
+        iter_reworded_candidates(store, supporters),
+        kind=SUPPORT_EVIDENCE_KIND_REWORDED,
+    )
 
 
 def _count_line(row: str, event: str) -> None:
@@ -312,14 +409,40 @@ def log_reworded_support(
         return 0
 
 
+def log_user_reworded_support(
+    store: MemoryStore, supporters: Iterable[tuple[str, str]],
+) -> int:
+    """Log user-origin rule paraphrase matches (applied=0, ADR 0017; #1966 Change B)."""
+    if store.read_only:
+        return 0
+    try:
+        return _log_candidates(
+            store,
+            iter_user_rule_candidates(store, supporters),
+            kind=SUPPORT_EVIDENCE_KIND_USER_RULE_PARAPHRASE,
+        )
+    except Exception as exc:  # noqa: BLE001 - must never fail ingest
+        print(
+            f"aelfrice supports_log: skipped logging user rule paraphrase: "
+            f"{type(exc).__name__}: {exc}",
+            file=sys.stderr,
+        )
+        return 0
+
+
 __all__ = [
     "ENV_LOG_REWORDED_SUPPORT",
+    "ENV_LOG_USER_REWORDED_SUPPORT",
     "LOG_REWORDED_SUPPORT_KEY",
+    "LOG_USER_REWORDED_SUPPORT_KEY",
     "REWORDED_CANDIDATE_TOP_K",
     "SECTION",
     "USER_ORIGINS",
     "SupportCandidate",
     "is_reworded_support_log_enabled",
+    "is_user_reworded_support_log_enabled",
     "iter_reworded_candidates",
+    "iter_user_rule_candidates",
     "log_reworded_support",
+    "log_user_reworded_support",
 ]

@@ -369,9 +369,11 @@ CORROBORATION_SOURCE_CLAUDE_MEMORY: Final[str] = "claude_memory_mirror"
 # sentence of an existing belief. Further kinds (check, commit, praise)
 # join the set when their matchers exist.
 SUPPORT_EVIDENCE_KIND_REWORDED: Final[str] = "reworded_restatement"
-SUPPORT_EVIDENCE_KINDS: Final[frozenset[str]] = frozenset(
-    {SUPPORT_EVIDENCE_KIND_REWORDED}
-)
+SUPPORT_EVIDENCE_KIND_USER_RULE_PARAPHRASE: Final[str] = "user_rule_paraphrase"
+SUPPORT_EVIDENCE_KINDS: Final[frozenset[str]] = frozenset({
+    SUPPORT_EVIDENCE_KIND_REWORDED,
+    SUPPORT_EVIDENCE_KIND_USER_RULE_PARAPHRASE,
+})
 
 # #1171: feedback_history `source` values written for *exposure* rather than
 # endorsement. `apply_feedback(..., update_posterior=False)` records the event
@@ -630,6 +632,10 @@ class Belief:
     name or path-prefix filter for user-scope locks. NULL means global
     (injected in every repository). Non-NULL restricts injection to
     sessions whose project matches.
+
+    `agent_type` (#1964) is the subagent type (e.g. ``Explore``, ``research``)
+    that produced this belief via a ``SubagentStop`` / subagent-report hook,
+    or NULL for beliefs from all other ingest paths.
     """
 
     id: str
@@ -654,6 +660,7 @@ class Belief:
     lock_expires_at: str | None = None
     lock_trigger: str | None = None
     lock_project: str | None = None
+    agent_type: str | None = None
 
 
 ANCHOR_TEXT_MAX_LEN: Final[int] = 1000

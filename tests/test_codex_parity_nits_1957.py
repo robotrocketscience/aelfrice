@@ -265,7 +265,7 @@ def test_main_setup_asks_uv_tool_dir_once_even_when_preflight_runs(
         '  mkdir -p "$UV_TOOL_BIN_DIR"\n'
         '  for n in aelf aelf-hook aelf-transcript-logger aelf-pre-compact-hook '
         'aelf-commit-ingest aelf-search-tool-hook aelf-agent-context-hook '
-        'aelf-session-start-hook aelf-stop-hook aelf-pre-issue-hook '
+        'aelf-session-start-hook aelf-stop-hook aelf-subagent-stop-hook aelf-pre-issue-hook '
         'aelf-claude-memory-mirror; do\n'
         '    printf "#!/bin/sh\\nexit 0\\n" > "$UV_TOOL_BIN_DIR/$n"\n'
         '    chmod 700 "$UV_TOOL_BIN_DIR/$n"\n'

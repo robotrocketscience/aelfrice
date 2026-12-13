@@ -1237,6 +1237,10 @@ To turn it on, set this key to `true`, or set
 this key in both directions. A value that is not `true` or `false`, or an
 `.aelfrice.toml` that does not parse, reads as the default.
 
+### `log_user_reworded_support`
+
+Boolean, default `false` (#1966). When enabled, user-origin transcript ingest checks each new user sentence against earlier user-origin correction/requirement/preference rules and logs paraphrase/rewording support into `belief_support_evidence` (`kind = "user_rule_paraphrase"`, `applied = 0`, log-only under ADR 0017). Set to `true` or set `AELFRICE_LOG_USER_REWORDED_SUPPORT=1` to enable. The environment variable overrides this key in both directions.
+
 ## `[relationship_detector]` (v4.x+)
 
 The deterministic contradiction detector (#201 / #988). Two consumers read
@@ -1864,6 +1868,26 @@ drops a small set of stop words before scoring.
 
 Boolean, default `true` (#2135). When enabled, the first `PreToolUse` search-tool or shell-search call in a prompt that finds unshown matching beliefs denies that call once while attaching the matches as `additionalContext` (or `reason` on Antigravity), and remembers the `(tool_name, query)` retry key plus current-prompt shown belief IDs until the next user prompt so the retry succeeds (while prohibitive user locks always continue to block on every retry). Precedence: environment variable `AELFRICE_SEARCH_FIRST` (`1`/`true`/`yes`/`on` vs `0`/`false`/`no`/`off`) > `[search_tool_hook] search_first` in `.aelfrice.toml` > `true`.
 
+### `reinject_locks`
+
+Boolean, default `true` (#1966). When enabled, `PreToolUse` on file-editing tools (`Edit`, `Write`, `MultiEdit`, `NotebookEdit`, and Antigravity edit tools) and non-search shell commands (`Bash` / `run_command`) reinjects top BM25-relevant unconditional L0 user locks within `reinject_lock_token_cap` alongside matching `lock_trigger` locks. Precedence: `AELFRICE_REINJECT_LOCKS` > `[search_tool_hook] reinject_locks` > `true`.
+
+### `reinject_lock_token_cap`
+
+Integer (`>= 0`), default `300` (#1966). Token cap applied to unconditional L0 locks reinjected on file-editing tools and non-search `Bash` calls when `[search_tool_hook] reinject_locks` is enabled. Precedence: `AELFRICE_REINJECT_LOCK_TOKEN_CAP` > `[search_tool_hook] reinject_lock_token_cap` > `300`.
+
+## `[hooks]`
+
+### `capture_subagent_reports`
+
+Boolean, default `true` (#1964). Captures dispatched subagents' final reports on Claude `SubagentStop` and Antigravity `PostToolUse` (`invoke_subagent`) as `agent_inferred` beliefs tagged with `agent_type`, after stripping injected `<aelfrice-worker-context>`/`<belief>`/`<aelfrice-locks-manifest>` markup and sentences matching active L0 locks. Precedence: `AELFRICE_CAPTURE_SUBAGENT_REPORTS` > `[hooks] capture_subagent_reports` > `true`.
+
+## `[stop_hook]`
+
+### `repeat_lock_proposal`
+
+Boolean, default `true` (#1966). When enabled, the `Stop` hook proposes locking repeated earlier-session user-origin directives/corrections that have appeared in at least 2 distinct user sessions, naming the session count in the prompt. Precedence: `AELFRICE_REPEAT_LOCK_PROPOSAL` > `[stop_hook] repeat_lock_proposal` > `true`.
+
 ## `[dedup]`
 
 Thresholds for near-duplicate belief detection (`src/aelfrice/dedup.py`). Distinct from `[relationship_detector]` (`jaccard_min = 0.4`, `max_candidate_pairs = 5000`); `[dedup]` has no environment overrides. Malformed or out-of-range values fall back to defaults with a stderr trace.
@@ -2002,7 +2026,10 @@ Every `AELFRICE_*`, `AELF_*`, and related environment variable read by `src/aelf
 | `AELFRICE_BELIEF_CATEGORIES` | `false` | Overrides `[belief_categories] enabled`. |
 | `AELFRICE_HOT_PATH_TOUCHES` | `false` | Overrides `[hot_path] record_touches` to write `belief_touches` on `UserPromptSubmit` (#1917). |
 | `AELFRICE_SEARCH_FIRST` | `true` | Overrides `[search_tool_hook] search_first`. |
+| `AELFRICE_REINJECT_LOCKS` | `true` | Overrides `[search_tool_hook] reinject_locks` (`#1966`). |
+| `AELFRICE_REINJECT_LOCK_TOKEN_CAP` | `300` | Overrides `[search_tool_hook] reinject_lock_token_cap` (`#1966`). |
 | `AELFRICE_AGENT_CONTEXT` | `true` | `0`/`false`/`no`/`off` disables the subagent PreToolUse context hook. |
+| `AELFRICE_CAPTURE_SUBAGENT_REPORTS` | `true` | Overrides `[hooks] capture_subagent_reports` (`#1964`). |
 | `AELFRICE_NO_PRE_ISSUE_GUARD` | `false` | `1` disables `aelf-pre-issue-hook` on `gh issue create`. |
 | `ALLOW_DUP_ISSUE` | unset | Set `1` in the host environment to bypass `aelf-pre-issue-hook` once. |
 | `AELFRICE_PHANTOM_GENERATION` | `false` | Overrides `[phantom_generation] enabled`. |
@@ -2020,6 +2047,8 @@ Every `AELFRICE_*`, `AELF_*`, and related environment variable read by `src/aelf
 | `AELFRICE_CAPTURE_PRINT_MODE` | `false` | Overrides `[ingest] capture_print_mode`. |
 | `AELFRICE_TEMPORAL_SPINE_WRITE` | `true` | Overrides `[ingest] write_temporal_spine`. |
 | `AELFRICE_LOG_REWORDED_SUPPORT` | `false` | Overrides `[ingest] log_reworded_support`. |
+| `AELFRICE_LOG_USER_REWORDED_SUPPORT` | `false` | Overrides `[ingest] log_user_reworded_support` (`#1966`). |
+| `AELFRICE_REPEAT_LOCK_PROPOSAL` | `true` | Overrides `[stop_hook] repeat_lock_proposal` (`#1966`). |
 | `AELFRICE_AUTO_RELATIONSHIPS` | `false` | Overrides `[relationship_detector] auto_detect`. |
 | `AELFRICE_MIRROR_CLAUDE_MEMORY` | `true` | Overrides `[memory] mirror_claude_memory`. |
 | `AELFRICE_WRITE_LOG_AUTHORITATIVE` | `false` | Truthy gates direct `insert_belief()` calls outside the derivation worker. |

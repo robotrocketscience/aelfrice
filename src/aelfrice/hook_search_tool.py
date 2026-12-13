@@ -64,6 +64,7 @@ if TYPE_CHECKING:
     from aelfrice.models import Belief
 
 from aelfrice.hook_payload import (
+    FILE_EDIT_TOOLS,
     HOOK_PAYLOAD_CHAR_LIMIT,
     check_lock_violation,
     escape_attr,
@@ -1271,12 +1272,173 @@ def _format_action_triggers(
     return open_tag + "\n".join(kept) + close_tag
 
 
+ENV_REINJECT_LOCKS: Final[str] = "AELFRICE_REINJECT_LOCKS"
+_REINJECT_LOCKS_KEY: Final[str] = "reinject_locks"
+ENV_REINJECT_LOCK_TOKEN_CAP: Final[str] = "AELFRICE_REINJECT_LOCK_TOKEN_CAP"
+_REINJECT_LOCK_TOKEN_CAP_KEY: Final[str] = "reinject_lock_token_cap"
+DEFAULT_REINJECT_LOCK_TOKEN_CAP: Final[int] = 300
+_REINJECT_QUERY_CHAR_CAP: Final[int] = 2000
+
+
+def _read_search_tool_section(start: Path | None) -> dict[str, object]:
+    try:
+        from aelfrice.config_discovery import discover_config  # noqa: PLC0415
+
+        candidate = discover_config(start)
+    except (OSError, ValueError):
+        return {}
+    if candidate is None:
+        return {}
+    try:
+        import tomllib  # noqa: PLC0415
+
+        parsed = tomllib.loads(
+            candidate.read_bytes().decode("utf-8", errors="replace"),
+        )
+    except (OSError, Exception):
+        return {}
+    section = parsed.get(_SEARCH_FIRST_SECTION)
+    return cast("dict[str, object]", section) if isinstance(section, dict) else {}
+
+
+def is_reinject_locks_enabled(
+    *,
+    start: Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> bool:
+    """Whether Edit/Write/non-search Bash re-sends relevant locks (#1966 C).
+
+    Env (`AELFRICE_REINJECT_LOCKS`) > `.aelfrice.toml`
+    `[search_tool_hook] reinject_locks` > `True`.
+    """
+    env_map = env if env is not None else os.environ
+    raw = env_map.get(ENV_REINJECT_LOCKS)
+    if raw is not None:
+        norm = raw.strip().lower()
+        if norm in _ENV_TRUTHY:
+            return True
+        if norm in _ENV_FALSY:
+            return False
+    val = _read_search_tool_section(start).get(_REINJECT_LOCKS_KEY)
+    if isinstance(val, bool):
+        return val
+    return True
+
+
+def reinject_lock_token_cap(
+    *,
+    start: Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> int:
+    """Token cap for pre-edit / Bash lock reinjection (#1966 C). Default 300."""
+    env_map = env if env is not None else os.environ
+    raw = env_map.get(ENV_REINJECT_LOCK_TOKEN_CAP)
+    if raw is not None:
+        try:
+            return max(0, int(raw.strip()))
+        except ValueError:
+            pass
+    val = _read_search_tool_section(start).get(_REINJECT_LOCK_TOKEN_CAP_KEY)
+    if isinstance(val, int) and not isinstance(val, bool):
+        return max(0, val)
+    return DEFAULT_REINJECT_LOCK_TOKEN_CAP
+
+
+def _extract_action_reinjection_query(
+    tool_name: str,
+    tool_input: object,
+    *,
+    shell_tool_name: str,
+) -> str:
+    """Build a bounded query string from an Edit/Write/Bash tool_input."""
+    if not isinstance(tool_input, dict):
+        return ""
+    ti = cast("dict[str, object]", tool_input)
+    parts: list[str] = []
+    if tool_name == shell_tool_name:
+        for key in ("command", "CommandLine"):
+            val = ti.get(key)
+            if isinstance(val, str) and val.strip():
+                parts.append(val.strip())
+    elif tool_name in FILE_EDIT_TOOLS:
+        for key in (
+            "file_path",
+            "path",
+            "TargetFile",
+            "AbsolutePath",
+            "old_string",
+            "new_string",
+            "content",
+            "ReplacementContent",
+            "TargetContent",
+            "CodeContent",
+        ):
+            val = ti.get(key)
+            if isinstance(val, str) and val.strip():
+                parts.append(val.strip())
+        edits_obj = ti.get("edits")
+        if isinstance(edits_obj, list):
+            for entry in cast("list[object]", edits_obj):
+                if not isinstance(entry, dict):
+                    continue
+                ed = cast("dict[str, object]", entry)
+                for key in ("old_string", "new_string", "ReplacementContent", "TargetContent"):
+                    val = ed.get(key)
+                    if isinstance(val, str) and val.strip():
+                        parts.append(val.strip())
+    joined = " ".join(parts)
+    return joined[:_REINJECT_QUERY_CHAR_CAP]
+
+
+def _select_relevant_unconditional_locks(
+    tool_name: str,
+    unconditional: Sequence[Belief],
+    query: str,
+    *,
+    token_cap: int,
+) -> list[Belief]:
+    """Select BM25-relevant unconditional locks within `token_cap`."""
+    if not unconditional or not query.strip() or token_cap <= 0:
+        return []
+    pairs = [(b.id, b.content) for b in unconditional if b.id and b.content]
+    if not pairs:
+        return []
+    scores = score_lock_relevance(query, pairs)
+    ranked = sorted(
+        (
+            (scores.get(b.id, 0.0), idx, b)
+            for idx, b in enumerate(unconditional)
+            if scores.get(b.id, 0.0) > 0.0
+        ),
+        key=lambda item: (-item[0], item[1]),
+    )
+    if not ranked:
+        return []
+    attrs = f'tool="{escape_attr(_cap_attr(tool_name))}"'
+    wrapper = f"<aelfrice-triggers {attrs}>\n\n</aelfrice-triggers>"
+    used = chars_to_tokens(len(wrapper))
+    selected: list[Belief] = []
+    for _score, _idx, b in ranked:
+        line = (
+            f'<belief id="{escape_attr(b.id)}" lock="user">'
+            f"{escape_for_hook_block(b.content)}</belief>"
+        )
+        cost = chars_to_tokens(len(line) + 1)
+        if used + cost > token_cap:
+            continue
+        selected.append(b)
+        used += cost
+    return selected
+
+
 def _emit_action_triggers_only(
     payload: dict[str, object],
     stdout: IO[str],
     stderr: IO[str] | None = None,
+    *,
+    host: str = DEFAULT_HOST,
 ) -> None:
-    """Emit matching action-triggered locks on non-search PreToolUse calls.
+    """Emit matching action-triggered locks (and relevant locks on edits/Bash).
 
     Opens the repository and user stores read-only (no DDL, no migrations,
     no write lock) and does not import ``session_ring`` or ``retrieval``
@@ -1341,12 +1503,33 @@ def _emit_action_triggers_only(
     if not repo_locks and not user_locks:
         return
     all_locked = merge_lock_sets(repo_locks, user_locks)
-    matched = [
+    triggered = [
         b
         for b in all_locked
         if LockTrigger.from_json(getattr(b, "lock_trigger", None)) is not None
         and lock_fires_on_action(b.lock_trigger, payload)
     ]
+    reinjected: list[Belief] = []
+    shell_name = SHELL_TOOL_NAME_BY_HOST[host]
+    if tool_name in FILE_EDIT_TOOLS or tool_name == shell_name:
+        cwd_obj = payload.get("cwd")
+        start_dir = (
+            Path(cwd_obj) if isinstance(cwd_obj, str) and cwd_obj.strip() else None
+        )
+        if is_reinject_locks_enabled(start=start_dir):
+            cap = reinject_lock_token_cap(start=start_dir)
+            query = _extract_action_reinjection_query(
+                tool_name, payload.get("tool_input"), shell_tool_name=shell_name,
+            )
+            unconditional = [
+                b
+                for b in all_locked
+                if LockTrigger.from_json(getattr(b, "lock_trigger", None)) is None
+            ]
+            reinjected = _select_relevant_unconditional_locks(
+                tool_name, unconditional, query, token_cap=cap,
+            )
+    matched = [*triggered, *reinjected]
     if not matched:
         return
     deduped = dedup_rules_once(matched)
@@ -1460,7 +1643,7 @@ def _do_search(
         feature_sites.ran("H06")
         query = _extract_query(payload)
         if query is None:
-            _emit_action_triggers_only(payload, stdout, stderr)
+            _emit_action_triggers_only(payload, stdout, stderr, host=host)
             return
     elif payload.get("tool_name") == SHELL_TOOL_NAME_BY_HOST[host]:
         feature_sites.ran("H07")
@@ -1485,16 +1668,16 @@ def _do_search(
         # fails if you do.
         bash_extracted = _extract_bash_query(payload, host)
         if bash_extracted is None:
-            _emit_action_triggers_only(payload, stdout, stderr)
+            _emit_action_triggers_only(payload, stdout, stderr, host=host)
             return
         if _bash_fire_cap_reached(session_id):
-            _emit_action_triggers_only(payload, stdout, stderr)
+            _emit_action_triggers_only(payload, stdout, stderr, host=host)
             return
         query, cmd_name, raw_cmd = bash_extracted
         bash_source = (cmd_name, raw_cmd)
         _record_bash_fire(session_id)
     else:
-        _emit_action_triggers_only(payload, stdout, stderr)
+        _emit_action_triggers_only(payload, stdout, stderr, host=host)
         return
 
     # Lazy imports: cold-start cost is paid only when we actually search.

@@ -106,6 +106,8 @@ META_HOLED: Final[str] = "holed"
 # to True, only on such rows; any other value, or no key, reads as typed, as
 # every row from before the key does.
 META_PASTED: Final[str] = "pasted"
+# #1964: subagent type recorded on subagent final-report ingest rows.
+META_AGENT_TYPE: Final[str] = "agent_type"
 TURN_SHA_LEN: Final[int] = 16
 
 
@@ -530,6 +532,15 @@ def derive(inp: DerivationInput) -> DerivationOutput:
             skip_reason="persist=False",
         )
 
+    raw_agent_type = raw_meta.get(META_AGENT_TYPE)
+    agent_type = (
+        raw_agent_type.strip()
+        if not is_user_transcript
+        and isinstance(raw_agent_type, str)
+        and raw_agent_type.strip()
+        else None
+    )
+
     bid = _belief_id(raw, source)
     belief = Belief(
         id=bid,
@@ -548,5 +559,6 @@ def derive(inp: DerivationInput) -> DerivationOutput:
             else ORIGIN_AGENT_INFERRED
         ),
         retention_class=retention_class_for_source(inp.source_kind),
+        agent_type=agent_type,
     )
     return DerivationOutput(belief=belief, edges=df_edges)

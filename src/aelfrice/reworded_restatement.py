@@ -197,6 +197,7 @@ _CLOCK_BEFORE_RE: Final[re.Pattern[str]] = re.compile(r"\d:\Z")
 _CLOCK_AFTER_RE: Final[re.Pattern[str]] = re.compile(r":\d")
 
 RULE_STEMMED_RESIDUAL_CONTAINMENT: Final[str] = "stemmed_residual_containment"
+RULE_USER_PARAPHRASE: Final[str] = "user_rule_paraphrase"
 
 # --- Rejection reasons ----------------------------------------------------
 
@@ -775,6 +776,163 @@ def explain_rejection(user_sentence: str, target_text: str) -> str | None:
     return _evaluate(user_sentence, target_text)[1]
 
 
+_PROHIBITIVE_RULE_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?:\b(?:never|do\s+not|don't|must\s+not|mustn't|should\s+not|"
+    r"shouldn't|cannot|can\s+not|can't|won't|avoid|forbid|forbidden|"
+    r"prohibit|prohibited|disallow|disallowed)\b|^\s*stop\b|\bstop\s+[a-z]+ing\b)",
+    re.IGNORECASE,
+)
+
+_RULE_LEAD_RE: Final[re.Pattern[str]] = re.compile(
+    r"^\s*(?:never|always|must|should|avoid|ensure|prefer|only|stop|"
+    r"don't|do\s+not|screen|start|use|keep|run|check|write|never)\b",
+    re.IGNORECASE,
+)
+
+_ABSENCE_RE: Final[re.Pattern[str]] = re.compile(
+    r"\b(?:without|lacking|absent|for\s+no)\b",
+    re.IGNORECASE,
+)
+
+_DIRECTION_CONFLICT_PAIRS: Final[tuple[tuple[str, str], ...]] = (
+    ("before", "after"),
+    ("over", "under"),
+    ("above", "below"),
+    ("in", "out"),
+    ("on", "off"),
+    ("up", "down"),
+    ("into", "out"),
+    ("onto", "off"),
+)
+
+_RULE_FRAMING_STEMS: Final[frozenset[str]] = frozenset(
+    tokenize_stemmed(
+        "always never must should avoid ensure prefer only stop start "
+        "without thing things"
+    )
+)
+
+USER_RULE_PARAPHRASE_MIN_SHARED: Final[int] = 2
+USER_RULE_PARAPHRASE_MIN_JACCARD: Final[float] = 0.40
+
+
+def _directive_polarity(text: str) -> str:
+    return "prohibitive" if _PROHIBITIVE_RULE_RE.search(text) else "prescriptive"
+
+
+def _is_rule_like(text: str) -> bool:
+    if _RULE_LEAD_RE.search(text) or _PROHIBITIVE_RULE_RE.search(text):
+        return True
+    from aelfrice.directive_detector import detect_directive  # noqa: PLC0415
+
+    return detect_directive(text)
+
+
+def _rule_content_stems(analysis: _Analysis) -> frozenset[str]:
+    return frozenset(
+        s for s in analysis.residual
+        if s not in _RULE_FRAMING_STEMS and s not in DIRECTION_TOKENS
+    )
+
+
+def _has_direction_conflict(a: _Analysis, b: _Analysis) -> bool:
+    a_dirs = frozenset(a.signals.tokens) & DIRECTION_TOKENS
+    b_dirs = frozenset(b.signals.tokens) & DIRECTION_TOKENS
+    for left, right in _DIRECTION_CONFLICT_PAIRS:
+        if (left in a_dirs and right in b_dirs) or (right in a_dirs and left in b_dirs):
+            return True
+    return False
+
+
+def user_rule_candidate_terms(user_sentence: str) -> tuple[str, ...]:
+    """Residual non-framing words used to fetch OR candidates for rule matching (#1966)."""
+    user = _analyse(user_sentence)
+    if user.question or user.mixed_script or not _is_rule_like(user.text):
+        return ()
+    if len(_rule_content_stems(user)) < USER_RULE_PARAPHRASE_MIN_SHARED:
+        return ()
+    out: list[str] = []
+    seen: set[str] = set()
+    for tok in user.surface:
+        if tok in DIRECTION_TOKENS:
+            continue
+        stems = tokenize_stemmed(tok)
+        if not stems or all(s in _RULE_FRAMING_STEMS for s in stems):
+            continue
+        low = tok.lower()
+        if low not in seen:
+            seen.add(low)
+            out.append(tok)
+    return tuple(out)
+
+
+def match_user_rule_paraphrase(
+    user_sentence: str, target_text: str,
+) -> RewordedMatch | None:
+    """Match a user rule paraphrase against an earlier user-origin rule (#1966 Change B).
+
+    Deterministic, pure, and polarity/value/direction guarded so an opposite
+    rule ("Never X" vs "Always X", "before" vs "after", "8080" vs "9090",
+    "without coverage" vs "with coverage") never matches.
+    """
+    user = _analyse(user_sentence)
+    if user.question or user.mixed_script or not _is_rule_like(user.text):
+        return None
+    typed = Counter(tok for tok in user.surface if tok not in DIRECTION_TOKENS)
+    if max(typed.values(), default=0) >= REWORDED_MAX_TOKEN_REPEATS:
+        return None
+    user_stems = _rule_content_stems(user)
+    if len(user_stems) < USER_RULE_PARAPHRASE_MIN_SHARED:
+        return None
+    user_polarity = _directive_polarity(user.text)
+    user_absence = bool(_ABSENCE_RE.search(user.text))
+    user_vals = extract_values(user.text)
+
+    best: tuple[float, int, str, tuple[str, ...]] | None = None
+    for index, (sentence, target, _) in enumerate(_target_sentences(target_text)):
+        if target.question or target.mixed_script:
+            continue
+        if (
+            not target.foreign <= user.foreign
+            or not target.digit_spelled <= frozenset(user.signals.tokens)
+        ):
+            continue
+        if not _is_rule_like(target.text):
+            continue
+        if _directive_polarity(target.text) != user_polarity:
+            continue
+        if user_absence != bool(_ABSENCE_RE.search(target.text)):
+            continue
+        if _has_direction_conflict(user, target):
+            continue
+        if user.numbers != target.numbers:
+            continue
+        if _values_conflict(user_vals, extract_values(target.text)):
+            continue
+        target_stems = _rule_content_stems(target)
+        if len(target_stems) < USER_RULE_PARAPHRASE_MIN_SHARED:
+            continue
+        shared = user_stems & target_stems
+        if len(shared) < USER_RULE_PARAPHRASE_MIN_SHARED:
+            continue
+        union_size = len(user_stems | target_stems)
+        jaccard = len(shared) / union_size if union_size else 0.0
+        if jaccard < USER_RULE_PARAPHRASE_MIN_JACCARD:
+            continue
+        if best is None or jaccard > best[0]:
+            best = (jaccard, index, sentence, tuple(sorted(shared)))
+
+    if best is None:
+        return None
+    _, index, sentence, matched_tokens = best
+    return RewordedMatch(
+        target_sentence_index=index,
+        target_sentence=sentence,
+        matched_tokens=matched_tokens,
+        rule=RULE_USER_PARAPHRASE,
+    )
+
+
 __all__ = [
     "DIRECTION_TOKENS",
     "POLARITY_TOKENS",
@@ -793,8 +951,11 @@ __all__ = [
     "REWORDED_MAX_TOKEN_REPEATS",
     "REWORDED_MIN_RESIDUAL_TOKENS",
     "RULE_STEMMED_RESIDUAL_CONTAINMENT",
+    "RULE_USER_PARAPHRASE",
     "RewordedMatch",
     "candidate_terms",
     "explain_rejection",
     "match_reworded",
+    "match_user_rule_paraphrase",
+    "user_rule_candidate_terms",
 ]

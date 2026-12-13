@@ -645,6 +645,11 @@ def _build_turn_line(
     }
 
 
+def last_assistant_text(transcript_path: str | None) -> str | None:
+    """Public wrapper around `_last_assistant_text` for subagent capture."""
+    return _last_assistant_text(transcript_path)
+
+
 def _last_assistant_text(transcript_path: str | None) -> str | None:
     """Best-effort scan of the host transcript for the final
     assistant message text. Tolerant of format drift: returns None

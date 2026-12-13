@@ -32,6 +32,10 @@ clock. The command is read-only — curation stays in the existing verbs
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import TYPE_CHECKING, cast
+
+if TYPE_CHECKING:
+    from aelfrice.models import Belief
 
 from aelfrice import noise_filter
 from aelfrice.derivation import decision_text
@@ -59,6 +63,7 @@ STATUS_STALE = "stale?"
 
 GROUP_BY_SESSION = "session"
 GROUP_BY_PROJECT = "project"
+GROUP_BY_AGENT = "agent"
 
 # Suspicion ordering within a group: noise first, then least-grounded, then
 # lowest-confidence — i.e. the beliefs most worth a curation look rise to top.
@@ -84,6 +89,7 @@ class BeliefSignals:
     lock_level: str
     lock_tier: str | None
     origin: str
+    agent_type: str | None = None
 
     def _sort_key(self) -> tuple[bool, int, float, str]:
         # `not noise` puts noise (True) first; then least-grounded; then
@@ -167,6 +173,7 @@ def _signals_for(store: object, belief: object, persistence: dict[str, float]) -
         lock_level=lock_level,
         lock_tier=belief.lock_tier if lock_level == LOCK_USER else None,  # type: ignore[attr-defined]
         origin=belief.origin,  # type: ignore[attr-defined]
+        agent_type=getattr(belief, "agent_type", None),
     )
 
 
@@ -176,41 +183,53 @@ def build_report(
     group_by: str = GROUP_BY_SESSION,
     session: str | None = None,
     project: str | None = None,
+    agent_type: str | None = None,
     only_noise: bool = False,
     limit: int | None = 100,
 ) -> IntrospectReport:
     """Build the introspection report over the store's active beliefs.
 
-    ``group_by`` is ``"session"`` (default) or ``"project"``. ``session`` /
-    ``project`` filter to one conversation/session or one project_context.
+    ``group_by`` is ``"session"`` (default), ``"project"``, or ``"agent"``.
+    ``session`` / ``project`` / ``agent_type`` filter to one conversation/session,
+    one project_context, or one subagent ``agent_type``.
     ``only_noise`` keeps just the stranded-capture-flagged beliefs (the
     curation shortlist). ``limit`` caps the belief count after filtering,
     newest first (``None`` = no cap). Deterministic: same store state and
     args yield the same report.
     """
-    if group_by not in (GROUP_BY_SESSION, GROUP_BY_PROJECT):
+    if group_by not in (GROUP_BY_SESSION, GROUP_BY_PROJECT, GROUP_BY_AGENT):
         raise ValueError(
-            f"group_by must be {GROUP_BY_SESSION!r} or {GROUP_BY_PROJECT!r}, "
-            f"got {group_by!r}"
+            f"group_by must be {GROUP_BY_SESSION!r}, {GROUP_BY_PROJECT!r}, "
+            f"or {GROUP_BY_AGENT!r}, got {group_by!r}"
         )
-    beliefs = store.list_active_beliefs(limit=None, order="recent")  # type: ignore[attr-defined]
+    beliefs: list[Belief] = cast(
+        "list[Belief]",
+        store.list_active_beliefs(limit=None, order="recent"),  # type: ignore[attr-defined]
+    )
     if session is not None:
         beliefs = [b for b in beliefs if b.session_id == session]
     if project is not None:
         beliefs = [b for b in beliefs if b.project_context == project]
+    if agent_type is not None:
+        beliefs = [b for b in beliefs if b.agent_type == agent_type]
     if limit is not None:
         beliefs = beliefs[:limit]
 
     ids = [b.id for b in beliefs]
-    persistence = store.entity_persistence_scores(ids) if ids else {}  # type: ignore[attr-defined]
+    persistence: dict[str, float] = cast(
+        "dict[str, float]",
+        store.entity_persistence_scores(ids) if ids else {},  # type: ignore[attr-defined]
+    )
 
     # Group first (needs the Belief's raw key), then attach signals.
-    buckets: dict[str, list[object]] = {}
+    buckets: dict[str, list[Belief]] = {}
     for b in beliefs:
         if group_by == GROUP_BY_SESSION:
             raw = b.session_id or ""
-        else:
+        elif group_by == GROUP_BY_PROJECT:
             raw = b.project_context or ""
+        else:
+            raw = b.agent_type or ""
         buckets.setdefault(raw, []).append(b)
 
     groups: list[Group] = []
@@ -239,4 +258,8 @@ def build_report(
 def _group_label(group_by: str, raw: str) -> str:
     if raw:
         return raw
-    return "(no session)" if group_by == GROUP_BY_SESSION else "(no project)"
+    if group_by == GROUP_BY_SESSION:
+        return "(no session)"
+    if group_by == GROUP_BY_PROJECT:
+        return "(no project)"
+    return "(no agent)"

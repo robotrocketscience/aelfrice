@@ -232,6 +232,7 @@ MUTABLE_FIELDS: tuple[str, ...] = (
     "corroboration_count",
     "session_id",
     "project_context",
+    "agent_type",
 )
 
 # The strict shape-equality contract, named rather than left implicit

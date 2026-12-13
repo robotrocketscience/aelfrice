@@ -236,6 +236,8 @@ _CLAUDE_SETUP_LINES = [
     "AELFRICE_MIRROR_CLAUDE_MEMORY or [memory] mirror_claude_memory is set",
     f"installed agent-context PreToolUse:Agent hook in {_SETTINGS_FILE} "
     "(command='aelf-agent-context-hook')",
+    f"installed subagent-stop SubagentStop hook in {_SETTINGS_FILE} "
+    "(command='aelf-subagent-stop-hook')",
     "<slash commands>",
     "next step: this folder isn't in a git repository. Open a project "
     "first, then run `/aelf:onboard .` in your agent.",
@@ -287,6 +289,9 @@ _CLAUDE_SETTINGS = {
                 "matcher": "Write|Edit|MultiEdit",
             },
         ],
+        "SubagentStop": [
+            {"hooks": [_handler("aelf-subagent-stop-hook", 30)]},
+        ],
     },
     "statusLine": {"type": "command", "command": "aelf statusline"},
 }
@@ -328,7 +333,7 @@ def test_claude_doctor_hooks_reports_the_pinned_scan(sandbox: Sandbox) -> None:
     assert lines[:3] == [
         f"scanned user: {_SETTINGS_FILE}",
         "",
-        "summary: 14 ok, 0 broken, 0 skipped",
+        "summary: 15 ok, 0 broken, 0 skipped",
     ]
 
 
@@ -348,6 +353,7 @@ _CLAUDE_UNSETUP_LINES = [
     f"removed 1 lock-guard-edit entry from {_SETTINGS_FILE}",
     f"removed 1 pre-issue-guard entry from {_SETTINGS_FILE}",
     f"removed 1 agent-context entry from {_SETTINGS_FILE}",
+    f"removed 1 subagent-stop entry from {_SETTINGS_FILE}",
     "<slash commands>",
 ]
 

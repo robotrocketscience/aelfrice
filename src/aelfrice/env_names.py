@@ -52,3 +52,7 @@ ENV_AGENT_CONTEXT: Final[str] = "AELFRICE_AGENT_CONTEXT"
 """Kill switch for the subagent context hook: set to 0/false/no/off to
 disable injection entirely (byte-identical passthrough). Unset or any
 other value = enabled."""
+
+ENV_CAPTURE_SUBAGENT_REPORTS: Final[str] = "AELFRICE_CAPTURE_SUBAGENT_REPORTS"
+"""Kill switch for SubagentStop / subagent report capture (#1964): set to
+0/false/no/off to disable capture. Unset or any other value = enabled."""

@@ -88,6 +88,18 @@ CONFIG_RESOLVERS: dict[tuple[str, str], tuple[str, tuple[object, ...]]] = {
     ("user_prompt_submit_hook", "skip_seen_beliefs_enabled"): (
         "hook_audit:is_skip_seen_beliefs_enabled", (),
     ),
+    ("search_tool_hook", "reinject_locks"): (
+        "hook_search_tool:is_reinject_locks_enabled", (),
+    ),
+    ("hooks", "capture_subagent_reports"): (
+        "hook_subagent_stop:is_capture_subagent_reports_enabled", (),
+    ),
+    ("stop_hook", "repeat_lock_proposal"): (
+        "hook:is_repeat_lock_proposal_enabled", (),
+    ),
+    ("ingest", "log_user_reworded_support"): (
+        "supports_log:is_user_reworded_support_log_enabled", (),
+    ),
 }
 
 

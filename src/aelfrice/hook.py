@@ -8578,6 +8578,49 @@ _STOP_PROMPT_AGENT_ORIGINS: Final[frozenset[str]] = frozenset({
 
 
 
+ENV_REPEAT_LOCK_PROPOSAL: Final[str] = "AELFRICE_REPEAT_LOCK_PROPOSAL"
+STOP_HOOK_CONFIG_SECTION: Final[str] = "stop_hook"
+REPEAT_LOCK_PROPOSAL_KEY: Final[str] = "repeat_lock_proposal"
+
+
+def is_repeat_lock_proposal_enabled(
+    *,
+    start: Path | None = None,
+    env: Mapping[str, str] | None = None,
+    stderr: IO[str] | None = None,
+) -> bool:
+    """Whether Stop proposes locking repeated earlier-session user rules (#1966 A).
+
+    Precedence: AELFRICE_REPEAT_LOCK_PROPOSAL env > [stop_hook] repeat_lock_proposal > True.
+    """
+    src = env if env is not None else os.environ
+    raw = src.get(ENV_REPEAT_LOCK_PROPOSAL)
+    if raw is not None:
+        norm = raw.strip().lower()
+        if norm in {"1", "true", "yes", "on"}:
+            return True
+        if norm in {"0", "false", "no", "off"}:
+            return False
+    serr = stderr if stderr is not None else sys.stderr
+    parsed = _load_aelfrice_toml(start, stderr=serr)
+    section: Any = parsed.get(STOP_HOOK_CONFIG_SECTION, {})
+    if isinstance(section, dict):
+        val: Any = cast(dict[str, Any], section).get(REPEAT_LOCK_PROPOSAL_KEY)
+        if isinstance(val, bool):
+            return val
+    return True
+
+
+def _belief_qualifies_lock_rule(b: "Belief") -> bool:
+    """True when `b` matches correction-class or durable-directive criteria."""
+    if _belief_is_correction_class(b):
+        return True
+    from aelfrice.derivation import decision_text  # noqa: PLC0415
+    from aelfrice.directive_detector import detect_directive  # noqa: PLC0415
+
+    return detect_directive(decision_text(b.id, b.content))
+
+
 def _belief_is_lock_candidate(b: "Belief", session_id: str) -> bool:
     """Return True iff `b` is a session-scoped, unlocked belief the Stop
     hook should prompt the user to lock.
@@ -8610,16 +8653,7 @@ def _belief_is_lock_candidate(b: "Belief", session_id: str) -> bool:
         return False
     if b.lock_level == LOCK_USER:
         return False
-    if _belief_is_correction_class(b):
-        return True
-    # #1315: a directive is a candidate whatever its type or origin. The
-    # prompt proposes; nothing is written until the user runs the
-    # command, so a false positive here costs a declined suggestion
-    # rather than a wrong expiring lock.
-    from aelfrice.derivation import decision_text  # noqa: PLC0415
-    from aelfrice.directive_detector import detect_directive  # noqa: PLC0415
-
-    return detect_directive(decision_text(b.id, b.content))
+    return _belief_qualifies_lock_rule(b)
 
 
 def _belief_is_correction_class(b: "Belief") -> bool:
@@ -8669,6 +8703,69 @@ def _directive_window_spec(content: str) -> str | None:
     return extract_stated_window(content)
 
 
+def _collect_lock_candidates_with_counts(
+    store: "MemoryStore",
+    session_id: str,
+    *,
+    env: Mapping[str, str] | None = None,
+    start: Path | None = None,
+    stderr: IO[str] | None = None,
+) -> tuple[list["Belief"], dict[str, int]]:
+    """Collect lock-prompt candidates newest first plus distinct user session counts."""
+    candidates: list[Belief] = []
+    seen_ids: set[str] = set()
+    for bid in store.list_lock_candidate_ids(session_id):
+        b = store.get_belief(bid)
+        if b is None:
+            continue
+        if _belief_is_lock_candidate(b, session_id):
+            candidates.append(b)
+            seen_ids.add(b.id)
+    from aelfrice.models import (  # noqa: PLC0415
+        ORIGIN_USER_CORRECTED,
+        ORIGIN_USER_STATED,
+        ORIGIN_USER_TRANSCRIPT,
+        ORIGIN_USER_VALIDATED,
+    )
+
+    user_origins = frozenset({
+        ORIGIN_USER_STATED,
+        ORIGIN_USER_CORRECTED,
+        ORIGIN_USER_VALIDATED,
+        ORIGIN_USER_TRANSCRIPT,
+    })
+    repeated_fn = getattr(store, "list_repeated_user_rule_candidates", None)
+    repeated_ids = (
+        cast(list[str], repeated_fn(session_id, user_origins))
+        if callable(repeated_fn)
+        else []
+    )
+    session_counts: dict[str, int] = {}
+    if (candidates or repeated_ids) and is_repeat_lock_proposal_enabled(
+        start=start, env=env, stderr=stderr,
+    ):
+        for bid in repeated_ids:
+            if bid in seen_ids:
+                continue
+            b = store.get_belief(bid)
+            if (
+                b is not None
+                and b.lock_level != LOCK_USER
+                and b.origin in user_origins
+                and _belief_qualifies_lock_rule(b)
+            ):
+                candidates.append(b)
+                seen_ids.add(b.id)
+        counts_fn = getattr(store, "count_user_sessions_for_beliefs", None)
+        if candidates and callable(counts_fn):
+            raw_counts = cast(
+                dict[str, int],
+                counts_fn([b.id for b in candidates], user_origins),
+            )
+            session_counts = {bid: cnt for bid, cnt in raw_counts.items() if cnt >= 2}
+    return candidates, session_counts
+
+
 def _collect_lock_candidates(
     store: "MemoryStore", session_id: str
 ) -> list["Belief"]:
@@ -8700,17 +8797,37 @@ def _collect_lock_candidates(
     omit rows it would have rejected, so this is a cost change, not a
     behaviour change.
     """
-    candidates: list[Belief] = []
-    for bid in store.list_lock_candidate_ids(session_id):
-        b = store.get_belief(bid)
-        if b is None:
-            continue
-        if _belief_is_lock_candidate(b, session_id):
-            candidates.append(b)
-    return candidates
+    return _collect_lock_candidates_with_counts(store, session_id)[0]
 
 
-def _format_stop_prompt(candidates: list["Belief"]) -> str:
+def collect_lock_candidates_with_counts(
+    store: "MemoryStore",
+    session_id: str,
+    *,
+    env: Mapping[str, str] | None = None,
+    start: Path | None = None,
+    stderr: IO[str] | None = None,
+) -> tuple[list["Belief"], dict[str, int]]:
+    """Collect lock-prompt candidates newest first plus distinct user session counts."""
+    return _collect_lock_candidates_with_counts(
+        store, session_id, env=env, start=start, stderr=stderr,
+    )
+
+
+def format_stop_prompt(
+    candidates: list["Belief"],
+    *,
+    session_counts: Mapping[str, int] | None = None,
+) -> str:
+    """Format the Stop hook lock-proposal stderr block (#582, #1966)."""
+    return _format_stop_prompt(candidates, session_counts=session_counts)
+
+
+def _format_stop_prompt(
+    candidates: list["Belief"],
+    *,
+    session_counts: Mapping[str, int] | None = None,
+) -> str:
     """Render the stderr block listing each candidate with a pre-filled
     `aelf lock` command. Empty list → empty string.
 
@@ -8774,7 +8891,13 @@ def _format_stop_prompt(candidates: list["Belief"]) -> str:
         snippet = b.content.strip().replace("\n", " ")
         if len(snippet) > 120:
             snippet = snippet[:117] + "..."
-        lines.append(f"  - {b.id} ({b.type}, origin={b.origin}): {snippet}")
+        n_sessions = session_counts.get(b.id, 1) if session_counts else 1
+        sessions_note = (
+            f", stated in {n_sessions} sessions" if n_sessions >= 2 else ""
+        )
+        lines.append(
+            f"  - {b.id} ({b.type}, origin={b.origin}{sessions_note}): {snippet}"
+        )
         if len(b.content) > STOP_PROMPT_MAX_CONTENT:
             # No command rather than a truncated one. `aelf lock` takes
             # the statement text, so a shortened command would lock text
@@ -9354,8 +9477,16 @@ def _stop_impl(
         stop_delivered = False
         if store is not None:
             try:
-                candidates = _collect_lock_candidates(store, session_id)
-                if candidates:
+                cwd_obj = payload.get(_CWD_KEY)
+                start_dir = (
+                    Path(cwd_obj)
+                    if isinstance(cwd_obj, str) and cwd_obj.strip()
+                    else None
+                )
+                candidates, session_counts = _collect_lock_candidates_with_counts(
+                    store, session_id, env=env, start=start_dir, stderr=serr,
+                )
+                if candidates and not session_counts:
                     block = _format_stop_prompt(candidates)
                     if block:
                         # stderr, because this listing is for the
@@ -9365,6 +9496,12 @@ def _stop_impl(
                         # spends that turn on the #1638 core-gate
                         # batch below, at most once per ingest
                         # flush, and not on this listing.
+                        serr.write(block)
+                elif candidates:
+                    block = _format_stop_prompt(
+                        candidates, session_counts=session_counts,
+                    )
+                    if block:
                         serr.write(block)
                 # #1638: the session-end core-gate batch. Its own guard,
                 # so a failure here costs only the batch, never the lock

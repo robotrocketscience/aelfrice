@@ -63,6 +63,7 @@ from aelfrice.setup import (
     install_search_tool_hook,
     install_session_start_hook,
     install_stop_hook,
+    install_subagent_stop_hook,
     install_transcript_ingest_hooks,
     install_user_prompt_submit_hook,
     resolve_agent_context_command,
@@ -75,6 +76,7 @@ from aelfrice.setup import (
     resolve_search_tool_command,
     resolve_session_start_hook_command,
     resolve_stop_hook_command,
+    resolve_subagent_stop_hook_command,
     resolve_transcript_logger_command,
     settings_transaction,
 )
@@ -635,6 +637,10 @@ _DISPATCH: Final[dict[str, _DispatchEntry]] = {
     "agent_context": (
         resolve_agent_context_command,
         install_agent_context_hook,
+    ),
+    "subagent_stop": (
+        resolve_subagent_stop_hook_command,
+        install_subagent_stop_hook,
     ),
 }
 

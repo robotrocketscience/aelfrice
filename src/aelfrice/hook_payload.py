@@ -386,6 +386,7 @@ _FILE_EDIT_TOOLS: Final[frozenset[str]] = frozenset({
     "write_to_file", "replace_file_content", "multi_replace_file_content",
     "edit_file", "write_file",
 })
+FILE_EDIT_TOOLS: Final[frozenset[str]] = _FILE_EDIT_TOOLS
 _READ_SEARCH_TOOLS: Final[frozenset[str]] = frozenset({
     "Read", "Grep", "Glob", "WebSearch", "WebFetch",
     "grep_search", "find_by_name", "view_file", "read_file", "search_web",
@@ -1016,6 +1017,7 @@ _ANTIGRAVITY_CAMEL_KEYS: Final[frozenset[str]] = frozenset({
     "workspacePaths",
     "hookEventName",
     "toolCall",
+    "toolResponse",
 })
 
 _ANTIGRAVITY_ARG_ALIASES: Final[tuple[tuple[str, tuple[str, ...]], ...]] = (
@@ -1120,6 +1122,8 @@ def normalize_hook_payload(
         out["tool_input"] = _normalize_tool_input(
             cast(dict[str, object], existing_ti),
         )
+    if "tool_response" not in out and "toolResponse" in out:
+        out["tool_response"] = out["toolResponse"]
     return out
 
 

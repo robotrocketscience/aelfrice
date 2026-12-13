@@ -2685,6 +2685,7 @@ _FALLBACK_DEFAULT_ON_ROWS: Final[tuple[tuple[str, str], ...]] = (
     ("pre_issue_guard", "aelf-pre-issue-hook"),
     ("claude_memory_mirror", "aelf-claude-memory-mirror"),
     ("agent_context", "aelf-agent-context-hook"),
+    ("subagent_stop", "aelf-subagent-stop-hook"),
 )
 
 _AUTO_CAPTURE_HOOK_BASENAMES_FALLBACK: Final[tuple[str, ...]] = tuple(
@@ -2724,6 +2725,10 @@ _MANIFEST_EVENT_MATCHERS: Final[
     "agent_context": (
         (_setup.AGENT_CONTEXT_EVENT,),
         _setup.AGENT_CONTEXT_MATCHER,
+    ),
+    "subagent_stop": (
+        (_setup.SUBAGENT_STOP_EVENT,),
+        None,
     ),
 }
 

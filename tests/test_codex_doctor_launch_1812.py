@@ -4438,14 +4438,14 @@ def _predict_setup(
 
 
 def _migration_refusal(p: dict[str, Path], uv_bin: Path, old: Path) -> str:
-    """The refusal of a migration that would move setup's 8 hook commands,
+    """The refusal of a migration that would move setup's 9 hook commands,
     `aelf-hook` first, out of `old` into `uv_bin`."""
     return (
         f"setup failed: aelf setup: {p['claude']} can't be written to (Permission denied), "
         "and the uv migration setup runs first (`uv tool install --force "
         f"aelfrice`) would install the hook programs in {uv_bin}, so setup "
         f"would change {p['settings']}: {old / 'aelf-hook'} to "
-        f"{uv_bin / 'aelf-hook'}, and 7 other hook commands the same way; "
+        f"{uv_bin / 'aelf-hook'}, and 8 other hook commands the same way; "
         f"nothing was written. {_FIX_PERMS}"
     )
 

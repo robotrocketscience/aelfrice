@@ -58,6 +58,7 @@ from aelfrice.setup import (
     resolve_search_tool_command,
     resolve_session_start_hook_command,
     resolve_stop_hook_command,
+    resolve_subagent_stop_hook_command,
     resolve_transcript_logger_command,
 )
 
@@ -92,6 +93,7 @@ _OWNED_BASENAMES: Final[frozenset[str]] = frozenset({
     "aelf-hook",
     "aelf-session-start-hook",
     "aelf-stop-hook",
+    "aelf-subagent-stop-hook",
     "aelf-search-tool-hook",
     "aelf-agent-context-hook",
     "aelf-transcript-logger",
@@ -105,6 +107,7 @@ _FLAT_EVENTS: Final[frozenset[str]] = frozenset({
 
 _GROUPED_EVENTS: Final[frozenset[str]] = frozenset({
     "PreToolUse",
+    "PostToolUse",
 })
 
 _SKILL_MARKER: Final[str] = "AELFRICE-ANTIGRAVITY-SKILL"
@@ -236,6 +239,7 @@ def desired_antigravity_hooks(
     transcript_cmd = _with_host_flag(resolve_transcript_logger_command(scope))
     pre_tool_cmd = _with_host_flag(resolve_search_tool_command(scope))
     agent_context_cmd = _with_host_flag(resolve_agent_context_command(scope))
+    subagent_stop_cmd = _with_host_flag(resolve_subagent_stop_hook_command(scope))
     stop_cmd = _with_host_flag(resolve_stop_hook_command(scope))
     return {
         "enabled": True,
@@ -252,6 +256,12 @@ def desired_antigravity_hooks(
             {
                 "matcher": ANTIGRAVITY_SUBAGENT_MATCHER,
                 "hooks": [_handler(agent_context_cmd, timeout=15)],
+            },
+        ],
+        "PostToolUse": [
+            {
+                "matcher": ANTIGRAVITY_SUBAGENT_MATCHER,
+                "hooks": [_handler(subagent_stop_cmd, timeout=30)],
             },
         ],
         "Stop": [

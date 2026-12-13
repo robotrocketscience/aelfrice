@@ -21,6 +21,7 @@ _SCRIPTS: tuple[str, ...] = (
     "aelf-agent-context-hook",
     "aelf-session-start-hook",
     "aelf-stop-hook",
+    "aelf-subagent-stop-hook",
     "aelf-pre-issue-hook",
     "aelf-claude-memory-mirror",
 )

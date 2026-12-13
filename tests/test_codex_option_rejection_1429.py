@@ -40,12 +40,13 @@ from aelfrice.host_codex import _bundled_codex_skills
 # Measured from the parser on 2026-09-17: setup rejected 18 options and
 # unsetup 14, matching the counts the issue reports. On main with
 # --claude-memory-mirror and --migrate-to-uv / --lock-guard-edit, plus
-# --status-message accepted on Codex (#1812), setup rejects 19 and
-# unsetup rejects 15. The sets themselves are always derived below,
+# --status-message accepted on Codex (#1812), and --subagent-stop (#1964)
+# rejected on Codex, setup rejects 20 and unsetup rejects 16. The sets
+# themselves are always derived below,
 # never hard-coded, so an option added to either parser is covered by
 # the gate the moment it is registered; these two numbers exist so that
 # a *silent* change in the population is visible in a diff.
-_EXPECTED_INAPPLICABLE_COUNTS: dict[str, int] = {"setup": 19, "unsetup": 15}
+_EXPECTED_INAPPLICABLE_COUNTS: dict[str, int] = {"setup": 20, "unsetup": 16}
 
 
 def _sample_value(action: argparse.Action) -> str | None:
