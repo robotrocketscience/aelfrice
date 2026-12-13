@@ -498,6 +498,11 @@ def antigravity_skill_from_slash(filename: str, text: str) -> tuple[str, str]:
             "use Antigravity's `invoke_subagent` tool to fan out the "
             "equivalent work; the dispatch logic and CLI calls are unchanged."
         )
+    if "low-cost model" in body:
+        adapter.append(
+            "Where the steps mention the host's low-cost model, pass "
+            '`Model="flash"` to `invoke_subagent` (do not use `flash_lite`).'
+        )
     if skill_name in _HOST_MANAGEMENT_SKILLS:
         adapter.append(_HOST_MANAGEMENT_NOTE)
     adapter.append(

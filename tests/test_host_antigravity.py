@@ -913,3 +913,17 @@ def test_resolve_hook_host_ignores_positional_argv_and_hook_states_antigravity_o
     assert states_present["H06"] == (True, True)
     assert states_present["H10"] == (True, True)
 
+
+def test_antigravity_onboard_skill_pins_flash_model(tmp_path: Path) -> None:
+    """Antigravity aelf-onboard skill explicitly pins Model=\"flash\" rather than flash_lite."""
+    skills_dir = tmp_path / "skills"
+    install_antigravity_skills(skills_dir)
+    onboard_path = skills_dir / "aelf-onboard" / "SKILL.md"
+    assert onboard_path.is_file()
+    onboard_text = onboard_path.read_text(encoding="utf-8")
+    assert 'Model="flash"' in onboard_text
+    assert "do not use `flash_lite`" in onboard_text
+
+    status_text = (skills_dir / "aelf-status" / "SKILL.md").read_text(encoding="utf-8")
+    assert 'Model="flash"' not in status_text
+
