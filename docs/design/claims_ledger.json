@@ -107,7 +107,7 @@
     {
       "id": "C10-setup-git-commit-hook",
       "source": "README.md",
-      "claim": "On the claude CLI, aelf setup adds a git commit hook only to the repository you run it in, and the commit hook stores nothing.",
+      "claim": "On Claude and Codex, aelf setup adds a git post-commit hook only to the repository you run it in (--no-commit-ingest opts out), and the commit hook stores nothing.",
       "test": "tests/test_commit_ingest_git_hook_1698.py::test_install_creates_an_executable_hook",
       "mutant": {
         "file": "src/aelfrice/setup.py",
@@ -1951,6 +1951,50 @@
         "old": "        gated_locks_active = (\n            not first_prompt\n            and is_gated_locks_enabled(\n                payload_cwd,\n                explicit=config.gated_locks,\n                stderr=serr,\n            )\n        )",
         "new": "        gated_locks_active = False"
       }
+    },
+    {
+      "id": "C63-readme-seen-dedup-and-project-locks",
+      "source": "README.md",
+      "claim": "By default, UserPromptSubmit excludes non-locked beliefs already injected earlier in the same session and refills freed budget slots across retrieval lanes ([user_prompt_submit_hook] skip_seen_beliefs_enabled = true, AELFRICE_SKIP_SEEN_BELIEFS=0 disables), while user-scope locks (aelf lock --user) accept --project filters matching repository names, linked worktrees, or path prefixes.",
+      "test": "tests/test_skip_seen_beliefs_1960.py::test_turn2_skips_seen_hits_refills_unseen_and_keeps_locks_every_turn",
+      "mutant": {
+        "file": "src/aelfrice/hook.py",
+        "old": "    if not enabled or not session_id:\n        return enabled, frozenset()",
+        "new": "    if True:\n        return enabled, frozenset()"
+      }
+    },
+    {
+      "id": "C64-readme-reinject-repeat-rules-subagent-capture",
+      "source": "README.md",
+      "claim": "On edit calls and non-search shell commands, PreToolUse reinjects top BM25-relevant unconditional locks within a 300-token cap; on Stop, aelfrice proposes locking repeated earlier-session user rules; and aelf-subagent-stop-hook captures dispatched subagent final reports on Claude SubagentStop and Antigravity PostToolUse (invoke_subagent) as agent_inferred beliefs.",
+      "test": "tests/test_subagent_stop_hook_1964.py::test_claude_subagent_stop_captures_last_assistant_message_and_feed_log",
+      "mutant": {
+        "file": "src/aelfrice/hook_subagent_stop.py",
+        "old": "        filtered_text = filter_worker_context(report_text, active_locks)\n        if not filtered_text:\n            return 0",
+        "new": "        filtered_text = \"\"\n        if not filtered_text:\n            return 0"
+      }
+    },
+    {
+      "id": "C65-readme-gated-locks-and-used-memory-capture",
+      "source": "README.md",
+      "claim": "Two opt-in diagnostics are off by default: [user_prompt_submit_hook] gated_locks = true (AELFRICE_GATED_LOCKS=1) gates unconditional locks on prompt 2+ by rare Porter stems or active categories, and [hook] used_memory_capture = true (AELFRICE_USED_MEMORY_CAPTURE=1) logs agent-reported AELF-USED: IDs in used_memory_reports without changing belief confidence.",
+      "test": "tests/test_gated_locks_1931.py::test_user_prompt_submit_prompt1_vs_prompt2_and_other_callers_unchanged",
+      "mutant": {
+        "file": "src/aelfrice/hook.py",
+        "old": "        gated_locks_active = (\n            not first_prompt\n            and is_gated_locks_enabled(\n                payload_cwd,\n                explicit=config.gated_locks,\n                stderr=serr,\n            )\n        )",
+        "new": "        gated_locks_active = False"
+      }
+    },
+    {
+      "id": "C66-readme-scrub-command",
+      "source": "README.md",
+      "claim": "aelf scrub Dry-run scans a store and companion JSONL logs for credential shapes; --apply deletes matches, redacts logs, and vacuums.",
+      "test": "tests/test_scrub_1878.py::test_scrub_dry_run_vs_apply_and_byte_search",
+      "mutant": {
+        "file": "src/aelfrice/scrub.py",
+        "old": "    if apply:\n        if locked_count > 0 and not force:",
+        "new": "    if False:\n        if locked_count > 0 and not force:"
+      }
     }
   ],
   "non_claims": [
@@ -1961,8 +2005,8 @@
     },
     {
       "source": "README.md",
-      "text": "Codex shows no status line when aelfrice runs.",
-      "reason": "Host-platform limitation note (no status line rendered)."
+      "text": "Codex shows no persistent terminal status bar when aelfrice runs (though SessionStart emits upgrade banners and opt-in [hook] summary_line = true or --status-message notices via systemMessage).",
+      "reason": "Host-platform limitation note (no persistent terminal statusLine; SessionStart emits systemMessage notices when configured)."
     },
     {
       "source": "README.md",
