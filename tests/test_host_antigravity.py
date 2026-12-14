@@ -935,3 +935,196 @@ def test_antigravity_onboard_skill_pins_flash_model(tmp_path: Path) -> None:
     status_text = (skills_dir / "aelf-status" / "SKILL.md").read_text(encoding="utf-8")
     assert 'Model="flash"' not in status_text
 
+
+def test_antigravity_preinvocation_gates_continuations_and_compaction_reinject_2189(
+    ag_sandbox: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Issue #2189: Antigravity PreInvocation injects only once per user prompt (plus compaction)."""
+    import sqlite3
+    from datetime import datetime, timezone
+
+    _ = ag_sandbox
+    db = tmp_path / "memory.db"
+    monkeypatch.setenv("AELFRICE_DB", str(db))
+    monkeypatch.setenv("AELFRICE_TRANSCRIPTS_DIR", str(tmp_path / "transcripts"))
+    st = MemoryStore(str(db))
+    _seed_row(st, "GATE_ALPHA_01", "alpha_service gateway uses token bucket rate limiting.")
+    _seed_row(st, "GATE_BETA_002", "beta_queue worker pool drains jobs on shutdown.")
+    _seed_row(
+        st,
+        "GATE_LOCK_003",
+        "Never deploy billing changes without running schema checks.",
+        locked=True,
+    )
+    st.close()
+
+    _UNSET = object()
+
+    def _fire_preinvocation(prompt: str, inv: object = _UNSET) -> dict[str, object]:
+        payload: dict[str, object] = {
+            "conversationId": "ag-2189-sess",
+            "lastUserInput": prompt,
+            "workspacePaths": [str(tmp_path)],
+            "hookEventName": "PreInvocation",
+        }
+        if inv is not _UNSET:
+            payload["invocationNum"] = inv
+        out = io.StringIO()
+        assert hook.run_user_prompt_submit(
+            stdin=io.StringIO(json.dumps(payload)),
+            stdout=out,
+            stderr=io.StringIO(),
+            host="antigravity",
+        ) == 0
+        return json.loads(out.getvalue())
+
+    def _audit_count() -> int:
+        audit_path = hook._audit_path_for_db(db)
+        return len(hook.read_hook_audit(audit_path)) if audit_path.exists() else 0
+
+    def _db_counts() -> tuple[int, float]:
+        with sqlite3.connect(str(db)) as conn:
+            inj = conn.execute("SELECT COUNT(*) FROM injection_events").fetchone()[0]
+            alpha = conn.execute(
+                "SELECT alpha FROM beliefs WHERE id = 'GATE_ALPHA_01'",
+            ).fetchone()[0]
+        return int(inj), float(alpha)
+
+    # 1. invocationNum=0 injects <aelfrice-memory> and records audit + exposure.
+    first = _fire_preinvocation("Check alpha_service gateway retry", inv=0)
+    assert "<aelfrice-memory>" in json.dumps(first)
+    assert "alpha_service" in json.dumps(first)
+    audit_after_first = _audit_count()
+    inj_after_first, alpha_after_first = _db_counts()
+    assert audit_after_first == 1
+    assert inj_after_first >= 1
+
+    # 2. Continuations (invocationNum > 0) return {} and skip audit, exposure, feedback, and /aelf:.
+    cont_praise = _fire_preinvocation("thanks, great catch! Check alpha_service", inv=1)
+    assert cont_praise == {}
+    assert _audit_count() == audit_after_first
+    assert _db_counts() == (inj_after_first, alpha_after_first)
+
+    cont_cmd = _fire_preinvocation("/aelf status", inv=2)
+    assert cont_cmd == {}
+    assert _audit_count() == audit_after_first
+    assert _db_counts() == (inj_after_first, alpha_after_first)
+
+    # 3. Absent or malformed invocationNum falls back to prompt_key dedup.
+    for bad_inv in (_UNSET, None, "1", True, -1):
+        dup_out = _fire_preinvocation("Check alpha_service gateway retry", inv=bad_inv)
+        assert dup_out == {}
+    assert _audit_count() == audit_after_first
+
+    new_fallback = _fire_preinvocation("Check beta_queue worker pool", inv=None)
+    assert "<aelfrice-memory>" in json.dumps(new_fallback)
+    assert "beta_queue" in json.dumps(new_fallback)
+    assert _fire_preinvocation("Check beta_queue worker pool", inv="not-an-int") == {}
+
+    # 4. PreCompact arms one-shot mid-turn re-injection, consumed by next PreInvocation.
+    assert hook.pre_compact(
+        stdin=io.StringIO(json.dumps({"conversationId": "ag-2189-sess"})),
+        stdout=io.StringIO(),
+        stderr=io.StringIO(),
+    ) == 0
+    reinject_pc = _fire_preinvocation("Check beta_queue worker pool", inv=3)
+    assert "<aelfrice-memory>" in json.dumps(reinject_pc)
+    assert _fire_preinvocation("Check beta_queue worker pool", inv=4) == {}
+
+    # 5. SessionStart(source="compact") also arms one-shot mid-turn re-injection.
+    assert hook.session_start(
+        stdin=io.StringIO(
+            json.dumps({"conversationId": "ag-2189-sess", "source": "compact"}),
+        ),
+        stdout=io.StringIO(),
+        stderr=io.StringIO(),
+        host="antigravity",
+    ) == 0
+    reinject_ss = _fire_preinvocation("Check beta_queue worker pool", inv=5)
+    assert "<aelfrice-memory>" in json.dumps(reinject_ss)
+    assert _fire_preinvocation("Check beta_queue worker pool", inv=6) == {}
+
+    # 6. Non-compaction SessionStart resets turn state with needs_reinject=False.
+    assert hook.session_start(
+        stdin=io.StringIO(
+            json.dumps({"conversationId": "ag-2189-sess", "source": "startup"}),
+        ),
+        stdout=io.StringIO(),
+        stderr=io.StringIO(),
+        host="antigravity",
+    ) == 0
+    assert _fire_preinvocation("Check beta_queue worker pool", inv=3) == {}
+    _ = datetime.now(timezone.utc)
+
+
+def test_antigravity_transcript_logger_skips_preinvocation_continuations_2189(
+    ag_sandbox: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Issue #2189: transcript_logger drops PreInvocation continuations and window-free dupes."""
+    from datetime import datetime, timedelta, timezone
+
+    _ = ag_sandbox
+    db = tmp_path / "memory.db"
+    tdir = tmp_path / "transcripts"
+    monkeypatch.setenv("AELFRICE_DB", str(db))
+    monkeypatch.setenv("AELFRICE_TRANSCRIPTS_DIR", str(tdir))
+    MemoryStore(str(db)).close()
+
+    def _log_pre(prompt: str, *, inv: object = ...) -> dict[str, object]:
+        payload: dict[str, object] = {
+            "conversationId": "ag-tl-2189",
+            "hookEventName": "PreInvocation",
+            "lastUserInput": prompt,
+        }
+        if inv is not ...:
+            payload["invocationNum"] = inv
+        out = io.StringIO()
+        assert transcript_logger.main(
+            argv=["--host", "antigravity"],
+            stdin=io.StringIO(json.dumps(payload)),
+            stdout=out,
+            stderr=io.StringIO(),
+        ) == 0
+        return json.loads(out.getvalue())
+
+    turns_file = tdir / transcript_logger.TURNS_FILENAME
+
+    def _rows() -> list[dict[str, object]]:
+        return [
+            json.loads(line)
+            for line in turns_file.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+
+    # 1. invocationNum=0 logs the user prompt once.
+    assert _log_pre("First real user prompt", inv=0) == {}
+    rows = _rows()
+    assert len(rows) == 1
+    assert rows[0]["text"] == "First real user prompt"
+
+    # 2. Continuations (invocationNum > 0) are skipped before touching turns.jsonl.
+    assert _log_pre("First real user prompt", inv=1) == {}
+    assert _log_pre("Tool-loop continuation payload", inv=2) == {}
+    assert len(_rows()) == 1
+
+    # 3. Backdate previous row beyond DUP_WINDOW_SECONDS; omitted invocationNum still deduplicates.
+    old_ts = (datetime.now(timezone.utc) - timedelta(seconds=60)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    rows[0]["ts"] = old_ts
+    turns_file.write_text(json.dumps(rows[0]) + "\n", encoding="utf-8")
+
+    assert _log_pre("First real user prompt") == {}
+    assert len(_rows()) == 1
+
+    # 4. Distinct prompt without invocationNum logs once, and explicit invocationNum=0 after window logs again.
+    assert _log_pre("Second distinct user prompt") == {}
+    rows = _rows()
+    assert len(rows) == 2
+    assert rows[1]["text"] == "Second distinct user prompt"
+
+    rows[1]["ts"] = old_ts
+    turns_file.write_text(
+        "\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8",
+    )
+    assert _log_pre("Second distinct user prompt", inv=0) == {}
+    assert len(_rows()) == 3
+

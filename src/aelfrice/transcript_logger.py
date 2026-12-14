@@ -389,16 +389,20 @@ def _distinct_prompt_ids(
 
 
 def _is_consecutive_duplicate(
-    last: dict[str, object] | None, candidate: dict[str, object],
+    last: dict[str, object] | None,
+    candidate: dict[str, object],
+    *,
+    ignore_window: bool = False,
 ) -> bool:
-    """True when `candidate` repeats `last` within DUP_WINDOW_SECONDS.
+    """True when `candidate` repeats `last` within DUP_WINDOW_SECONDS (or always when ``ignore_window`` is set).
 
     Match key is (session_id, role, text). A minted turn_id is not in the
     key, because the burst that motivates this guard carries distinct
     minted turn_ids (#968). When both lines carry the host's prompt id and
     the ids differ, they are two prompts and never match (#1954).
-    A record missing a parseable `ts` compares unequal, so it never
-    triggers a skip. `_read_last_turn_line` passes over compaction markers.
+    A record missing a parseable `ts` compares unequal unless ``ignore_window``
+    is True (#2189 Antigravity PreInvocation omitted invocationNum fallback).
+    `_read_last_turn_line` passes over compaction markers.
     """
     if last is None:
         return False
@@ -407,6 +411,8 @@ def _is_consecutive_duplicate(
             return False
     if _distinct_prompt_ids(last, candidate):
         return False
+    if ignore_window:
+        return True
     last_ts = _parse_iso(last.get("ts"))
     cand_ts = _parse_iso(candidate.get("ts"))
     if last_ts is None or cand_ts is None:
@@ -453,14 +459,16 @@ def _record_skipped_duplicate(*, role: str, session_id: str | None) -> None:
         pass
 
 
-def _append_turn(line: dict[str, object]) -> None:
-    """Append a turn line, dropping a consecutive duplicate (#968).
+def _append_turn(
+    line: dict[str, object], *, ignore_dup_window: bool = False,
+) -> None:
+    """Append a turn line, dropping a consecutive duplicate (#968, #2189).
 
     Guards only turn lines (user/assistant); compaction markers append via
     `_append_jsonl` directly and are never deduped. When the previous
     record in turns.jsonl matches on (session_id, role, text) within
-    DUP_WINDOW_SECONDS, the write is skipped and the drop is noted in
-    hook_audit.jsonl.
+    DUP_WINDOW_SECONDS (or regardless of window when ``ignore_dup_window``
+    is set), the write is skipped and the drop is noted in hook_audit.jsonl.
 
     #1956: the host starts a duplicated registration's copies in parallel,
     so the read and the append run under an advisory lock on a sibling
@@ -470,7 +478,7 @@ def _append_turn(line: dict[str, object]) -> None:
     """
     path = turns_path()
     with _turn_lock(path):
-        _append_unless_duplicate(path, line)
+        _append_unless_duplicate(path, line, ignore_dup_window=ignore_dup_window)
 
 
 @contextlib.contextmanager
@@ -524,7 +532,9 @@ def _turn_lock(path: Path) -> Generator[None, None, None]:
             pass
 
 
-def _append_unless_duplicate(path: Path, line: dict[str, object]) -> None:
+def _append_unless_duplicate(
+    path: Path, line: dict[str, object], *, ignore_dup_window: bool = False,
+) -> None:
     try:
         serialized_len = len((json.dumps(line) + "\n").encode("utf-8"))
     except (TypeError, ValueError):
@@ -554,14 +564,18 @@ def _append_unless_duplicate(path: Path, line: dict[str, object]) -> None:
             last = next(
                 (rec for rec in reversed(live_records) if "role" in rec), None,
             )
-            is_dup = _is_consecutive_duplicate(last, line)
+            is_dup = _is_consecutive_duplicate(
+                last, line, ignore_window=ignore_dup_window,
+            )
     else:
         if serialized_len <= _TAIL_READ_BYTES // 2:
             last = _read_last_turn_line(path)
         else:
             tail = _read_tail_records(path, extra_bytes=serialized_len)
             last = next((rec for rec in reversed(tail) if "role" in rec), None)
-        is_dup = _is_consecutive_duplicate(last, line)
+        is_dup = _is_consecutive_duplicate(
+            last, line, ignore_window=ignore_dup_window,
+        )
     if is_dup:
         role = cand_role
         sid = line.get("session_id")
@@ -1184,7 +1198,16 @@ def _handle_user_prompt_submit(
             _note(stderr, f"paste counts skipped ({type(exc).__name__})")
         else:
             line["paste_blocks"], line["paste_bytes"] = counts
-    _append_turn(line)
+    raw_inv = payload.get("invocationNum")
+    has_valid_inv = (
+        isinstance(raw_inv, int)
+        and not isinstance(raw_inv, bool)
+        and raw_inv >= 0
+    )
+    ignore_dup_window = (
+        payload.get("hook_event_name") == "PreInvocation" and not has_valid_inv
+    )
+    _append_turn(line, ignore_dup_window=ignore_dup_window)
 
 
 def _stop_payload_assistant_text(payload: dict[str, object]) -> str | None:
@@ -1514,7 +1537,17 @@ def main(
         event = payload.get("hook_event_name")
         if not isinstance(event, str):
             return 0
-        if event in (EVENT_USER_PROMPT_SUBMIT, "PreInvocation"):
+        if event == "PreInvocation":
+            raw_inv = payload.get("invocationNum")
+            if (
+                isinstance(raw_inv, int)
+                and not isinstance(raw_inv, bool)
+                and raw_inv > 0
+            ):
+                return 0
+            _handle_user_prompt_submit(payload, serr)
+            return 0
+        if event == EVENT_USER_PROMPT_SUBMIT:
             # The one handler that writes notes; it gets main's stream.
             _handle_user_prompt_submit(payload, serr)
             return 0

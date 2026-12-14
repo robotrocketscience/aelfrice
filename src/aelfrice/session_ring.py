@@ -386,6 +386,7 @@ def _empty_search_first_entry() -> dict[str, Any]:
         "seen_ids": [],
         "retry_keys": [],
         "invocation_num": None,
+        "needs_reinject": False,
         "seq": 0,
     }
 
@@ -429,6 +430,7 @@ def _normalize_search_first_state(raw: Any) -> dict[str, dict[str, Any]]:
                 fields.get("retry_keys"), _SEARCH_FIRST_MAX_RETRY_KEYS,
             ),
             "invocation_num": inv_num,
+            "needs_reinject": fields.get("needs_reinject") is True,
             "seq": _coerce_counter(fields.get("seq")),
         }
     _evict_lru_by_seq(cast("dict[str, Any]", clean))
@@ -1490,6 +1492,29 @@ def _locked_search_first_mutate(
             pass
 
 
+def reset_prompt_turn_state(
+    session_id: str | None,
+    *,
+    needs_reinject: bool = False,
+    stderr: IO[str] | None = None,
+) -> bool:
+    """Reset per-session turn-gate state on SessionStart / PreCompact (#2189).
+
+    On compaction boundaries (``needs_reinject=True``), arms a one-shot
+    re-injection so the next Antigravity ``PreInvocation`` re-injects once
+    even when ``invocationNum > 0``.
+    """
+    if not session_id:
+        return False
+
+    def _apply(state: dict[str, dict[str, Any]]) -> None:
+        entry = _empty_search_first_entry()
+        entry["needs_reinject"] = bool(needs_reinject)
+        _touch_search_first_entry(state, session_id, entry)
+
+    return _locked_search_first_mutate(session_id, _apply, stderr=stderr)
+
+
 def begin_prompt_turn(
     session_id: str | None,
     *,
@@ -1502,34 +1527,30 @@ def begin_prompt_turn(
 
     Returns True when a new user prompt starts (resetting ``seen_ids`` and
     ``retry_keys``), or False when the call continues the same prompt
-    (e.g. an Antigravity ``PreInvocation`` model-call retry) or when the
-    ring cannot be updated (#2135).
+    (e.g. an Antigravity ``PreInvocation`` model-call continuation).(#2135, #2189)
     """
+    fallback_new = (
+        bool(explicit_new_prompt)
+        if explicit_new_prompt is not None
+        else (invocation_num is None or invocation_num == 0)
+    )
     if not session_id:
-        return False
+        return fallback_new
     started_new = False
 
     def _apply(state: dict[str, dict[str, Any]]) -> None:
         nonlocal started_new
         prev = state.get(session_id)
-        if prev is None:
-            is_new = True
-        elif explicit_new_prompt is True:
-            is_new = True
-        elif prompt_key and prev["prompt_key"] and prompt_key != prev["prompt_key"]:
-            is_new = True
-        elif invocation_num == 0:
-            is_new = True
-        elif (
-            invocation_num is not None
-            and prev.get("invocation_num") is not None
-            and invocation_num <= int(prev["invocation_num"])
-        ):
+        if explicit_new_prompt is True:
             is_new = True
         elif explicit_new_prompt is False:
             is_new = False
+        elif prev is not None and prev.get("needs_reinject") is True:
+            is_new = True
         elif invocation_num is not None:
-            is_new = False
+            is_new = invocation_num == 0
+        elif prev is None:
+            is_new = True
         elif not prompt_key:
             is_new = False
         else:
@@ -1542,6 +1563,7 @@ def begin_prompt_turn(
             started_new = True
         else:
             entry = dict(prev) if prev is not None else _empty_search_first_entry()
+            entry["needs_reinject"] = False
             if prompt_key and not entry["prompt_key"]:
                 entry["prompt_key"] = prompt_key
             if invocation_num is not None:
@@ -1550,7 +1572,7 @@ def begin_prompt_turn(
         _touch_search_first_entry(state, session_id, entry)
 
     if not _locked_search_first_mutate(session_id, _apply, stderr=stderr):
-        return False
+        return fallback_new
     return started_new
 
 

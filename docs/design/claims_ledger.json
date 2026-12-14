@@ -1995,6 +1995,28 @@
         "old": "    if apply:\n        if locked_count > 0 and not force:",
         "new": "    if False:\n        if locked_count > 0 and not force:"
       }
+    },
+    {
+      "id": "L99-fix-antigravity-preinvocation-gate-2189",
+      "source": "CHANGELOG/unreleased/fix-antigravity-preinvocation-gate-2189.md",
+      "claim": "UserPromptSubmit checks session_ring.begin_prompt_turn immediately after extracting conversationId and returns {} early without store reads, retrieval, sentiment feedback, command execution, injection_events, or hook_audit.jsonl writes when invocationNum > 0 (or when absent or malformed invocationNum matches the active prompt key), while PreCompact and SessionStart (source=\"compact\") arm a one-shot needs_reinject flag in session_ring so post-compaction memory re-injection fires once mid-turn.",
+      "test": "tests/test_host_antigravity.py::test_antigravity_preinvocation_gates_continuations_and_compaction_reinject_2189",
+      "mutant": {
+        "file": "src/aelfrice/hook.py",
+        "old": "        if not is_new_prompt:\n            return 0",
+        "new": "        if False:\n            return 0"
+      }
+    },
+    {
+      "id": "L100-fix-antigravity-transcript-logger-preinvocation-2189",
+      "source": "CHANGELOG/unreleased/fix-antigravity-preinvocation-gate-2189.md",
+      "claim": "The aelf-transcript-logger hook skips Antigravity PreInvocation events when invocationNum > 0 and deduplicates omitted-invocationNum user turns beyond DUP_WINDOW_SECONDS.",
+      "test": "tests/test_host_antigravity.py::test_antigravity_transcript_logger_skips_preinvocation_continuations_2189",
+      "mutant": {
+        "file": "src/aelfrice/transcript_logger.py",
+        "old": "            if (\n                isinstance(raw_inv, int)\n                and not isinstance(raw_inv, bool)\n                and raw_inv > 0\n            ):\n                return 0",
+        "new": "            if False:\n                return 0"
+      }
     }
   ],
   "non_claims": [

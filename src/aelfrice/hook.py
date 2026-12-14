@@ -3491,6 +3491,63 @@ def user_prompt_submit(
         if prompt is None:
             return 0
         session_id = _extract_session_id(raw)
+        # #2135 / #2189: Claude's UserPromptSubmit fires once per user prompt,
+        # whereas Antigravity's PreInvocation fires before every model call
+        # inside a turn (including tool-loop continuations and retries). Gate
+        # continuations here BEFORE command execution, store open, sentiment
+        # feedback, retrieval, exposure writes, or audit logging.
+        is_new_prompt = True
+        try:
+            from aelfrice.session_ring import begin_prompt_turn  # noqa: PLC0415
+
+            prompt_id_val: str | None = None
+            invocation_num: int | None = None
+            is_ag_turn = host == "antigravity"
+            try:
+                parsed_raw = json.loads(raw) if raw else {}
+            except json.JSONDecodeError:
+                parsed_raw = {}
+            if isinstance(parsed_raw, dict):
+                parsed_dict = cast(dict[str, object], parsed_raw)
+                prompt_id_val = payload_prompt_id(parsed_dict)
+                raw_inv = parsed_dict.get("invocationNum")
+                if (
+                    isinstance(raw_inv, int)
+                    and not isinstance(raw_inv, bool)
+                    and raw_inv >= 0
+                ):
+                    invocation_num = raw_inv
+                if not is_ag_turn:
+                    is_ag_turn = is_antigravity_payload(parsed_dict, host=host)
+            if prompt_id_val:
+                prompt_key = f"id:{prompt_id_val}"
+            else:
+                raw_bytes = prompt.encode("utf-8", errors="surrogatepass")
+                h1 = 0xCBF29CE484222325
+                for b in raw_bytes:
+                    h1 = ((h1 ^ b) * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+                prompt_key = f"txt:{len(raw_bytes)}:{h1:016x}"
+            if is_ag_turn:
+                is_new_prompt = begin_prompt_turn(
+                    session_id,
+                    prompt_key=prompt_key,
+                    explicit_new_prompt=None,
+                    invocation_num=invocation_num,
+                    stderr=serr,
+                )
+            else:
+                begin_prompt_turn(
+                    session_id,
+                    prompt_key=prompt_key,
+                    explicit_new_prompt=True,
+                    invocation_num=None,
+                    stderr=serr,
+                )
+        except Exception:
+            # fail-open: prompt-turn gate errors must never block the hook
+            pass
+        if not is_new_prompt:
+            return 0
         # #1626/D1: stamp the session-state file BEFORE the executor runs.
         #
         # `is_session_first_prompt` is the only writer of the top-level
@@ -3606,60 +3663,6 @@ def user_prompt_submit(
                     "</aelfrice-command-failed>\n\n"
                 ))
             payload_used += len(command_block)
-        # #2135: Claude's UserPromptSubmit fires once per user prompt, so every
-        # fire resets per-prompt search-first state and bumps the Bash turn.
-        # Antigravity's PreInvocation fires before every model call inside a
-        # turn (including search-first retries), so turn/retry state resets
-        # only when a new user prompt starts.
-        is_new_prompt = True
-        try:
-            from aelfrice.session_ring import begin_prompt_turn  # noqa: PLC0415
-
-            prompt_id_val: str | None = None
-            invocation_num: int | None = None
-            is_ag_turn = host == "antigravity"
-            try:
-                parsed_raw = json.loads(raw) if raw else {}
-            except json.JSONDecodeError:
-                parsed_raw = {}
-            if isinstance(parsed_raw, dict):
-                parsed_dict = cast(dict[str, object], parsed_raw)
-                prompt_id_val = payload_prompt_id(parsed_dict)
-                raw_inv = parsed_dict.get("invocationNum")
-                if (
-                    isinstance(raw_inv, int)
-                    and not isinstance(raw_inv, bool)
-                    and raw_inv >= 0
-                ):
-                    invocation_num = raw_inv
-                if not is_ag_turn:
-                    is_ag_turn = is_antigravity_payload(parsed_dict, host=host)
-            if prompt_id_val:
-                prompt_key = f"id:{prompt_id_val}"
-            else:
-                raw_bytes = prompt.encode("utf-8", errors="surrogatepass")
-                h1 = 0xCBF29CE484222325
-                for b in raw_bytes:
-                    h1 = ((h1 ^ b) * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
-                prompt_key = f"txt:{len(raw_bytes)}:{h1:016x}"
-            if is_ag_turn:
-                is_new_prompt = begin_prompt_turn(
-                    session_id,
-                    prompt_key=prompt_key,
-                    explicit_new_prompt=None,
-                    invocation_num=invocation_num,
-                    stderr=serr,
-                )
-            else:
-                begin_prompt_turn(
-                    session_id,
-                    prompt_key=prompt_key,
-                    explicit_new_prompt=True,
-                    invocation_num=None,
-                    stderr=serr,
-                )
-        except Exception:
-            pass
         # #1522: stamp the turn boundary the PreToolUse search hook's
         # per-turn Bash fire cap resets on. This hook is the only one
         # guaranteed to fire exactly once per turn. Fail-soft.
@@ -5749,6 +5752,23 @@ def _reset_seen_beliefs(*, stderr: IO[str] | None = None) -> None:
         pass
 
 
+def _reset_prompt_turn_state(
+    session_id: str | None,
+    *,
+    needs_reinject: bool = False,
+    stderr: IO[str] | None = None,
+) -> None:
+    """Reset #2189 per-session PreInvocation turn-gate state at lifecycle boundaries."""
+    try:
+        from aelfrice.session_ring import reset_prompt_turn_state  # noqa: PLC0415
+
+        reset_prompt_turn_state(
+            session_id, needs_reinject=needs_reinject, stderr=stderr,
+        )
+    except Exception:  # fail-soft: never break SessionStart/PreCompact
+        pass
+
+
 def _renders_as_manifest(b: Belief, already_rendered: frozenset[str]) -> bool:
     """The one manifest-vs-verbatim predicate (#1382 AC4).
 
@@ -7793,6 +7813,9 @@ def pre_compact(
         # locked beliefs emits nothing there, which is the hole this closes.
         _begin_injection_epoch(_extract_session_id(raw), stderr=serr)
         _reset_seen_beliefs(stderr=serr)
+        _reset_prompt_turn_state(
+            _extract_session_id(raw), needs_reinject=True, stderr=serr,
+        )
         payload = _parse_pre_compact_payload(raw)
         if payload is None:
             return 0
@@ -8296,6 +8319,11 @@ def _session_start_impl(
         # is an empty ledger, which renders everything verbatim.
         _begin_injection_epoch(session_id, stderr=serr)
         _reset_seen_beliefs(stderr=serr)
+        _reset_prompt_turn_state(
+            session_id,
+            needs_reinject=(source == _SESSION_SOURCE_COMPACT),
+            stderr=serr,
+        )
         retrieve_start = time.monotonic()
         # Preserve SessionStart partial-install reporting when numpy is absent
         # without eagerly importing numpy on UserPromptSubmit (#1913, #1934).
