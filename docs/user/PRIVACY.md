@@ -131,8 +131,8 @@ To turn the feature off, set `[feedback] sentiment_from_prose = false`. The feed
 
 The cloud LLM that receives your prompt sees everything that aelfrice injects. That property is inherent in the use of a cloud LLM. aelfrice applies these mitigations:
 
-- **A token budget for each query.** The default is 1,500 tokens for the UserPromptSubmit hook and 2,400 tokens for the library retrieval API. The budget trims the query-relevant lanes, so aelfrice never injects the full memory. It doesn't trim your locks: aelfrice injects every locked belief, by design ([#379](https://github.com/robotrocketscience/aelfrice/issues/379)).
-  <!-- derived: benchmarks/published_constants.py#hook_token_budget = 1,500 -->
+- **A token budget for each query.** The default is 2,400 tokens for the UserPromptSubmit hook and 2,400 tokens for the library retrieval API. The budget trims the query-relevant lanes, so aelfrice never injects the full memory. It doesn't trim your locks: aelfrice injects every locked belief, by design ([#379](https://github.com/robotrocketscience/aelfrice/issues/379)).
+  <!-- derived: benchmarks/published_constants.py#hook_token_budget = 2,400 -->
   <!-- derived: benchmarks/published_constants.py#retrieval_token_budget = 2,400 -->
 - **No token budget on the SessionStart L0 block, and none to set.** The baseline block that opens each session carries no retrieval token budget. On non-compact starts it retrieves on an empty query, so only your locks reach it, and locks are never trimmed; your lock count is what bounds it ([#1546](https://github.com/robotrocketscience/aelfrice/issues/1546)). After compaction (`source == "compact"`), it also appends `<core>` beliefs capped by `AELFRICE_SESSION_START_CORE_BUDGET` (default 1,500 tokens) and the 9,500-character hook output limit ([#2039](https://github.com/robotrocketscience/aelfrice/issues/2039)). Run `aelf locked` to see what each session opens with.
 - **The L0/L1 ordering** surfaces the locks and the matches that are relevant to your query, not a dump of the memory.

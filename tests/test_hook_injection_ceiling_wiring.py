@@ -351,11 +351,15 @@ def test_ups_ceiling_sheds_core_before_the_prompts_own_hits(
     ctl_dir = tmp_path / "control"
     cap_dir.mkdir()
     ctl_dir.mkdir()
+    # 7 hits (~3,300 chars) + 10 locks (~1,900 chars) fit well inside the
+    # 9,500-char payload bound at the 2,400-token hook budget, so adding 20
+    # `<core>` beliefs (~5,200 chars) forces the dropper to shed `<core>`
+    # without exhausting `<core>` and spilling into the prompt's own hits.
     _, core_ids, hit_ids = _seed(
         cap_dir / "ceiling.db",
         n_locks=10, lock_chars=150,
         n_core=20, core_chars=200,
-        n_hits=20, hit_chars=400,
+        n_hits=7, hit_chars=400,
     )
     # A second store with identical contents in its own dir so both arms
     # share the same session_id (keeping #2042 exploration deterministic)
@@ -364,7 +368,7 @@ def test_ups_ceiling_sheds_core_before_the_prompts_own_hits(
         ctl_dir / "control.db",
         n_locks=10, lock_chars=150,
         n_core=20, core_chars=200,
-        n_hits=20, hit_chars=400,
+        n_hits=7, hit_chars=400,
     )
 
     monkeypatch.setenv(_CEILING_ENV, "0")
@@ -811,11 +815,15 @@ def test_ups_ceiling_with_2042_exploration_enabled_and_disabled(
         arm_dir = tmp_path / name
         arm_dir.mkdir()
         db = arm_dir / "memory.db"
+        # 55 short hits (1 char padding -> ~85 chars rendered): L1 caps at
+        # DEFAULT_L1_LIMIT=50 (~4,250 chars), leaving 5 hits in the #2042
+        # exploration pool while 10 locks + 50 hits (~6,150 chars) stays under
+        # the 9,500-char payload bound so `<core>` elements absorb the trim.
         locks, cores, hits = _seed(
             db,
             n_locks=10, lock_chars=150,
             n_core=20, core_chars=200,
-            n_hits=20, hit_chars=400,
+            n_hits=55, hit_chars=1,
         )
         if with_feedback:
             st = MemoryStore(str(db))
@@ -947,7 +955,10 @@ def test_2042_exploration_skips_already_rendered_core_and_prices_seen_hits(
 
     # Arm 2: `core_matches_prompt=True` with `#2042` enabled vs disabled.
     # Displacing `seen` `<core>` hits must not grow the block and force extra
-    # `<core>` drops compared to exploration disabled.
+    # `<core>` drops compared to exploration disabled. Pin the retrieval budget
+    # to 1500 so a saturated pack (~6,000 chars) still leaves room inside the
+    # 9,500-char payload limit for ~11 `<core>` elements to survive the trim.
+    monkeypatch.setenv("AELFRICE_RETRIEVAL_TOKEN_BUDGET", "1500")
     core_counts: dict[str, int] = {}
     for label, explore_env in (("off", "0"), ("on", None)):
         arm2 = tmp_path / f"arm2_{label}"

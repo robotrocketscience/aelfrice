@@ -323,7 +323,7 @@ show in its last line.
 0.35 is measured. On copies of 24 repository stores (2026-11-20), the
 repository's own locks took at most 3,005 rendered characters in 23 of
 them, and 8,835 in the last. The prompt hook's retrieval budget,
-`DEFAULT_HOOK_TOKEN_BUDGET` of 1,500 tokens, is 6,000 characters at 4
+`DEFAULT_HOOK_TOKEN_BUDGET` (then 1,500 tokens) is 6,000 characters at 4
 characters a token, which leaves 3,500 characters of the 9,500, or
 36.8%. The same floor follows from the repository side: 3,005 characters
 of locks plus the 3,000-character relevance floor

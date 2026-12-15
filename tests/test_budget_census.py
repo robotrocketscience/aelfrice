@@ -457,8 +457,9 @@ def test_the_bound_fails_against_a_budget_sensitive_packer(
                 seen.add(mid)
                 ordered.append(b)
         # Budget read as an item count. Nothing about the pool's price is
-        # consulted, so the cut lands on pools the budget could afford.
-        return ordered[: max(0, token_budget // 400)]
+        # consulted, so the cut lands on pools the budget could afford
+        # (2400 // 800 = 3 items, matching the old 1500 // 400 = 3 cut).
+        return ordered[: max(0, token_budget // 800)]
 
     monkeypatch.setattr(census.retrieval, "pack_with_clusters", fake_pack)
     rep = census.report()

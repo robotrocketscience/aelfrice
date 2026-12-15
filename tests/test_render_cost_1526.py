@@ -991,11 +991,14 @@ def test_a_probe_too_small_to_admit_a_belief_is_a_crash_not_a_label(
 
     `_probe_budget` is stubbed to 0, which drops `_measure` back onto exactly
     that old probe — `max(0, budget * f, sub * f)` at the shipped factor — and
-    the producer must
-    raise rather than emit the label. Deleting the `confirm` render in
-    `_measure` reds this on `DID NOT RAISE`.
+    the producer must raise rather than emit the label. Deleting the `confirm`
+    render in `_measure` reds this on `DID NOT RAISE`.
 
-    One grid length — the top one, where the old probe is provably too small.
+    Uses `lengths=(7170,)` (top of the pre-18600 arm): after #1995 raised
+    `DEFAULT_HOOK_TOKEN_BUDGET` to 2400 (`2400 * 4 = 9600`), `ups` clears two
+    locks at 18,600 without hitting `confirm`, whereas `agent_context` (`600 *
+    4 = 2400`, confirm `4800`) still hits `PoolProbeTooSmall` at 7,170
+    characters (where two locks cost ~3,586 tokens).
     `producer_figures` is deliberately not requested: this test needs its own
     producer run at its own monkeypatched module state, and requesting the
     module fixture as well could charge it a second, full-grid run it cannot
@@ -1007,10 +1010,10 @@ def test_a_probe_too_small_to_admit_a_belief_is_a_crash_not_a_label(
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(m, "_probe_budget", lambda store: 0)
     with pytest.raises(m.PoolProbeTooSmall) as excinfo:  # type: ignore[attr-defined]
-        m.figures(lengths=(18600,))  # type: ignore[attr-defined]
+        m.figures(lengths=(7170,))  # type: ignore[attr-defined]
     # The exception carries the cell, so the crash names what to look at
     # rather than only that something moved.
-    assert excinfo.value.chars == 18600, excinfo.value
+    assert excinfo.value.chars == 7170, excinfo.value
     assert excinfo.value.moved_bytes != excinfo.value.arm_bytes, excinfo.value
 
 

@@ -3,7 +3,7 @@
 Pins that:
 - Every AELFRICE_* / AELF_* environment variable read in src/aelfrice/ appears
   in docs/user/CONFIG.md (#1919).
-- Hook token budget (1500), block ceiling (6000), expansion gate, BFS edge
+- Hook token budget (2400), block ceiling (6000), expansion gate, BFS edge
   weights, and previously undocumented TOML tables/keys (#1968, #1919) are
   documented and match the live code defaults.
 - Even at shipped bm25_k3=0.0, conversation_aware_prompt_weight affects the
@@ -74,7 +74,7 @@ def test_every_env_var_in_src_is_documented_in_config_md() -> None:
 @pytest.mark.timeout(30)
 def test_hook_budget_ceiling_and_bfs_weights_match_config_md() -> None:
     config_text = _CONFIG_MD.read_text(encoding="utf-8")
-    assert DEFAULT_HOOK_TOKEN_BUDGET == 1500
+    assert DEFAULT_HOOK_TOKEN_BUDGET == 2400
     assert HOOK_BLOCK_TOKEN_CEILING == 6000
     assert "DEFAULT_HOOK_TOKEN_BUDGET" in config_text
     assert "HOOK_BLOCK_TOKEN_CEILING" in config_text

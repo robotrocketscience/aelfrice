@@ -88,9 +88,9 @@ global DB**, which is the primary cross-domain contamination vector.
 - L3 BFS: default OFF.
 - Posterior rerank: `posterior_weight=0.5` by default.
 
-**Token budget:** `hook.DEFAULT_HOOK_TOKEN_BUDGET` = 1500. This is below
-the user-facing CLI default of 2400 to leave headroom for other concurrent
-UserPromptSubmit hooks, and well above the PreToolUse hook budget.
+**Token budget:** `hook.DEFAULT_HOOK_TOKEN_BUDGET` = 2400 (raised from 1500 in #1995,
+matching the user-facing CLI default of 2400, and still well above the
+PreToolUse hook budget).
 
 [#1526](https://github.com/robotrocketscience/aelfrice/issues/1526) did not
 move the number, and it changed what the number buys: a packed belief now
@@ -128,7 +128,7 @@ session-scoped turn content, not by the live user prompt. The two
 hooks are complementary:
 
 - UserPromptSubmit = per-prompt, query = live prompt text, budget =
-  `hook.DEFAULT_HOOK_TOKEN_BUDGET` (1500).
+  `hook.DEFAULT_HOOK_TOKEN_BUDGET` (2400).
 - PreCompact rebuild = per-compaction, query = recent turn text, budget =
   `rebuild_log.DEFAULT_REBUILDER_TOKEN_BUDGET` (4000, configurable).
 
@@ -277,7 +277,7 @@ even when the store has nothing relevant.
 
 | Hook | Trigger | Budget | L0 always included? | Typical L1 hits |
 |---|---|---|---|---|
-| UserPromptSubmit | Every user message | 1500 tokens | Yes | 0–20 (AND filter; common words bloat) |
+| UserPromptSubmit | Every user message | 2400 tokens | Yes | 0–20 (AND filter; common words bloat) |
 | PreToolUse Grep/Glob | Every Grep/Glob tool call | 600 tokens | Yes | 0 (OR mismatch makes L1 effectively dead) |
 
 The two budgets are not in the same currency. Since
@@ -296,13 +296,13 @@ Worst-case (all inject at budget cap):
 
 | Hook | Invocations | Max tokens each | Max total |
 |---|---|---|---|
-| UserPromptSubmit | 1 | 1500 | 1500 |
+| UserPromptSubmit | 1 | 2400 | 2400 |
 | PreToolUse | 8 | 600 | 4800 |
-| **Combined** | | | **6300** |
+| **Combined** | | | **7200** |
 
 The combined figure is a cap on the budgets, not on emitted tokens. Since
 [#1526](https://github.com/robotrocketscience/aelfrice/issues/1526) the two
-lanes charge different line shapes, so 6300 bounds two different units added
+lanes charge different line shapes, so 7200 bounds two different units added
 together and should be read as an order of magnitude, not a measurement.
 
 In practice, the OR mismatch means PreToolUse L1 hits are near-zero

@@ -445,11 +445,13 @@ def _counters_finish() -> None:
         fs.finish()
 
 
-DEFAULT_HOOK_TOKEN_BUDGET: Final[int] = 1500
-"""Conservative default budget for hook-injected context.
+DEFAULT_HOOK_TOKEN_BUDGET: Final[int] = 2400
+"""Default per-prompt token budget for hook-injected context.
 
-Below the CLI default to leave headroom for the user's prompt and other
-concurrent UserPromptSubmit hooks competing for the same context window.
+Raised from 1500 to 2400 in #1995 (matching `retrieval.DEFAULT_TOKEN_BUDGET`)
+after the CONFIG defaults wave 1 replay (1,177 real prompts across 8 stores)
+showed +0.70 relevant beliefs gained per changed prompt (95% CI 0.52 to 0.89)
+at +1.65 ms p50 hook latency.
 
 **#1526 did not move this number, and it changed what the number buys.**
 The packers used to charge `len(b.content)` while the hook emitted
@@ -460,17 +462,13 @@ that reduction is a ratio of wrapper to content — largest on the shortest
 beliefs — so it is a property of a store, not a constant; the per-lane
 curve is in `benchmarks/injection_budget_bytes.py` and the CHANGELOG entry.
 
-Whether 1500 is still the right amount of context under the corrected
-accounting is an open question, deliberately not answered here. Re-tuning
-it needs a retrieval-quality gate rather than a byte count; see the
-follow-up issue linked from the CHANGELOG entry.
-
 Precedence, and one knob that deliberately does not reach here: the UPS
 hook passes this value to `retrieve()` as an explicit kwarg, and
 `retrieval.resolve_token_budget_with_provenance` ranks an explicit kwarg
 above TOML. So `[retrieval] token_budget` in `.aelfrice.toml` does not move
 the UserPromptSubmit budget; `AELFRICE_RETRIEVAL_TOKEN_BUDGET`, which
-outranks the kwarg, does. (`aelf search` shadows the key the same way — its
+outranks the kwarg, does (set `AELFRICE_RETRIEVAL_TOKEN_BUDGET=1500` to keep
+the pre-#1995 budget). (`aelf search` shadows the key the same way — its
 `--budget` has a default, so it is always passed.)
 """
 
@@ -481,8 +479,8 @@ BELIEF_CONTENT_CHAR_CAP: Final[int] = 1200
 PreToolUse lane. The UserPromptSubmit lane had no equivalent, so one
 oversized row could dominate a whole block: a store holding three
 machine-synthesised documents of 24k-35k characters rendered blocks of
-91k and 130k bytes (22.8k and 32.6k estimated tokens) against
-`DEFAULT_HOOK_TOKEN_BUDGET = 1500`.
+91k and 130k bytes (22.8k and 32.6k estimated tokens) against the then-1500
+`DEFAULT_HOOK_TOKEN_BUDGET`.
 
 **It bounds stored content, not the rendered element.** The cap runs
 before `_escape_for_hook_block`, so a belief made entirely of angle
@@ -516,7 +514,10 @@ is the packer's job. A capped belief keeps its id, so the full text stays
 reachable with `aelf search` or the belief's anchored document.
 """
 
-HOOK_BLOCK_TOKEN_CEILING: Final[int] = 4 * DEFAULT_HOOK_TOKEN_BUDGET
+# 4x the original 1,500-token prompt budget; kept at 6,000 when #1995 raised
+# `DEFAULT_HOOK_TOKEN_BUDGET` to 2,400 (`HOOK_PAYLOAD_CHAR_LIMIT` already
+# bounds stdout at 9,500 characters).
+HOOK_BLOCK_TOKEN_CEILING: Final[int] = 6000
 """Hard ceiling on the assembled block, enforced at the emit boundary.
 
 The packers charge the rendered line and respect their own budgets, but
@@ -629,18 +630,19 @@ sheds whole, wrapper included.
 sit outside `<core>` and outside `<recent-work>`, in the bucket
 `_ceiling_drop_order` filed as the per-turn hits — at that bucket's
 *head*, so the tail-first order shed the prompt's own hits before
-touching the recap. On this fixture 6 prompt-matched beliefs reached the
-model without a recap and 0 reached it with one. The operator ruled on
-2026-09-17 that the recap sheds first, and whole, and never suppresses a
-hit; it is now a lane ahead of `<core>`, its span is cut in one piece, and
-its ids are outside the envelope dedupe, so the same fixture reaches 6 of
-6 either way. Re-derive with `uv run python
+touching the recap. Before #1564 (at the pre-#1995 1500-token budget),
+6 prompt-matched beliefs reached the model without a recap and 0 reached
+it with one. The operator ruled on 2026-09-17 that the recap sheds first,
+and whole, and never suppresses a hit; it is now a lane ahead of `<core>`,
+its span is cut in one piece, and its ids are outside the envelope dedupe,
+so the same fixture reaches 10 of 10 at the 2400-token budget (6 of 6 at
+1500). Re-derive with `uv run python
 scripts/measure_block_ceiling.py --resume-drop`;
 `test_hook_recap_shed_order_1564.py` pins the directions. Both counts take
 an element and a `seen` pointer alike, so #1547's dedupe is not miscounted
 as a loss.
-<!-- derived: scripts/measure_block_ceiling.py#resume_hits_without_recap = 6 -->
-<!-- derived: scripts/measure_block_ceiling.py#resume_hits_with_recap = 6 -->
+<!-- derived: scripts/measure_block_ceiling.py#resume_hits_without_recap = 10 -->
+<!-- derived: scripts/measure_block_ceiling.py#resume_hits_with_recap = 10 -->
 
 With the payload bound lifted, one fire with all four writers live puts
 10349 estimated tokens on stdout, of which this ceiling bounded 5898. That
@@ -5846,8 +5848,7 @@ def _ups_belief_line_cost(
     therefore reserved budget against bytes it had already decided not to
     send, and the effect was not a rounding error. On the 35,012-character
     belief `test_ups_caps_one_oversized_belief_instead_of_dropping_the_block`
-    seeds, `retrieval._belief_tokens` charges 8,766 tokens against
-    `DEFAULT_HOOK_TOKEN_BUDGET = 1500`, so it was rejected outright and the
+    seeds, `retrieval._belief_tokens` charges 8,766 tokens against the then-1500 `DEFAULT_HOOK_TOKEN_BUDGET`, so it was rejected outright and the
     fire injected an **empty block** — the cap never ran, on the lane the
     cap was added for. This function charges the 1,280-character element
     that lane emits: 321 tokens, admitted and capped. (Both halves must

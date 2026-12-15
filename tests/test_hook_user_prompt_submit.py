@@ -10,12 +10,19 @@ import pytest
 from aelfrice.hook import (
     CLOSE_TAG,
     DEFAULT_HOOK_TOKEN_BUDGET,
+    DEFAULT_SESSION_START_CORE_TOKEN_BUDGET,
     OPEN_TAG,
     SESSION_START_SUBBLOCK_OPEN,
     _should_skip_bm25,
     user_prompt_submit,
 )
-from aelfrice.models import BELIEF_FACTUAL, LOCK_NONE, LOCK_USER, Belief
+from aelfrice.models import (
+    BELIEF_FACTUAL,
+    BELIEF_REQUIREMENT,
+    LOCK_NONE,
+    LOCK_USER,
+    Belief,
+)
 from aelfrice.store import MemoryStore
 
 
@@ -808,3 +815,88 @@ def test_hook_filters_multiple_patterns_drop_only_matches(
     assert "bananas" not in out
     assert "apples" not in out
     assert "oranges" in out
+
+
+def _seed_budget_store(db_path: Path, count: int = 12) -> list[Belief]:
+    # Each requirement belief stays verbatim (~660 chars content -> ~180 tokens
+    # with XML wrapper) so 12 fit under 2400 tokens and HOOK_PAYLOAD_CHAR_LIMIT
+    # (9500 chars) while exceeding 1500 tokens (~8 beliefs).
+    beliefs = [
+        Belief(
+            id=f"B{i:015d}",
+            content=f"banana pantry inventory item {i:02d} " + ("alpha " * 104),
+            content_hash=f"h_budget_{i}",
+            alpha=1.0,
+            beta=1.0,
+            type=BELIEF_REQUIREMENT,
+            lock_level=LOCK_NONE,
+            locked_at=None,
+            created_at="2026-04-26T00:00:00Z",
+            last_retrieved_at=None,
+        )
+        for i in range(count)
+    ]
+    _seed_db(db_path, beliefs)
+    return beliefs
+
+
+def test_hook_default_budget_is_2400_and_session_start_core_stays_1500(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#1995 raises DEFAULT_HOOK_TOKEN_BUDGET to 2400 while leaving SessionStart core at 1500."""
+    assert DEFAULT_HOOK_TOKEN_BUDGET == 2400
+    assert DEFAULT_SESSION_START_CORE_TOKEN_BUDGET == 1500
+    monkeypatch.delenv("AELFRICE_RETRIEVAL_TOKEN_BUDGET", raising=False)
+    monkeypatch.chdir(tmp_path)
+    db = tmp_path / "memory.db"
+    beliefs = _seed_budget_store(db)
+    _set_db(monkeypatch, db)
+
+    sout = io.StringIO()
+    rc = user_prompt_submit(
+        stdin=io.StringIO(_payload("check banana pantry inventory item", cwd=str(tmp_path))),
+        stdout=sout,
+        stderr=io.StringIO(),
+    )
+    assert rc == 0
+    out = sout.getvalue()
+    emitted = [b.id for b in beliefs if f'id="{b.id}"' in out]
+    # 12 beliefs * ~180 tok ~= 2160 tok: > 1500 (at most 8) and <= 2400 (all 12).
+    assert len(emitted) >= 10, f"expected >1500-token pack (~12 hits), got {len(emitted)}"
+
+
+def test_hook_retrieval_token_budget_env_overrides_2400_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AELFRICE_RETRIEVAL_TOKEN_BUDGET=1500 still overrides DEFAULT_HOOK_TOKEN_BUDGET=2400."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "default").mkdir()
+    (tmp_path / "override").mkdir()
+    db_default = tmp_path / "default" / "memory.db"
+    db_override = tmp_path / "override" / "memory.db"
+    beliefs = _seed_budget_store(db_default)
+    _seed_budget_store(db_override)
+
+    monkeypatch.delenv("AELFRICE_RETRIEVAL_TOKEN_BUDGET", raising=False)
+    _set_db(monkeypatch, db_default)
+    out_default = io.StringIO()
+    assert user_prompt_submit(
+        stdin=io.StringIO(_payload("check banana pantry inventory item", session_id="s-default", cwd=str(tmp_path))),
+        stdout=out_default,
+        stderr=io.StringIO(),
+    ) == 0
+
+    monkeypatch.setenv("AELFRICE_RETRIEVAL_TOKEN_BUDGET", "1500")
+    _set_db(monkeypatch, db_override)
+    out_override = io.StringIO()
+    assert user_prompt_submit(
+        stdin=io.StringIO(_payload("check banana pantry inventory item", session_id="s-override", cwd=str(tmp_path))),
+        stdout=out_override,
+        stderr=io.StringIO(),
+    ) == 0
+
+    n_default = sum(1 for b in beliefs if f'id="{b.id}"' in out_default.getvalue())
+    n_override = sum(1 for b in beliefs if f'id="{b.id}"' in out_override.getvalue())
+    assert n_default >= 10
+    assert 1 <= n_override <= 8, f"expected 1500-token override to pack <= 8 hits, got {n_override}"
+    assert n_override < n_default

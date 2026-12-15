@@ -2039,6 +2039,17 @@
         "old": "            if spend is not None:\n                lines.extend(_format_core_gate_spend(spend))",
         "new": "            if False:\n                lines.extend(_format_core_gate_spend(spend))"
       }
+    },
+    {
+      "id": "L103-feat-hook-budget-2400-1995",
+      "source": "CHANGELOG/unreleased/feat-hook-budget-2400-1995.md",
+      "claim": "The prompt hook now uses DEFAULT_HOOK_TOKEN_BUDGET = 2400 (up from 1500, matching retrieval.DEFAULT_TOKEN_BUDGET), while DEFAULT_SESSION_START_CORE_TOKEN_BUDGET stays unchanged at 1500 and HOOK_BLOCK_TOKEN_CEILING stays 6000.",
+      "test": "tests/test_hook_user_prompt_submit.py::test_hook_default_budget_is_2400_and_session_start_core_stays_1500",
+      "mutant": {
+        "file": "src/aelfrice/hook.py",
+        "old": "DEFAULT_HOOK_TOKEN_BUDGET: Final[int] = 2400",
+        "new": "DEFAULT_HOOK_TOKEN_BUDGET: Final[int] = 1500"
+      }
     }
   ],
   "non_claims": [
