@@ -910,9 +910,12 @@ class GitHookResult:
 def _git_text(args: list[str], repo: Path) -> str | None:
     import subprocess  # noqa: PLC0415
 
+    git_path = launcher.which_on_path("git")
+    if git_path is None:
+        return None
     try:
-        r = subprocess.run(
-            ["git", *args], cwd=repo, capture_output=True, text=True,
+        r = subprocess.run(  # noqa: S603 -- git_path resolved via PATH; callers pass fixed git subcommands
+            [str(git_path), *args], cwd=repo, capture_output=True, text=True,
             encoding="utf-8", errors="replace", check=False, timeout=10,
         )
     except (FileNotFoundError, OSError, subprocess.TimeoutExpired):

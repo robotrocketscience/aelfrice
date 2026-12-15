@@ -102,6 +102,117 @@ integration is itself opt-in (the user wires `aelf statusline` into
 their shell); the badges follow that opt-in, but this escape hatch
 lets a user keep the upgrade prefix only."""
 
+# Static SQL queries keyed by schema capability flags (`has_valid_to`,
+# `has_writer`) so older DBs without `valid_to`/`lock_expires_at`/`writer`
+# columns are queried without string interpolation.
+_L0_EXPIRY_SQL: Final[dict[bool, str]] = {
+    True: (
+        "SELECT COUNT(*) FROM beliefs WHERE valid_to IS NULL "
+        "AND lock_level != 'none' "
+        "AND (lock_expires_at IS NULL OR lock_expires_at > ?)"
+    ),
+    False: (
+        "SELECT COUNT(*) FROM beliefs WHERE 1=1 "
+        "AND lock_level != 'none' "
+        "AND (lock_expires_at IS NULL OR lock_expires_at > ?)"
+    ),
+}
+_L1_EXPIRY_SQL: Final[dict[bool, str]] = {
+    True: (
+        "SELECT COUNT(*) FROM beliefs WHERE valid_to IS NULL "
+        "AND (lock_level = 'none' "
+        "OR (lock_expires_at IS NOT NULL AND lock_expires_at <= ?))"
+    ),
+    False: (
+        "SELECT COUNT(*) FROM beliefs WHERE 1=1 "
+        "AND (lock_level = 'none' "
+        "OR (lock_expires_at IS NOT NULL AND lock_expires_at <= ?))"
+    ),
+}
+_L0_LEGACY_SQL: Final[dict[bool, str]] = {
+    True: (
+        "SELECT COUNT(*) FROM beliefs WHERE valid_to IS NULL "
+        "AND lock_level != 'none'"
+    ),
+    False: (
+        "SELECT COUNT(*) FROM beliefs WHERE 1=1 "
+        "AND lock_level != 'none'"
+    ),
+}
+_L1_LEGACY_SQL: Final[dict[bool, str]] = {
+    True: (
+        "SELECT COUNT(*) FROM beliefs WHERE valid_to IS NULL "
+        "AND lock_level = 'none'"
+    ),
+    False: (
+        "SELECT COUNT(*) FROM beliefs WHERE 1=1 "
+        "AND lock_level = 'none'"
+    ),
+}
+_EDGE_LOG_STALE_SQL: Final[dict[tuple[bool, bool], str]] = {
+    (True, True): (
+        "SELECT DISTINCT e.dst FROM edge_log e "
+        "JOIN beliefs dst ON dst.id = e.dst "
+        "WHERE e.type = ? AND e.writer IS NOT ? AND dst.valid_to IS NULL"
+    ),
+    (True, False): (
+        "SELECT DISTINCT e.dst FROM edge_log e "
+        "JOIN beliefs dst ON dst.id = e.dst "
+        "WHERE e.type = ? AND e.writer IS NOT ?"
+    ),
+    (False, True): (
+        "SELECT DISTINCT e.dst FROM edge_log e "
+        "JOIN beliefs dst ON dst.id = e.dst "
+        "WHERE e.type = ? AND dst.valid_to IS NULL"
+    ),
+    (False, False): (
+        "SELECT DISTINCT e.dst FROM edge_log e "
+        "JOIN beliefs dst ON dst.id = e.dst "
+        "WHERE e.type = ?"
+    ),
+}
+_EDGES_STALE_SQL: Final[dict[tuple[bool, bool], str]] = {
+    (True, True): (
+        "SELECT DISTINCT e.dst FROM edges e "
+        "JOIN beliefs dst ON dst.id = e.dst "
+        "WHERE e.type = ? AND e.writer IS NOT ? AND dst.valid_to IS NULL"
+    ),
+    (True, False): (
+        "SELECT DISTINCT e.dst FROM edges e "
+        "JOIN beliefs dst ON dst.id = e.dst "
+        "WHERE e.type = ? AND e.writer IS NOT ?"
+    ),
+    (False, True): (
+        "SELECT DISTINCT e.dst FROM edges e "
+        "JOIN beliefs dst ON dst.id = e.dst "
+        "WHERE e.type = ? AND dst.valid_to IS NULL"
+    ),
+    (False, False): (
+        "SELECT DISTINCT e.dst FROM edges e "
+        "JOIN beliefs dst ON dst.id = e.dst "
+        "WHERE e.type = ?"
+    ),
+}
+
+
+def _query_stale_dsts(
+    conn: sqlite3.Connection,
+    sql_map: dict[tuple[bool, bool], str],
+    *,
+    has_writer: bool,
+    has_valid_to: bool,
+    edge_type: str,
+    writer_onboard: str,
+) -> set[str]:
+    """Return distinct active destination IDs matching stale-edge criteria."""
+    params: tuple[str, ...] = (
+        (edge_type, writer_onboard) if has_writer else (edge_type,)
+    )
+    return {
+        row[0]
+        for row in conn.execute(sql_map[(has_writer, has_valid_to)], params)
+    }
+
 
 def _count_badges(
     env: dict[str, str] | None = None,
@@ -151,74 +262,53 @@ def _count_badges(
             edge_cols = {
                 row[1] for row in conn.execute("PRAGMA table_info(edges)")
             }
-            active_clause = "valid_to IS NULL" if "valid_to" in belief_cols else "1=1"
+            has_valid_to = "valid_to" in belief_cols
             if "lock_expires_at" in belief_cols:
                 now_iso = (
                     now if now is not None
                     else datetime.now(timezone.utc).isoformat()
                 )
                 l0 = conn.execute(
-                    f"SELECT COUNT(*) FROM beliefs WHERE {active_clause} "
-                    "AND lock_level != 'none' "
-                    "AND (lock_expires_at IS NULL OR lock_expires_at > ?)",
-                    (now_iso,),
+                    _L0_EXPIRY_SQL[has_valid_to], (now_iso,),
                 ).fetchone()[0]
                 l1 = conn.execute(
-                    f"SELECT COUNT(*) FROM beliefs WHERE {active_clause} "
-                    "AND (lock_level = 'none' "
-                    "OR (lock_expires_at IS NOT NULL AND lock_expires_at <= ?))",
-                    (now_iso,),
+                    _L1_EXPIRY_SQL[has_valid_to], (now_iso,),
                 ).fetchone()[0]
             else:
-                l0 = conn.execute(
-                    f"SELECT COUNT(*) FROM beliefs WHERE {active_clause} "
-                    "AND lock_level != 'none'"
-                ).fetchone()[0]
-                l1 = conn.execute(
-                    f"SELECT COUNT(*) FROM beliefs WHERE {active_clause} "
-                    "AND lock_level = 'none'"
-                ).fetchone()[0]
-            dst_active = "dst.valid_to IS NULL" if "valid_to" in belief_cols else "1=1"
+                l0 = conn.execute(_L0_LEGACY_SQL[has_valid_to]).fetchone()[0]
+                l1 = conn.execute(_L1_LEGACY_SQL[has_valid_to]).fetchone()[0]
             has_edge_log = (
                 conn.execute(
                     "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'edge_log'"
                 ).fetchone()
                 is not None
             )
-            stale_selects: list[str] = []
-            stale_params: list[object] = []
+            stale_dsts: set[str] = set()
             if has_edge_log:
                 log_cols = {row[1] for row in conn.execute("PRAGMA table_info(edge_log)")}
-                if "writer" in log_cols:
-                    stale_selects.append(
-                        "SELECT src, dst FROM edge_log WHERE type = ? AND writer IS NOT ?"
+                stale_dsts.update(
+                    _query_stale_dsts(
+                        conn,
+                        _EDGE_LOG_STALE_SQL,
+                        has_writer="writer" in log_cols,
+                        has_valid_to=has_valid_to,
+                        edge_type=EDGE_POTENTIALLY_STALE,
+                        writer_onboard=EDGE_WRITER_ONBOARD,
                     )
-                    stale_params.extend((EDGE_POTENTIALLY_STALE, EDGE_WRITER_ONBOARD))
-                else:
-                    stale_selects.append(
-                        "SELECT src, dst FROM edge_log WHERE type = ?"
-                    )
-                    stale_params.append(EDGE_POTENTIALLY_STALE)
+                )
             # Also include any unmigrated legacy POTENTIALLY_STALE rows in `edges`
-            # (deduped by (src, dst) via UNION) so stale counts never drop mid-upgrade.
-            if "writer" in edge_cols:
-                stale_selects.append(
-                    "SELECT src, dst FROM edges WHERE type = ? AND writer IS NOT ?"
+            # (deduped by dst) so stale counts never drop mid-upgrade.
+            stale_dsts.update(
+                _query_stale_dsts(
+                    conn,
+                    _EDGES_STALE_SQL,
+                    has_writer="writer" in edge_cols,
+                    has_valid_to=has_valid_to,
+                    edge_type=EDGE_POTENTIALLY_STALE,
+                    writer_onboard=EDGE_WRITER_ONBOARD,
                 )
-                stale_params.extend((EDGE_POTENTIALLY_STALE, EDGE_WRITER_ONBOARD))
-            else:
-                stale_selects.append(
-                    "SELECT src, dst FROM edges WHERE type = ?"
-                )
-                stale_params.append(EDGE_POTENTIALLY_STALE)
-            stale_union = " UNION ".join(stale_selects)
-            stale = conn.execute(
-                "SELECT COUNT(DISTINCT u.dst) "
-                f"FROM ({stale_union}) u "
-                "JOIN beliefs dst ON dst.id = u.dst "
-                f"WHERE {dst_active}",
-                stale_params,
-            ).fetchone()[0]
+            )
+            stale = len(stale_dsts)
         finally:
             conn.close()
     except (sqlite3.Error, OSError, ImportError):

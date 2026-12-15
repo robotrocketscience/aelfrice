@@ -907,7 +907,7 @@ def _store_fingerprint(conn: sqlite3.Connection) -> tuple[int, bytes]:
             continue
         order_cols = ", ".join(str(i) for i in range(1, len(cols) + 1))
         h.update(f"TABLE:{tbl}\0".encode("utf-8"))
-        for row in conn.execute(f"SELECT * FROM {q} ORDER BY {order_cols}"):
+        for row in conn.execute(f"SELECT * FROM {q} ORDER BY {order_cols}"):  # noqa: S608 -- table name from sqlite_master quoted with _quote_ident; order_cols are integer ordinals
             h.update(
                 repr(tuple((type(v).__name__, v) for v in row)).encode("utf-8")
             )

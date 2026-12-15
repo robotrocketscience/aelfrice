@@ -2665,11 +2665,11 @@ def _scan_json_depth(text: str) -> _JsonScan:
         if found is None:
             break
         pos = found.end()
-        token = found.group()
-        if token.startswith('"'):
+        tok = found.group()
+        if tok.startswith('"'):
             if frames and frames[-1][0] == "{" and frames[-1][2]:
                 try:
-                    decoded = json.loads(token)
+                    decoded = json.loads(tok)
                 except ValueError:
                     decoded = None
                 key: object = (
@@ -2677,7 +2677,7 @@ def _scan_json_depth(text: str) -> _JsonScan:
                 )
                 frames[-1][1] = key
                 frames[-1][2] = False
-        elif token in ("[", "{"):
+        elif tok in ("[", "{"):
             if len(frames) + 1 >= _JSON_DEPTH_LIMIT:
                 path = tuple(f[1] for f in frames)
                 if not _serde_skips(frames):
@@ -2690,20 +2690,20 @@ def _scan_json_depth(text: str) -> _JsonScan:
                 copied = pos = end
                 cuts.append(path)
                 continue
-            frames.append([token, None if token == "{" else 0, token == "{"])
-        elif token in ("]", "}"):
+            frames.append([tok, None if tok == "{" else 0, tok == "{"])
+        elif tok in ("]", "}"):
             if frames:
                 frames.pop()
-        elif token == ",":
+        elif tok == ",":
             if frames and frames[-1][0] == "[":
                 frames[-1][1] = cast(int, frames[-1][1]) + 1
             elif frames:
                 frames[-1][2] = True
-        elif token in _JSON_CONSTANTS:
-            constants.append((tuple(f[1] for f in frames), token, False))
+        elif tok in _JSON_CONSTANTS:
+            constants.append((tuple(f[1] for f in frames), tok, False))
             pieces += [text[copied:found.start()], "0"]
             copied = pos
-        elif _wide_number(token):
+        elif _wide_number(tok):
             pieces += [text[copied:found.start()], _WIDE_NUMBER_STANDIN]
             copied = pos
     pieces.append(text[copied:])

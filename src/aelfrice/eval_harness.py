@@ -200,7 +200,7 @@ def build_calibration_store(fixture: dict, seed: int) -> "MemoryStore":
         for i, content in enumerate(noise_contents)
     ]
 
-    rng = random.Random(seed)
+    rng = random.Random(seed)  # noqa: S311 -- deterministic seeded shuffle for calibration harness, not cryptographic
     rng.shuffle(noise)
 
     known_alpha, known_beta = _as_alpha_beta(fixture.get("known_posterior"))

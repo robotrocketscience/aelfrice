@@ -41,6 +41,7 @@ byte-identical with the lane off and nothing reads the ingest log.
 """
 from __future__ import annotations
 
+import json
 import math
 import os
 from collections import Counter
@@ -155,14 +156,11 @@ def utterance_logodds(
     cq: Counter[str] = Counter()
     ck: Counter[str] = Counter()
     n_q = n_k = 0
-    kinds = CLASS_Q_SOURCE_KINDS + CLASS_K_SOURCE_KINDS
-    placeholders = ",".join("?" for _ in kinds)
-    # `placeholders` is a fixed-length run of `?` derived from the pinned
-    # class tuples, never from input; the kinds themselves are bound.
+    kinds_json = json.dumps(CLASS_Q_SOURCE_KINDS + CLASS_K_SOURCE_KINDS)
     cur = store._conn.execute(
-        f"SELECT source_kind, raw_text FROM ingest_log "
-        f"WHERE source_kind IN ({placeholders})",
-        kinds,
+        "SELECT source_kind, raw_text FROM ingest_log "
+        "WHERE source_kind IN (SELECT je.value FROM json_each(?) je)",
+        (kinds_json,),
     )
     for row in cur:
         text = row["raw_text"] or ""

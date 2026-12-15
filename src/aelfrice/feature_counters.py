@@ -748,7 +748,7 @@ class CounterRun:
         counter fault prints nothing at exit."""
         try:
             self.finish()
-        except Exception:  # noqa: BLE001 - counting never changes the output
+        except Exception:  # noqa: BLE001, S110 - counting never changes the output
             pass
 
     def finish(self) -> None:
@@ -811,7 +811,7 @@ def _finish_current() -> float:
     t0 = time.perf_counter()
     try:
         _current.finish()
-    except Exception:  # noqa: BLE001 - a counter error never stops the next run
+    except Exception:  # noqa: BLE001, S110 - a counter error never stops the next run
         pass
     _current = None
     return time.perf_counter() - t0

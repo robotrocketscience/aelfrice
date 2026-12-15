@@ -26,6 +26,7 @@ when the user has set `PYTHONUTF8=1` / `PYTHONIOENCODING=utf-8` themselves.
 """
 from __future__ import annotations
 
+import contextlib
 import sys
 from typing import IO, Any
 
@@ -186,10 +187,15 @@ def _report_undecodable(exc: UnicodeDecodeError, stderr: IO[str] | None) -> None
     )[:_DIAGNOSTIC_MAX_CHARS]
     try:
         print(message.encode("ascii", "replace").decode("ascii"), file=stderr)
-    except Exception:
+    except Exception as report_exc:
         # Fail open: a hook that cannot report its own failure still must
         # not take the turn down with it.
-        pass
+        import logging  # noqa: PLC0415
+
+        with contextlib.suppress(OSError, ValueError):
+            logging.getLogger(__name__).debug(
+                "failed to report undecodable payload to stderr: %s", report_exc,
+            )
 
 
 __all__ = ["ensure_utf8_stdin", "ensure_utf8_streams", "read_payload_text"]

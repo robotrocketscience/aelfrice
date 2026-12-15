@@ -424,14 +424,14 @@ def run_guard(
     # argv comes from constants + tokens we built ourselves. nosec to silence
     # the static-analysis flag without changing the call shape.
     def _default_gh_runner(argv: list[str]) -> str:
-        result = subprocess.run(  # noqa: S603
+        result = subprocess.run(  # noqa: S603 -- argv is a fixed gh list with tokenized title
             argv, capture_output=True, text=True, timeout=10,
             encoding="utf-8", errors="replace",
         )
         return result.stdout
 
     def _default_git_runner(argv: list[str]) -> str:
-        result = subprocess.run(  # noqa: S603
+        result = subprocess.run(  # noqa: S603 -- argv is a fixed git list with escaped tokens
             argv, capture_output=True, text=True, timeout=5,
             encoding="utf-8", errors="replace",
         )

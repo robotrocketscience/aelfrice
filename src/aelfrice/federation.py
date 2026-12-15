@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
 from dataclasses import dataclass
@@ -89,9 +90,12 @@ def _git_toplevel() -> Path | None:
     ``knowledge_deps.json`` is a committed file, so it belongs in the
     working tree, not under ``.git/``.
     """
+    git_bin = shutil.which("git")
+    if git_bin is None:
+        return None
     try:
-        result = subprocess.run(
-            ["git", "rev-parse", "--path-format=absolute", "--show-toplevel"],
+        result = subprocess.run(  # noqa: S603 -- git_bin resolved via shutil.which; fixed literal args
+            [git_bin, "rev-parse", "--path-format=absolute", "--show-toplevel"],
             capture_output=True,
             text=True,
             encoding="utf-8",

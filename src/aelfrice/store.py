@@ -2244,7 +2244,7 @@ _CORROBORATION_EPISODES_SQL: Final[str] = f"""
         WHERE t IS NOT NULL
     )
     GROUP BY belief_id
-"""
+"""  # noqa: S608 -- interpolates module constant CORROBORATION_EPISODE_GAP_SECONDS
 
 
 # #1660: a timestamp column ending in a numeric UTC offset, with or
@@ -3939,14 +3939,16 @@ class MemoryStore:
             # belief_versions: drop duplicate rows; canonical
             # accumulates version bumps going forward.
             for chunk in _param_chunks(all_dupe_ids):
-                ph = ",".join("?" * len(chunk))
+                chunk_json = json.dumps(chunk)
                 self._conn.execute(
-                    f"DELETE FROM belief_entities WHERE belief_id IN ({ph})",
-                    chunk,
+                    "DELETE FROM belief_entities "
+                    "WHERE belief_id IN (SELECT je.value FROM json_each(?) je)",
+                    (chunk_json,),
                 )
                 self._conn.execute(
-                    f"DELETE FROM belief_versions WHERE belief_id IN ({ph})",
-                    chunk,
+                    "DELETE FROM belief_versions "
+                    "WHERE belief_id IN (SELECT je.value FROM json_each(?) je)",
+                    (chunk_json,),
                 )
                 # Anything still pointing at a duplicate after the
                 # OR IGNORE rewrites above is a redundant copy of an
@@ -3956,20 +3958,23 @@ class MemoryStore:
                 # Chunking on either endpoint is complete: every
                 # surviving row has at least one endpoint in some chunk.
                 self._conn.execute(
-                    f"DELETE FROM edges "
-                    f"WHERE src IN ({ph}) OR dst IN ({ph})",
-                    chunk + chunk,
+                    "DELETE FROM edges "
+                    "WHERE src IN (SELECT je.value FROM json_each(?) je) "
+                    "OR dst IN (SELECT je.value FROM json_each(?) je)",
+                    (chunk_json, chunk_json),
                 )
                 self._conn.execute(
-                    f"DELETE FROM edge_versions "
-                    f"WHERE src IN ({ph}) OR dst IN ({ph})",
-                    chunk + chunk,
+                    "DELETE FROM edge_versions "
+                    "WHERE src IN (SELECT je.value FROM json_each(?) je) "
+                    "OR dst IN (SELECT je.value FROM json_each(?) je)",
+                    (chunk_json, chunk_json),
                 )
                 if has_edge_log:
                     self._conn.execute(
-                        f"DELETE FROM edge_log "
-                        f"WHERE src IN ({ph}) OR dst IN ({ph})",
-                        chunk + chunk,
+                        "DELETE FROM edge_log "
+                        "WHERE src IN (SELECT je.value FROM json_each(?) je) "
+                        "OR dst IN (SELECT je.value FROM json_each(?) je)",
+                        (chunk_json, chunk_json),
                     )
 
             # Synthetic corroboration rows: one per duplicate consumed.
@@ -4006,12 +4011,16 @@ class MemoryStore:
 
             # Delete duplicate rows from beliefs and FTS.
             for chunk in _param_chunks(all_dupe_ids):
-                ph = ",".join("?" * len(chunk))
+                chunk_json = json.dumps(chunk)
                 self._conn.execute(
-                    f"DELETE FROM beliefs WHERE id IN ({ph})", chunk
+                    "DELETE FROM beliefs "
+                    "WHERE id IN (SELECT je.value FROM json_each(?) je)",
+                    (chunk_json,),
                 )
                 self._conn.execute(
-                    f"DELETE FROM beliefs_fts WHERE id IN ({ph})", chunk
+                    "DELETE FROM beliefs_fts "
+                    "WHERE id IN (SELECT je.value FROM json_each(?) je)",
+                    (chunk_json,),
                 )
 
         self.set_schema_meta(
@@ -4128,7 +4137,7 @@ class MemoryStore:
                 self._conn.execute("DROP TABLE IF EXISTS beliefs_new")
                 self._conn.execute(create_sql)
                 self._conn.execute(
-                    f"INSERT INTO beliefs_new ({col_list}) "
+                    f"INSERT INTO beliefs_new ({col_list}) "  # noqa: S608 -- col_list comes from PRAGMA table_info(beliefs)
                     f"SELECT {col_list} FROM beliefs"
                 )
                 self._conn.execute("DROP TABLE beliefs")
@@ -4203,7 +4212,7 @@ class MemoryStore:
         rewritten = 0
         for belief_id, old_hash in candidates:
             edge_cur = self._conn.execute(
-                f"SELECT dst FROM edges WHERE src = ? AND type = ? "
+                f"SELECT dst FROM edges WHERE src = ? AND type = ? "  # noqa: S608 -- interpolates constant predicate _EDGE_IN_USE
                 f"AND {_EDGE_IN_USE} ORDER BY dst ASC",
                 (belief_id, EDGE_RELATES_TO),
             )
@@ -4345,24 +4354,24 @@ class MemoryStore:
         origins = tuple(sorted(set(user_origins)))
         if not origins or not session_id:
             return []
-        marks = ",".join("?" * len(origins))
+        origins_json = json.dumps(origins)
         try:
             cur = self._conn.execute(
-                f"SELECT b.id FROM beliefs b "
-                f"WHERE b.valid_to IS NULL AND b.lock_level != ? "
-                f"AND b.origin IN ({marks}) "
-                f"AND (b.session_id IS NULL OR b.session_id != ?) "
-                f"AND ("
-                f"  EXISTS (SELECT 1 FROM belief_corroborations bc "
-                f"          WHERE bc.belief_id = b.id AND bc.session_id = ? "
-                f"          AND (bc.speaker = ? OR bc.source_type IN (?, ?))) "
-                f"  OR EXISTS (SELECT 1 FROM belief_support_evidence sup "
-                f"             WHERE sup.target_id = b.id AND sup.supporter_session_id = ?)"
-                f") "
-                f"ORDER BY b.rowid DESC",
+                "SELECT b.id FROM beliefs b "
+                "WHERE b.valid_to IS NULL AND b.lock_level != ? "
+                "AND b.origin IN (SELECT je.value FROM json_each(?) je) "
+                "AND (b.session_id IS NULL OR b.session_id != ?) "
+                "AND ("
+                "  EXISTS (SELECT 1 FROM belief_corroborations bc "
+                "          WHERE bc.belief_id = b.id AND bc.session_id = ? "
+                "          AND (bc.speaker = ? OR bc.source_type IN (?, ?))) "
+                "  OR EXISTS (SELECT 1 FROM belief_support_evidence sup "
+                "             WHERE sup.target_id = b.id AND sup.supporter_session_id = ?)"
+                ") "
+                "ORDER BY b.rowid DESC",
                 (
                     LOCK_USER,
-                    *origins,
+                    origins_json,
                     session_id,
                     session_id,
                     CORROBORATION_SPEAKER_USER,
@@ -4375,17 +4384,17 @@ class MemoryStore:
             if _SUPPORT_EVIDENCE_MISSING not in str(exc):
                 raise
             cur = self._conn.execute(
-                f"SELECT b.id FROM beliefs b "
-                f"WHERE b.valid_to IS NULL AND b.lock_level != ? "
-                f"AND b.origin IN ({marks}) "
-                f"AND (b.session_id IS NULL OR b.session_id != ?) "
-                f"AND EXISTS (SELECT 1 FROM belief_corroborations bc "
-                f"            WHERE bc.belief_id = b.id AND bc.session_id = ? "
-                f"            AND (bc.speaker = ? OR bc.source_type IN (?, ?))) "
-                f"ORDER BY b.rowid DESC",
+                "SELECT b.id FROM beliefs b "
+                "WHERE b.valid_to IS NULL AND b.lock_level != ? "
+                "AND b.origin IN (SELECT je.value FROM json_each(?) je) "
+                "AND (b.session_id IS NULL OR b.session_id != ?) "
+                "AND EXISTS (SELECT 1 FROM belief_corroborations bc "
+                "            WHERE bc.belief_id = b.id AND bc.session_id = ? "
+                "            AND (bc.speaker = ? OR bc.source_type IN (?, ?))) "
+                "ORDER BY b.rowid DESC",
                 (
                     LOCK_USER,
-                    *origins,
+                    origins_json,
                     session_id,
                     session_id,
                     CORROBORATION_SPEAKER_USER,
@@ -4626,7 +4635,7 @@ class MemoryStore:
             FROM beliefs b
             WHERE b.content_hash = ? {lifecycle}
             LIMIT 1
-            """,
+            """,  # noqa: S608 -- lifecycle is a compile-time literal
             (content_hash,),
         )
         row = cur.fetchone()
@@ -4663,7 +4672,7 @@ class MemoryStore:
                     WHERE bc.belief_id = b.id) AS corroboration_count
             FROM beliefs b
             WHERE b.id = ? {lifecycle}
-            """,
+            """,  # noqa: S608 -- lifecycle is a compile-time literal
             (belief_id,),
         )
         row = cur.fetchone()
@@ -5049,11 +5058,11 @@ class MemoryStore:
             # hard-deleted beliefs do not leave hundreds of orphan exposure rows
             # behind, while preserving intentional audit rows (e.g.
             # `user_deleted`, `user_deleted_force`).
-            marks = ", ".join("?" for _ in EXPOSURE_ONLY_FEEDBACK_SOURCES)
             self._conn.execute(
-                f"DELETE FROM feedback_history "
-                f"WHERE belief_id = ? AND source IN ({marks})",
-                (belief_id, *sorted(EXPOSURE_ONLY_FEEDBACK_SOURCES)),
+                "DELETE FROM feedback_history "
+                "WHERE belief_id = ? "
+                "AND source IN (SELECT je.value FROM json_each(?) je)",
+                (belief_id, json.dumps(sorted(EXPOSURE_ONLY_FEEDBACK_SOURCES))),
             )
             purged_texts: list[str] = []
             self._purge_ingest_text(belief_id, cleared_texts=purged_texts)
@@ -5137,9 +5146,10 @@ class MemoryStore:
             names = [str(i) for i in cast(list[object], ids)]
             if belief_id not in names:
                 continue
-            ph = ",".join("?" for _ in names)
             live = self._conn.execute(
-                f"SELECT 1 FROM beliefs WHERE id IN ({ph}) LIMIT 1", names,
+                "SELECT 1 FROM beliefs "
+                "WHERE id IN (SELECT je.value FROM json_each(?) je) LIMIT 1",
+                (json.dumps(names),),
             ).fetchone()
             if live is not None:
                 continue
@@ -5459,7 +5469,7 @@ class MemoryStore:
                     AND (e.src = b.id OR e.dst = b.id)
                     AND {_E_EDGE_IN_USE}
               )
-            """,
+            """,  # noqa: S608 -- interpolates constant predicate _E_EDGE_IN_USE
             (
                 LOCK_USER,
                 cutoff_ts,
@@ -5601,7 +5611,7 @@ class MemoryStore:
         # intact so the soft-deleted belief's entity audit trail survives;
         # the filter is applied at read time only (#980).
         sql = (
-            "SELECT be.belief_id, COUNT(DISTINCT be.entity_lower) AS overlap "
+            "SELECT be.belief_id, COUNT(DISTINCT be.entity_lower) AS overlap "  # noqa: S608 -- placeholders are '?' repeats; order_by is from fixed constants
             "FROM belief_entities be "
             "JOIN beliefs b ON b.id = be.belief_id "
             f"WHERE be.entity_lower IN ({placeholders}) "
@@ -5706,7 +5716,7 @@ class MemoryStore:
         # keep inflating the fan of every entity it once carried and
         # silently damp a term that is no longer common.
         fan_rows = self._conn.execute(
-            "SELECT be.entity_lower AS ent, "
+            "SELECT be.entity_lower AS ent, "  # noqa: S608 -- placeholders are '?' repeats
             "COUNT(DISTINCT be.belief_id) AS fan "
             "FROM belief_entities be "
             "JOIN beliefs b ON b.id = be.belief_id "
@@ -5721,7 +5731,7 @@ class MemoryStore:
         if not fan:
             return []
         pair_rows = self._conn.execute(
-            "SELECT DISTINCT be.belief_id AS bid, be.entity_lower AS ent, "
+            "SELECT DISTINCT be.belief_id AS bid, be.entity_lower AS ent, "  # noqa: S608 -- placeholders are '?' repeats
             "b.origin AS origin "
             "FROM belief_entities be "
             "JOIN beliefs b ON b.id = be.belief_id "
@@ -6076,7 +6086,7 @@ class MemoryStore:
         )
         extra = _ORIGIN_PRIORITY_PARAMS if origin_tiebreak else ()
         cur = self._conn.execute(
-            "SELECT b.*, "
+            "SELECT b.*, "  # noqa: S608 -- order_by is selected from compile-time constants
             "(SELECT COUNT(*) FROM belief_corroborations bc "
             "WHERE bc.belief_id = b.id) AS corroboration_count "
             "FROM beliefs b JOIN beliefs_fts f ON f.id = b.id "
@@ -6118,7 +6128,7 @@ class MemoryStore:
         )
         extra = _ORIGIN_PRIORITY_PARAMS if origin_tiebreak else ()
         cur = self._conn.execute(
-            "SELECT b.*, bm25(beliefs_fts) AS bm25_score, "
+            "SELECT b.*, bm25(beliefs_fts) AS bm25_score, "  # noqa: S608 -- order_by is selected from compile-time constants
             "(SELECT COUNT(*) FROM belief_corroborations bc "
             "WHERE bc.belief_id = b.id) AS corroboration_count "
             "FROM beliefs b JOIN beliefs_fts f ON f.id = b.id "
@@ -6159,7 +6169,7 @@ class MemoryStore:
             chunk = unique_ids[start : start + chunk_size]
             placeholders = ",".join("?" for _ in chunk)
             cur = self._conn.execute(
-                "SELECT b.id, bm25(beliefs_fts) AS bm25_score "
+                "SELECT b.id, bm25(beliefs_fts) AS bm25_score "  # noqa: S608 -- placeholders are '?' repeats for chunked ids
                 "FROM beliefs b JOIN beliefs_fts f ON f.id = b.id "
                 f"WHERE beliefs_fts MATCH ? AND b.id IN ({placeholders}) "
                 "AND b.valid_to IS NULL",
@@ -6232,7 +6242,7 @@ class MemoryStore:
             project_context
         )
         cur = self._conn.execute(
-            "SELECT b.id FROM beliefs b JOIN beliefs_fts f ON f.id = b.id "
+            "SELECT b.id FROM beliefs b JOIN beliefs_fts f ON f.id = b.id "  # noqa: S608 -- _EXPLORATION_UNSEEN_WHERE and ctx_sql are fixed parameterized predicates
             "WHERE beliefs_fts MATCH ? "
             f"  AND {_EXPLORATION_UNSEEN_WHERE} "
             f"{ctx_sql} "
@@ -6257,7 +6267,7 @@ class MemoryStore:
             project_context
         )
         sql = (
-            "SELECT b.id FROM beliefs b "
+            "SELECT b.id FROM beliefs b "  # noqa: S608 -- _EXPLORATION_UNSEEN_WHERE and ctx_sql are fixed parameterized predicates
             f"WHERE {_EXPLORATION_UNSEEN_WHERE} "
             f"{ctx_sql} "
             "ORDER BY b.id ASC"
@@ -6610,12 +6620,7 @@ class MemoryStore:
             dep.name for dep in self._peer_deps
             if dep.name.startswith("shared:")
         ]
-        visible_scopes: list[str] = ["global"] + shared_names
-        # Build a parameterised IN clause: (?, ?, ...) with one slot per
-        # visible scope value. SQLite does not support array bindings so
-        # we construct the placeholder string dynamically.
-        scope_placeholders = ", ".join("?" * len(visible_scopes))
-        scope_sql = f"AND b.scope IN ({scope_placeholders})"
+        visible_scopes_json = json.dumps(["global"] + shared_names)
 
         merged: list[tuple[Belief, str, float]] = []
         for dep in self._peer_deps:
@@ -6624,7 +6629,7 @@ class MemoryStore:
                 continue
             try:
                 cur = conn.execute(
-                    f"""
+                    """
                     SELECT b.*,
                            bm25(beliefs_fts) AS bm25_score,
                            (SELECT COUNT(*) FROM belief_corroborations bc
@@ -6633,11 +6638,11 @@ class MemoryStore:
                     JOIN beliefs_fts f ON f.id = b.id
                     WHERE beliefs_fts MATCH ?
                       AND b.valid_to IS NULL
-                    {scope_sql}
+                      AND b.scope IN (SELECT je.value FROM json_each(?) je)
                     ORDER BY bm25(beliefs_fts)
                     LIMIT ?
                     """,
-                    (escaped, *visible_scopes, limit),
+                    (escaped, visible_scopes_json, limit),
                 )
                 rows = cur.fetchall()
             except sqlite3.OperationalError:
@@ -6712,10 +6717,10 @@ class MemoryStore:
             return 0
         if ts is None:
             ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        placeholders = ",".join("?" * len(ids))
         cur = self._conn.execute(
-            f"UPDATE beliefs SET last_retrieved_at = ? WHERE id IN ({placeholders})",
-            (ts, *ids),
+            "UPDATE beliefs SET last_retrieved_at = ? "
+            "WHERE id IN (SELECT je.value FROM json_each(?) je)",
+            (ts, json.dumps(ids)),
         )
         self._commit()
         return cur.rowcount or 0
@@ -7120,11 +7125,11 @@ class MemoryStore:
         types = sorted(set(source_types))
         if not types:
             return {}
-        marks = ",".join("?" * len(types))
         cur = self._conn.execute(
-            f"SELECT belief_id, COUNT(*) FROM belief_corroborations "
-            f"WHERE source_type IN ({marks}) GROUP BY belief_id",
-            types,
+            "SELECT belief_id, COUNT(*) FROM belief_corroborations "
+            "WHERE source_type IN (SELECT je.value FROM json_each(?) je) "
+            "GROUP BY belief_id",
+            (json.dumps(types),),
         )
         return {str(r[0]): int(r[1]) for r in cur.fetchall()}
 
@@ -7142,10 +7147,10 @@ class MemoryStore:
         types = sorted(set(source_types))
         if not types:
             return 0
-        marks = ",".join("?" * len(types))
         cur = self._conn.execute(
-            f"DELETE FROM belief_corroborations WHERE source_type IN ({marks})",
-            types,
+            "DELETE FROM belief_corroborations "
+            "WHERE source_type IN (SELECT je.value FROM json_each(?) je)",
+            (json.dumps(types),),
         )
         self._commit_mutation()
         return cur.rowcount
@@ -7343,7 +7348,6 @@ class MemoryStore:
         origins = tuple(sorted(set(include_origins)))
         if not expression or limit < 1 or not origins:
             return []
-        marks = ",".join("?" * len(origins))
         cur = self._conn.execute(
             "SELECT b.id, b.content "
             "FROM beliefs b JOIN beliefs_fts f ON f.id = b.id "
@@ -7351,14 +7355,14 @@ class MemoryStore:
             "AND b.id != ? "
             "AND (b.session_id IS NULL OR b.session_id != ?) "
             "AND julianday(b.created_at) < julianday(?) "
-            f"AND b.origin IN ({marks}) "
+            "AND b.origin IN (SELECT je.value FROM json_each(?) je) "
             "ORDER BY bm25(beliefs_fts), b.id LIMIT ?",
             (
                 expression,
                 supporter_id,
                 supporter_session_id,
                 supporter_created_at,
-                *origins,
+                json.dumps(origins),
                 limit,
             ),
         )
@@ -7484,15 +7488,14 @@ class MemoryStore:
         out: dict[str, list[DocAnchor]] = {bid: [] for bid in belief_ids}
         if not belief_ids:
             return out
-        ph = ",".join("?" * len(belief_ids))
         cur = self._conn.execute(
-            f"""
+            """
             SELECT belief_id, doc_uri, anchor_type, position_hint, created_at
             FROM belief_documents
-            WHERE belief_id IN ({ph})
+            WHERE belief_id IN (SELECT je.value FROM json_each(?) je)
             ORDER BY belief_id ASC, created_at ASC
             """,
-            tuple(belief_ids),
+            (json.dumps(belief_ids),),
         )
         for r in cur.fetchall():
             out[str(r["belief_id"])].append(
@@ -7796,7 +7799,7 @@ class MemoryStore:
             return
         params.append(log_id)
         self._conn.execute(
-            f"UPDATE ingest_log SET {', '.join(sets)} WHERE id = ?",
+            f"UPDATE ingest_log SET {', '.join(sets)} WHERE id = ?",  # noqa: S608 -- sets contains only fixed column-assignment literals
             params,
         )
         self._commit()
@@ -7998,8 +8001,8 @@ class MemoryStore:
         clauses = ""
         params: list[object] = []
         if names:
-            clauses += f" AND source NOT IN ({','.join('?' * len(names))})"
-            params.extend(names)
+            clauses += " AND source NOT IN (SELECT je.value FROM json_each(?) je)"
+            params.append(json.dumps(names))
         for prefix in prefixes:
             # substr, not LIKE: LIKE folds ASCII case and reads `_` and
             # `%` in the prefix as wildcards.
@@ -8038,7 +8041,7 @@ class MemoryStore:
             exclude_sources, exclude_prefixes,
         )
         sql = (
-            "SELECT DISTINCT belief_id FROM feedback_history "
+            "SELECT DISTINCT belief_id FROM feedback_history "  # noqa: S608 -- clauses are fixed parameterized predicates from _positive_feedback_source_filter
             "WHERE valence > 0"
             f"{clauses}"
         )
@@ -8875,7 +8878,7 @@ class MemoryStore:
             for part in _param_chunks(ids):
                 placeholders = ",".join("?" * len(part))
                 cur = self._conn.execute(
-                    "DELETE FROM deferred_feedback_queue "
+                    "DELETE FROM deferred_feedback_queue "  # noqa: S608 -- placeholders are '?' repeats for chunked row_ids
                     f"WHERE status = 'enqueued' AND id IN ({placeholders})",
                     tuple(part),
                 )
@@ -8913,11 +8916,11 @@ class MemoryStore:
         origin_list = list(origins)
         if not origin_list:
             return None
-        placeholders = ",".join("?" for _ in origin_list)
         cur = self._conn.execute(
             "SELECT MAX(created_at) AS ts FROM beliefs "
-            f"WHERE valid_to IS NULL AND origin IN ({placeholders})",
-            tuple(origin_list),
+            "WHERE valid_to IS NULL "
+            "AND origin IN (SELECT je.value FROM json_each(?) je)",
+            (json.dumps(origin_list),),
         )
         row = cur.fetchone()
         ts = row["ts"] if row else None
@@ -9226,14 +9229,13 @@ class MemoryStore:
         ]
         if not due:
             return 0
-        marks = ",".join("?" * len(due))
         # Flip `lock_level` and clear `lock_trigger` / `lock_project` (#2043, #1959)
         # so re-locking an expired lock without those flags does not resurrect
         # old filters; `locked_at` and `lock_expires_at` stay as the audit trace.
         self._execute_clear_lock(
-            f"UPDATE beliefs SET lock_level = ?, lock_trigger = NULL, lock_project = NULL "
-            f"WHERE id IN ({marks})",
-            (LOCK_NONE, *due),
+            "UPDATE beliefs SET lock_level = ?, lock_trigger = NULL, lock_project = NULL "
+            "WHERE id IN (SELECT je.value FROM json_each(?) je)",
+            (LOCK_NONE, json.dumps(due)),
         )
         self._conn.executemany(
             "INSERT INTO feedback_history "
@@ -9588,15 +9590,15 @@ class MemoryStore:
         Callers that want a per-run limit (--max N on the CLI) pass it here
         rather than slicing afterwards, so the SQL does the limiting.
         """
-        limit_clause = f"LIMIT {int(max_n)}" if max_n is not None else ""
         cur = self._conn.execute(
-            f"""
+            """
             SELECT * FROM beliefs
             WHERE (type = 'unknown' OR type IS NULL)
               AND (alpha + beta) <= 2
             ORDER BY created_at ASC
-            {limit_clause}
-            """
+            LIMIT ?
+            """,
+            (-1 if max_n is None else int(max_n),),
         )
         return [_row_to_belief(r) for r in cur.fetchall()]
 
@@ -9633,7 +9635,6 @@ class MemoryStore:
         ``max_n`` caps the result set; the SQL does the limiting so a
         large store doesn't materialize the full candidate list.
         """
-        limit_clause = f"LIMIT {int(max_n)}" if max_n is not None else ""
         cur = self._conn.execute(
             f"""
             SELECT b.* FROM beliefs b
@@ -9655,10 +9656,10 @@ class MemoryStore:
                   WHERE (e.src = b.id OR e.dst = b.id) AND e.type = 'CONTRADICTS' AND {_E_EDGE_IN_USE}
               )
             ORDER BY b.created_at ASC
-            {limit_clause}
-            """,
+            LIMIT ?
+            """,  # noqa: S608 -- interpolates constants _CORROBORATION_EPISODES_SQL and _E_EDGE_IN_USE
             (ORIGIN_SPECULATIVE, int(min_corroborations), int(min_sessions),
-             CORROBORATION_MIN_EPISODES),
+             CORROBORATION_MIN_EPISODES, -1 if max_n is None else int(max_n)),
         )
         return [_row_to_belief(r) for r in cur.fetchall()]
 
@@ -9691,7 +9692,6 @@ class MemoryStore:
         deterministically by ``created_at`` so the same store always surfaces
         the same candidate ordering; ``max_n`` caps the set in SQL.
         """
-        limit_clause = f"LIMIT {int(max_n)}" if max_n is not None else ""
         cur = self._conn.execute(
             f"""
             SELECT b.* FROM beliefs b
@@ -9713,10 +9713,10 @@ class MemoryStore:
                   WHERE (e.src = b.id OR e.dst = b.id) AND e.type = 'CONTRADICTS' AND {_E_EDGE_IN_USE}
               )
             ORDER BY b.created_at ASC
-            {limit_clause}
-            """,
+            LIMIT ?
+            """,  # noqa: S608 -- interpolates constants _CORROBORATION_EPISODES_SQL and _E_EDGE_IN_USE
             (ORIGIN_SPECULATIVE, int(min_corroborations), int(min_sessions),
-             CORROBORATION_MIN_EPISODES),
+             CORROBORATION_MIN_EPISODES, -1 if max_n is None else int(max_n)),
         )
         return [_row_to_belief(r) for r in cur.fetchall()]
 
@@ -9750,7 +9750,7 @@ class MemoryStore:
                   SELECT 1 FROM feedback_history f
                   WHERE f.belief_id = b.id AND f.source = ?)
             ORDER BY b.created_at ASC, b.id ASC
-            """,
+            """,  # noqa: S608 -- interpolates constant predicate _E_EDGE_IN_USE
             (ORIGIN_SPECULATIVE, LOCK_USER, ids_json, ids_json,
              _SOURCE_REVERT_EVIDENCE),
         ).fetchall()]
@@ -9793,7 +9793,7 @@ class MemoryStore:
               AND NOT EXISTS (
                   SELECT 1 FROM feedback_history f
                   WHERE f.belief_id = t.id AND f.valence < 0)
-            """,
+            """,  # noqa: S608 -- interpolates constant predicate _E_EDGE_IN_USE
             (hashlib.sha256(text.encode("utf-8")).hexdigest(), exclude_id),
         ).fetchall()
         events: list[tuple[str | None, str]] = []
@@ -9918,18 +9918,19 @@ class MemoryStore:
         if not wanted:
             return set()
         pattern = AUTO_WONDER_GENERATOR_FAMILY.replace("_", "\\_") + ":%"
-        marks = ",".join("?" * len(wanted))
         rows = self._conn.execute(
-            f"""
+            """
             SELECT DISTINCT b.content AS content
             FROM beliefs b
-            WHERE b.type = 'speculative' AND b.content IN ({marks}) AND EXISTS (
+            WHERE b.type = 'speculative'
+              AND b.content IN (SELECT je.value FROM json_each(?) je)
+              AND EXISTS (
               SELECT 1 FROM belief_corroborations c
               WHERE c.belief_id = b.id AND c.source_type = ?
                 AND c.source_path_hash LIKE ? ESCAPE '\\'
             )
             """,
-            (*wanted, CORROBORATION_SOURCE_WONDER_INGEST, pattern),
+            (json.dumps(wanted), CORROBORATION_SOURCE_WONDER_INGEST, pattern),
         ).fetchall()
         return {str(r["content"]) for r in rows}
 
@@ -10018,7 +10019,7 @@ class MemoryStore:
               AND ba.lock_level != 'none'
               AND bb.lock_level != 'none'
             ORDER BY a, b
-            """
+            """  # noqa: S608 -- interpolates constant predicate _E_EDGE_IN_USE
         )
         return [(str(r["a"]), str(r["b"])) for r in cur.fetchall()]
 
@@ -10048,7 +10049,7 @@ class MemoryStore:
               AND ba.valid_to IS NULL
               AND bb.valid_to IS NULL
             ORDER BY a, b
-            """
+            """  # noqa: S608 -- interpolates constant predicate _E_EDGE_IN_USE
         )
         return [(str(r["a"]), str(r["b"])) for r in cur.fetchall()]
 
@@ -10062,7 +10063,7 @@ class MemoryStore:
         4.15 ms vs ~0 ms per call on a 24k-edge production store.
         """
         row = self._conn.execute(
-            f"SELECT 1 FROM edges WHERE type = ? AND {_EDGE_IN_USE} LIMIT 1",
+            f"SELECT 1 FROM edges WHERE type = ? AND {_EDGE_IN_USE} LIMIT 1",  # noqa: S608 -- interpolates constant predicate _EDGE_IN_USE
             (type_,),
         ).fetchone()
         return row is not None
@@ -10347,7 +10348,7 @@ class MemoryStore:
             # An onboard edge never displaces a row already there, whoever
             # wrote it, so it is skipped rather than raised.
             cur = self._conn.execute(
-                ("INSERT INTO edges" if e.writer is None else "INSERT OR IGNORE INTO edges")
+                ("INSERT INTO edges" if e.writer is None else "INSERT OR IGNORE INTO edges")  # noqa: S608 -- verb is chosen from two fixed string literals
                 + " (src, dst, type, weight, anchor_text, writer) VALUES (?, ?, ?, ?, ?, ?)",
                 (e.src, e.dst, e.type, e.weight, e.anchor_text, e.writer),
             )
@@ -10360,7 +10361,7 @@ class MemoryStore:
     def get_edge(self, src: str, dst: str, type_: str) -> Edge | None:
         """The edge in use for `(src, dst, type_)`; onboarding's is skipped."""
         cur = self._conn.execute(
-            f"SELECT * FROM edges WHERE src = ? AND dst = ? AND type = ? AND {_EDGE_IN_USE}",
+            f"SELECT * FROM edges WHERE src = ? AND dst = ? AND type = ? AND {_EDGE_IN_USE}",  # noqa: S608 -- interpolates constant predicate _EDGE_IN_USE
             (src, dst, type_),
         )
         row = cur.fetchone()
@@ -10586,7 +10587,7 @@ class MemoryStore:
         clause = "" if include_onboard else f" AND {_EDGE_IN_USE}"
         try:
             row = self._conn.execute(
-                f"SELECT * FROM edge_log WHERE src = ? AND dst = ? AND type = ?{clause}",
+                f"SELECT * FROM edge_log WHERE src = ? AND dst = ? AND type = ?{clause}",  # noqa: S608 -- clause is empty or constant predicate _EDGE_IN_USE
                 (src, dst, type_),
             ).fetchone()
         except sqlite3.OperationalError as exc:
@@ -10609,7 +10610,7 @@ class MemoryStore:
         """True when at least one in-use ``edge_log`` (or legacy ``POTENTIALLY_STALE``) row exists."""
         try:
             row = self._conn.execute(
-                f"SELECT 1 FROM edge_log WHERE type = ? AND {_EDGE_IN_USE} LIMIT 1",
+                f"SELECT 1 FROM edge_log WHERE type = ? AND {_EDGE_IN_USE} LIMIT 1",  # noqa: S608 -- interpolates constant predicate _EDGE_IN_USE
                 (type_,),
             ).fetchone()
             if row is not None:
@@ -10628,13 +10629,13 @@ class MemoryStore:
         try:
             if type_ is None:
                 cur = self._conn.execute(
-                    f"SELECT * FROM edge_log WHERE dst = ? AND {_EDGE_IN_USE} "
+                    f"SELECT * FROM edge_log WHERE dst = ? AND {_EDGE_IN_USE} "  # noqa: S608 -- interpolates constant predicate _EDGE_IN_USE
                     "ORDER BY src, type",
                     (dst,),
                 )
             else:
                 cur = self._conn.execute(
-                    f"SELECT * FROM edge_log WHERE dst = ? AND type = ? "
+                    f"SELECT * FROM edge_log WHERE dst = ? AND type = ? "  # noqa: S608 -- interpolates constant predicate _EDGE_IN_USE
                     f"AND {_EDGE_IN_USE} ORDER BY src, type",
                     (dst, type_),
                 )
@@ -10667,13 +10668,13 @@ class MemoryStore:
         try:
             if type_ is None:
                 cur = conn.execute(
-                    f"SELECT * FROM edge_log WHERE dst = ? AND {_EDGE_IN_USE} "
+                    f"SELECT * FROM edge_log WHERE dst = ? AND {_EDGE_IN_USE} "  # noqa: S608 -- interpolates constant predicate _EDGE_IN_USE
                     "ORDER BY src, type",
                     (dst,),
                 )
             else:
                 cur = conn.execute(
-                    f"SELECT * FROM edge_log WHERE dst = ? AND type = ? "
+                    f"SELECT * FROM edge_log WHERE dst = ? AND type = ? "  # noqa: S608 -- interpolates constant predicate _EDGE_IN_USE
                     f"AND {_EDGE_IN_USE} ORDER BY src, type",
                     (dst, type_),
                 )
@@ -10697,13 +10698,13 @@ class MemoryStore:
         try:
             if type_ is None:
                 cur = self._conn.execute(
-                    f"SELECT * FROM edge_log WHERE src = ? AND {_EDGE_IN_USE} "
+                    f"SELECT * FROM edge_log WHERE src = ? AND {_EDGE_IN_USE} "  # noqa: S608 -- interpolates constant predicate _EDGE_IN_USE
                     "ORDER BY dst, type",
                     (src,),
                 )
             else:
                 cur = self._conn.execute(
-                    f"SELECT * FROM edge_log WHERE src = ? AND type = ? "
+                    f"SELECT * FROM edge_log WHERE src = ? AND type = ? "  # noqa: S608 -- interpolates constant predicate _EDGE_IN_USE
                     f"AND {_EDGE_IN_USE} ORDER BY dst, type",
                     (src, type_),
                 )
@@ -10736,7 +10737,7 @@ class MemoryStore:
         has_table = True
         try:
             cur = self._conn.execute(
-                f"SELECT type, COUNT(*) AS n FROM edge_log{where} GROUP BY type",
+                f"SELECT type, COUNT(*) AS n FROM edge_log{where} GROUP BY type",  # noqa: S608 -- where joins only fixed parameterized predicates
                 params,
             )
             counts = {str(r["type"]): int(r["n"]) for r in cur.fetchall()}
@@ -10782,7 +10783,7 @@ class MemoryStore:
         where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
         try:
             cur = self._conn.execute(
-                f"SELECT * FROM edge_log{where} ORDER BY src, dst, type",
+                f"SELECT * FROM edge_log{where} ORDER BY src, dst, type",  # noqa: S608 -- where joins only fixed parameterized predicates
                 params,
             )
             return [_row_to_edge_log(r) for r in cur.fetchall()]
@@ -10808,7 +10809,7 @@ class MemoryStore:
         index is needed to keep this O(k) in the outgoing degree.
         """
         cur = self._conn.execute(
-            f"SELECT * FROM edges WHERE src = ? AND {_EDGE_IN_USE} "
+            f"SELECT * FROM edges WHERE src = ? AND {_EDGE_IN_USE} "  # noqa: S608 -- interpolates constant predicate _EDGE_IN_USE
             "ORDER BY dst, type",
             (src,),
         )
@@ -10945,7 +10946,7 @@ class MemoryStore:
         `+00:00` rows match too; the caller decides what to rewrite.
         """
         cur = self._conn.execute(
-            "SELECT id, created_at FROM beliefs "
+            "SELECT id, created_at FROM beliefs "  # noqa: S608 -- _NUMERIC_OFFSET_SQL is a constant template with fixed column literal
             f"WHERE {_NUMERIC_OFFSET_SQL.format(col='created_at')} "
             "ORDER BY rowid"
         )
@@ -10959,7 +10960,7 @@ class MemoryStore:
         undone by a rebuild from the log (#1660, #1283).
         """
         cur = self._conn.execute(
-            "SELECT id, ts FROM ingest_log "
+            "SELECT id, ts FROM ingest_log "  # noqa: S608 -- _NUMERIC_OFFSET_SQL is a constant template with fixed column literal
             f"WHERE {_NUMERIC_OFFSET_SQL.format(col='ts')} "
             "ORDER BY rowid"
         )
@@ -11041,7 +11042,7 @@ class MemoryStore:
         lifecycle = "" if include_retired else "AND valid_to IS NULL"
         try:
             row = conn.execute(
-                f"SELECT * FROM beliefs WHERE id = ? {lifecycle}", (belief_id,)
+                f"SELECT * FROM beliefs WHERE id = ? {lifecycle}", (belief_id,)  # noqa: S608 -- lifecycle is a compile-time literal
             ).fetchone()
         except sqlite3.OperationalError:
             return None
@@ -11060,12 +11061,13 @@ class MemoryStore:
         """
         if not belief_ids:
             return []
-        ph = ",".join("?" * len(belief_ids))
-        params = tuple(belief_ids) + tuple(belief_ids)
+        ids_json = json.dumps(belief_ids)
         cur = self._conn.execute(
-            f"SELECT * FROM edges WHERE (src IN ({ph}) OR dst IN ({ph})) "
+            "SELECT * FROM edges "  # noqa: S608 -- interpolates constant predicate _EDGE_IN_USE
+            "WHERE (src IN (SELECT je.value FROM json_each(?) je) "
+            "OR dst IN (SELECT je.value FROM json_each(?) je)) "
             f"AND {_EDGE_IN_USE}",
-            params,
+            (ids_json, ids_json),
         )
         return [_row_to_edge(r, has_writer=self._edges_has_writer) for r in cur.fetchall()]
 
@@ -11097,7 +11099,7 @@ class MemoryStore:
             FROM edges e
             JOIN json_each(?) AS cand ON cand.value = e.dst
             WHERE e.type = ? AND {_E_EDGE_IN_USE}
-            """,
+            """,  # noqa: S608 -- interpolates constant predicate _E_EDGE_IN_USE
             (json.dumps(sorted(set(belief_ids))), EDGE_SUPERSEDES),
         )
         raw_dsts = {str(row["dst"]) for row in cur.fetchall()}
@@ -11105,14 +11107,14 @@ class MemoryStore:
 
     def _supersedes_targets(self, src: str) -> list[str]:
         rows = self._conn.execute(
-            f"SELECT dst FROM edges WHERE src = ? AND type = ? AND {_EDGE_IN_USE}",
+            f"SELECT dst FROM edges WHERE src = ? AND type = ? AND {_EDGE_IN_USE}",  # noqa: S608 -- interpolates constant predicate _EDGE_IN_USE
             (src, EDGE_SUPERSEDES),
         ).fetchall()
         return [str(r["dst"]) for r in rows]
 
     def _supersedes_sources(self, dst: str) -> list[str]:
         rows = self._conn.execute(
-            f"SELECT src FROM edges WHERE dst = ? AND type = ? AND {_EDGE_IN_USE}",
+            f"SELECT src FROM edges WHERE dst = ? AND type = ? AND {_EDGE_IN_USE}",  # noqa: S608 -- interpolates constant predicate _EDGE_IN_USE
             (dst, EDGE_SUPERSEDES),
         ).fetchall()
         return [str(r["src"]) for r in rows]
@@ -11190,11 +11192,10 @@ class MemoryStore:
         """
         if not belief_ids:
             return {}
-        ph = ",".join("?" * len(belief_ids))
         cur = self._conn.execute(
-            f"SELECT belief_id, entity_lower, kind FROM belief_entities "
-            f"WHERE belief_id IN ({ph})",
-            tuple(belief_ids),
+            "SELECT belief_id, entity_lower, kind FROM belief_entities "
+            "WHERE belief_id IN (SELECT je.value FROM json_each(?) je)",
+            (json.dumps(belief_ids),),
         )
         durable: dict[str, int] = {}
         transient: dict[str, int] = {}
@@ -11243,7 +11244,7 @@ class MemoryStore:
         per `dst` is the belief's in-degree, which is small.
         """
         cur = self._conn.execute(
-            f"SELECT * FROM edges WHERE dst = ? AND {_EDGE_IN_USE} "
+            f"SELECT * FROM edges WHERE dst = ? AND {_EDGE_IN_USE} "  # noqa: S608 -- interpolates constant predicate _EDGE_IN_USE
             "ORDER BY src, type",
             (dst,),
         )
@@ -11275,7 +11276,7 @@ class MemoryStore:
         """Stream every edge in the store. Ordering is insertion order
         (sqlite ROWID). Used by graph-wide builders such as the signed
         Laplacian eigenbasis (#149)."""
-        cur = self._conn.execute(f"SELECT * FROM edges WHERE {_EDGE_IN_USE}")
+        cur = self._conn.execute(f"SELECT * FROM edges WHERE {_EDGE_IN_USE}")  # noqa: S608 -- interpolates constant predicate _EDGE_IN_USE
         for r in cur:
             yield _row_to_edge(r, has_writer=self._edges_has_writer)
 
@@ -11295,7 +11296,7 @@ class MemoryStore:
         One row per edge (not per belief); callers group by `dst`.
         """
         cur = self._conn.execute(
-            "SELECT dst, anchor_text FROM edges "
+            "SELECT dst, anchor_text FROM edges "  # noqa: S608 -- interpolates constant predicate _EDGE_IN_USE
             "WHERE anchor_text IS NOT NULL AND anchor_text != '' "
             f"AND {_EDGE_IN_USE} "
             "ORDER BY dst ASC, src ASC, type ASC"
@@ -11347,10 +11348,10 @@ class MemoryStore:
             "id_asc": "ORDER BY id ASC",
             "recent": "ORDER BY created_at DESC, id ASC",
         }[order]
-        limit_clause = f"LIMIT {int(limit)}" if limit is not None else ""
         cur = self._conn.execute(
-            f"SELECT * FROM beliefs WHERE valid_to IS NULL "
-            f"{order_sql} {limit_clause}"
+            f"SELECT * FROM beliefs WHERE valid_to IS NULL "  # noqa: S608 -- order_sql is from a fixed 2-entry allowlist dict
+            f"{order_sql} LIMIT ?",
+            (-1 if limit is None else int(limit),),
         )
         return [_row_to_belief(r) for r in cur.fetchall()]
 
@@ -11402,7 +11403,7 @@ class MemoryStore:
               )
               {ctx_sql}
             ORDER BY b.id ASC
-            """,
+            """,  # noqa: S608 -- ctx_sql is empty or a fixed parameterized predicate
             (min_alpha_beta, min_posterior, min_corroboration, *ctx_params),
         )
         return [_row_to_belief(r) for r in cur.fetchall()]
@@ -11981,12 +11982,12 @@ class MemoryStore:
         out: dict[str, str] = {}
         for start in range(0, len(unique), _CORE_GATE_LOOKUP_CHUNK):
             chunk = unique[start:start + _CORE_GATE_LOOKUP_CHUNK]
-            marks = ",".join("?" * len(chunk))
             try:
                 rows = self._conn.execute(
                     "SELECT content_hash, label FROM core_gate_labels "
-                    f"WHERE classifier_version = ? AND content_hash IN ({marks})",
-                    (classifier_version, *chunk),
+                    "WHERE classifier_version = ? "
+                    "AND content_hash IN (SELECT je.value FROM json_each(?) je)",
+                    (classifier_version, json.dumps(chunk)),
                 ).fetchall()
             except sqlite3.OperationalError as exc:
                 if "no such table: core_gate_labels" in str(exc):
@@ -12421,6 +12422,17 @@ class MemoryStore:
         )
         return {str(r[0]) for r in cur.fetchall()}
 
+    def _validate_restorable_cols(self, tbl: str, cols: Sequence[str]) -> None:
+        """Verify ``tbl`` is allowlisted and ``cols`` exist on that table."""
+        if tbl not in self._RESTORABLE_TABLES:
+            raise ValueError(f"unexpected undo table: {tbl!r}")
+        allowed = {
+            str(r["name"])
+            for r in self._conn.execute(f"PRAGMA table_info({tbl})").fetchall()
+        }
+        if not cols or not set(cols).issubset(allowed):
+            raise ValueError(f"unexpected undo columns for {tbl!r}: {cols!r}")
+
     def _has_commit_triple_undo_table(self) -> bool:
         row = self._conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
@@ -12491,7 +12503,7 @@ class MemoryStore:
             )
             entries.append((kind, table_name, payload))
         self._conn.executemany(
-            f"INSERT INTO {self._COMMIT_TRIPLE_UNDO_TABLE} "
+            f"INSERT INTO {self._COMMIT_TRIPLE_UNDO_TABLE} "  # noqa: S608 -- _COMMIT_TRIPLE_UNDO_TABLE is a class Final constant
             "(kind, table_name, row_json) VALUES (?, ?, ?)",
             entries,
         )
@@ -12502,7 +12514,7 @@ class MemoryStore:
         if not self._has_commit_triple_undo_table():
             return (0, 0)
         row = self._conn.execute(
-            f"SELECT "
+            f"SELECT "  # noqa: S608 -- _COMMIT_TRIPLE_UNDO_TABLE is a class Final constant
             f"COALESCE(SUM(CASE WHEN kind = 'edge' THEN 1 ELSE 0 END), 0), "
             f"COALESCE(SUM(CASE WHEN kind = 'belief' THEN 1 ELSE 0 END), 0) "
             f"FROM {self._COMMIT_TRIPLE_UNDO_TABLE}"
@@ -12583,7 +12595,7 @@ class MemoryStore:
                         "child",
                         tbl,
                         self._conn.execute(
-                            f"SELECT * FROM {tbl} WHERE belief_id = ?", (bid,)
+                            f"SELECT * FROM {tbl} WHERE belief_id = ?", (bid,)  # noqa: S608 -- tbl is from class Final tuple _BELIEF_CHILD_TABLES
                         ),
                     )
             # Deduplicated snapshot of belief_support_evidence touching any
@@ -12615,7 +12627,7 @@ class MemoryStore:
                                 separators=(",", ":"),
                             )
                             self._conn.execute(
-                                f"INSERT INTO {self._COMMIT_TRIPLE_UNDO_TABLE} "
+                                f"INSERT INTO {self._COMMIT_TRIPLE_UNDO_TABLE} "  # noqa: S608 -- _COMMIT_TRIPLE_UNDO_TABLE is a class Final constant
                                 "(kind, table_name, row_json) VALUES (?, ?, ?)",
                                 ("child", "belief_support_evidence", payload),
                             )
@@ -12698,7 +12710,7 @@ class MemoryStore:
                 )
                 for tbl in self._BELIEF_CHILD_TABLES:
                     self._conn.execute(
-                        f"DELETE FROM {tbl} WHERE belief_id = ?", (bid,)
+                        f"DELETE FROM {tbl} WHERE belief_id = ?", (bid,)  # noqa: S608 -- tbl is from class Final tuple _BELIEF_CHILD_TABLES
                     )
                 self._conn.execute("DELETE FROM beliefs WHERE id = ?", (bid,))
                 self._purge_ingest_text(bid)
@@ -12720,7 +12732,7 @@ class MemoryStore:
                             separators=(",", ":"),
                         )
                         self._conn.execute(
-                            f"INSERT INTO {self._COMMIT_TRIPLE_UNDO_TABLE} "
+                            f"INSERT INTO {self._COMMIT_TRIPLE_UNDO_TABLE} "  # noqa: S608 -- _COMMIT_TRIPLE_UNDO_TABLE is a class Final constant
                             "(kind, table_name, row_json) VALUES (?, ?, ?)",
                             ("ingest_log_restore", "ingest_log", payload),
                         )
@@ -12735,7 +12747,7 @@ class MemoryStore:
 
         with self.transaction(immediate=True):
             rows = self._conn.execute(
-                f"SELECT id, kind, table_name, row_json "
+                f"SELECT id, kind, table_name, row_json "  # noqa: S608 -- _COMMIT_TRIPLE_UNDO_TABLE is a class Final constant
                 f"FROM {self._COMMIT_TRIPLE_UNDO_TABLE} ORDER BY id ASC"
             ).fetchall()
             if not rows:
@@ -12775,17 +12787,16 @@ class MemoryStore:
                 pk_cols: tuple[str, ...],
                 payload_str: str,
             ) -> tuple[bool, str | None]:
-                if tbl not in self._RESTORABLE_TABLES:
-                    raise ValueError(f"unexpected undo table: {tbl!r}")
                 payload = json.loads(payload_str)
                 cols = [str(c) for c in payload["cols"]]
+                self._validate_restorable_cols(tbl, cols)
                 saved_vals = list(payload["vals"])
                 by_col = dict(zip(cols, saved_vals, strict=True))
                 pk_vals = [self._decode_sqlite_val(by_col[k]) for k in pk_cols]
                 where_sql = " AND ".join(f"{k} = ?" for k in pk_cols)
                 cols_sql = ", ".join(cols)
                 existing = self._conn.execute(
-                    f"SELECT {cols_sql} FROM {tbl} WHERE {where_sql}",
+                    f"SELECT {cols_sql} FROM {tbl} WHERE {where_sql}",  # noqa: S608 -- tbl in _RESTORABLE_TABLES; cols validated via PRAGMA table_info; pk_cols are literals
                     pk_vals,
                 ).fetchone()
                 if existing is None:
@@ -12869,15 +12880,14 @@ class MemoryStore:
                 )
 
             def _insert_saved(tbl: str, payload_str: str) -> int:
-                if tbl not in self._RESTORABLE_TABLES:
-                    raise ValueError(f"unexpected undo table: {tbl!r}")
                 payload = json.loads(payload_str)
                 cols = [str(c) for c in payload["cols"]]
+                self._validate_restorable_cols(tbl, cols)
                 vals = [self._decode_sqlite_val(v) for v in payload["vals"]]
                 cols_sql = ", ".join(cols)
                 marks = ", ".join("?" * len(cols))
                 cur = self._conn.execute(
-                    f"INSERT OR IGNORE INTO {tbl} ({cols_sql}) VALUES ({marks})",
+                    f"INSERT OR IGNORE INTO {tbl} ({cols_sql}) VALUES ({marks})",  # noqa: S608 -- tbl in _RESTORABLE_TABLES; cols validated via PRAGMA table_info; marks are '?' repeats
                     vals,
                 )
                 return int(cur.rowcount > 0)

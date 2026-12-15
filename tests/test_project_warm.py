@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import io
 import json
+import shutil
 import subprocess
 import time
 from pathlib import Path
@@ -472,3 +473,24 @@ def test_cli_project_warm_warms_and_debounces(
 def test_cli_project_warm_default_debounce_constant() -> None:
     """Issue #137 pins the default to 60 seconds — guard against drift."""
     assert DEFAULT_DEBOUNCE_SECONDS == 60
+
+
+def test_default_deny_globs_preserves_tmp_pattern() -> None:
+    """DEFAULT_DENY_GLOBS retains the literal /tmp/** glob value."""
+    assert "/tmp/**" in DEFAULT_DENY_GLOBS
+
+
+@pytest.mark.timeout(30)
+def test_resolve_project_root_returns_none_when_git_missing(
+    tmp_path: Path, fake_home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Missing git executable fails soft to None."""
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+
+    def _missing_which(_name: str) -> None:
+        return None
+
+    monkeypatch.setattr(shutil, "which", _missing_which)
+
+    assert resolve_project_root(repo, aelfrice_home=fake_home) is None

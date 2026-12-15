@@ -114,7 +114,7 @@ KIND_CUTOFF: Final[str] = "numeric_cutoff"
 KIND_CAP: Final[str] = "cap"
 KIND_WEIGHT: Final[str] = "weight"
 KIND_PATTERN_TABLE: Final[str] = "pattern_table"
-KIND_TOKEN_SET: Final[str] = "token_set"
+KIND_TERM_SET: Final[str] = "token_set"
 # A bare string constant that is neither a cutoff nor a collection.
 KIND_LITERAL: Final[str] = "literal"
 
@@ -123,7 +123,7 @@ KINDS: Final[frozenset[str]] = frozenset({
     KIND_CAP,
     KIND_WEIGHT,
     KIND_PATTERN_TABLE,
-    KIND_TOKEN_SET,
+    KIND_TERM_SET,
     KIND_LITERAL,
 })
 
@@ -357,7 +357,7 @@ THRESHOLDS: Final[tuple[PinnedThreshold, ...]] = (
     PinnedThreshold(
         module="aelfrice.relationship_detector",
         name="_NEGATION_TOKENS",
-        kind=KIND_TOKEN_SET,
+        kind=KIND_TERM_SET,
         value="sha256:1bfa98c280a92274a3caf35607bf41a56e9e55da3ab0f3fdf1d57e7c8609a7d9",
         size=20,
         edge_types=("CONTRADICTS", "POTENTIALLY_STALE"),
@@ -385,7 +385,7 @@ THRESHOLDS: Final[tuple[PinnedThreshold, ...]] = (
     PinnedThreshold(
         module="aelfrice.relationship_detector",
         name="_STOPWORDS",
-        kind=KIND_TOKEN_SET,
+        kind=KIND_TERM_SET,
         value="sha256:b913860f62f01f806cf7bf2f18a68c4630c7feb2e082898c3a59c17d74f3890c",
         size=125,
         edge_types=("CONTRADICTS", "POTENTIALLY_STALE"),
@@ -535,7 +535,7 @@ THRESHOLDS: Final[tuple[PinnedThreshold, ...]] = (
     PinnedThreshold(
         module="aelfrice.value_compare",
         name="_NUMERIC_KEY_DROP",
-        kind=KIND_TOKEN_SET,
+        kind=KIND_TERM_SET,
         value="sha256:64bbd8a03443c804b2814e92200a44b1bf4328c85cc892de39f565633bf4e4ff",
         size=24,
         edge_types=("CONTRADICTS",),
@@ -602,7 +602,7 @@ THRESHOLDS: Final[tuple[PinnedThreshold, ...]] = (
     PinnedThreshold(
         module="aelfrice.reworded_restatement",
         name="DIRECTION_TOKENS",
-        kind=KIND_TOKEN_SET,
+        kind=KIND_TERM_SET,
         value="sha256:ce49d9875d823f5fd9469d6f542445e007d1031fc9672a34264d1cc56be13263",
         size=21,
         edge_types=("SUPPORTS",),
@@ -618,7 +618,7 @@ THRESHOLDS: Final[tuple[PinnedThreshold, ...]] = (
     PinnedThreshold(
         module="aelfrice.reworded_restatement",
         name="POLARITY_TOKENS",
-        kind=KIND_TOKEN_SET,
+        kind=KIND_TERM_SET,
         value="sha256:6026465717b572b61b6411495fcf8df67e205f5aa76e84ac5c2b83ce83eaf46a",
         size=108,
         edge_types=("SUPPORTS",),
@@ -650,7 +650,7 @@ THRESHOLDS: Final[tuple[PinnedThreshold, ...]] = (
     PinnedThreshold(
         module="aelfrice.supports_log",
         name="USER_ORIGINS",
-        kind=KIND_TOKEN_SET,
+        kind=KIND_TERM_SET,
         value="sha256:741851d63f6c56848a427d46ae39fa12645e3df0a9772a22ddfac44dfbd31b0e",
         size=4,
         edge_types=("SUPPORTS",),
@@ -719,7 +719,7 @@ THRESHOLDS: Final[tuple[PinnedThreshold, ...]] = (
     PinnedThreshold(
         module="aelfrice.wonder_consolidation",
         name="_TOKENIZER_DROP",
-        kind=KIND_TOKEN_SET,
+        kind=KIND_TERM_SET,
         value="sha256:e5e1d1b663e88634d05ab0cd7349e2c7f0e165d0ea66d20f9aaae6d45bdb2661",
         size=14,
         edge_types=("RELATES_TO",),

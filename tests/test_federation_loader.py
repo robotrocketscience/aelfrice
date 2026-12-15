@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import sqlite3
 from pathlib import Path
 
@@ -132,6 +133,20 @@ def test_resolve_knowledge_deps_path_env_override(tmp_path: Path, monkeypatch):
     target = tmp_path / "custom.json"
     monkeypatch.setenv(ENV_KNOWLEDGE_DEPS, str(target))
     assert resolve_knowledge_deps_path() == target
+
+
+def test_resolve_knowledge_deps_path_returns_none_when_git_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Missing git executable fails soft to None and empty peer list."""
+    monkeypatch.delenv(ENV_KNOWLEDGE_DEPS, raising=False)
+
+    def _missing_which(_name: str) -> None:
+        return None
+
+    monkeypatch.setattr(shutil, "which", _missing_which)
+    assert resolve_knowledge_deps_path() is None
+    assert load_peer_deps() == []
 
 
 def test_foreign_belief_error_carries_metadata():

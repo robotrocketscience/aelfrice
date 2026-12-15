@@ -168,10 +168,10 @@ def _count_feedback_for_beliefs(store: MemoryStore, belief_ids: list[str]) -> in
     """Count feedback_history rows for the given belief ids."""
     if not belief_ids:
         return 0
-    placeholders = ",".join("?" * len(belief_ids))
     cur = store._conn.execute(  # pyright: ignore[reportPrivateUsage]
-        f"SELECT COUNT(*) AS n FROM feedback_history WHERE belief_id IN ({placeholders})",
-        belief_ids,
+        "SELECT COUNT(*) AS n FROM feedback_history "
+        "WHERE belief_id IN (SELECT je.value FROM json_each(?) je)",
+        (json.dumps(belief_ids),),
     )
     row = cur.fetchone()
     return int(row["n"]) if row else 0

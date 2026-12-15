@@ -63,7 +63,7 @@ def _run_one_seed(
     n_sts_samples: int,
     feedback_budget: int,
 ) -> dict[str, Any]:
-    rng = random.Random(seed)
+    rng = random.Random(seed)  # noqa: S311 - deterministic simulation PRNG, non-cryptographic
     corpus = build_corpus(
         rng=rng,
         n_topics=n_topics,
@@ -72,10 +72,16 @@ def _run_one_seed(
     store = MemoryStore(":memory:")
     populate_store(store, corpus, rng=rng)
 
-    rw = random_walk(store, rng=random.Random(seed + 1), n_walks=n_walks)
+    rw = random_walk(
+        store,
+        rng=random.Random(seed + 1),  # noqa: S311 - deterministic RW strategy PRNG, non-cryptographic
+        n_walks=n_walks,
+    )
     tc = triangle_closure(store)
     sts = span_topic_sampling(
-        store, rng=random.Random(seed + 2), n_samples=n_sts_samples
+        store,
+        rng=random.Random(seed + 2),  # noqa: S311 - deterministic STS strategy PRNG, non-cryptographic
+        n_samples=n_sts_samples,
     )
 
     metrics_list: list[StrategyMetrics] = [

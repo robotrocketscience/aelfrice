@@ -9,6 +9,7 @@ selected and never relabeled.
 from __future__ import annotations
 
 import random
+import secrets
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final
@@ -113,7 +114,7 @@ def select_backfill_batch(
     eligible = store.list_unlocked_active_beliefs()
     if not eligible:
         return []
-    sampler = rng if rng is not None else random.Random()
+    sampler = rng if rng is not None else secrets.SystemRandom()
     chosen = sampler.sample(eligible, min(batch_size, len(eligible)))
     return [
         BackfillCandidate(id=b.id, text=b.content, current_type=b.type)

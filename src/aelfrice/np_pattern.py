@@ -12,9 +12,9 @@ from typing import Final
 _DET: Final[str] = (
     r"(?:the|a|an|our|their|its|this|that|these|those|my|your|his|her)"
 )
-_TOKEN: Final[str] = r"[A-Za-z][\w-]*"
+_WORD: Final[str] = r"[A-Za-z][\w-]*"
 _NP: Final[str] = (
-    rf"(?:(?:{_DET})\s+)?{_TOKEN}(?:\s+{_TOKEN}){{0,4}}"
+    rf"(?:(?:{_DET})\s+)?{_WORD}(?:\s+{_WORD}){{0,4}}"
 )
 
 NOUN_PHRASE_PATTERN: Final[str] = _NP

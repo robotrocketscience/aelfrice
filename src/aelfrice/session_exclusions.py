@@ -25,6 +25,7 @@ flag can extend the surface if a concrete need surfaces.
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import tempfile
@@ -94,6 +95,14 @@ def load_exclusions(
         return []
 
 
+def _debug_log(message: str, *args: object) -> None:
+    """Emit a debug diagnostic without importing `logging` on the hot path."""
+    import logging  # noqa: PLC0415
+
+    with contextlib.suppress(OSError, ValueError):
+        logging.getLogger(__name__).debug(message, *args)
+
+
 def save_exclusions(
     path: Path, session_id: str, patterns: list[str]
 ) -> None:
@@ -120,13 +129,13 @@ def save_exclusions(
         except Exception:
             tmp_path.unlink(missing_ok=True)
             raise
-    except Exception:
+    except Exception as exc:
         # Fail-soft per docstring contract: save_exclusions must not
         # raise. Hook retrieval reads this file every turn; a write
         # failure (disk full, perms, ENOSPC) cannot break the session.
         # The user can re-issue `aelf scope-out` if the persisted set
         # is stale.
-        pass
+        _debug_log("save_exclusions write failed for %s: %s", path, exc)
 
 
 def add_exclusion(

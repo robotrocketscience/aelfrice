@@ -54,6 +54,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import sqlite3
 import stat
 import subprocess
@@ -346,9 +347,12 @@ def work_tree_root(start: Path) -> Path | None:
     Raises `GitTimeoutError` when git doesn't answer within
     `_GIT_TIMEOUT_S`, so a slow git isn't read as no work tree (#1847).
     """
+    git_bin = shutil.which("git")
+    if git_bin is None:
+        return None
     try:
-        result = subprocess.run(
-            ["git", "rev-parse", "--show-toplevel"],
+        result = subprocess.run(  # noqa: S603 -- git_bin resolved via shutil.which; fixed literal args
+            [git_bin, "rev-parse", "--show-toplevel"],
             capture_output=True, text=True, encoding="utf-8",
             errors="strict", check=False, timeout=_GIT_TIMEOUT_S, cwd=start,
         )
@@ -844,7 +848,7 @@ def _read_rows(conn: sqlite3.Connection, ids: set[str]) -> _SourceRows:
         try:
             col_sql = ", ".join(selected_cols)
             belief_rows = conn.execute(
-                f"SELECT {col_sql} FROM beliefs b "
+                f"SELECT {col_sql} FROM beliefs b "  # noqa: S608 -- col_sql is a subset of compile-time constant _BELIEF_COLUMNS
                 "JOIN json_each(?) AS c ON c.value = b.id",
                 (cand,),
             ).fetchall()

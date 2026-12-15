@@ -1728,7 +1728,7 @@
       "test": "tests/test_onboard_typing_followups_2065.py::test_maybe_rehash_speculative_v2_skips_onboard_relates_to_edges",
       "mutant": {
         "file": "src/aelfrice/store.py",
-        "old": "            edge_cur = self._conn.execute(\n                f\"SELECT dst FROM edges WHERE src = ? AND type = ? \"\n                f\"AND {_EDGE_IN_USE} ORDER BY dst ASC\",",
+        "old": "            edge_cur = self._conn.execute(\n                f\"SELECT dst FROM edges WHERE src = ? AND type = ? \"  # noqa: S608 -- interpolates constant predicate _EDGE_IN_USE\n                f\"AND {_EDGE_IN_USE} ORDER BY dst ASC\",",
         "new": "            edge_cur = self._conn.execute(\n                \"SELECT dst FROM edges WHERE src = ? AND type = ? \"\n                \"ORDER BY dst ASC\","
       }
     },

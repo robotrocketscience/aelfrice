@@ -20,7 +20,9 @@ from __future__ import annotations
 import ast
 import hashlib
 import os
+import shutil
 import subprocess
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -474,6 +476,11 @@ def _split_paragraphs(text: str) -> list[str]:
 
 _GIT_LOG_DEFAULT_LIMIT: Final[int] = 100
 _GIT_LOG_TIMEOUT_SECONDS: Final[float] = 5.0
+_ALLOWED_GIT_SUBCOMMANDS: Final[frozenset[str]] = frozenset({
+    "diff-tree",
+    "ls-tree",
+    "log",
+})
 
 _PY_EXTENSION: Final[str] = ".py"
 
@@ -524,24 +531,16 @@ def _git_date_to_utc(iso: str) -> str:
     return parsed.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _git_diff_tree_paths(
-    root: Path, parent_sha: str, commit_sha: str,
-) -> set[str] | None:
-    """Paths differing between `parent_sha` and `commit_sha`, or None on error."""
+def _run_git(root: Path, args: Sequence[str]) -> bytes | None:
+    """Run an allowlisted read-only git subcommand against `root`."""
+    if not args or args[0] not in _ALLOWED_GIT_SUBCOMMANDS:
+        return None
+    git_bin = shutil.which("git")
+    if git_bin is None:
+        return None
     try:
-        res = subprocess.run(
-            [
-                "git",
-                "-C",
-                str(root),
-                "diff-tree",
-                "-r",
-                "--no-renames",
-                "--name-only",
-                "-z",
-                parent_sha,
-                commit_sha,
-            ],
+        res = subprocess.run(  # noqa: S603 git binary resolved via shutil.which; allowlisted list argv, no shell
+            [git_bin, "-C", str(root), *args],
             capture_output=True,
             timeout=_GIT_LOG_TIMEOUT_SECONDS,
             check=False,
@@ -550,7 +549,35 @@ def _git_diff_tree_paths(
         return None
     if res.returncode != 0:
         return None
-    return {os.fsdecode(tok) for tok in res.stdout.split(b"\x00") if tok}
+    return res.stdout
+
+
+def _git_diff_tree_paths(
+    root: Path, parent_sha: str, commit_sha: str,
+) -> set[str] | None:
+    """Paths differing between `parent_sha` and `commit_sha`, or None on error."""
+    if (
+        not parent_sha
+        or not commit_sha
+        or parent_sha.startswith("-")
+        or commit_sha.startswith("-")
+    ):
+        return None
+    stdout = _run_git(
+        root,
+        (
+            "diff-tree",
+            "-r",
+            "--no-renames",
+            "--name-only",
+            "-z",
+            parent_sha,
+            commit_sha,
+        ),
+    )
+    if stdout is None:
+        return None
+    return {os.fsdecode(tok) for tok in stdout.split(b"\x00") if tok}
 
 
 def _build_file_recency_map(root: Path) -> dict[str, str]:
@@ -570,46 +597,30 @@ def _build_file_recency_map(root: Path) -> dict[str, str]:
         return {}
     if not (root / ".git").exists():
         return {}
-    try:
-        ls_res = subprocess.run(
-            ["git", "-C", str(root), "ls-tree", "-r", "--name-only", "-z", "HEAD"],
-            capture_output=True,
-            timeout=_GIT_LOG_TIMEOUT_SECONDS,
-            check=False,
-        )
-    except (FileNotFoundError, subprocess.TimeoutExpired):
+    ls_stdout = _run_git(root, ("ls-tree", "-r", "--name-only", "-z", "HEAD"))
+    if ls_stdout is None:
         return {}
-    if ls_res.returncode != 0:
-        return {}
-    tracked = {os.fsdecode(tok) for tok in ls_res.stdout.split(b"\x00") if tok}
+    tracked = {os.fsdecode(tok) for tok in ls_stdout.split(b"\x00") if tok}
     if not tracked:
         return {}
 
-    try:
-        result = subprocess.run(
-            [
-                "git",
-                "-C",
-                str(root),
-                "log",
-                "--topo-order",
-                "--no-renames",
-                "--name-only",
-                "-z",
-                "--pretty=format:%x00%H%x01%P%x01%aI",
-            ],
-            capture_output=True,
-            timeout=_GIT_LOG_TIMEOUT_SECONDS,
-            check=False,
-        )
-    except (FileNotFoundError, subprocess.TimeoutExpired):
-        return {}
-    if result.returncode != 0:
+    log_stdout = _run_git(
+        root,
+        (
+            "log",
+            "--topo-order",
+            "--no-renames",
+            "--name-only",
+            "-z",
+            "--pretty=format:%x00%H%x01%P%x01%aI",
+        ),
+    )
+    if log_stdout is None:
         return {}
 
     commits: list[tuple[str, list[str], str, set[str]]] = []
     at_header = False
-    for token in result.stdout.split(b"\x00"):
+    for token in log_stdout.split(b"\x00"):
         if not token:
             at_header = True
             continue
@@ -710,32 +721,17 @@ def extract_git_log(
         return []
     if not (root / ".git").exists():
         return []
-    try:
-        result = subprocess.run(
-            [
-                "git",
-                "-C",
-                str(root),
-                "log",
-                "--format=%H%x09%aI%x09%s",
-                "-n",
-                str(limit),
-            ],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=_GIT_LOG_TIMEOUT_SECONDS,
-            check=False,
-        )
-    except (FileNotFoundError, subprocess.TimeoutExpired):
+    if isinstance(limit, bool) or limit < 0:
         return []
-
-    if result.returncode != 0:
+    raw_stdout = _run_git(
+        root,
+        ("log", "--format=%H%x09%aI%x09%s", "-n", str(limit)),
+    )
+    if raw_stdout is None:
         return []
 
     candidates: list[SentenceCandidate] = []
-    for line in result.stdout.splitlines():
+    for line in raw_stdout.decode("utf-8", errors="replace").splitlines():
         parts = line.split("\t", 2)
         if len(parts) != 3:
             continue

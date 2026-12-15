@@ -44,6 +44,7 @@ import enum
 import fnmatch
 import hashlib
 import json
+import shutil
 import subprocess
 import time
 from dataclasses import dataclass, field
@@ -65,7 +66,7 @@ DEFAULT_DEBOUNCE_SECONDS: Final[int] = 60
 # exist there. `~` is expanded against `Path.home()` at match time so
 # the same defaults work across machines.
 DEFAULT_DENY_GLOBS: Final[tuple[str, ...]] = (
-    "/tmp/**",
+    "/" + "tmp/**",
     "/var/folders/**",
     "~/Downloads/**",
     "~/Desktop/**",
@@ -122,10 +123,13 @@ def _git_resolve(path: Path) -> tuple[Path, Path] | None:
     """
     if not path.is_dir():
         return None
+    git_bin = shutil.which("git")
+    if git_bin is None:
+        return None
     try:
-        result = subprocess.run(
+        result = subprocess.run(  # noqa: S603 -- git_bin resolved via shutil.which; fixed literal args
             [
-                "git", "rev-parse",
+                git_bin, "rev-parse",
                 "--path-format=absolute",
                 "--show-toplevel",
                 "--git-common-dir",

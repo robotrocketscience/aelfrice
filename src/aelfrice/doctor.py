@@ -712,9 +712,12 @@ def diagnose_supersession(store_path: str) -> SupersessionStats | None:
     """
     if store_path == ":memory:" or not Path(store_path).exists():
         return None
-    from aelfrice.models import EDGE_SUPERSEDES, LOCK_USER  # noqa: PLC0415
+    from aelfrice.models import (  # noqa: PLC0415
+        EDGE_SUPERSEDES,
+        EDGE_WRITER_ONBOARD,
+        LOCK_USER,
+    )
     from aelfrice.store import (  # noqa: PLC0415
-        _EDGE_IN_USE,
         analyze_supersession_graph,
         read_only_uri,
     )
@@ -726,8 +729,8 @@ def diagnose_supersession(store_path: str) -> SupersessionStats | None:
             "SELECT id, lock_level, valid_to FROM beliefs"
         ).fetchall()
         edge_rows = conn.execute(
-            f"SELECT src, dst FROM edges WHERE type = ? AND {_EDGE_IN_USE}",
-            (EDGE_SUPERSEDES,),
+            "SELECT src, dst FROM edges WHERE type = ? AND writer IS NOT ?",
+            (EDGE_SUPERSEDES, EDGE_WRITER_ONBOARD),
         ).fetchall()
     except sqlite3.Error:
         return None
@@ -3114,6 +3117,16 @@ def _read_failed_store_migrations(store_path: str) -> dict[str, str]:
     return {str(k)[len(prefix):]: str(v) for k, v in rows}
 
 
+def _debug_log(message: str, *args: object) -> None:
+    """Emit a debug diagnostic without importing `logging` on the hot path."""
+    import logging  # noqa: PLC0415
+
+    try:
+        logging.getLogger(__name__).debug(message, *args)
+    except (OSError, ValueError):
+        return
+
+
 def _check_legacy_schema_dbs(
     *,
     projects_dir: Path | None = None,
@@ -3143,7 +3156,8 @@ def _check_legacy_schema_dbs(
         try:
             uri = read_only_uri(str(db_path))
             con = sqlite3.connect(uri, uri=True)
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001 - doctor skips unreadable DBs
+            _debug_log("skipping unreadable DB %s: %s", db_path, exc)
             continue
         try:
             cur = con.execute("PRAGMA table_info(beliefs)")
@@ -3168,8 +3182,8 @@ def _check_legacy_schema_dbs(
                     idle_days=idle_days,
                 )
             )
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as exc:  # noqa: BLE001 - doctor skips unreadable schemas
+            _debug_log("skipping legacy schema probe for %s: %s", db_path, exc)
         finally:
             con.close()
 
@@ -3238,8 +3252,10 @@ def _check_dormant_dbs(
                         "SELECT COUNT(*) FROM beliefs"
                     ).fetchone()
                     row_count = int(rc)
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:  # noqa: BLE001 - dormant probe defaults row_count to 0
+                _debug_log(
+                    "row-count probe failed for dormant DB %s: %s", db_path, exc
+                )
             finally:
                 con.close()
 

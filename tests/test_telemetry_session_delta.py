@@ -395,3 +395,22 @@ def test_window_excludes_rows_older_than_cutoff(tmp_path: Path) -> None:
     assert row["window_7"]["sessions_in_window"] == 2
     # All 5 rows fall within 30 days of _FIXED_NOW
     assert row["window_30"]["sessions_in_window"] == 5
+
+
+def test_feedback_given_counts_multiple_events_for_session_beliefs_only(
+    tmp_path: Path,
+) -> None:
+    """Multiple beliefs and feedback rows count only the target session."""
+    store = _make_store(tmp_path)
+    _seed_store(store, _SID)
+    # _seed_store adds 1 feedback on b1; add another on b2 and one on _SID2.
+    store.insert_feedback_event("b2", 1.0, "user", _FIXED_NOW.isoformat())
+    store.insert_belief(_belief("b99", "only in sid2", _SID2, BELIEF_FACTUAL))
+    store.insert_feedback_event("b99", 1.0, "user", _FIXED_NOW.isoformat())
+
+    row = compute_session_delta(
+        store, _SID, telemetry_path=tmp_path / "tel.jsonl", now=_FIXED_NOW,
+    )
+    store.close()
+
+    assert row["session"]["feedback_given"] == 2

@@ -34,6 +34,7 @@ The PreCompact hook contract is "never block, never raise".
 """
 from __future__ import annotations
 
+import shutil
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -97,9 +98,12 @@ def _run_git(
     None — the rebuilder caller treats None as "this projection is
     unavailable" and moves on.
     """
+    git_bin = shutil.which("git")
+    if git_bin is None:
+        return None
     try:
-        result = subprocess.run(  # noqa: S603 -- list-form, no shell expansion
-            ["git", *args],
+        result = subprocess.run(  # noqa: S603 -- list-form, git_bin resolved via shutil.which
+            [git_bin, *args],
             cwd=str(cwd),
             check=False,
             capture_output=True,

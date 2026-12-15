@@ -875,6 +875,16 @@ def _stops_the_caller(signum: int) -> BaseException:
     return SystemExit(128 + signum)
 
 
+def _debug_log(message: str, *args: object) -> None:
+    """Emit a debug diagnostic without importing `logging` on the hot path."""
+    import logging  # noqa: PLC0415
+
+    try:
+        logging.getLogger(__name__).debug(message, *args)
+    except (OSError, ValueError):
+        return
+
+
 class _SignalArm:
     """Callable arm handle yielded by :func:`_signals_end_the_run` (#2088).
 
@@ -896,8 +906,8 @@ class _SignalArm:
             return
         try:
             cb()
-        except Exception:
-            pass
+        except Exception as exc:  # noqa: BLE001 -- best-effort signal cleanup must not mask signal
+            _debug_log("signal cleanup callback failed: %s", exc)
 
     def __call__(self, on_signal: Callable[[], None] | None = None) -> None:
         self._on_signal = on_signal
@@ -1013,7 +1023,7 @@ def run_bounded(
     if not _is_win32():
         kwargs["start_new_session"] = True
     with _signals_end_the_run() as arm:
-        proc: subprocess.Popen[str] = subprocess.Popen(  # noqa: S603
+        proc: subprocess.Popen[str] = subprocess.Popen(  # noqa: S603 -- argv is caller-built CLI arg list without shell
             argv, stdin=subprocess.PIPE, **kwargs,
         )
         try:

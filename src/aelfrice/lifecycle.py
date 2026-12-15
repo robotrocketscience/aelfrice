@@ -150,11 +150,14 @@ def _fetch_pypi_json(url: str = PYPI_JSON_URL) -> dict | None:
     last cached state".
     """
     from urllib.error import URLError  # noqa: PLC0415
+    from urllib.parse import urlsplit  # noqa: PLC0415
     from urllib.request import Request, urlopen  # noqa: PLC0415
 
+    if urlsplit(url).scheme != "https":
+        return None
     try:
-        req = Request(url, headers={"User-Agent": USER_AGENT})
-        with urlopen(req, timeout=HTTP_TIMEOUT_SECONDS) as resp:  # noqa: S310
+        req = Request(url, headers={"User-Agent": USER_AGENT})  # noqa: S310 -- scheme verified to be https above
+        with urlopen(req, timeout=HTTP_TIMEOUT_SECONDS) as resp:  # noqa: S310 -- scheme verified to be https above
             payload = resp.read()
         return json.loads(payload.decode("utf-8"))
     except (URLError, TimeoutError, ValueError, OSError):
@@ -337,7 +340,7 @@ def maybe_check_for_update_async(
     import sys
 
     try:
-        subprocess.Popen(  # noqa: S603
+        subprocess.Popen(  # noqa: S603 -- fixed sys.executable and constant -c code string
             [
                 sys.executable,
                 "-c",
@@ -1597,7 +1600,7 @@ def uv_tool_bin_dir(uv_bin: str, *, timeout: int | None = None) -> UvToolBinDir:
         timeout = UV_TOOL_DIR_TIMEOUT_SECONDS
     command = f"`{uv_bin} tool dir --bin`"
     try:
-        proc = subprocess.run(
+        proc = subprocess.run(  # noqa: S603 -- uv_bin resolved by caller; fixed literal args
             [uv_bin, "tool", "dir", "--bin"],
             capture_output=True,
             stdin=subprocess.DEVNULL,
@@ -1667,7 +1670,7 @@ def maybe_migrate_to_uv(
             "(see https://docs.astral.sh/uv/), then re-run /aelf:upgrade",
         )
     try:
-        proc = subprocess.run(
+        proc = subprocess.run(  # noqa: S603 -- uv_bin resolved via shutil.which; fixed literal args
             [uv_bin, "tool", "install", "--force", PACKAGE_NAME],
             capture_output=True,
             text=True,

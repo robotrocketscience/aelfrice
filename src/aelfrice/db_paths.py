@@ -21,6 +21,7 @@ import hashlib
 import math
 import os
 import re
+import shutil
 import stat
 import subprocess
 from dataclasses import dataclass
@@ -241,9 +242,12 @@ def _lookup_git_common_dir(start: Path | None = None) -> Path | None:
     under a garbled directory instead of falling back. A decode failure
     is a fallback, not a rename.
     """
+    git_bin = shutil.which("git")
+    if git_bin is None:
+        return None
     try:
-        result = subprocess.run(
-            ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
+        result = subprocess.run(  # noqa: S603 -- git_bin resolved via shutil.which; fixed literal args
+            [git_bin, "rev-parse", "--path-format=absolute", "--git-common-dir"],
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -292,9 +296,12 @@ def git_folder_state(start: Path | None = None) -> str:
     dubious ownership. The locale is pinned because the "outside" answer
     is read from git's message.
     """
+    git_bin = shutil.which("git")
+    if git_bin is None:
+        return GIT_STATE_UNKNOWN
     try:
-        result = subprocess.run(
-            ["git", "rev-parse", "--is-inside-work-tree"],
+        result = subprocess.run(  # noqa: S603 -- git_bin resolved via shutil.which; fixed literal args
+            [git_bin, "rev-parse", "--is-inside-work-tree"],
             capture_output=True,
             text=True,
             encoding="utf-8",

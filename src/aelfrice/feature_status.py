@@ -492,6 +492,30 @@ def _source(path: Path | str, exists: bool, events: Iterable[int], oldest: Itera
     )
 
 
+_TABLE_SOURCE_SQL: Final[Mapping[tuple[str, str, str], tuple[str, str | None]]] = {
+    ("deferred_feedback_queue", "enqueued_at", ""): (
+        "SELECT enqueued_at FROM deferred_feedback_queue",
+        None,
+    ),
+    ("exploration_events", "created_at", ""): (
+        "SELECT created_at FROM exploration_events",
+        None,
+    ),
+    ("feedback_history", "created_at", "source = ?"): (
+        "SELECT created_at FROM feedback_history",
+        "SELECT created_at FROM feedback_history WHERE source = ?",
+    ),
+    ("deferred_feedback_queue", "applied_at", "applied_at IS NOT NULL"): (
+        "SELECT applied_at FROM deferred_feedback_queue",
+        "SELECT applied_at FROM deferred_feedback_queue WHERE applied_at IS NOT NULL",
+    ),
+    ("belief_support_evidence", "created_at", ""): (
+        "SELECT created_at FROM belief_support_evidence",
+        None,
+    ),
+}
+
+
 class StoreData:
     """The sources beside one store, each read once and only when needed."""
 
@@ -643,9 +667,14 @@ class StoreData:
                      params: Sequence[object] = ()) -> Source:
         """The times in `table.column`: the oldest over every row, and the
         events over the rows `where` keeps."""
-        every = self._column_times(f"SELECT {column} FROM {table}")
-        kept = (self._column_times(f"SELECT {column} FROM {table} WHERE {where}", params)
-                if where else every)
+        spec = _TABLE_SOURCE_SQL.get((table, column, where))
+        if spec is None:
+            raise ValueError(
+                f"unsupported table_source query: {table}.{column} WHERE {where!r}"
+            )
+        all_sql, filtered_sql = spec
+        every = self._column_times(all_sql)
+        kept = self._column_times(filtered_sql, params) if filtered_sql is not None else every
         return _source(self.store_path, os.path.exists(self.store_path), kept, every)
 
 

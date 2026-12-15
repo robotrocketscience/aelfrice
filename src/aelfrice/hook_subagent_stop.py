@@ -382,6 +382,13 @@ def _capture_report(
         store.close()
 
 
+def _log_ignored_exc(context: str, exc: BaseException) -> None:
+    """Log a swallowed fail-soft exception at DEBUG without eager logging import."""
+    import logging  # noqa: PLC0415
+
+    logging.getLogger(__name__).debug("%s: %s", context, exc)
+
+
 def main(
     argv: Sequence[str] | None = None,
     *,
@@ -401,8 +408,8 @@ def main(
         payload = _read_payload(sin, serr, host=host)
         if payload is not None:
             _capture_report(payload, serr, host=host, env=env)
-    except Exception:  # noqa: BLE001 — non-blocking hook contract
-        pass
+    except Exception as exc:  # noqa: BLE001 — non-blocking hook contract
+        _log_ignored_exc("subagent_stop hook error (non-blocking)", exc)
     if host == ANTIGRAVITY_HOST:
         sout.write("{}\n")
     return 0

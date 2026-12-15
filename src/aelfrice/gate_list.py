@@ -19,11 +19,14 @@ Repo is auto-detected from cwd's git remote — the same model as
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+
+from aelfrice import launcher
 
 # Each tuple: (label as filtered on gh, header label as printed).
 # `bench-gated` is the existing label; the printed header `gate:bench`
@@ -58,9 +61,16 @@ class GhError(RuntimeError):
 
 
 def _default_runner(args: Sequence[str]) -> str:
+    gh_path = launcher.which_on_path("gh")
+    if gh_path is None:
+        if os.name == "nt":
+            raise GhError("gh CLI not found on PATH")
+        gh_bin = "gh"
+    else:
+        gh_bin = str(gh_path)
     try:
-        proc = subprocess.run(
-            ["gh", *args],
+        proc = subprocess.run(  # noqa: S603 -- gh_bin resolved via PATH; args are fixed gh subcommands
+            [gh_bin, *args],
             capture_output=True,
             text=True,
             encoding="utf-8",

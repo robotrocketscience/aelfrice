@@ -22,13 +22,13 @@ from aelfrice.store import (
     read_only_uri,
 )
 
-REDACTED_TOKEN: Final[str] = "[REDACTED]"
+REDACTED_TOKEN: Final[str] = "[REDACTED]"  # noqa: S105 - redaction placeholder literal, not a credential
 
 SHAPE_KNOWN_PREFIX: Final[str] = "known_prefix"
 SHAPE_PRIVATE_KEY: Final[str] = "private_key"
 SHAPE_JWT: Final[str] = "jwt"
 SHAPE_BEARER_AUTH: Final[str] = "bearer_auth"
-SHAPE_URL_PASSWORD: Final[str] = "url_password"
+SHAPE_URL_PASSWORD: Final[str] = "url_password"  # noqa: S105 - shape category identifier, not a credential
 SHAPE_CREDENTIAL_ASSIGNMENT: Final[str] = "credential_assignment"
 SHAPE_HIGH_ENTROPY: Final[str] = "high_entropy"
 

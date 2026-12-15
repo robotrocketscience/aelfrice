@@ -2317,12 +2317,19 @@ def _hook_kind_compression_enabled(start: Path | None = None) -> bool:
     return load_user_prompt_submit_config(start=start).kind_compression
 
 
+def _log_ignored_exc(context: str, exc: BaseException) -> None:
+    """Log a swallowed fail-soft exception at DEBUG without eager logging import."""
+    import logging  # noqa: PLC0415
+
+    logging.getLogger(__name__).debug("%s: %s", context, exc)
+
+
 def _dedup_by_content_hash(hits: list[Belief]) -> list[Belief]:
     """Return hits with duplicate content hashes removed (first occurrence wins)."""
     seen_hashes: set[str] = set()
     result: list[Belief] = []
     for h in hits:
-        digest = hashlib.sha1(h.content.encode()).hexdigest()
+        digest = hashlib.sha256(h.content.encode()).hexdigest()
         if digest not in seen_hashes:
             seen_hashes.add(digest)
             result.append(h)
@@ -2753,9 +2760,9 @@ def _add_step_fields(record: dict[str, object]) -> None:
         block = fs.block_steps()
         if block is not None:
             record[fs.BLOCK_STEPS_KEY] = block
-    except Exception:
+    except Exception as exc:
         # Fail-soft: step tags never alter prompt output or audit writes.
-        pass
+        _log_ignored_exc("step tag attachment failed", exc)
 
 
 def _last_sidecar_outcome() -> str | None:
@@ -3417,8 +3424,8 @@ def _persist_ups_seen_beliefs(
         )
         if seen_to_record:
             record_seen_beliefs(session_id, seen_to_record)
-    except Exception:  # fail-soft: costs a repeat, never a drop
-        pass
+    except Exception as exc:  # fail-soft: costs a repeat, never a drop
+        _log_ignored_exc("record_seen_beliefs failed", exc)
 
 
 @config_discovery_scope()
@@ -3485,9 +3492,9 @@ def user_prompt_submit(
                 from aelfrice.lifecycle import maybe_check_for_update_async
 
                 maybe_check_for_update_async()
-            except Exception:
+            except Exception as exc:
                 # Non-blocking update check must never interrupt prompt submission.
-                pass
+                _log_ignored_exc("async update check failed", exc)
         raw = read_payload_text(sin, serr) or ""
         prompt = _extract_prompt(raw)
         if prompt is None:
@@ -3545,9 +3552,9 @@ def user_prompt_submit(
                     invocation_num=None,
                     stderr=serr,
                 )
-        except Exception:
+        except Exception as exc:
             # fail-open: prompt-turn gate errors must never block the hook
-            pass
+            _log_ignored_exc("begin_prompt_turn failed", exc)
         if not is_new_prompt:
             return 0
         # #1626/D1: stamp the session-state file BEFORE the executor runs.
@@ -3568,7 +3575,7 @@ def user_prompt_submit(
         first_prompt = False
         try:
             first_prompt = is_session_first_prompt(session_id)
-        except Exception:
+        except Exception as exc:
             # Swallowed, and the swallow is the point. This call is
             # here for its SIDE EFFECT — stamping the session-state
             # file so the executed command below attributes to the
@@ -3578,7 +3585,7 @@ def user_prompt_submit(
             # failure must not cost the prompt its memory injection.
             # Reading False on failure is the safe direction: it skips
             # the session-start block rather than injecting a wrong one.
-            pass
+            _log_ignored_exc("is_session_first_prompt failed", exc)
         # #1626: execute a typed aelf command before anything else.
         #
         # The hook is authoritative here. It runs the command and tells
@@ -3619,10 +3626,10 @@ def user_prompt_submit(
                 _write_command_outcome_record(
                     command_outcome, session_id=session_id, stderr=serr,
                 )
-            except Exception:
+            except Exception as exc:
                 # The writer is already fail-soft; this nets a raise from
                 # writing its own warning to a broken stderr.
-                pass
+                _log_ignored_exc("write_command_outcome_record failed", exc)
             # The frame differs by `took_effect`, and that is the whole
             # point of the flag.
             #
@@ -3673,7 +3680,7 @@ def user_prompt_submit(
                 from aelfrice.session_ring import stamp_bash_turn  # noqa: PLC0415
 
                 stamp_bash_turn(session_id, stderr=serr)
-            except Exception:
+            except Exception as exc:
                 # Swallowed on purpose, and not narrowed past `Exception`.
                 # Two things reach here: an ImportError from the lazy import
                 # on a partial install, and whatever escapes
@@ -3687,7 +3694,7 @@ def user_prompt_submit(
                 # `except` above it is the function-wide one, so a failed
                 # stamp would take this prompt's whole memory injection with
                 # it. A turn stamp must never be worth that.
-                pass
+                _log_ignored_exc("stamp_bash_turn failed", exc)
         # #887: thread the UserPromptSubmit payload's cwd through to
         # the session-start builder so the <recent-work> sub-block
         # resolves against the project the user is in, not the hook
@@ -3770,8 +3777,8 @@ def user_prompt_submit(
                         )
                     else:
                         session_start_block = cadence_resume_block
-        except Exception:
-            pass
+        except Exception as exc:
+            _log_ignored_exc("session_start subblock failed", exc)
         # #870: in-session cadence injection. Runs the cadence dispatch
         # at start of UPS, reads next_fire_idx from the same session
         # ring Stop-side cadence (#869/#871) reads. On fire, the
@@ -3815,8 +3822,8 @@ def user_prompt_submit(
             )
 
             reset_sidecar_outcome()
-        except Exception:
-            pass
+        except Exception as exc:
+            _log_ignored_exc("reset_sidecar_outcome failed", exc)
         try:
             payload_obj: Any = json.loads(raw) if raw.strip() else {}
             if isinstance(payload_obj, dict):
@@ -4114,7 +4121,7 @@ def user_prompt_submit(
             # AC1 telemetry: record pre-collapse counts.
             n_returned = len(hits)
             unique_hashes = {
-                hashlib.sha1(h.content.encode()).hexdigest()
+                hashlib.sha256(h.content.encode()).hexdigest()
                 for h in hits
             }
             n_unique = len(unique_hashes)
@@ -4591,8 +4598,8 @@ def user_prompt_submit(
                         session_id,
                         _verbatim_ids(emitted_hits, already_rendered),
                     )
-                except Exception:  # fail-soft: costs a repeat, never a drop
-                    pass
+                except Exception as exc:  # fail-soft: costs a repeat, never a drop
+                    _log_ignored_exc("record_rendered failed", exc)
         elif gate_skip:
             # Gate fired, no BM25 hits. Emit rebuild_log with empty hits
             # (no-op per its early-return guard on empty hits_pre_dedup).
@@ -4779,8 +4786,8 @@ def user_prompt_submit(
                     locked_ids=set(),
                     stderr=serr,
                 )
-            except Exception:  # fail-soft: ring is noise reduction only
-                pass
+            except Exception as exc:  # fail-soft: ring is noise reduction only
+                _log_ignored_exc("ring_append_ids on gate_skip failed", exc)
         # #980 phantom-opportunity trigger (it generates nothing): surface a
         # phantom-opportunity note when a deterministic trigger fires and
         # the opt-in flag is on. Skipped on gate_skip turns — a prompt the
@@ -4826,8 +4833,8 @@ def user_prompt_submit(
         if ups_store is not None:
             try:
                 ups_store.close()
-            except Exception:
-                pass
+            except Exception as exc:
+                _log_ignored_exc("ups_store.close failed", exc)
         _fs_end = _fsites()
         if _fs_end is not None:
             _fs_end.end_tags()
@@ -5091,10 +5098,11 @@ def _record_touches(
                             fire_idx=fire_idx,
                             event_kind=TOUCH_EVENT_KIND_INJECTION,
                         )
-                    except Exception:
+                    except Exception as exc:
                         # Same per-row tolerance for the current set:
                         # extremely unlikely but possible (a belief
                         # deleted between retrieval and the touch write).
+                        _log_ignored_exc("record_touch skipped", exc)
                         continue
     except Exception as exc:
         print(
@@ -5735,8 +5743,8 @@ def _begin_injection_epoch(
                 "Remove it by hand, or set AELFRICE_TURN_DIFFERENTIAL=0.",
                 file=stderr if stderr is not None else sys.stderr,
             )
-    except Exception:  # fail-soft: costs a repeat, never a drop
-        pass
+    except Exception as exc:  # fail-soft: costs a repeat, never a drop
+        _log_ignored_exc("reset_injection_ledger failed", exc)
 
 
 def _reset_seen_beliefs(*, stderr: IO[str] | None = None) -> None:
@@ -5750,8 +5758,8 @@ def _reset_seen_beliefs(*, stderr: IO[str] | None = None) -> None:
                 "boundary; set AELFRICE_SKIP_SEEN_BELIEFS=0 to disable.",
                 file=stderr if stderr is not None else sys.stderr,
             )
-    except Exception:  # fail-soft: never break the hook
-        pass
+    except Exception as exc:  # fail-soft: never break the hook
+        _log_ignored_exc("reset_seen_beliefs failed", exc)
 
 
 def _reset_prompt_turn_state(
@@ -5767,8 +5775,8 @@ def _reset_prompt_turn_state(
         reset_prompt_turn_state(
             session_id, needs_reinject=needs_reinject, stderr=stderr,
         )
-    except Exception:  # fail-soft: never break SessionStart/PreCompact
-        pass
+    except Exception as exc:  # fail-soft: never break SessionStart/PreCompact
+        _log_ignored_exc("reset_prompt_turn_state failed", exc)
 
 
 def _renders_as_manifest(b: Belief, already_rendered: frozenset[str]) -> bool:
@@ -6944,10 +6952,14 @@ def _git_text(args: list[str], cwd: Path | None) -> str | None:
     `project_warm._git_resolve`.
     """
     import subprocess  # noqa: PLC0415
+    from aelfrice.launcher import which_on_path  # noqa: PLC0415
 
+    git_bin = which_on_path("git")
+    if git_bin is None:
+        return None
     try:
-        result = subprocess.run(
-            ["git", *args],
+        result = subprocess.run(  # noqa: S603 -- resolved git binary with fixed internal args
+            [str(git_bin), *args],
             cwd=str(cwd) if cwd is not None else None,
             capture_output=True,
             text=True,
@@ -7764,8 +7776,8 @@ def _write_session_state(
             if tmp_path.exists():
                 tmp_path.unlink(missing_ok=True)
             raise
-    except Exception:
-        pass
+    except Exception as exc:
+        _log_ignored_exc("pre_compact state write failed", exc)
 
 
 def pre_compact(
@@ -8477,30 +8489,30 @@ def _session_start_impl(
     if lock_gap_line:
         try:
             print(lock_gap_line, file=sout)
-        except Exception:
+        except Exception as exc:
             # never break SessionStart on a notice
-            pass
+            _log_ignored_exc("lock_gap_line print failed", exc)
     if home_config_line:
         try:
             print(home_config_line, file=sout)
-        except Exception:
+        except Exception as exc:
             # never break SessionStart on a notice
-            pass
+            _log_ignored_exc("home_config_line print failed", exc)
     if stale_onboard_line:
         try:
             print(stale_onboard_line, file=sout)
-        except Exception:
+        except Exception as exc:
             # never break SessionStart on a notice
-            pass
+            _log_ignored_exc("stale_onboard_line print failed", exc)
     if recap_enabled:
         try:
             if recap_line:
                 print(recap_line, file=sout)
                 _count("B07", "delivered")
             _write_recap_last_ts(_utc_now_iso())
-        except Exception:
+        except Exception as exc:
             # never break SessionStart on recap-side errors
-            pass
+            _log_ignored_exc("recap notice/timestamp failed", exc)
     _maybe_run_wonder_autogc(serr)
     return 0
 
@@ -8579,8 +8591,8 @@ def _prime_user_locks(serr: IO[str]) -> None:
 
         p = _db_path()
         read_user_locks(None if str(p) == ":memory:" else str(p), stderr=serr)
-    except Exception:  # fail-soft: priming is an optimisation of a warning
-        pass
+    except Exception as exc:  # fail-soft: priming is an optimisation of a warning
+        _log_ignored_exc("prime_user_locks failed", exc)
 
 
 def _retrieve_and_format_baseline() -> str:
@@ -10910,10 +10922,10 @@ def _maybe_run_wonder_autogc(stderr: IO[str]) -> None:
                 # `wonder.gc` row.
                 if _count_check("B06") and feed_log.is_enabled():
                     _count("B06", "first_delivery")
-            except Exception:
+            except Exception as exc:
                 # Feed log is best-effort telemetry; a write failure must
                 # not suppress the operator-facing stderr notice below.
-                pass
+                _log_ignored_exc("wonder.gc feed_log append failed", exc)
             print(
                 f"aelf-hook: wonder auto-GC swept {result.deleted} stale "
                 f"phantom(s) (ttl={ttl_days}d)",

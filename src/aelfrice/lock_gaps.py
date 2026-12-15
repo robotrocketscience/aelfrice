@@ -454,7 +454,7 @@ def _is_resolved(
     failed_at = _parse_ts(gap.ts)
     if failed_at is None:
         return False
-    marks = ", ".join("?" for _ in _LOCK_ENDED_SOURCES)
+    ended_sources_json = json.dumps(_LOCK_ENDED_SOURCES)
     for bid in sorted(belief_ids):
         row = conn.execute(
             "SELECT valid_to, lock_expires_at FROM beliefs WHERE id = ?",
@@ -472,9 +472,9 @@ def _is_resolved(
             # delete's feedback row may have been orphan-GC'd since.
             return True
         for source, created_at in conn.execute(
-            f"SELECT source, created_at FROM feedback_history "
-            f"WHERE belief_id = ? AND source IN ({marks})",
-            (bid, *_LOCK_ENDED_SOURCES),
+            "SELECT source, created_at FROM feedback_history "
+            "WHERE belief_id = ? AND source IN (SELECT value FROM json_each(?))",
+            (bid, ended_sources_json),
         ):
             if not _strictly_after(created_at, failed_at):
                 continue

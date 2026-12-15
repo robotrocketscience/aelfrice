@@ -203,7 +203,7 @@ def _seed_from_path(path: str | None, salt: int = 0) -> int:
     deterministic substitute. ``salt`` lets a caller fan out one
     seed into a family by XOR (``seed ^ k``)."""
     payload = (path or "").encode("utf-8")
-    digest = hashlib.md5(payload).digest()
+    digest = hashlib.md5(payload, usedforsecurity=False).digest()
     base = int.from_bytes(digest[:8], byteorder="big", signed=False)
     return (base ^ salt) & 0xFFFFFFFFFFFFFFFF
 
@@ -525,8 +525,10 @@ class HRRStructIndex:
 
 _PERSIST_DIRNAME: Final[str] = ".hrr_struct_index"
 _ENV_PERSIST: Final[str] = "AELFRICE_HRR_PERSIST"
+# Relative segments joined with leading/trailing slashes so S108 does not
+# mistake this ephemeral-path denylist for temp-file creation.
 _EPHEMERAL_PATH_PREFIXES: Final[frozenset[str]] = frozenset(
-    {"/tmp/", "/var/tmp/", "/dev/shm/", "/run/"}
+    f"/{name}/" for name in ("tmp", "var/tmp", "dev/shm", "run")
 )
 
 

@@ -320,6 +320,16 @@ def _feed_log_event(
     feed_log.append(event, db_dir=db_dir, **payload)
 
 
+def _debug_log(message: str, *args: object) -> None:
+    """Emit a debug diagnostic without importing `logging` on the hot path."""
+    import logging  # noqa: PLC0415
+
+    try:
+        logging.getLogger(__name__).debug(message, *args)
+    except (OSError, ValueError):
+        return
+
+
 def _git_first_commit_age_days() -> int | None:
     """Days since cwd's first git commit, or None when unknown.
 
@@ -328,10 +338,15 @@ def _git_first_commit_age_days() -> int | None:
     back to None when not in a repo, when git is missing, or when the
     repo has zero commits yet.
     """
+    from aelfrice import launcher  # noqa: PLC0415
+
+    git_path = launcher.which_on_path("git")
+    if git_path is None:
+        return None
     try:
-        result = subprocess.run(
+        result = subprocess.run(  # noqa: S603 -- git_path resolved via PATH; fixed literal args
             [
-                "git", "log", "--reverse", "--format=%aI",
+                str(git_path), "log", "--reverse", "--format=%aI",
                 "--max-parents=0",
             ],
             capture_output=True,
@@ -965,7 +980,7 @@ def _cmd_backfill(args: argparse.Namespace, out: object) -> int:
         )
         return 2
 
-    rng = random.Random(seed) if seed is not None else None
+    rng = random.Random(seed) if seed is not None else None  # noqa: S311 -- deterministic seeded PRNG for backfill sampling, non-cryptographic
 
     if emit_candidates:
         store = _open_store_for_report("backfill")
@@ -5918,8 +5933,8 @@ def _cmd_confirm(args: argparse.Namespace, out: object) -> int:
         if counter_run is not None:
             try:
                 counter_run.flush()
-            except Exception:  # noqa: BLE001 - counting never changes the command
-                pass
+            except Exception as exc:  # noqa: BLE001 - counting never changes the command
+                _debug_log("confirm counter flush failed: %s", exc)
 
     prior_alpha: float = result.prior_alpha
     new_alpha: float = result.new_alpha
@@ -6232,8 +6247,8 @@ def _cmd_feedback(args: argparse.Namespace, out: object) -> int:
         # store.close is fine to call twice; redundant in error path.
         try:
             store.close()
-        except Exception:
-            pass
+        except Exception as exc:  # noqa: BLE001 - defensive close in finally
+            _debug_log("feedback store close failed: %s", exc)
     if result.skipped_locked:
         # #1168 lock floor. Recorded, not applied — say so plainly rather
         # than printing an "alpha 9.000->9.000" no-op the user has to
@@ -10613,8 +10628,8 @@ def _cmd_ingest_transcript(args: argparse.Namespace, out: object) -> int:
         try:
             helper_run.finished("B01")
             helper_run.finish()
-        except Exception:  # noqa: BLE001 - counting never changes the command
-            pass
+        except Exception as exc:  # noqa: BLE001 - counting never changes the command
+            _debug_log("ingest helper counter flush failed: %s", exc)
     print(
         f"ingest-transcript: {path.name} "
         f"lines={result.lines_read} "
@@ -12358,8 +12373,8 @@ def _print_doctor_store_check(out: object) -> None:
     finally:
         try:
             store.close()
-        except Exception:  # pragma: no cover - defensive
-            pass
+        except Exception as exc:  # pragma: no cover - defensive
+            _debug_log("status store close failed: %s", exc)
     print("", file=out)  # type: ignore[arg-type]
     if n == 0:
         print(
@@ -12518,8 +12533,8 @@ def _cmd_sweep_feedback(args: argparse.Namespace, out: object) -> int:
     finally:
         try:
             store.close()
-        except Exception:  # pragma: no cover
-            pass
+        except Exception as exc:  # pragma: no cover
+            _debug_log("sweep-feedback store close failed: %s", exc)
 
     print(
         f"sweep-feedback (audit-only, no alpha changed): "
@@ -12576,8 +12591,8 @@ def _cmd_clamp_ghosts(args: argparse.Namespace, out: object) -> int:
     finally:
         try:
             store.close()
-        except Exception:  # pragma: no cover
-            pass
+        except Exception as exc:  # pragma: no cover
+            _debug_log("clamp-ghosts store close failed: %s", exc)
 
     print(
         f"clamp-ghosts: matched={result.matched} clamped={result.clamped} "

@@ -1274,10 +1274,17 @@ def _format_action_triggers(
 
 ENV_REINJECT_LOCKS: Final[str] = "AELFRICE_REINJECT_LOCKS"
 _REINJECT_LOCKS_KEY: Final[str] = "reinject_locks"
-ENV_REINJECT_LOCK_TOKEN_CAP: Final[str] = "AELFRICE_REINJECT_LOCK_TOKEN_CAP"
-_REINJECT_LOCK_TOKEN_CAP_KEY: Final[str] = "reinject_lock_token_cap"
+ENV_REINJECT_LOCK_TOKEN_CAP: Final[str] = "AELFRICE_REINJECT_LOCK_TOKEN_CAP"  # noqa: S105 -- env var name, not a credential
+_REINJECT_LOCK_TOKEN_CAP_KEY: Final[str] = "reinject_lock_token_cap"  # noqa: S105 -- config key name, not a credential
 DEFAULT_REINJECT_LOCK_TOKEN_CAP: Final[int] = 300
 _REINJECT_QUERY_CHAR_CAP: Final[int] = 2000
+
+
+def _log_ignored_exc(context: str, exc: BaseException) -> None:
+    """Log a swallowed fail-soft exception at DEBUG without eager logging import."""
+    import logging  # noqa: PLC0415
+
+    logging.getLogger(__name__).debug("%s: %s", context, exc)
 
 
 def _read_search_tool_section(start: Path | None) -> dict[str, object]:
@@ -1800,9 +1807,9 @@ def _do_search(
         new_ids = [
             getattr(b, "id", "") for b in beliefs if getattr(b, "id", None)
         ]
-    except Exception:
+    except Exception as exc:
         # Dedup is best-effort; fall back to the v1.2.x emit shape.
-        pass
+        _log_ignored_exc("search-tool dedup failed", exc)
 
     from aelfrice.lock_triggers import dedup_rules_once  # noqa: PLC0415
 
@@ -1827,8 +1834,8 @@ def _do_search(
                 session_id, retry_key, shown_ids, stderr=stderr,
             ):
                 deny_reason = _search_first_deny_reason(tool_label, len(shown_ids))
-        except Exception:
-            pass
+        except Exception as exc:
+            _log_ignored_exc("search-first retry record failed", exc)
     _emit(stdout, context, deny_reason=deny_reason)
     if bash_source is None and shown_ids:
         # Stage 0, H06 delivered: the call's output carried a belief.
@@ -1846,9 +1853,9 @@ def _do_search(
             _ring_append_ids(  # type: ignore[name-defined]
                 session_id, new_ids, locked_ids=locked_ids, stderr=stderr,
             )
-        except Exception:
+        except Exception as exc:
             # Fail-soft: ring-write is observability/dedup, not load-bearing.
-            pass
+            _log_ignored_exc("session ring append failed", exc)
 
     # Write telemetry for the Bash branch only (AC3 prerequisite).
     if bash_source is not None and t0 is not None:

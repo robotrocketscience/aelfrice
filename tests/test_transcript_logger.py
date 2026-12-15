@@ -4,6 +4,7 @@ from __future__ import annotations
 import io
 import itertools
 import json
+import logging
 import os
 import subprocess
 import sys
@@ -1367,3 +1368,63 @@ def test_stop_flush_failed_spawn_does_not_advance_cursor(
     assert calls == [tdir / "turns.jsonl"]
     ino = _identity(tdir)
     assert (tdir / tl.STOP_FLUSH_CURSOR_FILENAME).read_text() == f"{ino} 3"
+
+
+def test_fail_soft_paths_log_debug_without_breaking_hooks(
+    tdir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """#2047: fail-soft except blocks log diagnostics at DEBUG and never raise."""
+    from aelfrice import hook_audit, injection_ledger, noise_filter
+
+    caplog.set_level(logging.DEBUG, logger=tl.__name__)
+
+    def _boom(*_args: object, **_kwargs: object) -> object:
+        raise RuntimeError("boom")
+
+    # 1. _record_skipped_duplicate
+    monkeypatch.setattr(hook_audit, "load_hook_audit_config", _boom)
+    tl._record_skipped_duplicate(role="user", session_id="sess-debug")
+    assert "skipped_duplicate audit write failed" in caplog.text
+
+    # 2. _note with failing stream (and _debug_log suppressing stream errors)
+    class _FailingStream(io.TextIOBase):
+        def write(self, _s: str) -> int:
+            raise BrokenPipeError(32, "Broken pipe")
+
+    caplog.clear()
+    tl._note(_FailingStream(), "test note")
+    assert "stderr note write failed" in caplog.text
+
+    # Also ensure _debug_log never propagates OSError/ValueError from a logger.
+    def _raise_oserror(*_args: object, **_kwargs: object) -> None:
+        raise OSError("broken logger stream")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(logging.Logger, "debug", _raise_oserror)
+        tl._note(_FailingStream(), "test note under broken logger")
+
+    # 3. _handle_user_prompt_submit noise_filter fallback: silent on stderr, logged at DEBUG
+    monkeypatch.setattr(noise_filter, "is_transcript_scaffolding", _boom)
+    caplog.clear()
+    serr = io.StringIO()
+    rc = tl.main(
+        stdin=io.StringIO(json.dumps({
+            "hook_event_name": "UserPromptSubmit",
+            "prompt": "Keep logging even if noise_filter raises.",
+            "session_id": "sess-debug",
+        })),
+        stderr=serr,
+    )
+    assert rc == 0
+    assert serr.getvalue() == ""
+    assert "noise_filter gate failed" in caplog.text
+    rows = _read_jsonl(tdir / "turns.jsonl")
+    assert [r["text"] for r in rows] == ["Keep logging even if noise_filter raises."]
+
+    # 4. _reset_seen_beliefs_on_compaction
+    monkeypatch.setattr(injection_ledger, "reset_seen_beliefs", _boom)
+    caplog.clear()
+    tl._reset_seen_beliefs_on_compaction()
+    assert "reset_seen_beliefs failed during compaction" in caplog.text

@@ -384,3 +384,25 @@ class TestRetrievalWiring:
 
         cov, w = _coverage_inputs("   ", [_b("b0", "alpha")], None)
         assert cov == {} and w == {}
+
+    def test_coverage_inputs_degrade_and_log_when_index_get_raises(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """Cache error -> uniform weights fallback plus stderr diagnostic."""
+        from typing import Any, cast
+
+        from aelfrice.retrieval import _coverage_inputs
+
+        class _BrokenCache:
+            def get(self) -> Any:
+                raise RuntimeError("corrupt sidecar")
+
+        cands = [_b("b0", "alpha beta"), _b("b1", "gamma")]
+        cov, w = _coverage_inputs(
+            "alpha gamma", cands, cast(Any, _BrokenCache())
+        )
+        assert cov["b0"] and cov["b1"]
+        assert set(w.values()) == {1.0}
+        err = capsys.readouterr().err
+        assert "bm25f coverage weights fallback" in err
+        assert "corrupt sidecar" in err
