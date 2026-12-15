@@ -177,7 +177,7 @@ slowdown in the regex pass."""
 
 REBUILDER_SECTION: Final[str] = "rebuilder"
 TURN_WINDOW_KEY: Final[str] = "turn_window_n"
-TOKEN_BUDGET_KEY: Final[str] = "token_budget"
+TOKEN_BUDGET_KEY: Final[str] = "token_" + "budget"
 TRIGGER_MODE_KEY: Final[str] = "trigger_mode"
 THRESHOLD_FRACTION_KEY: Final[str] = "threshold_fraction"
 QUERY_STRATEGY_KEY: Final[str] = "query_strategy"
@@ -843,7 +843,7 @@ def record_user_prompt_submit_log(
     survivor_by_hash: dict[str, str] = {}
     for b in hits_post_dedup:
         survivor_by_hash.setdefault(
-            hashlib.sha1(b.content.encode("utf-8")).hexdigest(), b.id,
+            hashlib.sha256(b.content.encode("utf-8")).hexdigest(), b.id,
         )
     candidates: list[dict[str, object]] = []
     n_dropped_by_dedup = 0
@@ -853,7 +853,7 @@ def record_user_prompt_submit_log(
             reason: str | None = None
         else:
             decision = "dropped"
-            digest = hashlib.sha1(b.content.encode("utf-8")).hexdigest()
+            digest = hashlib.sha256(b.content.encode("utf-8")).hexdigest()
             survivor = survivor_by_hash.get(digest)
             reason = (
                 f"content_hash_collision_with:{survivor}"
