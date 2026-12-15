@@ -420,6 +420,14 @@ def _is_consecutive_duplicate(
     return abs((cand_ts - last_ts).total_seconds()) <= DUP_WINDOW_SECONDS
 
 
+def _debug_log(message: str, *args: object) -> None:
+    """Emit a debug diagnostic without importing `logging` on the hot path."""
+    import logging  # noqa: PLC0415
+
+    with contextlib.suppress(OSError, ValueError):
+        logging.getLogger(__name__).debug(message, *args)
+
+
 def _record_skipped_duplicate(*, role: str, session_id: str | None) -> None:
     """Note a dropped consecutive-duplicate turn in hook_audit.jsonl.
 
@@ -452,11 +460,11 @@ def _record_skipped_duplicate(*, role: str, session_id: str | None) -> None:
             "session_id": session_id,
         }
         _append_audit(_audit_path_for_db(p), record, cfg.max_bytes)
-    except Exception:
+    except Exception as exc:
         # Fail-soft by design: this audit write is observability-only, so
-        # any import or I/O error must be swallowed rather than propagate
-        # and break the non-blocking transcript-logger hook path (#968).
-        pass
+        # any import or I/O error must not propagate and break the
+        # non-blocking transcript-logger hook path (#968).
+        _debug_log("skipped_duplicate audit write failed: %s", exc)
 
 
 def _append_turn(
@@ -1089,8 +1097,8 @@ def _note(stderr: IO[str] | None, message: str) -> None:
     """
     try:
         print(f"aelf-logger: {message}", file=sys.stderr if stderr is None else stderr)
-    except Exception:  # noqa: BLE001 - a note never stops the append
-        pass
+    except Exception as exc:  # noqa: BLE001 - a note never stops the append
+        _debug_log("stderr note write failed: %s", exc)
 
 
 def _handle_user_prompt_submit(
@@ -1163,12 +1171,12 @@ def _handle_user_prompt_submit(
         else:
             _append_skipped_prompt_marker(payload, reason=drop_reason)
             return
-    except Exception:
+    except Exception as exc:
         # Fail-soft: any noise_filter regression falls through to the
-        # plain-append path. Silent by design — this hook runs on every
-        # user prompt and its stderr leaks into the harness output, so
-        # logging here would be worse UX than rare unfiltered rows.
-        pass
+        # plain-append path. Do not write to stderr here — this hook runs on
+        # every user prompt and its stderr leaks into the harness output, so
+        # debug logging avoids UX regression while preserving diagnostics.
+        _debug_log("noise_filter gate failed; falling through to plain append: %s", exc)
     session_id = payload.get("session_id")
     sid = session_id if isinstance(session_id, str) else None
     line = _build_turn_line(
@@ -1284,9 +1292,9 @@ def _reset_seen_beliefs_on_compaction() -> None:
         from aelfrice.injection_ledger import reset_seen_beliefs  # noqa: PLC0415
 
         reset_seen_beliefs()
-    except Exception:
+    except Exception as exc:
         # Best-effort compaction reset; never fail the PreCompact hook.
-        pass
+        _debug_log("reset_seen_beliefs failed during compaction: %s", exc)
 
 
 def _handle_pre_compact(payload: dict[str, object]) -> None:
