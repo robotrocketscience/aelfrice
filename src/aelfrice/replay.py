@@ -393,13 +393,11 @@ def replay_full_equality(
     # drift either.
     # CASE, not AND: SQLite does not promise to short-circuit, and
     # `json_type` raises on malformed JSON.
-    purged_sql = (
-        "(CASE WHEN json_valid(raw_meta) "
-        "THEN json_type(raw_meta, '$.' || ?) END) IS NOT NULL"
-    )
     cur = conn.execute(
-        f"SELECT COUNT(*) AS n FROM ingest_log "
-        f"WHERE source_kind != ? AND {purged_sql}",
+        "SELECT COUNT(*) AS n FROM ingest_log "
+        "WHERE source_kind != ? "
+        "AND (CASE WHEN json_valid(raw_meta) "
+        "     THEN json_type(raw_meta, '$.' || ?) END) IS NOT NULL",
         (INGEST_SOURCE_LEGACY_UNKNOWN, INGEST_META_PURGED_AT),
     )
     excluded_purged = int(cur.fetchone()["n"])
@@ -412,7 +410,8 @@ def replay_full_equality(
         "       classifier_version, rule_set_hash, session_id "
         "FROM ingest_log "
         "WHERE source_kind != ? "
-        f"AND NOT {purged_sql} "
+        "AND NOT (CASE WHEN json_valid(raw_meta) "
+        "         THEN json_type(raw_meta, '$.' || ?) END) IS NOT NULL "
         "ORDER BY id",
         (INGEST_SOURCE_LEGACY_UNKNOWN, INGEST_META_PURGED_AT),
     )
