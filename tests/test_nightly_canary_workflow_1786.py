@@ -630,7 +630,7 @@ def test_a_regression_that_still_fails_does_not_close_as_stale() -> None:
     one in `action.yml` at this pin: a misspelled input would exempt nothing."""
     steps = _steps(_jobs(_STALE.read_text(encoding="utf-8"))["stale"])
     stale = next(s for s in steps if (_step_uses(s) or "").startswith("actions/stale@"))
-    assert "actions/stale@b5d41d4e1d5dceea10e7104786b73624c18a190f" in stale
+    assert "actions/stale@4391f3da665fdf50b6810c1a66712fb9ba21aa93" in stale
     labels = _with_input(stale, "exempt-issue-labels")
     assert labels is not None
     assert nc.LABEL in labels.strip('"').split(",")
