@@ -2017,6 +2017,28 @@
         "old": "            if (\n                isinstance(raw_inv, int)\n                and not isinstance(raw_inv, bool)\n                and raw_inv > 0\n            ):\n                return 0",
         "new": "            if False:\n                return 0"
       }
+    },
+    {
+      "id": "L101-feat-core-gate-spend-cap-hook-1912",
+      "source": "CHANGELOG/unreleased/feat-core-gate-spend-cap-1912.md",
+      "claim": "Before recording a session-end background batch or invoking claude -p, aelfrice reads core_gate_background.jsonl and skips spawning when max_session_usd (0.50), max_daily_usd (2.00), max_session_runs (10), or max_daily_runs (50) is reached or when the existing log is unreadable or malformed, leaving candidates unclaimed and logging a diagnostic to stderr.",
+      "test": "tests/test_core_gate_spend_cap_1912.py::test_session_usd_cap_skips_spawn_and_leaves_candidates_unclaimed",
+      "mutant": {
+        "file": "src/aelfrice/hook.py",
+        "old": "    if not decision.allowed:\n        background.report_spend_cap_skip(decision, stderr)\n        return None",
+        "new": "    if False:\n        background.report_spend_cap_skip(decision, stderr)\n        return None"
+      }
+    },
+    {
+      "id": "L102-feat-core-gate-spend-cap-doctor-1912",
+      "source": "CHANGELOG/unreleased/feat-core-gate-spend-cap-1912.md",
+      "claim": "aelf doctor core-gate prints today's UTC spend and run totals, the latest session's spend and run totals, configured caps, and any malformed-line or unreadable-log warning.",
+      "test": "tests/test_core_gate_spend_cap_1912.py::test_doctor_core_gate_reports_spend_and_caps",
+      "mutant": {
+        "file": "src/aelfrice/cli.py",
+        "old": "            if spend is not None:\n                lines.extend(_format_core_gate_spend(spend))",
+        "new": "            if False:\n                lines.extend(_format_core_gate_spend(spend))"
+      }
     }
   ],
   "non_claims": [

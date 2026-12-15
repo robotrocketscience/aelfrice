@@ -109,9 +109,15 @@ the python.exe a venv's launcher starts inherits. `DETACHED_PROCESS`
 would leave that python.exe to open a visible console. `claude` can be
 the npm `claude.cmd` shim, which runs its arguments through cmd.exe.
 Nothing is
-written to the hook's stdout. A run that fails leaves the batch open,
-which the backlog drain covers. Each run appends one line, with no belief
-text, to `core_gate_background.jsonl` beside the store.
+written to the hook's stdout. Before starting the detached child (and again
+in the child before invoking `claude -p`), aelfrice checks per-session and
+per-UTC-day spend (USD) and run-count caps against `core_gate_background.jsonl`,
+skipping the spawn (and failing closed if the existing log is unreadable or
+malformed) when a cap is reached (#1912). A run that fails leaves the batch open,
+which the backlog drain covers; a run skipped by a cap leaves its candidates
+unclaimed for a later Stop or `aelf doctor core-gate --emit`, and `aelf doctor
+core-gate` shows spend so far against the configured caps. Each run appends one
+line, with no belief text, to `core_gate_background.jsonl` beside the store.
 
 Measured on #1741 against the 519-item reference set: 0.832 agreement
 with the two-rater labels, against 0.830 for the earlier smallest-tier

@@ -116,9 +116,11 @@ from aelfrice.doctor import (
     HookPruneResult,
     _check_dormant_dbs,
     core_gate_coverage as _core_gate_coverage,
+    core_gate_spend_status as _core_gate_spend_status,
     diagnose,
     emit_core_gate_batches as _emit_core_gate_batches,
     format_core_gate_coverage as _format_core_gate_coverage,
+    format_core_gate_spend as _format_core_gate_spend,
     format_filesystem_corroboration_report as _format_fs_corroboration_report,
     format_orphan_feedback_report as _format_orphan_feedback_report,
     format_promotion_report as _format_promotion_report,
@@ -11756,12 +11758,16 @@ def _cmd_doctor_core_gate(args: argparse.Namespace, out: object) -> int:
         store = _open_store()
         try:
             coverage = _core_gate_coverage(store, default_core_rule)
+            spend = _core_gate_spend_status(store) if not use_json else None
         finally:
             store.close()
         if use_json:
             print(json.dumps(coverage.as_dict()), file=w)
         else:
-            print("\n".join(_format_core_gate_coverage(coverage)), file=w)
+            lines = _format_core_gate_coverage(coverage)
+            if spend is not None:
+                lines.extend(_format_core_gate_spend(spend))
+            print("\n".join(lines), file=w)
         return 0
     if limit is not None and limit < 1:
         print("doctor core-gate: --limit must be at least 1.", file=sys.stderr)

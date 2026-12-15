@@ -9331,16 +9331,27 @@ def _fit_core_gate_batch(
 
 
 def _core_gate_label_in_background(
-    store: "MemoryStore", session_id: str, claude: str, stderr: IO[str],
+    store: "MemoryStore",
+    session_id: str,
+    claude: str,
+    stderr: IO[str],
+    *,
+    env: dict[str, str] | None = None,
+    start: Path | None = None,
 ) -> str | None:
     """Record a session-end batch and start the detached labeler (#1741).
+
+    Checks the background spend and run caps (#1912) before recording
+    the batch: if a cap is reached or the run log is unreadable/corrupt,
+    logs a diagnostic to `stderr` and leaves candidates unclaimed for a
+    later Stop or `aelf doctor core-gate --emit`.
 
     In one `BEGIN IMMEDIATE` transaction: collect this session's
     candidates again, so a concurrent Stop that batched first leaves
     nothing, and record the newest `core_gate.MAX_BATCH` of them as one
     batch. No char budget applies, since the prompt never enters the
     conversation. After the commit, start the child. Returns the batch id,
-    or None when there was nothing to batch.
+    or None when there was nothing to batch or a spend/run cap blocked it.
 
     A spawn that fails writes one line to `stderr` and one log record,
     and leaves an open batch, as a closed pipe does on the continuation
@@ -9354,6 +9365,14 @@ def _core_gate_label_in_background(
         CORE_GATE_ORIGIN_SESSION_END,
         CoreGateBatchItem,
     )
+
+    decision = background.check_spend_cap(
+        store.db_path, session_id=session_id, env=env, start=start,
+        stderr=stderr, store=store,
+    )
+    if not decision.allowed:
+        background.report_spend_cap_skip(decision, stderr)
+        return None
 
     classifier_version = current_classifier_version()
     with store.transaction(immediate=True):
@@ -9375,7 +9394,9 @@ def _core_gate_label_in_background(
     _count("B02")
     _counters_flush()
     if not background.spawn(batch_id, db_path=store.db_path, claude=claude):
-        background.report_spawn_failure(store.db_path, batch_id, stderr)
+        background.report_spawn_failure(
+            store.db_path, batch_id, stderr, session_id=session_id,
+        )
     return batch_id
 
 
@@ -9475,7 +9496,9 @@ def _maybe_core_gate_session_end(
         # A `:memory:` store is private to this process, so a child could
         # not see the batch.
         if claude is not None and store.db_path != ":memory:":
-            _core_gate_label_in_background(store, session_id, claude, stderr)
+            _core_gate_label_in_background(
+                store, session_id, claude, stderr, env=env, start=start,
+            )
             return False
     override = _core_gate_session_end_env(env)
     if override is False:

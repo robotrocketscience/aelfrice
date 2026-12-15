@@ -53,6 +53,7 @@ today's core rule, so a failure costs nothing but the label.
 from __future__ import annotations
 
 import json
+import math
 import ntpath
 import os
 import shutil
@@ -62,8 +63,10 @@ import sys
 import tempfile
 import threading
 import time
-from contextlib import contextmanager
-from datetime import datetime, timezone
+from collections.abc import Mapping
+from contextlib import contextmanager, suppress
+from dataclasses import dataclass
+from datetime import UTC, datetime, timezone
 from pathlib import Path
 from typing import IO, TYPE_CHECKING, Any, Callable, Final, Generator, cast
 
@@ -80,6 +83,21 @@ directions; any other value falls through to the key."""
 
 BACKGROUND_KEY: Final[str] = "background"
 """`[core_gate] background` in `.aelfrice.toml`. Default `true`."""
+
+MAX_SESSION_USD_ENV: Final[str] = "AELFRICE_CORE_GATE_MAX_SESSION_USD"
+MAX_DAILY_USD_ENV: Final[str] = "AELFRICE_CORE_GATE_MAX_DAILY_USD"
+MAX_SESSION_RUNS_ENV: Final[str] = "AELFRICE_CORE_GATE_MAX_SESSION_RUNS"
+MAX_DAILY_RUNS_ENV: Final[str] = "AELFRICE_CORE_GATE_MAX_DAILY_RUNS"
+
+MAX_SESSION_USD_KEY: Final[str] = "max_session_usd"
+MAX_DAILY_USD_KEY: Final[str] = "max_daily_usd"
+MAX_SESSION_RUNS_KEY: Final[str] = "max_session_runs"
+MAX_DAILY_RUNS_KEY: Final[str] = "max_daily_runs"
+
+DEFAULT_MAX_SESSION_USD: Final[float] = 0.50
+DEFAULT_MAX_DAILY_USD: Final[float] = 2.00
+DEFAULT_MAX_SESSION_RUNS: Final[int] = 10
+DEFAULT_MAX_DAILY_RUNS: Final[int] = 50
 
 CLAUDE_BIN: Final[str] = "claude"
 RUNNER_MODEL: Final[str] = "haiku"
@@ -134,8 +152,21 @@ OUTCOME_STALE_BELIEF: Final[str] = "stale_belief"
 OUTCOME_RUN_FAILED: Final[str] = "run_failed"
 OUTCOME_BAD_REPLY: Final[str] = "bad_reply"
 OUTCOME_SPAWN_FAILED: Final[str] = "spawn_failed"
+OUTCOME_CAP_REACHED: Final[str] = "cap_reached"
+OUTCOME_LOG_ERROR: Final[str] = "log_error"
 OUTCOME_REFUSED: Final[str] = "refused"
 OUTCOME_STORE_ERROR: Final[str] = "store_error"
+
+_NON_RUN_OUTCOMES: Final[frozenset[str]] = frozenset({
+    OUTCOME_NO_BATCH,
+    OUTCOME_NOT_OPEN,
+    OUTCOME_STALE_VERSION,
+    OUTCOME_STALE_BELIEF,
+    OUTCOME_SPAWN_FAILED,
+    OUTCOME_CAP_REACHED,
+    OUTCOME_LOG_ERROR,
+})
+_COST_EPSILON: Final[float] = 1e-9
 
 _ON: Final[frozenset[str]] = frozenset({"1", "true", "yes", "on"})
 _OFF: Final[frozenset[str]] = frozenset({"0", "false", "no", "off"})
@@ -235,6 +266,385 @@ def background_enabled(
         )
         return True
     return val
+
+
+@dataclass(frozen=True)
+class CoreGateSpendCaps:
+    """Configured spend and run caps for background core-gate labeling (#1912)."""
+
+    max_session_usd: float = DEFAULT_MAX_SESSION_USD
+    max_daily_usd: float = DEFAULT_MAX_DAILY_USD
+    max_session_runs: int = DEFAULT_MAX_SESSION_RUNS
+    max_daily_runs: int = DEFAULT_MAX_DAILY_RUNS
+
+
+@dataclass(frozen=True)
+class CoreGateSpendSummary:
+    """Spend and run totals read from `core_gate_background.jsonl` (#1912)."""
+
+    log_path: Path | None
+    log_exists: bool
+    log_readable: bool
+    log_error: str | None
+    malformed_lines: int
+    today_utc: str
+    daily_usd: float
+    daily_runs: int
+    session_id: str | None
+    session_usd: float
+    session_runs: int
+    latest_session_id: str | None = None
+    latest_session_usd: float = 0.0
+    latest_session_runs: int = 0
+
+
+@dataclass(frozen=True)
+class CoreGateSpendDecision:
+    """Result of checking whether a background core-gate run may spawn (#1912)."""
+
+    allowed: bool
+    reason: str | None
+    message: str | None
+    summary: CoreGateSpendSummary
+    caps: CoreGateSpendCaps
+
+
+def _warn(msg: str, stderr: IO[str] | None) -> None:
+    """Write a diagnostic line to `stderr`, ignoring closed or broken streams."""
+    target = stderr if stderr is not None else sys.stderr
+    with suppress(OSError, ValueError):
+        print(msg, file=target)
+
+
+def _parse_nonneg_number(
+    raw: object, *, from_env: bool, integer: bool,
+) -> float | int | None:
+    """Parse a non-negative finite int or float from env (`str`) or TOML."""
+    if isinstance(raw, bool):
+        return None
+    if from_env:
+        if not isinstance(raw, str):
+            return None
+        text = raw.strip()
+        if not text:
+            return None
+        try:
+            val: float | int = int(text) if integer else float(text)
+        except ValueError:
+            return None
+    else:
+        if integer:
+            if not isinstance(raw, int):
+                return None
+            val = raw
+        else:
+            if not isinstance(raw, (int, float)):
+                return None
+            val = float(raw)
+    if isinstance(val, float) and not math.isfinite(val):
+        return None
+    return val if val >= 0 else None
+
+
+def _resolve_cap(
+    env_map: Mapping[str, str],
+    get_section: Callable[[], dict[str, Any] | None],
+    spec: tuple[str, str, float | int, bool],
+    stderr: IO[str] | None,
+) -> float | int:
+    """Resolve one cap with precedence: env > `[core_gate]` TOML > default."""
+    env_name, toml_key, default, integer = spec
+    expected = "non-negative int" if integer else "non-negative finite number"
+    raw_env = env_map.get(env_name)
+    if raw_env is not None and raw_env.strip():
+        parsed = _parse_nonneg_number(raw_env, from_env=True, integer=integer)
+        if parsed is not None:
+            return parsed
+        _warn(
+            f"aelfrice hook: ignoring {env_name}={raw_env!r} (expected {expected})",
+            stderr,
+        )
+    section = get_section()
+    if section is not None and toml_key in section:
+        parsed = _parse_nonneg_number(section[toml_key], from_env=False, integer=integer)
+        if parsed is not None:
+            return parsed
+        _warn(
+            f"aelfrice hook: ignoring [{CORE_GATE_CONFIG_SECTION}] "
+            f"{toml_key} (expected {expected})",
+            stderr,
+        )
+    return default
+
+
+def load_spend_caps(
+    env: Mapping[str, str] | None = None,
+    start: Path | None = None,
+    stderr: IO[str] | None = None,
+) -> CoreGateSpendCaps:
+    """Load background core-gate spend and run caps (#1912). Never raises."""
+    env_map: Mapping[str, str] = env if env is not None else os.environ
+    err = stderr if stderr is not None else sys.stderr
+    cached: list[dict[str, Any] | None] = []
+
+    def get_section() -> dict[str, Any] | None:
+        if not cached:
+            raw_section: Any = _load_toml(start, err).get(CORE_GATE_CONFIG_SECTION)
+            cached.append(
+                cast(dict[str, Any], raw_section)
+                if isinstance(raw_section, dict)
+                else None
+            )
+        return cached[0]
+
+    return CoreGateSpendCaps(
+        max_session_usd=float(_resolve_cap(
+            env_map, get_section,
+            (MAX_SESSION_USD_ENV, MAX_SESSION_USD_KEY, DEFAULT_MAX_SESSION_USD, False),
+            err,
+        )),
+        max_daily_usd=float(_resolve_cap(
+            env_map, get_section,
+            (MAX_DAILY_USD_ENV, MAX_DAILY_USD_KEY, DEFAULT_MAX_DAILY_USD, False),
+            err,
+        )),
+        max_session_runs=int(_resolve_cap(
+            env_map, get_section,
+            (MAX_SESSION_RUNS_ENV, MAX_SESSION_RUNS_KEY, DEFAULT_MAX_SESSION_RUNS, True),
+            err,
+        )),
+        max_daily_runs=int(_resolve_cap(
+            env_map, get_section,
+            (MAX_DAILY_RUNS_ENV, MAX_DAILY_RUNS_KEY, DEFAULT_MAX_DAILY_RUNS, True),
+            err,
+        )),
+    )
+
+
+def log_path_for(store_path: str) -> Path | None:
+    """Return the path to `core_gate_background.jsonl`, or None for `:memory:`."""
+    if store_path == ":memory:":
+        return None
+    return Path(store_path).parent / LOG_FILENAME
+
+
+def _parse_log_timestamp(raw: object) -> datetime | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        dt = datetime.fromisoformat(raw.strip())
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
+
+
+def _parse_log_cost(entry: dict[str, Any]) -> tuple[bool, float]:
+    """Return `(valid, cost_usd)` for a log entry."""
+    if "cost_usd" in entry:
+        raw_cost: object = entry["cost_usd"]
+    elif "total_cost_usd" in entry:
+        raw_cost = entry["total_cost_usd"]
+    else:
+        return True, 0.0
+    if raw_cost is None:
+        return True, 0.0
+    if isinstance(raw_cost, bool) or not isinstance(raw_cost, (int, float)):
+        return False, 0.0
+    val = float(raw_cost)
+    if not math.isfinite(val) or val < 0.0:
+        return False, 0.0
+    return True, val
+
+
+def _entry_is_run(entry: dict[str, Any], cost: float) -> tuple[bool, bool]:
+    """Return `(valid, counts_as_run)` for a parsed log entry."""
+    outcome: object = entry.get("outcome")
+    if outcome is not None and not isinstance(outcome, str):
+        return False, False
+    if outcome in _NON_RUN_OUTCOMES:
+        return True, False
+    if outcome == OUTCOME_STORE_ERROR:
+        return True, (cost > 0.0 or "seconds" in entry)
+    return True, True
+
+
+def _resolve_entry_session(
+    entry: dict[str, Any],
+    batch_sessions: Mapping[str, str] | None,
+) -> str | None:
+    raw_sid: object = entry.get("session_id")
+    if isinstance(raw_sid, str) and raw_sid:
+        return raw_sid
+    if batch_sessions is not None:
+        raw_bid: object = entry.get("batch_id")
+        if isinstance(raw_bid, str) and raw_bid:
+            return batch_sessions.get(raw_bid)
+    return None
+
+
+def _parse_log_line(
+    raw_line: bytes,
+    batch_sessions: Mapping[str, str] | None,
+) -> tuple[datetime, float, bool, str | None] | None:
+    """Parse one non-empty JSONL line; return None if malformed."""
+    try:
+        text = raw_line.decode("utf-8")
+        obj: object = json.loads(text)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(obj, dict):
+        return None
+    entry = cast(dict[str, Any], obj)
+    ts = _parse_log_timestamp(entry.get("ts"))
+    if ts is None:
+        return None
+    cost_ok, cost = _parse_log_cost(entry)
+    if not cost_ok:
+        return None
+    outcome_ok, is_run = _entry_is_run(entry, cost)
+    if not outcome_ok:
+        return None
+    return ts, cost, is_run, _resolve_entry_session(entry, batch_sessions)
+
+
+def summarize_spend(
+    store_path: str,
+    *,
+    session_id: str | None = None,
+    now: datetime | None = None,
+    batch_sessions: Mapping[str, str] | None = None,
+) -> CoreGateSpendSummary:
+    """Summarize daily and session spend from `core_gate_background.jsonl` (#1912)."""
+    ref = now.astimezone(UTC) if now is not None else datetime.now(UTC)
+    today_date = ref.date()
+    today_utc = today_date.isoformat()
+    path = log_path_for(store_path)
+    if path is None:
+        return CoreGateSpendSummary(
+            log_path=None, log_exists=False, log_readable=True, log_error=None,
+            malformed_lines=0, today_utc=today_utc, daily_usd=0.0, daily_runs=0,
+            session_id=session_id, session_usd=0.0, session_runs=0,
+        )
+    try:
+        raw_bytes = path.read_bytes()
+    except FileNotFoundError:
+        return CoreGateSpendSummary(
+            log_path=path, log_exists=False, log_readable=True, log_error=None,
+            malformed_lines=0, today_utc=today_utc, daily_usd=0.0, daily_runs=0,
+            session_id=session_id, session_usd=0.0, session_runs=0,
+        )
+    except OSError as exc:
+        return CoreGateSpendSummary(
+            log_path=path, log_exists=True, log_readable=False,
+            log_error=f"{type(exc).__name__}: {exc}",
+            malformed_lines=0, today_utc=today_utc, daily_usd=0.0, daily_runs=0,
+            session_id=session_id, session_usd=0.0, session_runs=0,
+        )
+
+    malformed = 0
+    daily_usd = 0.0
+    daily_runs = 0
+    session_totals: dict[str, tuple[float, int]] = {}
+    latest_sid: str | None = None
+    for raw_line in raw_bytes.splitlines():
+        if not raw_line.strip():
+            continue
+        parsed = _parse_log_line(raw_line, batch_sessions)
+        if parsed is None:
+            malformed += 1
+            continue
+        ts, cost, is_run, entry_sid = parsed
+        if ts.date() == today_date:
+            daily_usd += cost
+            if is_run:
+                daily_runs += 1
+        if entry_sid is not None:
+            prev_usd, prev_runs = session_totals.get(entry_sid, (0.0, 0))
+            session_totals[entry_sid] = (
+                prev_usd + cost,
+                prev_runs + (1 if is_run else 0),
+            )
+            latest_sid = entry_sid
+
+    sess_usd, sess_runs = session_totals.get(session_id, (0.0, 0)) if session_id else (0.0, 0)
+    lat_usd, lat_runs = session_totals.get(latest_sid, (0.0, 0)) if latest_sid else (0.0, 0)
+    return CoreGateSpendSummary(
+        log_path=path,
+        log_exists=True,
+        log_readable=True,
+        log_error=None,
+        malformed_lines=malformed,
+        today_utc=today_utc,
+        daily_usd=round(daily_usd, 6),
+        daily_runs=daily_runs,
+        session_id=session_id,
+        session_usd=round(sess_usd, 6),
+        session_runs=sess_runs,
+        latest_session_id=latest_sid,
+        latest_session_usd=round(lat_usd, 6),
+        latest_session_runs=lat_runs,
+    )
+
+
+def evaluate_spend_cap(
+    summary: CoreGateSpendSummary, caps: CoreGateSpendCaps,
+) -> CoreGateSpendDecision:
+    """Decide whether a new background run is allowed under `caps` (#1912)."""
+    if not summary.log_readable:
+        msg = f"cannot read {summary.log_path} ({summary.log_error})"
+        return CoreGateSpendDecision(False, "log_unreadable", msg, summary, caps)
+    if summary.malformed_lines > 0:
+        msg = (
+            f"{summary.malformed_lines} malformed record(s) in "
+            f"{summary.log_path}"
+        )
+        return CoreGateSpendDecision(False, "log_malformed", msg, summary, caps)
+    if summary.session_id is not None:
+        if summary.session_usd >= caps.max_session_usd - _COST_EPSILON:
+            msg = (
+                f"session spend cap reached (${summary.session_usd:.2f} >= "
+                f"${caps.max_session_usd:.2f})"
+            )
+            return CoreGateSpendDecision(False, "session_usd_cap", msg, summary, caps)
+        if summary.session_runs >= caps.max_session_runs:
+            msg = (
+                f"session run cap reached ({summary.session_runs} >= "
+                f"{caps.max_session_runs})"
+            )
+            return CoreGateSpendDecision(False, "session_runs_cap", msg, summary, caps)
+    if summary.daily_usd >= caps.max_daily_usd - _COST_EPSILON:
+        msg = (
+            f"daily spend cap reached (${summary.daily_usd:.2f} >= "
+            f"${caps.max_daily_usd:.2f})"
+        )
+        return CoreGateSpendDecision(False, "daily_usd_cap", msg, summary, caps)
+    if summary.daily_runs >= caps.max_daily_runs:
+        msg = (
+            f"daily run cap reached ({summary.daily_runs} >= "
+            f"{caps.max_daily_runs})"
+        )
+        return CoreGateSpendDecision(False, "daily_runs_cap", msg, summary, caps)
+    return CoreGateSpendDecision(True, None, None, summary, caps)
+
+
+def check_spend_cap(
+    store_path: str,
+    *,
+    session_id: str | None = None,
+    env: Mapping[str, str] | None = None,
+    start: Path | None = None,
+    stderr: IO[str] | None = None,
+    store: "MemoryStore | None" = None,
+) -> CoreGateSpendDecision:
+    """Read `core_gate_background.jsonl` + caps and decide if a run may start (#1912)."""
+    caps = load_spend_caps(env=env, start=start, stderr=stderr)
+    batch_sessions = store.core_gate_batch_sessions() if store is not None else None
+    summary = summarize_spend(
+        store_path, session_id=session_id, batch_sessions=batch_sessions,
+    )
+    return evaluate_spend_cap(summary, caps)
 
 
 def find_claude() -> str | None:
@@ -653,6 +1063,61 @@ def label_batch(
     return record
 
 
+def _prepare_batch_run(
+    store: "MemoryStore",
+    batch_id: str,
+    record: dict[str, object],
+    *,
+    env: dict[str, str] | None,
+) -> tuple[str, set[int], str] | None:
+    """Validate batch, check spend caps, and build prompt; fills `record` on skip."""
+    from aelfrice import core_gate  # noqa: PLC0415
+
+    try:
+        version = core_gate.current_classifier_version()
+    except core_gate.ClassifierUnavailable:
+        record["outcome"] = OUTCOME_STALE_VERSION
+        return None
+    batch = store.get_core_gate_batch(batch_id)
+    if batch is None:
+        record["outcome"] = OUTCOME_NO_BATCH
+        return None
+    if batch.session_id is not None:
+        record["session_id"] = batch.session_id
+    if batch.accepted_at is not None:
+        record["outcome"] = OUTCOME_NOT_OPEN
+        return None
+    if batch.classifier_version != version:
+        record["outcome"] = OUTCOME_STALE_VERSION
+        return None
+    snippets: list[tuple[int, str]] = []
+    for item in sorted(batch.items, key=lambda i: i.index):
+        belief = store.get_belief(item.belief_id)
+        if belief is None or belief.content_hash != item.content_hash:
+            # The label is cached under the hash, so the model must see
+            # the content that hash names.
+            record["outcome"] = OUTCOME_STALE_BELIEF
+            return None
+        snippets.append((item.index, belief.content))
+    decision = check_spend_cap(
+        store.db_path, session_id=batch.session_id, env=env, store=store,
+    )
+    if not decision.allowed:
+        record["outcome"] = (
+            OUTCOME_LOG_ERROR
+            if decision.reason in {"log_unreadable", "log_malformed"}
+            else OUTCOME_CAP_REACHED
+        )
+        if decision.reason is not None:
+            record["reason"] = decision.reason
+        return None
+    return (
+        core_gate.build_prompt(snippets),
+        {item.index for item in batch.items},
+        version,
+    )
+
+
 def _label_batch(
     store: "MemoryStore",
     batch_id: str,
@@ -666,31 +1131,10 @@ def _label_batch(
     from aelfrice import core_gate  # noqa: PLC0415
     from aelfrice.store import CoreGateAcceptRefused  # noqa: PLC0415
 
-    try:
-        version = core_gate.current_classifier_version()
-    except core_gate.ClassifierUnavailable:
-        record["outcome"] = OUTCOME_STALE_VERSION
+    prepared = _prepare_batch_run(store, batch_id, record, env=env)
+    if prepared is None:
         return
-    batch = store.get_core_gate_batch(batch_id)
-    if batch is None:
-        record["outcome"] = OUTCOME_NO_BATCH
-        return
-    if batch.accepted_at is not None:
-        record["outcome"] = OUTCOME_NOT_OPEN
-        return
-    if batch.classifier_version != version:
-        record["outcome"] = OUTCOME_STALE_VERSION
-        return
-    snippets: list[tuple[int, str]] = []
-    for item in sorted(batch.items, key=lambda i: i.index):
-        belief = store.get_belief(item.belief_id)
-        if belief is None or belief.content_hash != item.content_hash:
-            # The label is cached under the hash, so the model must see
-            # the content that hash names.
-            record["outcome"] = OUTCOME_STALE_BELIEF
-            return
-        snippets.append((item.index, belief.content))
-    prompt = core_gate.build_prompt(snippets)
+    prompt, item_indices, version = prepared
     runner = run if run is not None else run_bounded
     platform_kwargs: dict[str, Any] = {}
     if _is_win32():
@@ -730,16 +1174,14 @@ def _label_batch(
         record["outcome"] = OUTCOME_BAD_REPLY
         return
     try:
-        labels = core_gate.parse_labels(
-            result, {item.index for item in batch.items},
-        )
+        labels = core_gate.parse_labels(result, item_indices)
     except ValueError:
         record["outcome"] = OUTCOME_BAD_REPLY
         return
     try:
         store.accept_core_gate_batch(
             batch_id, labels, classifier_version=version,
-            accepted_at=datetime.now(timezone.utc).isoformat(),
+            accepted_at=datetime.now(UTC).isoformat(),
         )
     except CoreGateAcceptRefused:
         record["outcome"] = OUTCOME_REFUSED
@@ -803,23 +1245,39 @@ def spawn(batch_id: str, *, db_path: str, claude: str) -> bool:
     return True
 
 
-def report_spawn_failure(store_path: str, batch_id: str, stderr: IO[str]) -> None:
+def report_spawn_failure(
+    store_path: str,
+    batch_id: str,
+    stderr: IO[str],
+    *,
+    session_id: str | None = None,
+) -> None:
     """One line to the hook's stderr, and one log record, when `spawn` fails.
 
     The batch stays open, as it does after a failed run. The record is
     written first, and a stderr that can't be written to is ignored, so
     neither stops the other or raises into the hook.
     """
-    _append_log(store_path, {"batch_id": batch_id, "outcome": OUTCOME_SPAWN_FAILED})
-    try:
-        print(
-            f"aelfrice hook: could not start background core-gate labeling for "
-            f"batch {batch_id}; `aelf doctor core-gate --emit` batches its beliefs again",
-            file=stderr,
-        )
-    except (OSError, ValueError):
-        # A closed or broken stderr: the log record above is already written.
-        pass
+    record: dict[str, object] = {"batch_id": batch_id, "outcome": OUTCOME_SPAWN_FAILED}
+    if session_id is not None:
+        record["session_id"] = session_id
+    _append_log(store_path, record)
+    _warn(
+        f"aelfrice hook: could not start background core-gate labeling for "
+        f"batch {batch_id}; `aelf doctor core-gate --emit` batches its beliefs again",
+        stderr,
+    )
+
+
+def report_spend_cap_skip(
+    decision: CoreGateSpendDecision, stderr: IO[str],
+) -> None:
+    """Write one diagnostic line to `stderr` when a spend/run cap or log error blocks spawn."""
+    _warn(
+        f"aelfrice hook: skipping background core-gate labeling "
+        f"({decision.message}); `aelf doctor core-gate --emit` batches its beliefs later",
+        stderr,
+    )
 
 
 def main(argv: list[str] | None = None) -> int:

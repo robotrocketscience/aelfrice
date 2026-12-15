@@ -11861,6 +11861,19 @@ class MemoryStore:
         ).fetchone()
         return _row_to_core_gate_batch(row) if row is not None else None
 
+    def core_gate_batch_sessions(self) -> dict[str, str]:
+        """Return ``{batch_id: session_id}`` for batches with a session id."""
+        try:
+            rows = self._conn.execute(
+                "SELECT batch_id, session_id FROM core_gate_batches "
+                "WHERE session_id IS NOT NULL AND session_id != ''",
+            ).fetchall()
+        except sqlite3.OperationalError as exc:
+            if "no such table: core_gate_batches" in str(exc):
+                return {}
+            raise
+        return {str(r[0]): str(r[1]) for r in rows}
+
     def list_core_gate_session_candidates(
         self, session_id: str, classifier_version: str,
     ) -> list[Belief]:

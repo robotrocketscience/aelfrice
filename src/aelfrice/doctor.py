@@ -41,7 +41,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Final, Literal, TypeVar, cast
+from typing import IO, TYPE_CHECKING, Any, Callable, Final, Literal, TypeVar, cast
 
 from aelfrice import launcher
 from aelfrice import setup as _setup
@@ -53,6 +53,7 @@ from aelfrice.setup import (
 )
 
 if TYPE_CHECKING:
+    from aelfrice.core_gate_background import CoreGateSpendDecision
     from aelfrice.lock_gaps import LockGapReport
     from aelfrice.models import Belief, EdgeTypeDeclaration
     from aelfrice.store import MemoryStore
@@ -4113,6 +4114,84 @@ def format_core_gate_coverage(report: CoreGateCoverage) -> list[str]:
             "  unlabeled candidates follow today's rule; run "
             "`aelf doctor core-gate --emit` to batch them for the classifier."
         )
+    return lines
+
+
+def _format_usd(amount: float) -> str:
+    if round(amount, 2) == round(amount, 4):
+        return f"${amount:.2f}"
+    return f"${amount:.4f}"
+
+
+def core_gate_spend_status(
+    store: "MemoryStore",
+    *,
+    env: Mapping[str, str] | None = None,
+    start: Path | None = None,
+    stderr: IO[str] | None = None,
+    now: datetime | None = None,
+) -> "CoreGateSpendDecision":
+    """Read background core-gate spend/runs and evaluate configured caps (#1912)."""
+    from aelfrice.core_gate_background import (  # noqa: PLC0415
+        evaluate_spend_cap,
+        load_spend_caps,
+        summarize_spend,
+    )
+
+    caps = load_spend_caps(env=env, start=start, stderr=stderr)
+    summary = summarize_spend(
+        store.db_path, now=now, batch_sessions=store.core_gate_batch_sessions(),
+    )
+    return evaluate_spend_cap(summary, caps)
+
+
+def format_core_gate_spend(decision: "CoreGateSpendDecision") -> list[str]:
+    """Render background labeling spend and cap status for `aelf doctor core-gate`."""
+    s = decision.summary
+    c = decision.caps
+    log_name = s.log_path.name if s.log_path is not None else "core_gate_background.jsonl"
+    if not s.log_readable:
+        return [
+            f"  background labeling spend: unavailable (cannot read {log_name}: {s.log_error})",
+            (
+                f"  background labeling caps: session {_format_usd(c.max_session_usd)} / "
+                f"{c.max_session_runs} runs, daily {_format_usd(c.max_daily_usd)} / "
+                f"{c.max_daily_runs} runs (spawns paused)"
+            ),
+        ]
+    lines = [
+        (
+            f"  background labeling today ({s.today_utc} UTC): "
+            f"{_format_usd(s.daily_usd)} / {_format_usd(c.max_daily_usd)} "
+            f"({s.daily_runs} / {c.max_daily_runs} runs)"
+        ),
+    ]
+    if s.latest_session_id is not None:
+        lines.append(
+            f"  background labeling latest session ({s.latest_session_id}): "
+            f"{_format_usd(s.latest_session_usd)} / {_format_usd(c.max_session_usd)} "
+            f"({s.latest_session_runs} / {c.max_session_runs} runs)"
+        )
+    else:
+        lines.append(
+            f"  background labeling session cap: "
+            f"{_format_usd(c.max_session_usd)} / {c.max_session_runs} runs "
+            "(no runs logged)"
+        )
+    if s.malformed_lines > 0:
+        lines.append(
+            f"  background labeling log warning: {s.malformed_lines} malformed "
+            f"line(s) in {log_name}; spawns paused"
+        )
+    elif s.daily_usd >= c.max_daily_usd - 1e-9 or s.daily_runs >= c.max_daily_runs:
+        lines.append(
+            "  background labeling status: daily cap reached; spawns paused until next UTC day"
+        )
+    elif s.latest_session_id is not None and (
+        s.latest_session_usd >= c.max_session_usd - 1e-9
+        or s.latest_session_runs >= c.max_session_runs
+    ):
+        lines.append("  background labeling status: latest session cap reached")
     return lines
 
 

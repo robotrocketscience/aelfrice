@@ -89,7 +89,7 @@ This document is the reference for power users. Reach for it when your project h
   A 70-day-old belief that retrieval returned yesterday under a suppressed block reads `70d cold`, not `1d cold`. With the block off permanently, the checkpoint therefore opens with exactly the beliefs that retrieval still finds, and the remove box is one keystroke away. Confirm each entry before you tick it, or leave the block on.
 
   Flipping the switch *in the middle of a session* has one more consequence. `is_session_first_prompt` runs before aelfrice resolves the switch, so a suppressed fire consumes the session's first-prompt slot. That is deliberate, because `aelf scope-out` resolves against the `session_id` key of the same file. Flipping back to on part-way through a session therefore does not restore the #578 session-start sub-block for that session; start a new session to get it.
-- `[core_gate]` (#1638) — how the core admission gate labels the session's new core candidates. `background` (default `true`, #1741) labels them in a detached run of your `claude` CLI on its smallest model, with nothing added to your conversation; set it to `false`, or export `AELFRICE_CORE_GATE_BACKGROUND=0`, to turn it off. `session_end` (default `false`, #1740) lets the Stop hook ask the agent to label the session's new core candidates once they're ingested, at most once per transcript ingest. Each batch adds a turn to your conversation. To turn the batch on, set it to `true` or export `AELFRICE_CORE_GATE_SESSION_END=1`. See [`[core_gate]`](#core_gate-1638) below.
+- `[core_gate]` (#1638) — how the core admission gate labels the session's new core candidates. `background` (default `true`, #1741) labels them in a detached run of your `claude` CLI on its smallest model, with nothing added to your conversation; set it to `false`, or export `AELFRICE_CORE_GATE_BACKGROUND=0`, to turn it off. `max_session_usd` (default `0.50`), `max_daily_usd` (default `2.00`), `max_session_runs` (default `10`), and `max_daily_runs` (default `50`) cap background labeling spend and runs per session and per UTC day from `core_gate_background.jsonl` (#1912). `session_end` (default `false`, #1740) lets the Stop hook ask the agent to label the session's new core candidates once they're ingested, at most once per transcript ingest. Each batch adds a turn to your conversation. To turn the batch on, set it to `true` or export `AELFRICE_CORE_GATE_SESSION_END=1`. See [`[core_gate]`](#core_gate-1638) below.
 - `[store]` (#1796): the store for the folder that holds the file. `path` names a directory or `git:<name>`. Without it, every folder in a git repository shares the repository's store. See [`[store]`](#store-1796) below.
 - `[user_prompt_submit_hook]` (v3.0+) — the UPS hook's keys. `collapse_duplicate_hashes` (default `false`) collapses exact duplicate belief contents before formatting. `prompt_shape_gate_enabled` (default `true`) controls the short-circuits for a trivial prompt and for a system envelope, which run before BM25 retrieval (#674). `conversation_aware_query_enabled` (default `true`, v3.x #909) folds a small window of recent dialog turns into the retrieval query, so a follow-up that uses a paraphrase, a pronoun, or a numeric reference still surfaces the thread that carries the answer. Two keys tune this behavior: `conversation_aware_turn_window` (default `4`) and `conversation_aware_prompt_weight` (integer `1`–`8`, default `3`). At the shipped `bm25_k3 = 0.0`, L1 BM25F ignores query term repetition (raising `bm25_k3` or `AELFRICE_BM25_K3` activates L1 TF weighting), **but** on the hook path `conversation_aware_prompt_weight` still changes the retrieved set by changing how many slots of L2.5's 16-entity cap (`DEFAULT_QUERY_ENTITY_CAP = 16`, extracted without deduplication in pattern-bank order) are filled by repeated prompt entities before recent-turn and lower-priority entities are reached (and when `bfs_enabled = true`, by pushing token count past the 80-token expansion gate). `kind_compression` (default `true`, #2038) keeps decisions and preferences whole while shrinking looser kinds to their first sentence and belief ID so more memories fit within the hook's 1,500-token pack limit (`DEFAULT_HOOK_TOKEN_BUDGET`).
 
@@ -539,6 +539,15 @@ enabled = true
 # AELFRICE_CORE_GATE_BACKGROUND env var overrides this key in both
 # directions.
 background = true
+# #1912. Per-session and per-UTC-day caps on background labeling spend (USD)
+# and run count, read from core_gate_background.jsonl before each spawn.
+# Overridden by AELFRICE_CORE_GATE_MAX_SESSION_USD,
+# AELFRICE_CORE_GATE_MAX_DAILY_USD, AELFRICE_CORE_GATE_MAX_SESSION_RUNS,
+# and AELFRICE_CORE_GATE_MAX_DAILY_RUNS.
+max_session_usd = 0.50
+max_daily_usd = 2.00
+max_session_runs = 10
+max_daily_runs = 50
 # #1638, #1740. Default `false`. When true and a Stop finds core candidates that this
 # session created and that have no content label and no open batch, the
 # Stop hook records one classifier batch and continues the conversation
@@ -1650,13 +1659,29 @@ Boolean, default `true` (#1741). Precedence (the first decisive tier applies): e
 
 The detached process runs `claude -p` on its smallest model with your `claude` login. aelfrice passes it only what a CLI needs to start: `PATH`, your home folder, user, and shell, the locale and time zone, the temporary folder, the terminal, and `CLAUDE_CONFIG_DIR`. So nothing else you export reaches the run: no API key or token, because in `-p` mode a set key always wins over the login and would be billed, and no cloud credential, provider switch, endpoint, proxy, or model override. Locale variables pass by name, so `LC_ALL` does and `LC_SECRET_TOKEN` doesn't. `NODE_EXTRA_CA_CERTS` and `SSL_CERT_FILE` don't pass, so if your network needs a custom certificate authority, background runs can't reach the model. It also loads none of your user, project, or local `claude` settings, so an `apiKeyHelper`, a key in a settings `env` block, or any other variable that block sets doesn't reach the run. The variables that identify the `claude` session the hook ran in, such as its session ID, effort, and messaging channel, don't pass either, so the run is a separate session. When the hook's session ran from a terminal, the run is labeled the headless `sdk-cli`; a desktop or IDE label is kept, because `claude` also uses it to choose how to sign in. If your only login is an API key or another environment variable, or you reach the model only through a proxy or a cloud provider set in your environment or settings, every background run fails with nothing spent, and each failed batch stays open until you run `aelf doctor core-gate --emit`; set `background = false` to stop the runs. The run has no tools, no MCP servers, no skills, no CLAUDE.md or auto memory, and no hooks. Managed settings that your organization deploys still apply, including their hooks and credentials. Each run is capped at $0.10 with `--max-budget-usd`; a 50-belief batch measured about $0.04, or about $0.0008 per belief. The belief text in the batch goes to the model, as it does when your agent labels a batch.
 
-The process writes one line per run to `core_gate_background.jsonl` beside the store, with the batch ID, the outcome, the time taken, and the cost, but no belief text. A run that fails leaves its batch open; `aelf doctor core-gate --emit` batches those beliefs again. If the process can't be started at all, the Stop hook also writes one line to stderr.
+The process writes one line per run to `core_gate_background.jsonl` beside the store, with the batch ID, the session ID, the outcome, the time taken, and the cost, but no belief text. Before each spawn (and before running `claude -p` in the child), aelfrice sums prior spend and runs from that log and skips spawning if any per-session or per-UTC-day cap is reached, or if the existing log is unreadable or contains malformed lines (#1912). A run that fails or is skipped by a cap leaves its batch open or its candidates unclaimed; `aelf doctor core-gate` reports spend so far and configured caps, and `aelf doctor core-gate --emit` batches unlabeled beliefs again. If the process can't be started at all or is skipped by a cap, the Stop hook also writes one line to stderr.
 
 The setting that turns hooks off reaches `claude` as a file (#1761): each run writes `{"disableAllHooks": true}`, and nothing else, to a new `aelfrice-core-gate-*.json` file in your temporary folder, readable only by you on macOS and Linux, and removes it when the run returns, times out, or fails to start. A run times out after five minutes. On macOS and Linux, aelfrice then ends the process group it started `claude` in, which holds a wrapper script's children too. It also ends that group when the run exits, so a `claude` that a wrapper started in the background doesn't outlive it, and when the background process gets SIGTERM, SIGHUP, SIGINT, SIGQUIT, or another signal whose default would end it. SIGKILL, SIGSTOP, and a fault signal such as SIGSEGV or SIGABRT leave the run going, and so does a child that starts its own group. On Windows, aelfrice ends `claude` and every process it started with `taskkill /T`, so the `node` process behind an npm `claude.cmd` doesn't keep running, and it stops waiting for the run at most 20 seconds later. A process that is killed before then leaves that file behind.
 
 Background labeling doesn't run in a headless session (#1634), on the Codex host, or when `claude` isn't on your `PATH`. Since #1761 it also runs on Windows, with `claude` from the native installer or from npm, and the process starts in a console that has no window. On Windows, aelfrice looks for `claude` only in the folders on your `PATH`, and not in the current folder, which Windows otherwise searches first, unless that folder is on your `PATH`. It tries each extension in `PATHEXT` in order and uses the first one it finds in any `PATH` folder. A `claude` in the current folder never runs, but it hides the `PATH` `claude` with the same extension. aelfrice then uses a `PATH` `claude` with a later extension, which can differ from the one your shell runs. If there is none, background labeling doesn't run. The variable and the key apply from the next Stop.
 
 The reply goes through the same strict check as `aelf core-gate accept`, which since #1741 also accepts a reply wrapped in one Markdown code fence. That changed the classifier version, so labels made under 5.1.x no longer apply: those beliefs count as unlabeled, and a belief that was labeled C returns to core. Background labeling labels only each session's new beliefs, so to label the older ones again, run `aelf doctor core-gate --emit`.
+
+### `max_session_usd`
+
+Non-negative finite number, default `0.50` (#1912). Precedence: environment variable `AELFRICE_CORE_GATE_MAX_SESSION_USD` > TOML `[core_gate] max_session_usd` > default `0.50`. Caps cumulative background labeling spend (`cost_usd`) for a single session; `0` blocks all background spawns.
+
+### `max_daily_usd`
+
+Non-negative finite number, default `2.00` (#1912). Precedence: environment variable `AELFRICE_CORE_GATE_MAX_DAILY_USD` > TOML `[core_gate] max_daily_usd` > default `2.00`. Caps cumulative background labeling spend (`cost_usd`) for the current UTC calendar day across all sessions; `0` blocks all background spawns.
+
+### `max_session_runs`
+
+Non-negative integer, default `10` (#1912). Precedence: environment variable `AELFRICE_CORE_GATE_MAX_SESSION_RUNS` > TOML `[core_gate] max_session_runs` > default `10`. Caps the number of background `claude -p` runs for a single session; `0` blocks all background spawns.
+
+### `max_daily_runs`
+
+Non-negative integer, default `50` (#1912). Precedence: environment variable `AELFRICE_CORE_GATE_MAX_DAILY_RUNS` > TOML `[core_gate] max_daily_runs` > default `50`. Caps the number of background `claude -p` runs for the current UTC calendar day across all sessions; `0` blocks all background spawns.
 
 ### `session_end`
 
@@ -2075,6 +2100,10 @@ Every `AELFRICE_*`, `AELF_*`, and related environment variable read by `src/aelf
 | `AELFRICE_SESSIONSTART_RECAP_THRESHOLD` | `3` | Positive int minimum belief-write count to emit the SessionStart recap line. |
 | `AELF_NO_SIDECAR_WARM` | `false` | Truthy suppresses background BM25F sidecar warm process at `SessionStart`. |
 | `AELFRICE_CORE_GATE_BACKGROUND` | `true` | Overrides `[core_gate] background`. |
+| `AELFRICE_CORE_GATE_MAX_SESSION_USD` | `0.50` | Overrides `[core_gate] max_session_usd` (`#1912`). |
+| `AELFRICE_CORE_GATE_MAX_DAILY_USD` | `2.00` | Overrides `[core_gate] max_daily_usd` (`#1912`). |
+| `AELFRICE_CORE_GATE_MAX_SESSION_RUNS` | `10` | Overrides `[core_gate] max_session_runs` (`#1912`). |
+| `AELFRICE_CORE_GATE_MAX_DAILY_RUNS` | `50` | Overrides `[core_gate] max_daily_runs` (`#1912`). |
 | `AELFRICE_CORE_GATE_SESSION_END` | `false` | Overrides `[core_gate] session_end`. |
 | `AELF_AUTOLOCK_CORRECTIONS` | `false` | Truthy auto-locks Stop-hook correction candidates instead of prompting. |
 | `AELFRICE_INGEST_STOP_FLUSH_TURNS` | `12` | New turn lines before Stop spawns background `aelf ingest-transcript` (`0` disables). |
