@@ -764,6 +764,7 @@ class Case:
             "AELFRICE_TRANSCRIPTS_DIR": str(self.tx),
             "CODEX_HOME": str(self.home / ".codex"),
             "CLAUDE_CONFIG_DIR": str(self.home / ".claude"),
+            "ANTIGRAVITY_HOME": str(self.home / ".gemini" / "config"),
             "UV_TOOL_DIR": str(self.dir / "uvtool"),
             "UV_TOOL_BIN_DIR": str(self.dir / "uvbin"),
             "XDG_DATA_HOME": str(self.dir / "xdg" / "data"),
@@ -796,6 +797,7 @@ class Case:
             "AELFRICE_TRANSCRIPTS_DIR",
             "TMPDIR",
             "CODEX_HOME",
+            "ANTIGRAVITY_HOME",
         ):
             if k in e:
                 assert os.path.isabs(e[k]) and e[k].startswith(str(self.run.root)), (

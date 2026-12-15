@@ -631,6 +631,7 @@ def test_antigravity_preinvocation_preserves_search_first_retry_key_and_prohibit
     _ = ag_sandbox
     db = tmp_path / "memory.db"
     monkeypatch.setenv("AELFRICE_DB", str(db))
+    monkeypatch.setenv("AELFRICE_TRANSCRIPTS_DIR", str(tmp_path / "transcripts"))
     st = MemoryStore(str(db))
     _seed_row(st, "SF_ALPHA01", "alpha_ledger uses token bucket rate limiting in gateway.")
     _seed_row(st, "SF_BETA002", "beta_cache uses TTL eviction every thirty seconds.")
@@ -674,14 +675,33 @@ def test_antigravity_preinvocation_preserves_search_first_retry_key_and_prohibit
         ) == 0
         return json.loads(out.getvalue())
 
+    import sqlite3
+
+    def _audit_count() -> int:
+        audit_path = hook._audit_path_for_db(db)
+        return len(hook.read_hook_audit(audit_path)) if audit_path.exists() else 0
+
+    def _inj_count() -> int:
+        with sqlite3.connect(str(db)) as conn:
+            return int(conn.execute("SELECT COUNT(*) FROM injection_events").fetchone()[0])
+
     # 1. Initial user prompt PreInvocation (unrelated topic) -> search_first blocks grep_search once.
-    _fire_preinvocation("Inspect repository layout overview", inv=0)
+    first_pre = _fire_preinvocation("Inspect repository layout overview", inv=0)
+    assert "<aelfrice-memory>" in json.dumps(first_pre)
+    audit_after_p1 = _audit_count()
+    inj_after_p1 = _inj_count()
+    assert audit_after_p1 == 1
+    assert inj_after_p1 >= 1
     first_grep = _fire_pretool("grep_search", {"Query": "alpha_ledger"})
     assert first_grep["decision"] == "deny"
     assert "alpha_ledger uses token bucket rate limiting" in str(first_grep["reason"])
 
-    # 2. Same-prompt PreInvocation fires before the model retries grep_search -> retry passes!
-    _fire_preinvocation("Inspect repository layout overview", inv=1)
+    # 2. Same-prompt PreInvocation fires before the model retries grep_search -> retry passes,
+    #    and the continuation PreInvocation itself emits {} with zero extra audit/exposure rows (#2189)!
+    cont1 = _fire_preinvocation("Inspect repository layout overview", inv=1)
+    assert cont1 == {}
+    assert _audit_count() == audit_after_p1
+    assert _inj_count() == inj_after_p1
     retry_grep = _fire_pretool("grep_search", {"Query": "alpha_ledger"})
     assert retry_grep["decision"] == "allow"
 
@@ -689,12 +709,15 @@ def test_antigravity_preinvocation_preserves_search_first_retry_key_and_prohibit
     first_web = _fire_pretool("search_web", {"Query": "beta_cache"})
     assert first_web["decision"] == "deny"
     assert "beta_cache uses TTL eviction" in str(first_web["reason"])
-    _fire_preinvocation("Inspect repository layout overview", inv=None)
+    cont_none = _fire_preinvocation("Inspect repository layout overview", inv=None)
+    assert cont_none == {}
+    assert _audit_count() == audit_after_p1
+    assert _inj_count() == inj_after_p1
     retry_web = _fire_pretool("search_web", {"Query": "beta_cache"})
     assert retry_web["decision"] == "allow"
 
     # 4. #2041 prohibitive lock ALWAYS blocks on every retry, even across PreInvocation,
-    # and same-prompt PreInvocation does not reset the per-turn Bash fire count.
+    #    and same-prompt PreInvocation does not reset the per-turn Bash fire count.
     from aelfrice.session_ring import (
         read_bash_fire_state,
         read_search_first_state,
@@ -712,7 +735,10 @@ def test_antigravity_preinvocation_preserves_search_first_retry_key_and_prohibit
     )
     assert lock_try1["decision"] == "deny"
     assert "billing ledger schema" in str(lock_try1["reason"])
-    _fire_preinvocation("Inspect repository layout overview", inv=2)
+    cont2 = _fire_preinvocation("Inspect repository layout overview", inv=2)
+    assert cont2 == {}
+    assert _audit_count() == audit_after_p1
+    assert _inj_count() == inj_after_p1
     assert read_bash_fire_state("ag-retry-sess")["fires"] == 1
     lock_try2 = _fire_pretool(
         "write_to_file",
@@ -726,7 +752,9 @@ def test_antigravity_preinvocation_preserves_search_first_retry_key_and_prohibit
     _seed_row(st2, "SF_ALPHA02", "alpha_ledger v2 supports sliding window rate limiting.")
     st2.close()
 
-    _fire_preinvocation("Switch to another task entirely", inv=0)
+    second_pre = _fire_preinvocation("Switch to another task entirely", inv=0)
+    assert "<aelfrice-memory>" in json.dumps(second_pre)
+    assert _audit_count() == audit_after_p1 + 1
     sf_after_reset = read_search_first_state("ag-retry-sess")
     assert sf_after_reset["retry_keys"] == set()
     # SF_ALPHA01 and SF_BETA002 were cleared on the new prompt; only LOCK_2041
@@ -745,6 +773,7 @@ def test_antigravity_search_web_invoke_subagent_and_transcript_logger_parity(
     _ = ag_sandbox
     db = tmp_path / "memory.db"
     monkeypatch.setenv("AELFRICE_DB", str(db))
+    monkeypatch.setenv("AELFRICE_TRANSCRIPTS_DIR", str(tmp_path / "transcripts"))
     st = MemoryStore(str(db))
     _seed_row(st, "LOCK_SUB01", "LOCKED_RULE: always migrate schema safely.", locked=True)
     _seed_row(
@@ -843,7 +872,10 @@ def test_antigravity_search_web_invoke_subagent_and_transcript_logger_parity(
     assert json.loads(auto_out.getvalue()) == {"decision": "allow"}
 
     # Transcript logger --host antigravity works on PreInvocation and Stop with {}\n stdout
+    tdir = tmp_path / "transcripts"
+    monkeypatch.setenv("AELFRICE_TRANSCRIPTS_DIR", str(tdir))
     tl_pre_out = io.StringIO()
+    tl_pre_err = io.StringIO()
     assert transcript_logger.main(
         argv=["--host", "antigravity"],
         stdin=io.StringIO(json.dumps({
@@ -852,11 +884,13 @@ def test_antigravity_search_web_invoke_subagent_and_transcript_logger_parity(
             "lastUserInput": "Check Antigravity turn logging.",
         })),
         stdout=tl_pre_out,
-        stderr=io.StringIO(),
+        stderr=tl_pre_err,
     ) == 0
     assert json.loads(tl_pre_out.getvalue()) == {}
+    assert tl_pre_err.getvalue() == ""
 
     tl_stop_out = io.StringIO()
+    tl_stop_err = io.StringIO()
     assert transcript_logger.main(
         argv=["--host", "antigravity"],
         stdin=io.StringIO(json.dumps({
@@ -864,9 +898,17 @@ def test_antigravity_search_web_invoke_subagent_and_transcript_logger_parity(
             "hookEventName": "Stop",
         })),
         stdout=tl_stop_out,
-        stderr=io.StringIO(),
+        stderr=tl_stop_err,
     ) == 0
     assert json.loads(tl_stop_out.getvalue()) == {}
+    assert tl_stop_err.getvalue() == ""
+    turns_lines = [
+        json.loads(line)
+        for line in (tdir / transcript_logger.TURNS_FILENAME).read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert [r["role"] for r in turns_lines] == ["user", "assistant"]
+    assert turns_lines[0]["text"] == "Check Antigravity turn logging."
 
     # Doctor detects missing invoke_subagent / transcript-logger handlers when stripped
     hooks_file = ag_sandbox / ".gemini" / "config" / "hooks.json"

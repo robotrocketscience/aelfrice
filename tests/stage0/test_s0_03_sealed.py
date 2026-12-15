@@ -22,6 +22,9 @@ pytestmark = pytest.mark.timeout(900)
 HOOKS = [f"H{i:02d}" for i in range(1, 12)]
 CODEX_ON = ["H01", "H02", "H03", "H04", "H07", "H08", "H11"]
 CLAUDE_ONLY = ["H06", "H09", "H10", "H05"]
+ANTIGRAVITY_ON = ["H01", "H02", "H03", "H04", "H06", "H07", "H10"]
+ANTIGRAVITY_CLAUDE_ONLY_OFF = ["H05", "H09"]
+ANTIGRAVITY_NOT_REG = ["H08", "H11"]
 
 
 def _sealed_case(run: s.RunFolder, name: str, *, git: bool = True) -> s.Case:
@@ -116,6 +119,41 @@ def test_s0_03_sealed_setup_codex_host(run: s.RunFolder) -> None:
     for h in CODEX_ON:
         assert after[h].endswith("not registered"), (
             f"{h} after codex unsetup: {after[h]!r}"
+        )
+
+
+@pytest.mark.stage0_case("S0-03")
+def test_s0_03_sealed_setup_antigravity_host(run: s.RunFolder) -> None:
+    c = _sealed_case(run, "s0_03ag")
+    (c.home / ".gemini" / "config").mkdir(parents=True, exist_ok=True)
+    _setup(c, "--host", "antigravity")
+    hooks_json = c.home / ".gemini" / "config" / "hooks.json"
+    s.setup_ok(hooks_json.exists(), "antigravity hooks.json written")
+    skill_md = c.home / ".gemini" / "config" / "skills" / "aelf-status" / "SKILL.md"
+    s.setup_ok(skill_md.exists(), "antigravity aelf-status SKILL.md written")
+    opt = json.loads((c.home / ".aelfrice" / "opt-out-hooks.json").read_text())
+    s.setup_ok(
+        "claude" in opt.get("opt_out_hosts", []), f"claude in opt_out_hosts: {opt}"
+    )
+    states = _states(c)
+    for h in ANTIGRAVITY_ON:
+        assert states[h] == "set on, registered", (
+            f"{h} after antigravity setup: {states[h]!r}"
+        )
+    for h in ANTIGRAVITY_CLAUDE_ONLY_OFF:
+        assert states[h] == "set off, not registered", (
+            f"{h} after antigravity setup: {states[h]!r}"
+        )
+    for h in ANTIGRAVITY_NOT_REG:
+        assert states[h].endswith("not registered"), (
+            f"{h} after antigravity setup: {states[h]!r}"
+        )
+    r = c.aelf("unsetup", "--host", "antigravity")
+    s.setup_ok(r.returncode == 0, f"unsetup --host antigravity: {r.stderr[-300:]}")
+    after = _states(c)
+    for h in ANTIGRAVITY_ON:
+        assert after[h].endswith("not registered"), (
+            f"{h} after antigravity unsetup: {after[h]!r}"
         )
 
 
