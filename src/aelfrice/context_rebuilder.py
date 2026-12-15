@@ -74,6 +74,7 @@ import json
 import sys
 from pathlib import Path
 from collections.abc import Callable, Collection, Sequence
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final, IO, cast
 
 from aelfrice.hook_payload import lock_overflow_line
@@ -250,7 +251,259 @@ def rebuild(
     )
 
 
-def rebuild_v14(
+@dataclass
+class _RebuildPackState:
+    """Mutable packing state and counters shared across `rebuild_v14` tiers."""
+
+    token_budget: int
+    compress_on: bool
+    rendered_line_budget: bool
+    clamped_room: int | None
+    outside_chars: int
+    out: list[Belief]
+    omitted_lock_ids: list[str]
+    seen_hashes: set[str]
+    hash_to_packed_id: dict[str, str]
+    log_candidates: list[dict[str, object]]
+    used: int = 0
+    used_chars: int = 0
+    n_dropped_by_dedup: int = 0
+    n_dropped_by_budget: int = 0
+    n_dropped_by_floor: int = 0
+    locks_overflowed: bool = False
+
+    def fits_room(
+        self,
+        next_belief_chars: int,
+        omitted: Sequence[str] = (),
+    ) -> bool:
+        if self.clamped_room is None:
+            return True
+        return (
+            _projected_block_chars(
+                self.outside_chars,
+                self.used_chars + next_belief_chars,
+                self.token_budget,
+                omitted_lock_ids=omitted,
+            )
+            <= self.clamped_room
+        )
+
+
+def _all_locks_fit_room(
+    state: _RebuildPackState,
+    candidate_locks: list[Belief],
+) -> bool:
+    if state.clamped_room is None or not candidate_locks:
+        return True
+    total_lock_tokens = sum(
+        _estimate_belief_tokens(
+            b,
+            compress_on=state.compress_on,
+            rendered_line=state.rendered_line_budget,
+            session_scoped=False,
+        )
+        for b in candidate_locks
+    )
+    total_lock_chars = sum(
+        len(_format_belief_line(b, session_scoped=False)) + 1
+        for b in candidate_locks
+    )
+    return (
+        total_lock_tokens <= state.token_budget
+        and _projected_block_chars(
+            state.outside_chars,
+            total_lock_chars,
+            state.token_budget,
+        )
+        <= state.clamped_room
+    )
+
+
+def _pack_candidate_locks(
+    state: _RebuildPackState,
+    candidate_locks: list[Belief],
+    *,
+    bound_locks: bool,
+) -> None:
+    """Pack L0 locks into `state`, enforcing `bound_locks` when enabled."""
+    all_locks_fit = (
+        _all_locks_fit_room(state, candidate_locks) if bound_locks else True
+    )
+    for idx, b in enumerate(candidate_locks):
+        cost = _estimate_belief_tokens(
+            b,
+            compress_on=state.compress_on,
+            rendered_line=state.rendered_line_budget,
+            session_scoped=False,
+        )
+        line_chars = (
+            len(_format_belief_line(b, session_scoped=False)) + 1
+            if state.clamped_room is not None
+            else 0
+        )
+        over_room = False
+        if bound_locks:
+            if state.locks_overflowed or state.used + cost > state.token_budget:
+                over_room = True
+            elif state.clamped_room is not None and not all_locks_fit:
+                projected_omitted = [c.id for c in candidate_locks[idx + 1 :]]
+                over_room = not projected_omitted or not state.fits_room(
+                    line_chars, omitted=projected_omitted,
+                )
+        if over_room:
+            state.locks_overflowed = True
+            state.omitted_lock_ids.append(b.id)
+            state.n_dropped_by_budget += 1
+            state.log_candidates.append(
+                {
+                    "belief_id": b.id,
+                    "rank": len(state.log_candidates) + 1,
+                    "scores": _empty_scores(),
+                    "lock_level": _belief_lock_level_for_log(b),
+                    "decision": "dropped",
+                    "reason": "budget_exceeded",
+                }
+            )
+            continue
+        state.out.append(b)
+        state.used += cost
+        state.used_chars += line_chars
+        state.seen_hashes.add(b.content_hash)
+        state.hash_to_packed_id[b.content_hash] = b.id
+        state.log_candidates.append(
+            {
+                "belief_id": b.id,
+                "rank": len(state.log_candidates) + 1,
+                "scores": _empty_scores(),
+                "lock_level": _belief_lock_level_for_log(b),
+                "decision": "packed",
+                "reason": None,
+            }
+        )
+
+
+def _pack_scored_tier(
+    state: _RebuildPackState,
+    candidates: list[Belief],
+    bm25_lookup: dict[str, float],
+    *,
+    session_scoped: bool,
+    floor: float,
+    floor_label: str,
+    skip_ids: set[str] | None = None,
+) -> None:
+    """Pack session-scoped or L1/L2.5 candidates against dedup, floor, and budget."""
+    budget_exceeded = state.locks_overflowed
+    for b in candidates:
+        if skip_ids is not None and b.id in skip_ids:
+            continue
+        bm25_raw = bm25_lookup.get(b.id)
+        composite = floor_composite_score(bm25_raw, b.alpha, b.beta)
+        decision: str
+        reason: str | None
+        if b.content_hash in state.seen_hashes:
+            decision = "dropped"
+            reason = (
+                f"content_hash_collision_with:{state.hash_to_packed_id[b.content_hash]}"
+            )
+            state.n_dropped_by_dedup += 1
+        elif composite < floor:
+            decision = "dropped"
+            reason = f"{floor_label}:{composite:.4f}<{floor:.4f}"
+            state.n_dropped_by_floor += 1
+        elif budget_exceeded:
+            decision = "dropped"
+            reason = "budget_exceeded"
+            state.n_dropped_by_budget += 1
+        else:
+            cost = _estimate_belief_tokens(
+                b,
+                compress_on=state.compress_on,
+                rendered_line=state.rendered_line_budget,
+                session_scoped=session_scoped,
+            )
+            line_chars = (
+                len(_format_belief_line(b, session_scoped=session_scoped)) + 1
+                if state.clamped_room is not None
+                else 0
+            )
+            if (
+                state.used + cost > state.token_budget
+                or not state.fits_room(line_chars)
+            ):
+                budget_exceeded = True
+                decision = "dropped"
+                reason = "budget_exceeded"
+                state.n_dropped_by_budget += 1
+            else:
+                state.out.append(b)
+                state.used += cost
+                state.used_chars += line_chars
+                state.seen_hashes.add(b.content_hash)
+                state.hash_to_packed_id[b.content_hash] = b.id
+                decision = "packed"
+                reason = None
+        state.log_candidates.append(
+            {
+                "belief_id": b.id,
+                "rank": len(state.log_candidates) + 1,
+                "scores": {
+                    "bm25": bm25_raw,
+                    "posterior_mean": posterior_mean(b.alpha, b.beta),
+                    "reranker": None,
+                    "final": composite,
+                },
+                "lock_level": _belief_lock_level_for_log(b),
+                "decision": decision,
+                "reason": reason,
+            }
+        )
+
+
+def _maybe_append_rebuild_log(
+    state: _RebuildPackState,
+    recent_turns: list[RecentTurn],
+    *,
+    rebuild_log_enabled: bool,
+    rebuild_log_path: Path | None,
+    session_id_for_log: str | None,
+    query: str,
+    has_working_state: bool,
+) -> None:
+    if not (
+        rebuild_log_enabled
+        and not _rebuild_log_disabled_via_env()
+        and rebuild_log_path is not None
+        and (state.log_candidates or has_working_state)
+    ):
+        return
+    n_packed = sum(
+        1 for c in state.log_candidates if c["decision"] == "packed"
+    )
+    total_chars_packed = sum(len(b.content) for b in state.out)
+    pack_summary: dict[str, int] = {
+        "n_candidates": len(state.log_candidates),
+        "n_packed": n_packed,
+        "n_dropped_by_floor": state.n_dropped_by_floor,
+        "n_dropped_by_dedup": state.n_dropped_by_dedup,
+        "n_dropped_by_budget": state.n_dropped_by_budget,
+        "total_chars_packed": total_chars_packed,
+    }
+    record = _build_rebuild_log_record(
+        recent_turns=recent_turns,
+        session_id=session_id_for_log,
+        candidates=state.log_candidates,
+        pack_summary=pack_summary,
+        # The post-transform string handed to retrieve() above, not a
+        # re-derivation (#1405).
+        scored_query=query,
+        working_state_built=has_working_state,
+    )
+    _append_rebuild_log_record(rebuild_log_path, record)
+
+
+def rebuild_v14(  # noqa: PLR0913 -- public rebuilder API; callers pass keyword arguments
     recent_turns: list[RecentTurn],
     store: MemoryStore,
     *,
@@ -395,13 +648,6 @@ def rebuild_v14(
         candidate_ids=[b.id for b in (*session_hits, *non_locked_hits)],
     )
 
-    def _score_for(b: Belief) -> tuple[float, float | None]:
-        bm25_raw = bm25_lookup.get(b.id)
-        return (
-            floor_composite_score(bm25_raw, b.alpha, b.beta),
-            bm25_raw,
-        )
-
     # Pack, accounting tokens. When `bound_locks` is enabled (#2024), locks
     # keep render order up to `token_budget` and omitted ids are named in an
     # overflow pointer line; otherwise L0 always survives.
@@ -425,277 +671,55 @@ def rebuild_v14(
     # or any future dedup gap). Without this, the rebuild block can
     # surface 10+ identical lines. Locked wins (it's prepended whole);
     # subsequent tiers skip any hash already packed.
-    used: int = 0
-    used_chars: int = 0
-    out: list[Belief] = []
-    omitted_lock_ids: list[str] = []
-    seen_hashes: set[str] = {
-        b.content_hash for b in locked if b.id in excluded_locks
-    }
-    hash_to_packed_id: dict[str, str] = {
-        b.content_hash: b.id for b in locked if b.id in excluded_locks
-    }
-
     # #288 phase-1a: track per-candidate decision metadata so the
     # rebuild_log records every belief the rebuilder considered, not
     # just those it packed. Order: L0, then session-scoped, then L2.5/L1.
-    log_candidates: list[dict[str, object]] = []
-    n_dropped_by_dedup = 0
-    n_dropped_by_budget = 0
-    n_dropped_by_floor = 0
-    locks_overflowed = False
+    state = _RebuildPackState(
+        token_budget=token_budget,
+        compress_on=compress_on,
+        rendered_line_budget=rendered_line_budget,
+        clamped_room=clamped_room,
+        outside_chars=outside_chars,
+        out=[],
+        omitted_lock_ids=[],
+        seen_hashes={
+            b.content_hash for b in locked if b.id in excluded_locks
+        },
+        hash_to_packed_id={
+            b.content_hash: b.id for b in locked if b.id in excluded_locks
+        },
+        log_candidates=[],
+    )
 
-    def _fits_room(
-        next_belief_chars: int,
-        omitted: Sequence[str] = (),
-    ) -> bool:
-        if clamped_room is None:
-            return True
-        return (
-            _projected_block_chars(
-                outside_chars,
-                used_chars + next_belief_chars,
-                token_budget,
-                omitted_lock_ids=omitted,
-            )
-            <= clamped_room
-        )
-
-    all_locks_fit = True
-    if bound_locks and clamped_room is not None and candidate_locks:
-        total_lock_tokens = sum(
-            _estimate_belief_tokens(
-                b,
-                compress_on=compress_on,
-                rendered_line=rendered_line_budget,
-                session_scoped=False,
-            )
-            for b in candidate_locks
-        )
-        total_lock_chars = sum(
-            len(_format_belief_line(b, session_scoped=False)) + 1
-            for b in candidate_locks
-        )
-        all_locks_fit = (
-            total_lock_tokens <= token_budget
-            and _projected_block_chars(
-                outside_chars,
-                total_lock_chars,
-                token_budget,
-            )
-            <= clamped_room
-        )
-
-    for idx, b in enumerate(candidate_locks):
-        cost = _estimate_belief_tokens(
-            b,
-            compress_on=compress_on,
-            rendered_line=rendered_line_budget,
-            session_scoped=False,
-        )
-        line_chars = (
-            len(_format_belief_line(b, session_scoped=False)) + 1
-            if clamped_room is not None
-            else 0
-        )
-        if bound_locks:
-            if locks_overflowed or used + cost > token_budget:
-                over_room = True
-            elif clamped_room is not None and not all_locks_fit:
-                projected_omitted = [c.id for c in candidate_locks[idx + 1 :]]
-                over_room = not projected_omitted or not _fits_room(
-                    line_chars, omitted=projected_omitted,
-                )
-            else:
-                over_room = False
-        else:
-            over_room = False
-        if over_room:
-            locks_overflowed = True
-            omitted_lock_ids.append(b.id)
-            n_dropped_by_budget += 1
-            log_candidates.append(
-                {
-                    "belief_id": b.id,
-                    "rank": len(log_candidates) + 1,
-                    "scores": _empty_scores(),
-                    "lock_level": _belief_lock_level_for_log(b),
-                    "decision": "dropped",
-                    "reason": "budget_exceeded",
-                }
-            )
-            continue
-        out.append(b)
-        used += cost
-        used_chars += line_chars
-        seen_hashes.add(b.content_hash)
-        hash_to_packed_id[b.content_hash] = b.id
-        log_candidates.append(
-            {
-                "belief_id": b.id,
-                "rank": len(log_candidates) + 1,
-                "scores": _empty_scores(),
-                "lock_level": _belief_lock_level_for_log(b),
-                "decision": "packed",
-                "reason": None,
-            }
-        )
-
-    budget_exceeded_session = locks_overflowed
-    budget_exceeded_non_locked = locks_overflowed
-
-    for b in session_hits:
-        decision: str
-        reason: str | None
-        composite, bm25_raw = _score_for(b)
-        if b.content_hash in seen_hashes:
-            decision = "dropped"
-            reason = (
-                f"content_hash_collision_with:{hash_to_packed_id[b.content_hash]}"
-            )
-            n_dropped_by_dedup += 1
-        elif composite < floor_session:
-            decision = "dropped"
-            reason = (
-                f"below_floor_session:{composite:.4f}<{floor_session:.4f}"
-            )
-            n_dropped_by_floor += 1
-        elif budget_exceeded_session:
-            decision = "dropped"
-            reason = "budget_exceeded"
-            n_dropped_by_budget += 1
-        else:
-            cost = _estimate_belief_tokens(
-                b,
-                compress_on=compress_on,
-                rendered_line=rendered_line_budget,
-                session_scoped=True,
-            )
-            line_chars = (
-                len(_format_belief_line(b, session_scoped=True)) + 1
-                if clamped_room is not None
-                else 0
-            )
-            if used + cost > token_budget or not _fits_room(line_chars):
-                budget_exceeded_session = True
-                decision = "dropped"
-                reason = "budget_exceeded"
-                n_dropped_by_budget += 1
-            else:
-                out.append(b)
-                used += cost
-                used_chars += line_chars
-                seen_hashes.add(b.content_hash)
-                hash_to_packed_id[b.content_hash] = b.id
-                decision = "packed"
-                reason = None
-        log_candidates.append(
-            {
-                "belief_id": b.id,
-                "rank": len(log_candidates) + 1,
-                "scores": {
-                    "bm25": bm25_raw,
-                    "posterior_mean": posterior_mean(b.alpha, b.beta),
-                    "reranker": None,
-                    "final": composite,
-                },
-                "lock_level": _belief_lock_level_for_log(b),
-                "decision": decision,
-                "reason": reason,
-            }
-        )
-
-    for b in non_locked_hits:
-        if b.id in session_ids:
-            continue  # already surfaced above as a session candidate
-        decision2: str
-        reason2: str | None
-        composite2, bm25_raw2 = _score_for(b)
-        if b.content_hash in seen_hashes:
-            decision2 = "dropped"
-            reason2 = (
-                f"content_hash_collision_with:{hash_to_packed_id[b.content_hash]}"
-            )
-            n_dropped_by_dedup += 1
-        elif composite2 < floor_l1:
-            decision2 = "dropped"
-            reason2 = f"below_floor_l1:{composite2:.4f}<{floor_l1:.4f}"
-            n_dropped_by_floor += 1
-        elif budget_exceeded_non_locked:
-            decision2 = "dropped"
-            reason2 = "budget_exceeded"
-            n_dropped_by_budget += 1
-        else:
-            cost = _estimate_belief_tokens(
-                b,
-                compress_on=compress_on,
-                rendered_line=rendered_line_budget,
-                session_scoped=False,
-            )
-            line_chars = (
-                len(_format_belief_line(b, session_scoped=False)) + 1
-                if clamped_room is not None
-                else 0
-            )
-            if used + cost > token_budget or not _fits_room(line_chars):
-                budget_exceeded_non_locked = True
-                decision2 = "dropped"
-                reason2 = "budget_exceeded"
-                n_dropped_by_budget += 1
-            else:
-                out.append(b)
-                used += cost
-                used_chars += line_chars
-                seen_hashes.add(b.content_hash)
-                hash_to_packed_id[b.content_hash] = b.id
-                decision2 = "packed"
-                reason2 = None
-        log_candidates.append(
-            {
-                "belief_id": b.id,
-                "rank": len(log_candidates) + 1,
-                "scores": {
-                    "bm25": bm25_raw2,
-                    "posterior_mean": posterior_mean(b.alpha, b.beta),
-                    "reranker": None,
-                    "final": composite2,
-                },
-                "lock_level": _belief_lock_level_for_log(b),
-                "decision": decision2,
-                "reason": reason2,
-            }
-        )
+    _pack_candidate_locks(state, candidate_locks, bound_locks=bound_locks)
+    _pack_scored_tier(
+        state,
+        session_hits,
+        bm25_lookup,
+        session_scoped=True,
+        floor=floor_session,
+        floor_label="below_floor_session",
+    )
+    _pack_scored_tier(
+        state,
+        non_locked_hits,
+        bm25_lookup,
+        session_scoped=False,
+        floor=floor_l1,
+        floor_label="below_floor_l1",
+        skip_ids=session_ids,
+    )
 
     has_working_state = working_state is not None and not working_state.is_empty()
-    if (
-        rebuild_log_enabled
-        and not _rebuild_log_disabled_via_env()
-        and rebuild_log_path is not None
-        and (log_candidates or has_working_state)
-    ):
-        n_packed = sum(
-            1 for c in log_candidates if c["decision"] == "packed"
-        )
-        total_chars_packed = sum(len(b.content) for b in out)
-        pack_summary: dict[str, int] = {
-            "n_candidates": len(log_candidates),
-            "n_packed": n_packed,
-            "n_dropped_by_floor": n_dropped_by_floor,
-            "n_dropped_by_dedup": n_dropped_by_dedup,
-            "n_dropped_by_budget": n_dropped_by_budget,
-            "total_chars_packed": total_chars_packed,
-        }
-        record = _build_rebuild_log_record(
-            recent_turns=recent_turns,
-            session_id=session_id_for_log,
-            candidates=log_candidates,
-            pack_summary=pack_summary,
-            # The post-transform string handed to retrieve() above, not a
-            # re-derivation (#1405).
-            scored_query=query,
-            working_state_built=has_working_state,
-        )
-        _append_rebuild_log_record(rebuild_log_path, record)
+    _maybe_append_rebuild_log(
+        state,
+        recent_turns,
+        rebuild_log_enabled=rebuild_log_enabled,
+        rebuild_log_path=rebuild_log_path,
+        session_id_for_log=session_id_for_log,
+        query=query,
+        has_working_state=has_working_state,
+    )
 
     # v1.7 (#289 / #364) silent path: when no candidate cleared any
     # lane (no L0 locks, no above-floor session/L1), return "" so
@@ -709,8 +733,8 @@ def rebuild_v14(
     # hits but working-state has content, still emit — the rebuild
     # block becomes "no beliefs to surface, here's where you were."
     if (
-        not out
-        and not omitted_lock_ids
+        not state.out
+        and not state.omitted_lock_ids
         and not (excluded_locks and recent_turns)
         and not has_working_state
     ):
@@ -718,11 +742,11 @@ def rebuild_v14(
 
     return _format_block(
         turns_for_block,
-        out,
+        state.out,
         session_ids,
         token_budget=token_budget,
         working_state=working_state,
-        omitted_lock_ids=omitted_lock_ids,
+        omitted_lock_ids=state.omitted_lock_ids,
     )
 
 

@@ -87,6 +87,58 @@ def iter_shadow_rows(shadow_dir: Path) -> Iterator[dict[str, Any]]:
                 yield obj
 
 
+def _tally_shadow_policies(
+    shadow: dict[str, Any],
+    per_policy_total: dict[str, int],
+    per_policy_fire: dict[str, int],
+    agreement: dict[tuple[bool, bool], int],
+) -> dict[str, bool]:
+    """Tally per-policy counts and the legacy P1/P2 agreement cell for one row."""
+    p1_fire = False
+    p2_fire = False
+    row_fire: dict[str, bool] = {}
+    for policy, decision in shadow.items():
+        if not isinstance(decision, dict):
+            continue
+        would = decision.get("would_fire")
+        if not isinstance(would, bool):
+            continue
+        per_policy_total[policy] = per_policy_total.get(policy, 0) + 1
+        if would:
+            per_policy_fire[policy] = per_policy_fire.get(policy, 0) + 1
+        row_fire[policy] = would
+        if policy == POLICY_P1_EVERY_K_TURNS:
+            p1_fire = would
+        elif policy == POLICY_P2_CTX_THRESHOLD:
+            p2_fire = would
+    agreement[(p1_fire, p2_fire)] += 1
+    return row_fire
+
+
+def _tally_pairwise_agreement(
+    row_fire: dict[str, bool],
+    pairwise: dict[tuple[str, str], dict[str, int]],
+) -> None:
+    """Update the generalised unordered pairwise-agreement table for one row."""
+    policies = sorted(row_fire)
+    for i in range(len(policies)):
+        for j in range(i + 1, len(policies)):
+            a, b = policies[i], policies[j]
+            cell = pairwise.setdefault(
+                (a, b),
+                {"both": 0, "a_only": 0, "b_only": 0, "neither": 0},
+            )
+            fa, fb = row_fire[a], row_fire[b]
+            if fa and fb:
+                cell["both"] += 1
+            elif fa:
+                cell["a_only"] += 1
+            elif fb:
+                cell["b_only"] += 1
+            else:
+                cell["neither"] += 1
+
+
 def compute_summary(
     rows: Iterable[dict[str, Any]],
     *,
@@ -143,45 +195,13 @@ def compute_summary(
         if not isinstance(shadow, dict):
             continue
 
-        p1_fire = False
-        p2_fire = False
-        row_fire: dict[str, bool] = {}
-        for policy, decision in shadow.items():
-            if not isinstance(decision, dict):
-                continue
-            would = decision.get("would_fire")
-            if not isinstance(would, bool):
-                continue
-            per_policy_total[policy] = per_policy_total.get(policy, 0) + 1
-            if would:
-                per_policy_fire[policy] = per_policy_fire.get(policy, 0) + 1
-            row_fire[policy] = would
-            if policy == POLICY_P1_EVERY_K_TURNS:
-                p1_fire = would
-            elif policy == POLICY_P2_CTX_THRESHOLD:
-                p2_fire = would
-        agreement[(p1_fire, p2_fire)] += 1
-
+        row_fire = _tally_shadow_policies(
+            shadow, per_policy_total, per_policy_fire, agreement,
+        )
         # Generalised pairwise agreement over every unordered policy pair
         # whose decision was logged on this row. The pair key is ordered
         # lexicographically (a < b); ``a_only``/``b_only`` follow that order.
-        policies = sorted(row_fire)
-        for i in range(len(policies)):
-            for j in range(i + 1, len(policies)):
-                a, b = policies[i], policies[j]
-                cell = pairwise.setdefault(
-                    (a, b),
-                    {"both": 0, "a_only": 0, "b_only": 0, "neither": 0},
-                )
-                fa, fb = row_fire[a], row_fire[b]
-                if fa and fb:
-                    cell["both"] += 1
-                elif fa:
-                    cell["a_only"] += 1
-                elif fb:
-                    cell["b_only"] += 1
-                else:
-                    cell["neither"] += 1
+        _tally_pairwise_agreement(row_fire, pairwise)
 
     return ShadowSummary(
         total_rows=total,

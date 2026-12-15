@@ -55,7 +55,8 @@ import sys
 import tempfile
 import time
 import traceback
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, IO, Final, cast
@@ -456,6 +457,44 @@ def _option_value(opts: list[str], i: int, attached: str) -> tuple[str, int] | N
     return opts[i + 1], i + 2
 
 
+def _parse_git_grep_long_opt(
+    opts: list[str], i: int, token: str,
+) -> tuple[bool, str | None, int]:
+    """Parse one `--opt` token in `git grep`. Returns `(abort, pattern, next_i)`."""
+    name, eq, attached = token[2:].partition("=")
+    if name == _GIT_GREP_LONG_PATTERN:
+        taken = _option_value(opts, i, attached if eq else "")
+        if taken is None or (eq and not attached):
+            return True, None, i
+        return False, taken[0], taken[1]
+    if _GIT_GREP_LONG_PATTERN.startswith(name) or _GIT_GREP_LONG_FILE.startswith(name):
+        return True, None, i
+    next_i = i + (2 if (not eq and token in _GIT_GREP_FLAGS_WITH_ARG) else 1)
+    return False, None, next_i
+
+
+def _parse_git_grep_short_opt(
+    opts: list[str], i: int, token: str,
+) -> tuple[bool, str | None, int]:
+    """Parse one `-...` token in `git grep`. Returns `(abort, pattern, next_i)`."""
+    nxt = i + 1
+    found: str | None = None
+    for j, c in enumerate(token[1:], start=1):
+        if c == "f":
+            return True, None, i
+        if c == "O":  # optional value, only ever attached
+            break
+        if c == "e" or c in _GIT_GREP_SHORT_WITH_ARG:
+            taken = _option_value(opts, i, token[j + 1:])
+            if taken is None:
+                return True, None, i
+            if c == "e":
+                found = taken[0]
+            nxt = taken[1]
+            break
+    return False, found, nxt
+
+
 def _parse_git_grep(tokens: list[str]) -> str | None:
     """Walk `["git-grep", *args]`; a pattern option's value is the query.
 
@@ -478,38 +517,18 @@ def _parse_git_grep(tokens: list[str]) -> str | None:
         if t in _BASH_ABORT_TOKENS:
             return None
         if t.startswith("--"):
-            name, eq, attached = t[2:].partition("=")
-            if name == _GIT_GREP_LONG_PATTERN:
-                taken = _option_value(opts, i, attached if eq else "")
-                if taken is None or (eq and not attached):
-                    return None
-                query = query if query is not None else taken[0]
-                i = taken[1]
-                continue
-            if _GIT_GREP_LONG_PATTERN.startswith(name) or _GIT_GREP_LONG_FILE.startswith(name):
-                return None
-            i += 2 if (not eq and t in _GIT_GREP_FLAGS_WITH_ARG) else 1
+            abort, pat, i = _parse_git_grep_long_opt(opts, i, t)
+        elif t.startswith("-") and len(t) > 1:
+            abort, pat, i = _parse_git_grep_short_opt(opts, i, t)
+        else:
+            if positional is None:
+                positional = t
+            i += 1
             continue
-        if t.startswith("-") and len(t) > 1:
-            nxt = i + 1
-            for j, c in enumerate(t[1:], start=1):
-                if c == "f":
-                    return None
-                if c == "O":  # optional value, only ever attached
-                    break
-                if c == "e" or c in _GIT_GREP_SHORT_WITH_ARG:
-                    taken = _option_value(opts, i, t[j + 1:])
-                    if taken is None:
-                        return None
-                    if c == "e" and query is None:
-                        query = taken[0]
-                    nxt = taken[1]
-                    break
-            i = nxt
-            continue
-        if positional is None:
-            positional = t
-        i += 1
+        if abort:
+            return None
+        if pat is not None and query is None:
+            query = pat
     return query if query is not None else positional
 
 
@@ -768,7 +787,7 @@ def telemetry_path_for_db(db_path: Path) -> Path:
     return db_path.parent / "telemetry" / "search_tool_hook.jsonl"
 
 
-def _append_telemetry(
+def _append_telemetry(  # noqa: PLR0913 -- keyword signature pinned by telemetry tests
     telemetry_path: Path,
     *,
     session_id: str | None,
@@ -1082,6 +1101,116 @@ def _format_results(
     )[0]
 
 
+def _format_search_attrs(
+    query: str,
+    bash_source: tuple[str, str] | None,
+) -> str:
+    """Build escaped XML attributes for `<aelfrice-search ...>`."""
+    if bash_source is None:
+        return f'query="{escape_attr(_cap_attr(query))}"'
+    cmd_name, raw_cmd = bash_source
+    return (
+        f'query="{escape_attr(_cap_attr(query))}" '
+        f'source="bash:{escape_attr(_cap_attr(cmd_name))}" '
+        f'cmd="{escape_attr(_cap_attr(raw_cmd))}"'
+    )
+
+
+def _collect_search_lines(
+    beliefs: list[object],
+    locked_ids: set[str],
+) -> tuple[list[str], list[tuple[str, bool]], list[str]]:
+    """Render candidate beliefs and collect `(id, is_locked)` and contents."""
+    lines: list[str] = []
+    line_ids: list[tuple[str, bool]] = []
+    line_contents: list[str] = []
+    for b in beliefs:
+        line = _belief_line(b, locked_ids)
+        if line is not None:
+            lines.append(line)
+            bid = str(getattr(b, "id", "") or "")
+            line_ids.append((bid, bid in locked_ids))
+            line_contents.append(str(getattr(b, "content", "") or ""))
+    return lines, line_ids, line_contents
+
+
+def _format_empty_search_block(
+    attrs: str,
+    suppressed_recent: int,
+    latest_fire_idx: int,
+) -> str:
+    """Format `<aelfrice-search ...>` when no belief lines remain."""
+    if suppressed_recent > 0:
+        turn_attr = (
+            f' turn="{latest_fire_idx}"' if latest_fire_idx >= 0 else ""
+        )
+        return (
+            f"<aelfrice-search {attrs}"
+            f' note="answer already in prompt context"'
+            f' suppressed="{suppressed_recent}"{turn_attr}/>'
+        )
+    return (
+        f'<aelfrice-search {attrs}>'
+        f"no matching beliefs in store; the tool result will fill the gap"
+        f"</aelfrice-search>"
+    )
+
+
+def _trim_search_context_to_limit(
+    query: str,
+    lines: list[str],
+    line_ids: list[tuple[str, bool]],
+    line_contents: list[str],
+    assemble: Callable[[list[str], list[str]], str],
+) -> tuple[str, list[tuple[str, bool]]]:
+    """Shed L1 lines then lowest-relevance locks to fit `HOOK_PAYLOAD_CHAR_LIMIT`."""
+    l1_drop = [i for i in range(len(lines) - 1, -1, -1) if not line_ids[i][1]]
+    l0_indices = [i for i in range(len(lines)) if line_ids[i][1]]
+    lock_pairs = [(line_ids[i][0], line_contents[i]) for i in l0_indices]
+    scores = score_lock_relevance(query, lock_pairs)
+    # Lowest relevance first, ties broken tail-first (-i).
+    l0_drop = sorted(
+        l0_indices,
+        key=lambda i: (scores.get(line_ids[i][0], 0.0), -i),
+    )
+    dropped_idx: set[int] = set()
+    dropped_locks: list[int] = []
+    context = assemble(list(lines), [])
+    for idx in (*l1_drop, *l0_drop):
+        if len(context) <= HOOK_PAYLOAD_CHAR_LIMIT:
+            break
+        dropped_idx.add(idx)
+        if line_ids[idx][1]:
+            dropped_locks.append(idx)
+        kept = [lines[i] for i in range(len(lines)) if i not in dropped_idx]
+        omitted = [
+            line_ids[i][0]
+            for i in range(len(lines))
+            if i in dropped_idx and line_ids[i][1]
+        ]
+        context = assemble(kept, omitted)
+    # Take cut locks back in priority order (highest relevance first,
+    # ties in render order), each only if the block still fits. Never
+    # take back an L1 line.
+    for idx in reversed(dropped_locks):
+        trial_dropped = dropped_idx - {idx}
+        trial_kept = [
+            lines[i] for i in range(len(lines)) if i not in trial_dropped
+        ]
+        trial_omitted = [
+            line_ids[i][0]
+            for i in range(len(lines))
+            if i in trial_dropped and line_ids[i][1]
+        ]
+        trial = assemble(trial_kept, trial_omitted)
+        if len(trial) <= HOOK_PAYLOAD_CHAR_LIMIT:
+            dropped_idx, context = trial_dropped, trial
+    kept_ids = [
+        line_ids[i] for i in range(len(lines)) if i not in dropped_idx
+    ]
+    return context, kept_ids
+
+
 def _format_results_with_ids(
     query: str,
     beliefs: list[object],
@@ -1118,39 +1247,11 @@ def _format_results_with_ids(
     # comes from ingested transcript / commit text. Unescaped, any of them
     # can close the attribute or the element and forge a framing tag inside
     # a block the model reads as elevated context. Escape at the boundary.
-    if bash_source is not None:
-        cmd_name, raw_cmd = bash_source
-        attrs = (
-            f'query="{escape_attr(_cap_attr(query))}" '
-            f'source="bash:{escape_attr(_cap_attr(cmd_name))}" '
-            f'cmd="{escape_attr(_cap_attr(raw_cmd))}"'
-        )
-    else:
-        attrs = f'query="{escape_attr(_cap_attr(query))}"'
-    lines: list[str] = []
-    line_ids: list[tuple[str, bool]] = []
-    line_contents: list[str] = []
-    for b in beliefs:
-        line = _belief_line(b, locked_ids)
-        if line is not None:
-            lines.append(line)
-            bid = str(getattr(b, "id", "") or "")
-            line_ids.append((bid, bid in locked_ids))
-            line_contents.append(str(getattr(b, "content", "") or ""))
+    attrs = _format_search_attrs(query, bash_source)
+    lines, line_ids, line_contents = _collect_search_lines(beliefs, locked_ids)
     if not lines:
-        if suppressed_recent > 0:
-            turn_attr = (
-                f' turn="{latest_fire_idx}"' if latest_fire_idx >= 0 else ""
-            )
-            return (
-                f"<aelfrice-search {attrs}"
-                f' note="answer already in prompt context"'
-                f' suppressed="{suppressed_recent}"{turn_attr}/>'
-            ), []
-        return (
-            f'<aelfrice-search {attrs}>'
-            f"no matching beliefs in store; the tool result will fill the gap"
-            f"</aelfrice-search>"
+        return _format_empty_search_block(
+            attrs, suppressed_recent, latest_fire_idx,
         ), []
     trailer = ""
     if suppressed_recent > 0:
@@ -1179,55 +1280,13 @@ def _format_results_with_ids(
     # so a store of many locks wrote 55,108. Shed L1 lines first (tail-first),
     # then drop locks farthest from `query` (ties tail-first), and name every
     # lock that does not fit rather than dropping it silently.
-    kept = list(lines)
-    kept_ids = list(line_ids)
-    omitted: list[str] = []
-    context = assemble(kept, omitted)
-    if len(context) > HOOK_PAYLOAD_CHAR_LIMIT and lines:
-        l1_drop = [i for i in range(len(lines) - 1, -1, -1) if not line_ids[i][1]]
-        l0_indices = [i for i in range(len(lines)) if line_ids[i][1]]
-        lock_pairs = [(line_ids[i][0], line_contents[i]) for i in l0_indices]
-        scores = score_lock_relevance(query, lock_pairs)
-        # Lowest relevance first, ties broken tail-first (-i).
-        l0_drop = sorted(
-            l0_indices,
-            key=lambda i: (scores.get(line_ids[i][0], 0.0), -i),
+    context = assemble(list(lines), [])
+    if len(context) > HOOK_PAYLOAD_CHAR_LIMIT:
+        context, kept_ids = _trim_search_context_to_limit(
+            query, lines, line_ids, line_contents, assemble,
         )
-        drop_order = [*l1_drop, *l0_drop]
-        dropped_idx: set[int] = set()
-        dropped_locks: list[int] = []
-        for idx in drop_order:
-            if len(context) <= HOOK_PAYLOAD_CHAR_LIMIT:
-                break
-            dropped_idx.add(idx)
-            if line_ids[idx][1]:
-                dropped_locks.append(idx)
-            kept = [lines[i] for i in range(len(lines)) if i not in dropped_idx]
-            omitted = [
-                line_ids[i][0]
-                for i in range(len(lines))
-                if i in dropped_idx and line_ids[i][1]
-            ]
-            context = assemble(kept, omitted)
-        # Take cut locks back in priority order (highest relevance first,
-        # ties in render order), each only if the block still fits. Never
-        # take back an L1 line.
-        for idx in reversed(dropped_locks):
-            trial_dropped = dropped_idx - {idx}
-            trial_kept = [
-                lines[i] for i in range(len(lines)) if i not in trial_dropped
-            ]
-            trial_omitted = [
-                line_ids[i][0]
-                for i in range(len(lines))
-                if i in trial_dropped and line_ids[i][1]
-            ]
-            trial = assemble(trial_kept, trial_omitted)
-            if len(trial) <= HOOK_PAYLOAD_CHAR_LIMIT:
-                dropped_idx, context = trial_dropped, trial
-        kept_ids = [
-            line_ids[i] for i in range(len(lines)) if i not in dropped_idx
-        ]
+    else:
+        kept_ids = list(line_ids)
     return context, [bid for bid, _ in kept_ids]
 
 
@@ -1625,166 +1684,53 @@ def _search_first_deny_reason(tool_name: str, shown_count: int) -> str:
     )
 
 
-def _do_search(
+def _resolve_search_request(
     payload: dict[str, object],
     stdout: IO[str],
-    stderr: IO[str] | None = None,
+    stderr: IO[str] | None,
     *,
-    host: str = DEFAULT_HOST,
-) -> None:
-    """Core hook body. Returns silently on any non-budget failure.
-
-    Lazy imports keep the cold-start path light: the hook does not pay
-    for `aelfrice.store` / `aelfrice.retrieval` import cost on tool
-    calls whose tool is not in `SEARCH_TOOL_NAMES`, or on queries that
-    have no extractable tokens.
-    """
-    bash_source: tuple[str, str] | None = None
-    session_id: str | None = None
-    t0: float | None = None
-    # #740 dedup needs session_id on the search-tool branch too, not just
-    # Bash; extract eagerly so both lanes can consult the session ring.
-    session_obj = payload.get("session_id")
-    session_id = session_obj if isinstance(session_obj, str) else None
+    host: str,
+    session_id: str | None,
+) -> tuple[str, tuple[str, str] | None, float | None] | None:
+    """Resolve `(query, bash_source, t0)` or emit action triggers and return `None`."""
     if _is_search_tool_call(payload, host):
         feature_sites.ran("H06")
         query = _extract_query(payload)
         if query is None:
             _emit_action_triggers_only(payload, stdout, stderr, host=host)
-            return
-    elif payload.get("tool_name") == SHELL_TOOL_NAME_BY_HOST[host]:
+            return None
+        return query, None, None
+    if payload.get("tool_name") == SHELL_TOOL_NAME_BY_HOST[host]:
         feature_sites.ran("H07")
-        # v1.5.0 #155 Bash matcher path. Per-turn fire cap applies
-        # only to this lane; the search-tool lane (Grep, Glob,
-        # WebSearch, WebFetch) fires once per direct tool call and is
-        # not capped.
         t0 = time.perf_counter()
-        # Extraction first, cap second (#1522). The cap now consults the
-        # session ring, and importing `session_ring` pulls `db_paths` ->
-        # `store`, which costs a measurable slice of a whole hook
-        # process: `scripts/bash_fire_cap_latency.py order` runs both
-        # orders as real source trees and the delta was positive in
-        # every pair of every run. Ordered the other way that landed on
-        # every Bash call in the session, the overwhelming majority of
-        # which are not searches at all and abort inside
-        # `_extract_bash_query` — pure regex over the command string,
-        # importing nothing. So only a call that would otherwise perform
-        # a full retrieval pays to ask whether it may. Do not swap these
-        # two statements: `test_search_tool_hook_bash_cap_1522.py
-        # ::test_a_non_search_bash_call_does_not_import_the_session_ring`
-        # fails if you do.
+        # Extraction first, cap second (#1522): see `_extract_bash_query` vs
+        # `_bash_fire_cap_reached` ordering invariant in tests.
         bash_extracted = _extract_bash_query(payload, host)
-        if bash_extracted is None:
+        if bash_extracted is None or _bash_fire_cap_reached(session_id):
             _emit_action_triggers_only(payload, stdout, stderr, host=host)
-            return
-        if _bash_fire_cap_reached(session_id):
-            _emit_action_triggers_only(payload, stdout, stderr, host=host)
-            return
+            return None
         query, cmd_name, raw_cmd = bash_extracted
-        bash_source = (cmd_name, raw_cmd)
         _record_bash_fire(session_id)
-    else:
-        _emit_action_triggers_only(payload, stdout, stderr, host=host)
-        return
+        return query, (cmd_name, raw_cmd), t0
+    _emit_action_triggers_only(payload, stdout, stderr, host=host)
+    return None
 
-    # Lazy imports: cold-start cost is paid only when we actually search.
-    # Guard against stale installs missing a runtime dep (issue #236).
-    try:
-        from aelfrice.db_paths import db_path  # noqa: PLC0415
-        from aelfrice.retrieval import retrieve  # noqa: PLC0415
-        from aelfrice.store import MemoryStore  # noqa: PLC0415
-    except ImportError as _ie:
-        missing = getattr(_ie, "name", None) or str(_ie)
-        import sys as _sys  # noqa: PLC0415
-        print(
-            f"aelf-hook: install incomplete (missing {missing}); skipping",
-            file=_sys.stderr,
-        )
-        return
 
-    # The store resolves from the hook process's cwd, which the host sets to
-    # the session's directory. Every in-turn consumer resolves the same way
-    # (#1630, #1701); the payload `cwd` is not consulted.
-    p = db_path()
-    if str(p) != ":memory:" and not p.exists():
-        # Empty / not-yet-onboarded store — explicit sentinel so the agent
-        # learns the check ran.
-        _emit(stdout, _format_results(
-            query, [], set(), bash_source=bash_source,
-        ))
-        if bash_source is not None and t0 is not None:
-            latency_ms = (time.perf_counter() - t0) * 1000.0
-            tel_path = telemetry_path_for_db(p)
-            _append_telemetry(
-                tel_path,
-                session_id=session_id,
-                command=bash_source[0],
-                query=query,
-                latency_ms=latency_ms,
-                injected_l1=0,
-                injected_l0=0,
-                stderr=stderr,
-            )
-        return
-
-    # Bash matcher gets a halved token budget + L1 limit (spec § Token budget).
-    token_budget = (
-        BASH_INJECTED_TOKEN_BUDGET if bash_source else INJECTED_TOKEN_BUDGET
-    )
-    l1_limit = (
-        BASH_INJECTED_L1_LIMIT if bash_source else INJECTED_L1_LIMIT
-    )
-    store = MemoryStore(str(p))
-    feature_sites.join_store()
-    cwd_obj = payload.get("cwd")
-    payload_cwd = Path(cwd_obj) if isinstance(cwd_obj, str) and cwd_obj else None
-    try:
-        # #1681: user-scope locks are L0 here too. Read once and passed to
-        # `retrieve()`, so the `[L0]` tag and the packed set agree.
-        from aelfrice.user_locks import (  # noqa: PLC0415
-            merge_lock_sets,
-            read_user_locks,
-        )
-        user_locks = read_user_locks(
-            store.db_path, stderr=stderr, project_dir=payload_cwd,
-        )
-        locked = merge_lock_sets(store.list_locked_beliefs(), user_locks)
-        locked_ids = {b.id for b in locked}
-        beliefs = retrieve(
-            store,
-            query,
-            token_budget=token_budget,
-            l1_limit=l1_limit,
-            # #1016-B: this injection path renders reference locks as a
-            # bounded topic, so budget them at manifest size too.
-            manifest_reference_locks=True,
-            # #1526: this lane renders `[L0] <prefix>: <content>` capped at
-            # PER_LINE_CHAR_CAP, not `<belief …>`, so it charges its own
-            # line. See `_belief_line_cost`.
-            belief_cost_fn=_belief_line_cost,
-            user_locks=user_locks,
-            trigger_prompt="",
-            action_payload=payload,
-        )
-    finally:
-        store.close()
-
-    # #740 cross-fire dedup: partition retrieved beliefs into ones not yet
-    # injected this session ("new") vs ones already shipped via an earlier
-    # UPS or PreToolUse fire ("recent"). Locked beliefs always pass through
-    # as new — the session-start guarantee requires them on every fire.
-    # Fail-soft: any ring error degrades to "no dedup", never breaks the
-    # hook contract.
+def _dedup_search_beliefs(
+    session_id: str | None,
+    beliefs: list[object],
+    locked_ids: set[str],
+    stderr: IO[str] | None,
+) -> tuple[list[object], int, int, list[str], set[str]]:
+    """Apply session-ring and same-prompt dedup to retrieved beliefs."""
     suppressed_recent = 0
     latest_fire_idx = -1
     new_ids: list[str] = []
     retry_keys: set[str] = set()
     try:
         from aelfrice.session_ring import (  # noqa: PLC0415
-            append_ids as _ring_append_ids,
             filter_against_ring as _ring_filter,
             read_search_first_state as _read_sf_state,
-            record_search_first_retry as _record_sf_retry,
         )
         filter_result = _ring_filter(
             session_id, list(beliefs), locked_ids=locked_ids, stderr=stderr,
@@ -1808,13 +1754,131 @@ def _do_search(
             getattr(b, "id", "") for b in beliefs if getattr(b, "id", None)
         ]
     except Exception as exc:
-        # Dedup is best-effort; fall back to the v1.2.x emit shape.
         _log_ignored_exc("search-tool dedup failed", exc)
+    return beliefs, suppressed_recent, latest_fire_idx, new_ids, retry_keys
 
+
+@dataclass(frozen=True)
+class _BashSearchTelemetry:
+    """Payload for Bash-matcher search telemetry."""
+
+    db_file: Path
+    session_id: str | None
+    command: str
+    query: str
+    t0: float
+    shown_ids: list[str]
+    locked_ids: set[str]
+    stderr: IO[str] | None
+
+
+def _record_bash_search_telemetry(event: _BashSearchTelemetry) -> None:
+    """Append Bash-matcher telemetry using post-trim `shown_ids`."""
+    latency_ms = (time.perf_counter() - event.t0) * 1000.0
+    n_l0 = sum(1 for bid in event.shown_ids if bid in event.locked_ids)
+    n_l1 = len(event.shown_ids) - n_l0
+    _append_telemetry(
+        telemetry_path_for_db(event.db_file),
+        session_id=event.session_id,
+        command=event.command,
+        query=event.query,
+        latency_ms=latency_ms,
+        injected_l1=n_l1,
+        injected_l0=n_l0,
+        stderr=event.stderr,
+    )
+
+
+def _do_search(
+    payload: dict[str, object],
+    stdout: IO[str],
+    stderr: IO[str] | None = None,
+    *,
+    host: str = DEFAULT_HOST,
+) -> None:
+    """Core hook body. Returns silently on any non-budget failure.
+
+    Lazy imports keep the cold-start path light: the hook does not pay
+    for `aelfrice.store` / `aelfrice.retrieval` import cost on tool
+    calls whose tool is not in `SEARCH_TOOL_NAMES`, or on queries that
+    have no extractable tokens.
+    """
+    session_obj = payload.get("session_id")
+    session_id = session_obj if isinstance(session_obj, str) else None
+    resolved = _resolve_search_request(
+        payload, stdout, stderr, host=host, session_id=session_id,
+    )
+    if resolved is None:
+        return
+    query, bash_source, t0 = resolved
+
+    # Lazy imports: cold-start cost is paid only when we actually search.
+    # Guard against stale installs missing a runtime dep (issue #236).
+    try:
+        from aelfrice.db_paths import db_path  # noqa: PLC0415
+        from aelfrice.retrieval import retrieve  # noqa: PLC0415
+        from aelfrice.store import MemoryStore  # noqa: PLC0415
+    except ImportError as _ie:
+        missing = getattr(_ie, "name", None) or str(_ie)
+        import sys as _sys  # noqa: PLC0415
+        print(
+            f"aelf-hook: install incomplete (missing {missing}); skipping",
+            file=_sys.stderr,
+        )
+        return
+
+    p = db_path()
+    if str(p) != ":memory:" and not p.exists():
+        _emit(stdout, _format_results(query, [], set(), bash_source=bash_source))
+        if bash_source is not None and t0 is not None:
+            _record_bash_search_telemetry(_BashSearchTelemetry(
+                db_file=p,
+                session_id=session_id,
+                command=bash_source[0],
+                query=query,
+                t0=t0,
+                shown_ids=[],
+                locked_ids=set(),
+                stderr=stderr,
+            ))
+        return
+
+    token_budget = BASH_INJECTED_TOKEN_BUDGET if bash_source else INJECTED_TOKEN_BUDGET
+    l1_limit = BASH_INJECTED_L1_LIMIT if bash_source else INJECTED_L1_LIMIT
+    store = MemoryStore(str(p))
+    feature_sites.join_store()
+    cwd_obj = payload.get("cwd")
+    payload_cwd = Path(cwd_obj) if isinstance(cwd_obj, str) and cwd_obj else None
+    try:
+        from aelfrice.user_locks import (  # noqa: PLC0415
+            merge_lock_sets,
+            read_user_locks,
+        )
+        user_locks = read_user_locks(
+            store.db_path, stderr=stderr, project_dir=payload_cwd,
+        )
+        locked = merge_lock_sets(store.list_locked_beliefs(), user_locks)
+        locked_ids = {b.id for b in locked}
+        beliefs = retrieve(
+            store,
+            query,
+            token_budget=token_budget,
+            l1_limit=l1_limit,
+            manifest_reference_locks=True,
+            belief_cost_fn=_belief_line_cost,
+            user_locks=user_locks,
+            trigger_prompt="",
+            action_payload=payload,
+        )
+    finally:
+        store.close()
+
+    beliefs, suppressed_recent, latest_fire_idx, new_ids, retry_keys = (
+        _dedup_search_beliefs(session_id, list(beliefs), locked_ids, stderr)
+    )
     from aelfrice.lock_triggers import dedup_rules_once  # noqa: PLC0415
 
     beliefs = dedup_rules_once(beliefs)
-
     context, shown_ids = _format_results_with_ids(
         query, beliefs, locked_ids, bash_source=bash_source,
         suppressed_recent=suppressed_recent,
@@ -1830,7 +1894,10 @@ def _do_search(
         and is_search_first_enabled()
     ):
         try:
-            if _record_sf_retry(  # type: ignore[name-defined]
+            from aelfrice.session_ring import (  # noqa: PLC0415
+                record_search_first_retry as _record_sf_retry,
+            )
+            if _record_sf_retry(
                 session_id, retry_key, shown_ids, stderr=stderr,
             ):
                 deny_reason = _search_first_deny_reason(tool_label, len(shown_ids))
@@ -1838,43 +1905,30 @@ def _do_search(
             _log_ignored_exc("search-first retry record failed", exc)
     _emit(stdout, context, deny_reason=deny_reason)
     if bash_source is None and shown_ids:
-        # Stage 0, H06 delivered: the call's output carried a belief.
         feature_sites.delivered("H06")
-    # #1639: record only what the block showed. A line cut to fit the host's
-    # limit was not injected, and recording it would make the next fire
-    # report it as "already in prompt context" when it never was.
     shown = set(shown_ids)
     new_ids = [bid for bid in new_ids if bid in shown]
-
-    # Record the new ids in the ring so subsequent PreToolUse fires this
-    # turn (and the next UPS fire) see them as already-injected.
     if new_ids:
         try:
-            _ring_append_ids(  # type: ignore[name-defined]
+            from aelfrice.session_ring import (  # noqa: PLC0415
+                append_ids as _ring_append_ids,
+            )
+            _ring_append_ids(
                 session_id, new_ids, locked_ids=locked_ids, stderr=stderr,
             )
         except Exception as exc:
-            # Fail-soft: ring-write is observability/dedup, not load-bearing.
             _log_ignored_exc("session ring append failed", exc)
-
-    # Write telemetry for the Bash branch only (AC3 prerequisite).
     if bash_source is not None and t0 is not None:
-        latency_ms = (time.perf_counter() - t0) * 1000.0
-        # #1639: what the block showed, not what retrieval returned; a line
-        # cut to fit the host's limit was not injected.
-        n_l0 = sum(1 for bid in shown_ids if bid in locked_ids)
-        n_l1 = len(shown_ids) - n_l0
-        tel_path = telemetry_path_for_db(p)
-        _append_telemetry(
-            tel_path,
+        _record_bash_search_telemetry(_BashSearchTelemetry(
+            db_file=p,
             session_id=session_id,
             command=bash_source[0],
             query=query,
-            latency_ms=latency_ms,
-            injected_l1=n_l1,
-            injected_l0=n_l0,
+            t0=t0,
+            shown_ids=shown_ids,
+            locked_ids=locked_ids,
             stderr=stderr,
-        )
+        ))
 
 
 def _check_action_lock_violation_reason(

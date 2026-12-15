@@ -1145,8 +1145,8 @@
       "test": "tests/test_hook_session_start_trusted_2037.py::test_session_start_emits_locks_then_trusted_by_posterior[startup]",
       "mutant": {
         "file": "src/aelfrice/hook.py",
-        "old": "                trusted_hits = _filter_session_exclusions(\n                    _retrieve_session_start_trusted_beliefs({h.id for h in hits}),\n                    session_id,\n                )",
-        "new": "                trusted_hits = []"
+        "old": "        trusted_hits = _filter_session_exclusions(\n            _retrieve_session_start_trusted_beliefs({h.id for h in hits}),\n            session_id,\n        )",
+        "new": "        trusted_hits = []"
       }
     },
     {
@@ -1299,8 +1299,8 @@
       "test": "tests/test_user_lock_share_1944.py::test_user_locks_that_fit_the_room_still_yield_to_hits_past_the_share",
       "mutant": {
         "file": "src/aelfrice/hook.py",
-        "old": "            if fits and key[2]:\n                fits = (set(t_step.dropped_ids) <= set(step.dropped_ids)\n                        and t_shed <= frame_shed)",
-        "new": "            if False and key[2]:\n                fits = (set(t_step.dropped_ids) <= set(step.dropped_ids)\n                        and t_shed <= frame_shed)"
+        "old": "        if fits and key[2]:\n            fits = (set(t_step.dropped_ids) <= set(step.dropped_ids)\n                    and t_shed <= frame_shed)",
+        "new": "        if False and key[2]:\n            fits = (set(t_step.dropped_ids) <= set(step.dropped_ids)\n                    and t_shed <= frame_shed)"
       }
     },
     {
@@ -1365,8 +1365,8 @@
       "test": "tests/test_hook_injection_ceiling_wiring.py::test_2042_exploration_skips_already_rendered_core_and_prices_seen_hits",
       "mutant": {
         "file": "src/aelfrice/hook.py",
-        "old": "                hits = _substitute_exploration_slots(\n                    hits,\n                    session_id=session_id,\n                    query=prompt,\n                    store=ups_store,\n                    serr=serr,\n                    cwd=payload_cwd,\n                    already_rendered=pre_already_rendered,\n                )",
-        "new": "                hits = _substitute_exploration_slots(\n                    hits,\n                    session_id=session_id,\n                    query=prompt,\n                    store=ups_store,\n                    serr=serr,\n                    cwd=payload_cwd,\n                )"
+        "old": "        hits = _substitute_exploration_slots(\n            hits,\n            session_id=session_id,\n            query=prompt,\n            store=ups_store,\n            serr=serr,\n            cwd=payload_cwd,\n            already_rendered=pre_already_rendered,\n        )",
+        "new": "        hits = _substitute_exploration_slots(\n            hits,\n            session_id=session_id,\n            query=prompt,\n            store=ups_store,\n            serr=serr,\n            cwd=payload_cwd,\n        )"
       }
     },
     {
@@ -1948,8 +1948,8 @@
       "test": "tests/test_gated_locks_1931.py::test_user_prompt_submit_prompt1_vs_prompt2_and_other_callers_unchanged",
       "mutant": {
         "file": "src/aelfrice/hook.py",
-        "old": "        gated_locks_active = (\n            not first_prompt\n            and is_gated_locks_enabled(\n                payload_cwd,\n                explicit=config.gated_locks,\n                stderr=serr,\n            )\n        )",
-        "new": "        gated_locks_active = False"
+        "old": "    gated_locks_active = (\n        not args.first_prompt\n        and is_gated_locks_enabled(\n            args.payload_cwd,\n            explicit=config.gated_locks,\n            stderr=args.serr,\n        )\n    )",
+        "new": "    gated_locks_active = False"
       }
     },
     {
@@ -1981,8 +1981,8 @@
       "test": "tests/test_gated_locks_1931.py::test_user_prompt_submit_prompt1_vs_prompt2_and_other_callers_unchanged",
       "mutant": {
         "file": "src/aelfrice/hook.py",
-        "old": "        gated_locks_active = (\n            not first_prompt\n            and is_gated_locks_enabled(\n                payload_cwd,\n                explicit=config.gated_locks,\n                stderr=serr,\n            )\n        )",
-        "new": "        gated_locks_active = False"
+        "old": "    gated_locks_active = (\n        not args.first_prompt\n        and is_gated_locks_enabled(\n            args.payload_cwd,\n            explicit=config.gated_locks,\n            stderr=args.serr,\n        )\n    )",
+        "new": "    gated_locks_active = False"
       }
     },
     {

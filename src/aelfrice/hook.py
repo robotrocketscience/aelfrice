@@ -1273,13 +1273,21 @@ def _lock_groups(
     return groups, recap_ids, wrapper, copies
 
 
+@dataclass(frozen=True)
+class _LockRoomOptions:
+    """Optional layout and priority constraints for `_choose_locks_for_room`."""
+
+    frame_before_line: int | None = None
+    manifest_ids: frozenset[str] = frozenset()
+    manifest_wrapper: int = 0
+    priority_order: Sequence[str] | None = None
+    past_share: frozenset[str] = frozenset()
+
+
 def _choose_locks_for_room(
     groups: dict[str, list[tuple[int, int]]], recap_ids: set[str],
     wrapper: int, frame: int, room_chars: int, *,
-    frame_before_line: int | None = None,
-    manifest_ids: frozenset[str] = frozenset(), manifest_wrapper: int = 0,
-    priority_order: Sequence[str] | None = None,
-    past_share: frozenset[str] = frozenset(),
+    options: _LockRoomOptions | None = None,
 ) -> tuple[str, ...]:
     """The locks the payload room cannot hold, in render order (#1639, #2041).
 
@@ -1312,6 +1320,13 @@ def _choose_locks_for_room(
     then measures the block this choice renders and corrects it both
     ways; this is the model it starts from.
     """
+    opts = options if options is not None else _LockRoomOptions()
+    frame_before_line = opts.frame_before_line
+    manifest_ids = opts.manifest_ids
+    manifest_wrapper = opts.manifest_wrapper
+    priority_order = opts.priority_order
+    past_share = opts.past_share
+
     cost = {bid: sum(hi - lo for lo, hi in spans)
             for bid, spans in groups.items()}
     total = (frame + sum(cost.values()) + (wrapper if recap_ids else 0)
@@ -1786,6 +1801,141 @@ def _extract_lock_text_from_body(
     return " ".join(_XML_TAG_RE.sub(" ", body[lo:hi]) for lo, hi in spans)
 
 
+@dataclass(frozen=True)
+class _LockTakeBackCtx:
+    """Immutable state shared by `_take_back_cut_locks`."""
+
+    body: str
+    groups: dict[str, list[tuple[int, int]]]
+    copies: dict[str, list[tuple[int, int]]]
+    order: list[str]
+    priority: list[str]
+    room: int
+    limit: int
+    recap_ids: set[str]
+    manifest_ids: frozenset[str]
+    past_share: frozenset[str]
+    wrapper: int
+    manifest_wrapper: int
+
+
+def _resolve_lock_priority(
+    body: str,
+    groups: dict[str, list[tuple[int, int]]],
+    order: list[str],
+    prompt: str | None,
+    lock_contents: Mapping[str, str] | None,
+) -> list[str]:
+    """Order locks by relevance to `prompt` when available, else render order."""
+    ctx_prompt, ctx_contents = _LOCK_RANK_CTX.get()
+    eff_prompt = prompt if prompt is not None else ctx_prompt
+    eff_contents = lock_contents if lock_contents is not None else ctx_contents
+    if eff_prompt and len(order) > 1:
+        lock_pairs = [
+            (
+                bid,
+                eff_contents[bid]
+                if eff_contents is not None and bid in eff_contents
+                else _extract_lock_text_from_body(body, groups[bid]),
+            )
+            for bid in order
+        ]
+        return rank_locks_by_relevance(lock_pairs, eff_prompt)
+    return order
+
+
+def _take_back_cut_locks(
+    ctx: _LockTakeBackCtx,
+    cut_list: list[str],
+    trimmed: str,
+    step: BlockCeilingOutcome,
+    frame_shed: int,
+) -> tuple[str, BlockCeilingOutcome, int, tuple[str, ...]]:
+    """Take back cut locks in priority order when leftover room can hold them."""
+    def spans_of(ids: Sequence[str]) -> list[tuple[int, int]]:
+        return [
+            sp for bid in ids
+            for sp in ctx.groups[bid] + ctx.copies.get(bid, [])
+        ]
+
+    def wrappers_of(bid: str) -> tuple[bool, bool, bool]:
+        return bid in ctx.recap_ids, bid in ctx.manifest_ids, bid in ctx.past_share
+
+    sheddable = _freeable_chars(step.body)
+    failed: dict[tuple[bool, bool, bool], int] = {}
+    cut_set = set(cut_list)
+    for bid in [b for b in ctx.priority if b in cut_set]:
+        cost = sum(hi - lo for lo, hi in ctx.groups[bid])
+        rest_set = cut_set - {bid}
+        rest = [b for b in ctx.order if b in rest_set]
+        line_saved = len(lock_overflow_line(cut_list)) - (
+            len(lock_overflow_line(rest)) if rest else 0)
+        key = wrappers_of(bid)
+        # A wrapper the block no longer holds comes back with the lock.
+        back_recap = key[0] and RESUME_OPEN_TAG not in trimmed
+        back_manifest = key[1] and LOCKS_MANIFEST_OPEN_TAG not in trimmed
+        growth = (cost - line_saved + (ctx.wrapper if back_recap else 0)
+                  + (ctx.manifest_wrapper if back_manifest else 0))
+        if growth >= failed.get(key, growth + 1):
+            continue
+        if growth > ctx.room - len(trimmed) + sheddable:
+            continue
+        t_text, t_step, t_shed = _render_for_room(
+            ctx.body, spans_of(rest), rest, ctx.room, ctx.limit,
+        )
+        fits = len(t_text) <= ctx.room
+        # #1944: a user lock past its share may not shed a hit or a
+        # frame piece to fit, only take room the block leaves empty.
+        if fits and key[2]:
+            fits = (set(t_step.dropped_ids) <= set(step.dropped_ids)
+                    and t_shed <= frame_shed)
+        if fits:
+            cut_list, cut_set, trimmed, step, frame_shed = (
+                rest, rest_set, t_text, t_step, t_shed
+            )
+            sheddable = _freeable_chars(step.body)
+            failed.clear()
+        else:
+            failed[key] = min(growth, failed.get(key, growth))
+    return trimmed, step, frame_shed, tuple(cut_list)
+
+
+def _emit_memory_block_notes(
+    outcome: BlockCeilingOutcome,
+    limit: int,
+    frame_shed: int,
+    stderr: IO[str],
+) -> None:
+    """Emit stderr diagnostics for shed/dropped/over-ceiling memory blocks."""
+    if frame_shed:
+        stderr.write(
+            f"aelfrice hook: shed {frame_shed} frame piece(s) -- earlier "
+            "turns' `seen` pointers or `<recent-work>` -- to fit the "
+            "hook's output limit\n"
+        )
+    if outcome.omitted_lock_ids:
+        stderr.write(
+            f"aelfrice hook: {len(outcome.omitted_lock_ids)} user lock(s) "
+            "did not fit the hook's output limit or the user-lock share and "
+            "were not shown; the "
+            "block's last line lists them and points to `aelf locked`\n"
+        )
+    if outcome.dropped_ids:
+        stderr.write(
+            "aelfrice hook: block over its limit, dropped "
+            f"{outcome.n_dropped} belief element(s)\n"
+        )
+    if outcome.over_ceiling:
+        stderr.write(
+            f"aelfrice hook: block still over the {limit}-token ceiling at "
+            f"{_audit_tokens_from_block(outcome.body)} tokens; it could not "
+            "be trimmed further without dropping a user lock, which the "
+            "token ceiling never does (#379). Move long-form locks to `aelf lock "
+            "--reference`, which bounds them on every write this hook "
+            "makes.\n"
+        )
+
+
 def _write_memory_block(
     body: str, *, stdout: IO[str], stderr: IO[str],
     room_chars: int = HOOK_PAYLOAD_CHAR_LIMIT,
@@ -1903,6 +2053,7 @@ def _write_memory_block(
     # them the #1944 user-lock share in the block; an operator who sets it
     # accepts the host's truncation. `scripts/measure_block_ceiling.py`
     # sets it to measure the untrimmed block.
+    frame_shed = 0
     if limit <= 0:
         outcome = enforce_block_ceiling(body, limit)
     else:
@@ -1934,40 +2085,22 @@ def _write_memory_block(
                 _splice_out(body, spans_of(list(groups))), body), 1,
         ).body, 0)[0]) if groups else ""
         order = list(groups)
-        ctx_prompt, ctx_contents = _LOCK_RANK_CTX.get()
-        eff_prompt = prompt if prompt is not None else ctx_prompt
-        eff_contents = lock_contents if lock_contents is not None else ctx_contents
-        if eff_prompt and len(order) > 1:
-            lock_pairs = [
-                (
-                    bid,
-                    eff_contents[bid]
-                    if eff_contents is not None and bid in eff_contents
-                    else _extract_lock_text_from_body(body, groups[bid]),
-                )
-                for bid in order
-            ]
-            priority = rank_locks_by_relevance(lock_pairs, eff_prompt)
-        else:
-            priority = order
+        priority = _resolve_lock_priority(
+            body, groups, order, prompt, lock_contents,
+        )
         past_share = _past_user_lock_share(
             groups, user_scope_ids, room, priority_order=priority,
         )
         cut = _choose_locks_for_room(
             groups, recap_ids, wrapper, len(frame_body), room,
-            frame_before_line=len(frame_body.rstrip("\n")),
-            manifest_ids=manifest_ids, manifest_wrapper=manifest_wrapper,
-            priority_order=priority,
-            past_share=past_share,
+            options=_LockRoomOptions(
+                frame_before_line=len(frame_body.rstrip("\n")),
+                manifest_ids=manifest_ids,
+                manifest_wrapper=manifest_wrapper,
+                priority_order=priority,
+                past_share=past_share,
+            ),
         )
-        # The choice rests on a model of the block's size. Measure what it
-        # renders instead of trusting it: while the block is over the room,
-        # cut the lowest-priority lock kept; then take back, one render at a
-        # time, each cut lock the leftover room could hold. The first loop
-        # bounds the block whatever the model missed, and the second keeps a
-        # lock the model priced out. Both run only near the edge: a fire
-        # renders once when the model is right, and a take-back renders only
-        # a lock whose growth, wrappers included, could fit.
         cut_list = [b for b in order if b in set(cut)]
 
         def attempt(ids: list[str]) -> tuple[str, BlockCeilingOutcome, int]:
@@ -1978,60 +2111,16 @@ def _write_memory_block(
             last_kept = [b for b in priority if b not in cut_list][-1]
             cut_list = [b for b in order if b in {*cut_list, last_kept}]
             trimmed, step, frame_shed = attempt(cut_list)
-        # Taking a lock back adds its renders; it frees what its leaving
-        # the line saves, and the trim and the frame shed can then drop
-        # more of what the block still holds that they may drop -- the
-        # droppable lanes, earlier turns' pointers, `<recent-work>`. A lock
-        # costing more than all of that plus the room left cannot fit, and
-        # is not rendered to find out.
-        # A lock that fails bounds the rest: until some take-back succeeds
-        # and changes the block, another that would grow it as much or more
-        # -- its cost less what its leaving the line saves -- and bring
-        # back the same wrappers fails too, and is not rendered.
-        def wrappers_of(bid: str) -> tuple[bool, bool, bool]:
-            return bid in recap_ids, bid in manifest_ids, bid in past_share
-
-        sheddable = _freeable_chars(step.body)
-        failed: dict[tuple[bool, bool, bool], int] = {}
-        cut_set = set(cut_list)
-        for bid in [b for b in priority if b in cut_set]:
-            cost = sum(hi - lo for lo, hi in groups[bid])
-            rest_set = cut_set - {bid}
-            rest = [b for b in order if b in rest_set]
-            line_saved = len(lock_overflow_line(cut_list)) - (
-                len(lock_overflow_line(rest)) if rest else 0)
-            key = wrappers_of(bid)
-            # A wrapper the block no longer holds comes back with the lock.
-            back_recap = key[0] and RESUME_OPEN_TAG not in trimmed
-            back_manifest = key[1] and LOCKS_MANIFEST_OPEN_TAG not in trimmed
-            growth = (cost - line_saved + (wrapper if back_recap else 0)
-                      + (manifest_wrapper if back_manifest else 0))
-            if growth >= failed.get(key, growth + 1):
-                continue
-            if growth > room - len(trimmed) + sheddable:
-                continue
-            t_text, t_step, t_shed = attempt(rest)
-            fits = len(t_text) <= room
-            # #1944: a user lock past its share may not shed a hit or a
-            # frame piece to fit, only take room the block leaves empty.
-            if fits and key[2]:
-                fits = (set(t_step.dropped_ids) <= set(step.dropped_ids)
-                        and t_shed <= frame_shed)
-            if fits:
-                cut_list, cut_set, trimmed, step, frame_shed = (
-                    rest, rest_set, t_text, t_step, t_shed
-                )
-                sheddable = _freeable_chars(step.body)
-                failed.clear()
-            else:
-                failed[key] = min(growth, failed.get(key, growth))
-        omitted = tuple(cut_list)
-        if frame_shed:
-            stderr.write(
-                f"aelfrice hook: shed {frame_shed} frame piece(s) -- earlier "
-                "turns' `seen` pointers or `<recent-work>` -- to fit the "
-                "hook's output limit\n"
-            )
+        trimmed, step, frame_shed, omitted = _take_back_cut_locks(
+            _LockTakeBackCtx(
+                body=body, groups=groups, copies=copies, order=order,
+                priority=priority, room=room, limit=limit,
+                recap_ids=recap_ids, manifest_ids=manifest_ids,
+                past_share=past_share, wrapper=wrapper,
+                manifest_wrapper=manifest_wrapper,
+            ),
+            cut_list, trimmed, step, frame_shed,
+        )
         outcome = BlockCeilingOutcome(
             trimmed,
             step.dropped_ids,
@@ -2040,27 +2129,7 @@ def _write_memory_block(
             _audit_tokens_from_block(trimmed) > limit,
             omitted,
         )
-    if outcome.omitted_lock_ids:
-        stderr.write(
-            f"aelfrice hook: {len(outcome.omitted_lock_ids)} user lock(s) "
-            "did not fit the hook's output limit or the user-lock share and "
-            "were not shown; the "
-            "block's last line lists them and points to `aelf locked`\n"
-        )
-    if outcome.dropped_ids:
-        stderr.write(
-            "aelfrice hook: block over its limit, dropped "
-            f"{outcome.n_dropped} belief element(s)\n"
-        )
-    if outcome.over_ceiling:
-        stderr.write(
-            f"aelfrice hook: block still over the {limit}-token ceiling at "
-            f"{_audit_tokens_from_block(outcome.body)} tokens; it could not "
-            "be trimmed further without dropping a user lock, which the "
-            "token ceiling never does (#379). Move long-form locks to `aelf lock "
-            "--reference`, which bounds them on every write this hook "
-            "makes.\n"
-        )
+    _emit_memory_block_notes(outcome, limit, frame_shed, stderr)
     stdout.write(outcome.body)
     return outcome
 
@@ -2627,7 +2696,7 @@ def _serialize_belief_for_audit(b: "Belief") -> dict[str, object]:
     }
 
 
-def _write_hook_audit_record(
+def _write_hook_audit_record(  # noqa: PLR0913 -- keyword signature pinned by hook_audit/tail/sidecar tests
     *,
     hook: str,
     prompt: str,
@@ -3461,197 +3530,28 @@ def user_prompt_submit(
     lane, #909/#887); those are different questions with different
     answers, not a redundancy to collapse.
     """
-    sin = stdin if stdin is not None else sys.stdin
     sout = stdout if stdout is not None else sys.stdout
-    # #1639: characters this fire has written outside the memory envelope,
-    # charged against `HOOK_PAYLOAD_CHAR_LIMIT` so the envelope gets only
-    # the room they leave. Every `sout.write` in this function adds to it;
-    # `test_hook_payload_per_block_bound_1560.py` enumerates those writes.
-    payload_used = 0
     serr = stderr if stderr is not None else sys.stderr
     if not _IMPORTS_OK:
         return _report_incomplete_install(_IMPORT_ERR, serr)
-    # #1135: one store handle for the whole prompt. The helpers below
-    # each used to open their own (4-6 opens per prompt, each replaying
-    # the schema battery). Opened lazily after the payload parses; None
-    # (open failure or in-memory DB) lets every helper fall back to its
-    # legacy self-open path, preserving per-helper fail-softness.
+    payload_used = 0
     ups_store: MemoryStore | None = None
     kind_compression_token: Token[bool | None] | None = None
-    # #1944: the user-lock share this fire pinned, released in `finally`.
     share_token: Token[Any] | None = None
     proj_token: Token[Any] | None = None
     try:
-        # TTL-gated background update check, completely detached, never
-        # blocks the hook. Statusline reads the cache it writes.
-        if (
-            os.environ.get("AELF_NO_UPDATE_CHECK", "").strip().lower()
-            not in {"1", "true", "yes", "on"}
-        ):
-            try:
-                from aelfrice.lifecycle import maybe_check_for_update_async
-
-                maybe_check_for_update_async()
-            except Exception as exc:
-                # Non-blocking update check must never interrupt prompt submission.
-                _log_ignored_exc("async update check failed", exc)
-        raw = read_payload_text(sin, serr) or ""
-        prompt = _extract_prompt(raw)
-        if prompt is None:
+        _maybe_check_for_update_async()
+        turn_input = _read_ups_turn_input(stdin, serr, host)
+        if turn_input is None:
             return 0
-        session_id = _extract_session_id(raw)
-        # #2135 / #2189: Claude's UserPromptSubmit fires once per user prompt,
-        # whereas Antigravity's PreInvocation fires before every model call
-        # inside a turn (including tool-loop continuations and retries). Gate
-        # continuations here BEFORE command execution, store open, sentiment
-        # feedback, retrieval, exposure writes, or audit logging.
-        is_new_prompt = True
-        try:
-            from aelfrice.session_ring import begin_prompt_turn  # noqa: PLC0415
-
-            prompt_id_val: str | None = None
-            invocation_num: int | None = None
-            is_ag_turn = host == "antigravity"
-            try:
-                parsed_raw = json.loads(raw) if raw else {}
-            except json.JSONDecodeError:
-                parsed_raw = {}
-            if isinstance(parsed_raw, dict):
-                parsed_dict = cast(dict[str, object], parsed_raw)
-                prompt_id_val = payload_prompt_id(parsed_dict)
-                raw_inv = parsed_dict.get("invocationNum")
-                if (
-                    isinstance(raw_inv, int)
-                    and not isinstance(raw_inv, bool)
-                    and raw_inv >= 0
-                ):
-                    invocation_num = raw_inv
-                if not is_ag_turn:
-                    is_ag_turn = is_antigravity_payload(parsed_dict, host=host)
-            if prompt_id_val:
-                prompt_key = f"id:{prompt_id_val}"
-            else:
-                raw_bytes = prompt.encode("utf-8", errors="surrogatepass")
-                h1 = 0xCBF29CE484222325
-                for b in raw_bytes:
-                    h1 = ((h1 ^ b) * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
-                prompt_key = f"txt:{len(raw_bytes)}:{h1:016x}"
-            if is_ag_turn:
-                is_new_prompt = begin_prompt_turn(
-                    session_id,
-                    prompt_key=prompt_key,
-                    explicit_new_prompt=None,
-                    invocation_num=invocation_num,
-                    stderr=serr,
-                )
-            else:
-                begin_prompt_turn(
-                    session_id,
-                    prompt_key=prompt_key,
-                    explicit_new_prompt=True,
-                    invocation_num=None,
-                    stderr=serr,
-                )
-        except Exception as exc:
-            # fail-open: prompt-turn gate errors must never block the hook
-            _log_ignored_exc("begin_prompt_turn failed", exc)
+        raw, prompt, session_id, is_new_prompt = turn_input
         if not is_new_prompt:
             return 0
-        # #1626/D1: stamp the session-state file BEFORE the executor runs.
-        #
-        # `is_session_first_prompt` is the only writer of the top-level
-        # `session_id` key, and that key is how `aelf scope-out` resolves
-        # which session it acts on. Executing `/aelf:scope-out` ahead of
-        # it wrote the exclusion under whichever session most recently
-        # *started*, and `load_exclusions` then returns [] on the
-        # mismatch — so the exclusion was dead while the model was told
-        # it had taken effect. On a session's genuine first prompt the
-        # file did not exist yet and the command failed outright.
-        #
-        # The boolean is consumed further down, where the session-start
-        # block is built. Hoisting only the call, not the use: the
-        # function is idempotent for the boolean (first call True and
-        # stamps, later calls False) and fail-soft on every error path.
-        first_prompt = False
-        try:
-            first_prompt = is_session_first_prompt(session_id)
-        except Exception as exc:
-            # Swallowed, and the swallow is the point. This call is
-            # here for its SIDE EFFECT — stamping the session-state
-            # file so the executed command below attributes to the
-            # right session — and the boolean is secondary. The
-            # function is already fail-soft and documents that it never
-            # raises; this is a second net, because a session-state
-            # failure must not cost the prompt its memory injection.
-            # Reading False on failure is the safe direction: it skips
-            # the session-start block rather than injecting a wrong one.
-            _log_ignored_exc("is_session_first_prompt failed", exc)
-        # #1626: execute a typed aelf command before anything else.
-        #
-        # The hook is authoritative here. It runs the command and tells
-        # the model it already ran, so the model does not repeat it and
-        # the outcome no longer depends on the model choosing to invoke
-        # a skill. That is the whole point: a lock the user typed must
-        # land whether or not anything downstream cooperates.
-        # Named `command_outcome`, not `outcome`: this function already
-        # binds `outcome` to a `BlockCeilingOutcome` further down, and a
-        # second annotation on the same name is a type error rather than
-        # a shadow.
-        # Stage 0: collect step tags and the block-level field for this
-        # fire's audit row, while the run writes K01's rows (C01 on).
-        _fs_begin = _fsites()
-        if _fs_begin is not None:
-            _fs_begin.begin_tags()
-        command_outcome: CommandOutcome | None = None
-        # Stage 0: A02 (typed command) and A04 (session-start sub-block)
-        # are reached on every fire with a parsed prompt.
-        _count_step("A02")
-        _count_step("A04")
-        try:
-            command_outcome = execute_aelf_command(
-                prompt, session_id=session_id, stderr=serr
-            )
-        except Exception:
-            # Belt for the executor's own net. A command must never cost
-            # this prompt its memory injection.
-            command_outcome = None
-        if command_outcome is not None and command_outcome.took_effect:
-            _count("A02", "delivered", once=True)
+        first_prompt, command_outcome = _prepare_ups_command_phase(
+            prompt, session_id, serr,
+        )
         if command_outcome is not None:
-            # #1622: record the outcome HERE, before anything else in the
-            # turn can fail. The retrieval below can raise or be killed at
-            # the hook timeout, and a row written after it would be lost
-            # in exactly the store-fault case that failed the lock.
-            try:
-                _write_command_outcome_record(
-                    command_outcome, session_id=session_id, stderr=serr,
-                )
-            except Exception as exc:
-                # The writer is already fail-soft; this nets a raise from
-                # writing its own warning to a broken stderr.
-                _log_ignored_exc("write_command_outcome_record failed", exc)
-            # The frame differs by `took_effect`, and that is the whole
-            # point of the flag.
-            #
-            # A single unconditional "aelfrice ran this command itself
-            # ... Do not run it again" was #1620's failure class
-            # reproduced inside its own fix: on a refused argument, a
-            # missing argument, an exception or a non-zero exit, nothing
-            # was written, yet the model was told the work was done AND
-            # instructed not to redo it — so the fallback was disabled
-            # for exactly the cases that needed it.
-            #
-            # Bounded at the source rather than at the emit boundary.
-            # The line carries the command's own stdout, and a command is
-            # free to print as much as it likes. `COMMAND_NOTE_CAP` is a
-            # character length, not a token budget, which is the same
-            # shape the two phantom notes use and for the same reason:
-            # what needs bounding here is one line, not a pack. See the
-            # constant for why "a long statement" is NOT the case it
-            # guards against.
             command_note = command_outcome.line[:COMMAND_NOTE_CAP]
-            # Each frame is written with its literal tag in the call, so the
-            # #1560 writer enumeration still tells the two spellings apart.
             if command_outcome.took_effect:
                 sout.write(command_block := (
                     "<aelfrice-command-executed>\n"
@@ -3672,70 +3572,8 @@ def user_prompt_submit(
                     "</aelfrice-command-failed>\n\n"
                 ))
             payload_used += len(command_block)
-        # #1522: stamp the turn boundary the PreToolUse search hook's
-        # per-turn Bash fire cap resets on. This hook is the only one
-        # guaranteed to fire exactly once per turn. Fail-soft.
-        if is_new_prompt:
-            try:
-                from aelfrice.session_ring import stamp_bash_turn  # noqa: PLC0415
-
-                stamp_bash_turn(session_id, stderr=serr)
-            except Exception as exc:
-                # Swallowed on purpose, and not narrowed past `Exception`.
-                # Two things reach here: an ImportError from the lazy import
-                # on a partial install, and whatever escapes
-                # `stamp_bash_turn`'s own fail-soft net — it returns False
-                # on a failed lock, read or write, but its warning path
-                # prints to the `serr` it was handed, so an unwritable
-                # stderr raises ValueError or OSError straight out of it.
-                #
-                # Swallowing costs one turn of a stale Bash fire cap. Not
-                # swallowing costs the rest of this handler: the only
-                # `except` above it is the function-wide one, so a failed
-                # stamp would take this prompt's whole memory injection with
-                # it. A turn stamp must never be worth that.
-                _log_ignored_exc("stamp_bash_turn failed", exc)
-        # #887: thread the UserPromptSubmit payload's cwd through to
-        # the session-start builder so the <recent-work> sub-block
-        # resolves against the project the user is in, not the hook
-        # process's incidental cwd.
-        payload_cwd: Path | None = None
-        try:
-            payload_obj = json.loads(raw) if raw else {}
-            if isinstance(payload_obj, dict):
-                norm_payload = normalize_hook_payload(
-                    cast(dict[str, object], payload_obj),
-                )
-                cwd_field = norm_payload.get(_CWD_KEY)
-            else:
-                cwd_field = None
-            if isinstance(cwd_field, str) and cwd_field:
-                payload_cwd = Path(cwd_field)
-        except Exception:
-            payload_cwd = None
-        # #1944: the user-lock share is project config, so it resolves from
-        # the payload's cwd, once, with this hook's stderr, for the retrieval
-        # charge and the envelope's cut. Resolved on first read, so a fire
-        # with no user lock reads no configuration.
-        try:
-            from aelfrice.user_locks import (  # noqa: PLC0415
-                pin_user_lock_project,
-                pin_user_lock_share,
-            )
-
-            share_token = pin_user_lock_share(payload_cwd, serr)
-            proj_token = pin_user_lock_project(payload_cwd)
-        except Exception:  # fail-soft: an unpinned read uses the default chain
-            share_token = None
-            proj_token = None
-        # #1630: the store resolves from the PROCESS cwd, not `payload_cwd`,
-        # and so do the executor, the outcome row and the session-state
-        # files above. The host runs this hook in the session's current
-        # directory, so the two cwds agree. Moving only some of these
-        # consumers splits one turn across two stores and breaks a typed
-        # `/aelf:scope-out`. Pinned by tests/test_process_cwd_store_1630.py
-        # and, for every other db_path() consumer, by
-        # tests/test_process_cwd_store_1630_structure.py.
+        _stamp_ups_bash_turn(is_new_prompt, session_id, serr)
+        payload_cwd, share_token, proj_token = _prepare_ups_cwd_and_tokens(raw, serr)
         try:
             p = db_path()
             if str(p) != ":memory:":
@@ -3744,1113 +3582,1058 @@ def user_prompt_submit(
                 _counters_join()
         except Exception:
             ups_store = None
-        # #578: detect first prompt of a new session and build the
-        # <session-start> sub-block if needed. Fail-soft: any error in
-        # detection or block-building leaves session_start_block="" so
-        # the rest of the hook is unaffected.
-        # #871: also read the cadence-resume cache on first prompt of
-        # a new session — when the prior session ended after a P1 or
-        # P2 cadence fire (which wrote the cache), the new session
-        # inherits the rebuilder synthesis as a "pick up where you
-        # left off" block prepended to the session-start sub-block.
-        session_start_block = ""
-        # #1944: the user-scope locks the session-start block renders.
-        session_start_user_ids: frozenset[str] = frozenset()
-        # #1681: read the user lock store once, here, so an unreadable one
-        # is reported on this hook's stderr. Later reads in this fire hit
-        # the per-process cache, so they neither reopen nor warn again.
-        _prime_user_locks(serr)
-        try:
-            if first_prompt:
-                ss_user_ids: set[str] = set()
-                session_start_block = _retrieve_session_start_block(
-                    serr, cwd=payload_cwd, store=ups_store,
-                    user_scope_ids=ss_user_ids,
-                )
-                session_start_user_ids = frozenset(ss_user_ids)
-                cadence_resume_block = _maybe_read_cadence_resume(serr)
-                if cadence_resume_block:
-                    _block_step("P14")
-                    if session_start_block:
-                        session_start_block = (
-                            cadence_resume_block + "\n\n" + session_start_block
-                        )
-                    else:
-                        session_start_block = cadence_resume_block
-        except Exception as exc:
-            _log_ignored_exc("session_start subblock failed", exc)
-        # #870: in-session cadence injection. Runs the cadence dispatch
-        # at start of UPS, reads next_fire_idx from the same session
-        # ring Stop-side cadence (#869/#871) reads. On fire, the
-        # rebuilder body is wrapped in <cadence-checkpoint> and written
-        # to stdout ahead of any retrieval body — distinct from #871's
-        # <cadence-resume> first-prompt mechanism. Default-OFF,
-        # fail-soft: any error leaves cadence_checkpoint_block="" and
-        # the rest of the hook is unaffected.
-        cadence_checkpoint_block = ""
-        # #1407: clear the per-fire sidecar outcome BEFORE the cadence
-        # dispatch, not after it. The cadence checkpoint reaches BM25 --
-        # `_maybe_run_ups_cadence_checkpoint` -> `_run_cadence_rebuild` ->
-        # `_rebuild_and_format` -> `rebuild_v14` -> `retrieve()` -> the L1
-        # lane -> `BM25IndexCache.get()` -- so a reset placed after it wipes
-        # the outcome that pass recorded. On a fire landing on a cadence
-        # boundary with a stale sidecar, that is a `full_rebuild` erased and
-        # then re-recorded as `fresh` by the main retrieval, which the
-        # cadence pass just warmed. That is exactly the interleaving the
-        # max-wins recorder exists to survive, so a reset below it made the
-        # max-wins semantics inert for their one justifying scenario.
-        #
-        # Clearing here still satisfies what the reset is for: absence must
-        # stay distinguishable from `fresh`, so a fire that never builds an
-        # index records no outcome rather than inheriting the previous
-        # fire's. Every `get()` this fire makes now happens after the clear.
-        #
-        # Imported from `aelfrice.sidecar_outcome`, NOT from `aelfrice.bm25`.
-        # This runs above the prompt-shape gate, so it runs on every fire
-        # including the gate-skipped majority that never retrieves; importing
-        # `bm25` here would pull numpy + scipy + snowballstemmer into all of
-        # them and reverse #1351 for exactly the population #1351 exists for.
-        # The leaf module imports nothing outside the standard library.
-        #
-        # Fail-soft for the same reason `_last_sidecar_outcome` is: an audit
-        # field must never be the reason a hook breaks. Without the guard a
-        # broken numeric stack aborted the whole hook body from here — no
-        # audit row, no session-start block on stdout, a traceback on stderr.
-        try:
-            from aelfrice.sidecar_outcome import (  # noqa: PLC0415
-                reset_sidecar_outcome,
-            )
-
-            reset_sidecar_outcome()
-        except Exception as exc:
-            _log_ignored_exc("reset_sidecar_outcome failed", exc)
-        try:
-            payload_obj: Any = json.loads(raw) if raw.strip() else {}
-            if isinstance(payload_obj, dict):
-                payload_dict = cast(dict[str, object], payload_obj)
-                # #1639: the checkpoint gets what the payload bound leaves
-                # after what is already written, the envelope's reserve,
-                # and its own wrapper and trailing blank line.
-                ck_room = (
-                    HOOK_PAYLOAD_CHAR_LIMIT
-                    - payload_used
-                    - CADENCE_ENVELOPE_RESERVE_CHARS
-                    - len("<cadence-checkpoint>\n\n</cadence-checkpoint>\n\n")
-                )
-                ck_body = _maybe_run_ups_cadence_checkpoint(
-                    payload_dict, session_id or "", serr,
-                    room_chars=max(0, ck_room),
-                )
-                if ck_body:
-                    _block_step("P14")
-                    cadence_checkpoint_block = (
-                        f"<cadence-checkpoint>\n{ck_body}\n</cadence-checkpoint>"
-                    )
-        except Exception:
-            # Fail-soft per the surrounding hook contract, but surface
-            # the trace so misconfigurations are not silently invisible
-            # — mirrors the traceback in the outer except at end of
-            # user_prompt_submit. CodeRabbit / Sourcery feedback on PR #874.
-            _print_exc(serr)
-        # Not routed through `_write_memory_block`: this block is bounded
-        # on its own, packed to the payload room above (#1639). Its length
-        # is charged to `payload_used`, so the envelope below is trimmed to
-        # what is left. `HOOK_BLOCK_TOKEN_CEILING`'s docstring carries the
-        # contract and the measured totals.
+        session_start_block, session_start_user_ids = _build_ups_session_start_subblock(
+            first_prompt, payload_cwd, ups_store, serr,
+        )
+        cadence_checkpoint_block = _build_ups_cadence_checkpoint(
+            raw, session_id, payload_used, serr,
+        )
         if cadence_checkpoint_block:
             sout.write(cadence_checkpoint_block + "\n\n")
             payload_used += len(cadence_checkpoint_block) + 2
-        budget = (
-            token_budget
-            if token_budget is not None
-            else DEFAULT_HOOK_TOKEN_BUDGET
+        (
+            ctx, kind_compression_token, gate_skip, gate_reason,
+            retrieve_start, emit_memory_block, ret,
+        ) = _run_ups_pipeline(_UpsPipelineArgs(
+            raw=raw, prompt=prompt, session_id=session_id,
+            payload_cwd=payload_cwd, ups_store=ups_store,
+            first_prompt=first_prompt, token_budget=token_budget, serr=serr,
+        ))
+        phantom_block, promotion_block, note_commits = _compute_ups_phantom_notes(
+            ctx, len(ret.hits), gate_skip, payload_used,
         )
-        # `[retrieval] token_budget` in `.aelfrice.toml` does NOT reach
-        # here, and that is deliberate — see `DEFAULT_HOOK_TOKEN_BUDGET`.
-        # #909/#887: resolve config from the payload's cwd, not the hook
-        # process's incidental cwd — same project-relative reasoning as the
-        # <recent-work> builder above. Falls back to process cwd when the
-        # payload carries no cwd (start=None → Path.cwd()).
-        config = load_user_prompt_submit_config(start=payload_cwd, stderr=serr)
-        kind_compression_token = _HOOK_KIND_COMPRESSION_OVERRIDE.set(
-            config.kind_compression
-        )
-        skip_seen_enabled = False
-        seen_belief_ids: frozenset[str] = frozenset()
-        seen_beliefs_excluded = 0
-        # #1359: user off-switch for the injected block. Resolved from the
-        # payload's cwd for the same project-relative reason as `config`.
-        # Read here rather than at each write site so both emit paths ask
-        # the question once, on the same answer.
-        emit_memory_block = memory_block_enabled(start=payload_cwd, stderr=serr)
-        # #606: sentiment-feedback lane — apply correction signals from
-        # this prompt to the prior UPS turn's retrieved beliefs BEFORE
-        # this turn's retrieval, so demoted posteriors are reflected in
-        # the hits returned here. Fail-soft. Since #1647 the positive half
-        # runs by default and the negative half needs
-        # `[feedback] sentiment_negative = true`.
-        apply_sentiment_feedback(prompt, session_id, stderr=serr)
-        # #674: prompt-shape gate — skip BM25 for system envelopes and
-        # trivial acks, preserving any session-start block unchanged.
-        gate_skip = False
-        gate_reason: str | None = None
-        # #1126: names of belief-categories that fired for this prompt, set
-        # by the category rerank below. Drives the <category-focus> note.
-        category_focus: list[str] = []
-        if config.prompt_shape_gate_enabled:
-            _count_step("L12")
-            gate_skip, gate_reason = _should_skip_bm25(prompt)
-        retrieve_start = time.monotonic()
-        # Bound on every path, not only the retrieving one (CodeQL 566).
-        # The rebuild_log emit that reads this lives under `if hits:`, which
-        # is a *sibling* of the branch below that assigns it — so on control
-        # flow alone the gate-skip path reaches an unbound name. In practice
-        # it cannot, because gate-skip leaves `hits` empty and `if hits:` is
-        # then false; but that is a correlation the reader and the analyser
-        # both have to reconstruct, and if it ever breaks the result is a
-        # NameError swallowed by the handler at the end of this try, i.e. a
-        # silently missing log row rather than a failure.
-        #
-        # `None` is also the correct value on that path: nothing was scored.
-        # Every path that retrieves overwrites this before use, so nothing
-        # observes the initialiser today.
-        gated_locks_active = (
-            not first_prompt
-            and is_gated_locks_enabled(
-                payload_cwd,
-                explicit=config.gated_locks,
-                stderr=serr,
-            )
-        )
-        retrieval_query: str | None = None
-        if gate_skip:
-            hits = []
-        else:
-            skip_seen_enabled, seen_belief_ids = _load_ups_seen_beliefs(
-                payload_cwd,
-                session_id,
-                explicit=config.skip_seen_beliefs_enabled,
-                stderr=serr,
-            )
-            # Reset the process-level LaneTelemetry before retrieval so
-            # that `last_lane_telemetry()` read after this call always
-            # reflects the current turn. Without this reset, stale
-            # telemetry from a prior call (or a mocked `_retrieve` in
-            # tests) would drive the coverage-line computation.
-            from aelfrice.retrieval import (  # noqa: PLC0415
-                LaneTelemetry as _LaneTelemetry,
-                _reset_last_telemetry,
-            )
-            _reset_last_telemetry(_LaneTelemetry())
-            # #1407: the sidecar outcome is NOT cleared here. It is cleared
-            # once per fire, above the cadence dispatch, because the cadence
-            # checkpoint reaches `BM25IndexCache.get()` and a clear at this
-            # point would discard the outcome that pass recorded. See the
-            # comment at the reset site.
-            # #909: condition the BM25 query on recent dialog turns so a
-            # paraphrased / pronoun / numeric-reference prompt still
-            # surfaces the load-bearing thread (the topic vocabulary the
-            # prompt lacks lives in the conversation history). Fail-soft:
-            # any failure reading turns falls back to the prompt-only
-            # query, preserving legacy behaviour. The prompt-shape gate
-            # above and all telemetry/audit below still key on the raw
-            # `prompt`, not this augmented query.
-            retrieval_query = prompt
-            if config.conversation_aware_query_enabled:
-                _count_step("L13")
-                try:
-                    payload_for_turns: dict[str, object] = (
-                        cast(dict[str, object], json.loads(raw))
-                        if raw.strip()
-                        else {}
-                    )
-                    recent_turns = _read_recent_for_pre_compact(
-                        payload_for_turns,
-                        config.conversation_aware_turn_window,
-                    )
-                    if recent_turns:
-                        retrieval_query = _build_conversation_aware_query(
-                            prompt,
-                            recent_turns,
-                            turn_window=(
-                                config.conversation_aware_turn_window
-                            ),
-                            prompt_weight=(
-                                config.conversation_aware_prompt_weight
-                            ),
-                        )
-                except Exception:
-                    # Fail-soft: surface the trace, retrieve on prompt.
-                    _print_exc(serr)
-                    retrieval_query = prompt
-            # #1359 / #1551: the fourth exposure writer does not run
-            # here. `search_for_prompt` writes one `feedback_history` row
-            # per hit tagged `source='hook'` —
-            # `models.EXPOSURE_ONLY_FEEDBACK_SOURCES` is exactly that
-            # set, i.e. the row IS this codebase's exposure record — and
-            # `store.exploration_pool` (#1176) draws from beliefs with no
-            # such row, so the row is what evicts a belief from the
-            # never-shown pool, permanently. #1359 gated the write on the
-            # memory-block switch here, which is the right answer for a
-            # suppressed fire and still too early for a trimmed one: the
-            # block has not been assembled and the ceiling has not run,
-            # so a belief the ceiling is about to delete collects the row
-            # anyway. The write moved to the emit boundary below, where
-            # the emitted set is known; this call is the read alone.
-            from aelfrice.lock_triggers import (  # noqa: PLC0415
-                prompt_override_scope,
-            )
-
-            # Stage 0: the belief tags in this fire's audit row come from
-            # the fire's main retrieval on; the session-start and cadence
-            # retrievals above don't tag the row's beliefs.
-            _fs = _fsites()
-            _l13_tagging = False
-            if _fs is not None and _fs.collecting():
-                _fs.reset_belief_tags()
-                _l13_tagging = retrieval_query != prompt
-            with prompt_override_scope(prompt):
-                retrieve_kwargs: dict[str, Any] = {}
-                if seen_belief_ids:
-                    retrieve_kwargs["exclude_ids"] = seen_belief_ids
-                if gated_locks_active:
-                    toml_cfg = _load_aelfrice_toml(
-                        start=payload_cwd, stderr=serr,
-                    )
-                    retrieve_kwargs["gate_locks"] = True
-                    retrieve_kwargs["category_config"] = toml_cfg
-                hits = _retrieve(
-                    retrieval_query,
-                    budget,
-                    store=ups_store,
-                    **retrieve_kwargs,
-                )
-            try:
-                from aelfrice.retrieval import (  # noqa: PLC0415
-                    last_lane_telemetry as _read_tel_pre,
-                )
-
-                seen_beliefs_excluded = _read_tel_pre().seen_beliefs_excluded
-            except Exception:
-                seen_beliefs_excluded = 0
-            if _l13_tagging:
-                # The conversation-aware query replaced the prompt, so it
-                # chose every belief retrieval returned past the locks.
-                _tag_step("L13", [h for h in hits if not _is_user_locked(h)])
-            # A01's lock count runs on every fire the gate doesn't skip.
-            _count_step("A01")
-            # #858 defect 3: drop hits whose stored project_context is
-            # non-empty AND does not match the active in-process
-            # context. '' on either side means "no filter": legacy
-            # rows (project_context='') always pass, and an unset
-            # AELFRICE_PROJECT_CONTEXT means the lane doesn't filter
-            # anything. scope != 'project' rows (federation 'global' /
-            # 'shared:*' / promoted 'user') bypass the filter too — a
-            # user-promoted belief is cross-context by definition.
-            hits = _filter_by_project_context(hits)
-            # #856: drop beliefs the user has scope-out'd this session
-            # BEFORE telemetry / dedup / format so downstream counts
-            # reflect what was actually injected.
-            _count_step("A03")
-            _n_before_exclusions = len(hits)
-            hits = _filter_session_exclusions(hits, session_id)
-            if len(hits) < _n_before_exclusions:
-                _block_step("A03")
-            # #1126: category rerank-on-trigger. When a category fires
-            # (always-on, or a keyword phrase in the prompt), lift its
-            # member beliefs to the TOP of the retrieval output and pull in
-            # a bounded set of members retrieval missed — one injection, no
-            # duplicate block (the R&D on #1126 showed a separate block
-            # double-injects what retrieval already returns). Default-off,
-            # fail-soft: on disable/no-fire/error, hits pass through
-            # unchanged and category_focus stays empty.
-            hits, category_focus = _apply_category_boost(
-                hits,
-                prompt,
-                payload_cwd,
-                session_id,
-                serr,
-                gate_locks=gated_locks_active,
-            )
-            hits, cat_dropped = _filter_seen_beliefs(
-                hits, seen_belief_ids, enabled=skip_seen_enabled,
-            )
-            seen_beliefs_excluded += cat_dropped
-        # #1639: the phantom notes are written after the envelope but priced
-        # before it, so the envelope's room is known when it is trimmed.
-        # Both depend only on the hit count and store state, not on what
-        # the envelope emits. Skipped on gate_skip turns, as before. They
-        # share what the payload bound leaves after the envelope's reserve,
-        # so neither can eat that reserve; an opportunity that does not fit
-        # is not recorded as fired, and surfaces on a later turn. What they
-        # record runs only once they are written, below: a fire that fails
-        # before then shows nothing and so records nothing.
-        phantom_block = ""
-        promotion_block = ""
-        note_commits: list[Callable[[], None]] = []
-        if not gate_skip:
-            notes_room = max(
-                0,
-                HOOK_PAYLOAD_CHAR_LIMIT
-                - payload_used
-                - CADENCE_ENVELOPE_RESERVE_CHARS,
-            )
-            phantom_block = _maybe_phantom_opportunity_block(
-                prompt=prompt,
-                session_id=session_id,
-                hit_count=len(hits),
-                cwd=payload_cwd,
-                stderr=serr,
-                room_chars=notes_room,
-                commits=note_commits,
-            ) or ""
-            promotion_block = _maybe_phantom_promotion_block(
-                session_id=session_id,
-                cwd=payload_cwd,
-                stderr=serr,
-                room_chars=notes_room - len(phantom_block),
-                commits=note_commits,
-            ) or ""
         envelope_room = (
             HOOK_PAYLOAD_CHAR_LIMIT
             - payload_used
             - len(phantom_block)
             - len(promotion_block)
         )
-        if hits:
-            # AC1 telemetry: record pre-collapse counts.
-            n_returned = len(hits)
-            unique_hashes = {
-                hashlib.sha256(h.content.encode()).hexdigest()
-                for h in hits
-            }
-            n_unique = len(unique_hashes)
-            n_l0 = sum(1 for h in hits if h.lock_level == LOCK_USER)
-            n_l1 = n_returned - n_l0
-            hits_pre_dedup = list(hits)
-            # AC6: optional dedup before formatting.
-            if config.collapse_duplicate_hashes:
-                _count_step("P13")
-                _n_before_dedup = len(hits)
-                hits = _dedup_by_content_hash(hits)
-                if len(hits) < _n_before_dedup:
-                    _count("P13", "delivered", once=True)
-            # #2023: two beliefs whose text differs only past the cap
-            # render as the same element, so drop by the rendered text.
-            # An exact repeat stays with the option above.
-            hits = _dedup_by_rendered_text(hits)
-            # #2043 (IB-29): ensure each rule/id prints at most once per output.
-            from aelfrice.lock_triggers import dedup_rules_once  # noqa: PLC0415
-
-            hits = dedup_rules_once(hits)
-            # #1279: the exploration slot substitutes a never-injected
-            # belief into the non-locked tail. Placed here, upstream of
-            # both the rebuild log and `_record_injection_events`, so the
-            # explored belief is logged and recorded as injected like any
-            # other hit — recording it is the entire point, since evidence
-            # accrues on exposure. Default-OFF and fail-soft.
-            #
-            # #1359: gated on the off-switch, because both of the writes
-            # it takes are claims about a pack that reached the prompt —
-            # it claims the store-level exploration fire counter and
-            # writes an `exploration_events` row naming the belief drawn
-            # and the ones displaced to pay for it. Its own docstring is
-            # the argument: substituting without recording the exposure
-            # "would leave the loop exactly as closed as it was", and on
-            # a suppressed fire there is no exposure to record. Skipping
-            # the call keeps the coverage instrument this lane exists to
-            # produce free of draws nobody saw.
-            if emit_memory_block:
-                pre_already_rendered = _session_start_dedupe_ids(
-                    session_start_block
-                )
-                if seen_belief_ids:
-                    pre_already_rendered = pre_already_rendered | seen_belief_ids
-                if _turn_differential_enabled():
-                    from aelfrice.injection_ledger import (  # noqa: PLC0415
-                        read_rendered,
-                    )
-
-                    pre_already_rendered = pre_already_rendered | read_rendered(
-                        session_id
-                    )
-                hits = _substitute_exploration_slots(
-                    hits,
-                    session_id=session_id,
-                    query=prompt,
-                    store=ups_store,
-                    serr=serr,
-                    cwd=payload_cwd,
-                    already_rendered=pre_already_rendered,
-                )
-            # #288 phase-1a extension: emit one rebuild_log row per
-            # UPS retrieval. Without this the high-frequency rebuild
-            # call site produces no log; phase-1b operator-week data
-            # collection depends on it.
-            _emit_user_prompt_submit_rebuild_log(
-                prompt=prompt,
-                session_id=session_id,
-                hits_pre_dedup=hits_pre_dedup,
-                hits_post_dedup=hits,
-                # #1405: the string `_retrieve` was handed, not a
-                # re-derivation of it. Conversation-aware composition is
-                # default-on, so this is `prompt` repeated plus the recent
-                # window — nothing else records it.
-                scored_query=retrieval_query,
-                stderr=serr,
-            )
-            # #779 Layer 1: record one injection_events row per injected
-            # belief. Exploration reads the table as its never-shown pool.
-            # The relevance sweeper that once scored these rows was removed
-            # in #1655, so `active_consumers` is always empty.
-            # #1551: both the exposure-evidence write above and the
-            # injected-size figure below need the set of beliefs that
-            # actually reached the prompt, which is not known until the
-            # block is assembled and the ceiling has run. Both moved down
-            # to the emit boundary; only the import stays here.
-            #
-            # total_chars measured post-collapse (what is actually
-            # injected), in belief-content characters. Initialised here so
-            # the suppressed-fire branch below can zero it.
-            total_chars = 0
-            # #1382: beliefs already rendered verbatim earlier in this session
-            # epoch become a one-line reference instead of the identical block
-            # again. Read here, immediately before the render, so the set is
-            # the one the formatter and the ledger write both see.
-            #
-            # Every failure inside read_rendered returns the empty set, which
-            # renders everything verbatim. Note that this is a property of the
-            # READ path only: a boundary that never fires leaves stale ids
-            # live, which is why the feature is opt-in rather than default-on
-            # (see injection_ledger's module docstring).
-            already_rendered: frozenset[str] = frozenset()
-            if _turn_differential_enabled():
-                _count_step("P12")
-                from aelfrice.injection_ledger import (  # noqa: PLC0415
-                    read_rendered,
-                )
-                already_rendered = read_rendered(session_id)
-                if already_rendered and _tags_collecting() and any(
-                    h.id in already_rendered for h in hits
-                ):
-                    _block_step("P12")
-            capture_used_memory = _resolve_used_memory_capture(
-                start=payload_cwd, stderr=serr,
-            )
-            # #578: inject session-start sub-block on first prompt.
-            if session_start_block:
-                body = _format_hits_with_session_start(
-                    hits, session_start_block,
-                    already_rendered=already_rendered,
-                    used_memory_capture=capture_used_memory,
-                )
-            else:
-                body = _format_hits(
-                    hits,
-                    already_rendered=already_rendered,
-                    used_memory_capture=capture_used_memory,
-                )
-            # #1126: label the rerank. When categories fired, the boosted
-            # rules lead the block above; the note tells the model why they
-            # are first and to treat them as the active rules for this
-            # action.
-            if category_focus:
-                focus = ", ".join(category_focus)
-                noun = "category" if len(category_focus) == 1 else "categories"
-                body = (
-                    f"<category-focus>Your prompt matched belief {noun}: "
-                    f"{focus}. Their rules lead the beliefs below — treat "
-                    f"them as the active rules for this action."
-                    f"</category-focus>\n"
-                ) + body
-            # #280 mitigation 3: per-turn audit of the rendered block.
-            # #321 additive fields: beliefs[], latency_ms, tokens.
-            # #741 additive fields: expansion_gate_reason +
-            # expansion_gate_skipped_bfs — read off the per-process
-            # LaneTelemetry snapshot left by the most recent retrieve()
-            # call so `aelf tail` can show what got gated and why.
-            from aelfrice.retrieval import (  # noqa: PLC0415
-                last_lane_telemetry,
-            )
-            tel = last_lane_telemetry()
-            # #857: coverage line — surface the retrieval/index asymmetry.
-            coverage = _coverage_line(len(hits), tel, prompt)
-            if coverage:
-                body = body + coverage
-            # #1359: unconditional one-line pointer to the inspect and
-            # off-switch commands, appended after the block like the #857
-            # coverage line so the block's own bytes are untouched.
-            body = body + MEMORY_BLOCK_HINT
-            if not emit_memory_block:
-                # Nothing reaches the prompt. Blank the block before the
-                # audit write too: `aelf tail` is the inspection surface
-                # the hint names, and its `tokens` field is derived from
-                # `rendered_block` — leaving the text in would report an
-                # injection that never happened. `beliefs[]` still records
-                # what retrieval found, because the audit is the record of
-                # the fire; the exposure-evidence writes that claim the
-                # model *saw* these beliefs are skipped instead (see the
-                # `emit_memory_block` guards above and below).
-                body = ""
-                # Same treatment for the telemetry record's injected-size
-                # field: `aelf doctor` renders it as "injection size
-                # p50/p95: N chars", so leaving the would-be size in
-                # prints an injection size in the same report that says
-                # "Memory block / injection: disabled". The fire is still
-                # recorded — n_returned / n_l0 / n_l1 keep saying what
-                # retrieval found — but nothing was injected, so the size
-                # of what was injected is zero.
-                total_chars = 0
-            # #1551: backstop the per-lane budgets and emit. The lanes are
-            # packed independently and concatenated, so nothing bounded the
-            # block that actually reached the model; the audit record
-            # measured the overrun without acting on it. The write goes
-            # through `_write_memory_block` rather than `sout` directly so
-            # this branch cannot drift away from its two siblings.
-            lock_contents = {
-                h.id: h.content for h in hits if h.lock_level == LOCK_USER
-            }
-            ctx_tok = _LOCK_RANK_CTX.set((prompt, lock_contents))
+        plan = _build_ups_emit_plan(
+            ctx=ctx, ret=ret,
+            session_start_block=session_start_block,
+            session_start_user_ids=session_start_user_ids,
+            emit_memory_block=emit_memory_block,
+            gate_skip=gate_skip, gate_reason=gate_reason,
+        )
+        outcome: BlockCeilingOutcome | None = None
+        if plan.prep is not None or plan.body:
+            ctx_tok = _LOCK_RANK_CTX.set((prompt, plan.lock_contents))
             try:
                 outcome = _write_memory_block(
-                    body, stdout=sout, stderr=serr, room_chars=envelope_room,
-                    user_scope_ids=_user_scope_ids_of(hits) | session_start_user_ids,
+                    plan.body, stdout=sout, stderr=serr,
+                    room_chars=envelope_room,
+                    user_scope_ids=plan.user_scope_ids,
                 )
             finally:
                 _LOCK_RANK_CTX.reset(ctx_tok)
-            # Load-bearing, and the only consumer is `rendered_block=`
-            # below: without it the audit row stores the PRE-trim block
-            # and derives `tokens` from it, which is the over-report
-            # #1551 is filed on, while nothing else in the suite moves.
-            # The test that reds:
-            # test_ups_audit_row_records_the_block_the_retrieval_branch_emitted
-            body = outcome.body
-            # A dropped belief was not injected. Everything below that
-            # claims the model saw a belief — the audit record's
-            # `beliefs[]`, the `injection_events` rows, the session ring,
-            # `belief_touches`, the #1382 ledger — takes this list, not
-            # `hits`, so the trim does not manufacture exposure evidence
-            # for text that was deleted before the write.
-            # #1639: a lock the payload bound cut was named, not shown, and
-            # takes no exposure write either. It is kept out of
-            # `outcome.dropped_ids` itself, which the #379 guards read.
-            dropped_ids = set(outcome.dropped_ids) | set(
-                outcome.omitted_lock_ids
-            )
-            emitted_hits = (
-                [h for h in hits if h.id not in dropped_ids]
-                if dropped_ids
-                else hits
-            )
-            # #1359: gated on the off-switch. An injection_events row is
-            # a claim that the model saw the belief, and the Layer-3
-            # sweeper resolves every pending row against the next
-            # assistant turn — so recording a suppressed fire would score
-            # each of these beliefs `referenced=0` by construction. An
-            # off-switch must not manufacture negative evidence.
-            if emit_memory_block:
-                # #1551: the `feedback_history` exposure row, written
-                # here rather than inside `_retrieve`, and against
-                # `emitted_hits`. The row is this codebase's record that
-                # a belief was shown, and `store.exploration_pool` reads
-                # it as "has been shown at least once" — a belief with
-                # one is never drawn as unexplored again, which makes the
-                # eviction permanent. Measured on a 60-lock / 20-hit
-                # store at the shipped ceiling: one default fire dropped
-                # 3 elements, and with the write upstream all 3 collected
-                # a row and a `last_retrieved_at` stamp and left the pool
-                # (20 -> 14, 3 of the 6 departures never rendered).
-                #
-                # The whole call moves, not part of it: `record_retrieval`
-                # resolves one timestamp and writes the audit row and the
-                # `last_retrieved_at` mirror inside a single
-                # `store.transaction()`, which is #1373's invariant, and a
-                # call that is either made or not made per fire preserves
-                # it exactly. The handle is `_store_handle` for the same
-                # reason `_retrieve` opens one: `ups_store` is None on an
-                # in-memory DB, where the helper yields None and there is
-                # nothing to write to.
-                with _store_handle(ups_store) as exposure_store:
-                    if exposure_store is not None:
-                        _lazy("record_retrieval")(
-                            exposure_store, emitted_hits, stderr=serr,
-                        )
-                # `total_chars` is belief-content characters as injected,
-                # and stays in that unit here. An earlier #1551 revision
-                # overwrote it with `len(body)` — whole rendered-block
-                # bytes, framing and manifest lines included — but only on
-                # fires the ceiling trimmed, so `aelf doctor`'s "injection
-                # size p50/p95" mixed two units, switching between them
-                # exactly at the over-ceiling boundary where the tail of
-                # the distribution is.
-                total_chars = sum(
-                    len(_rendered_content(h)) for h in emitted_hits
-                )
-                # #1954: the host's prompt id when the payload carries a
-                # valid one, so these rows join the logger's turn line
-                # exactly; otherwise a fresh id, as before.
-                _injection_turn_id = (
-                    _extract_prompt_id(raw) or _new_injection_event_turn_id()
-                )
-                _record_injection_events(
-                    session_id=session_id,
-                    turn_id=_injection_turn_id,
-                    hits=emitted_hits,
-                    source="ups",
-                    active_consumers=[],
-                    stderr=serr,
-                    store=ups_store,
-                )
-            latency_ms = int((time.monotonic() - retrieve_start) * 1000)
-            # AC1: append telemetry record for fires that produce a block.
-            _write_telemetry(
-                prompt=prompt,
-                n_returned=n_returned,
-                n_unique_content_hashes=n_unique,
-                n_l0=n_l0,
-                n_l1=n_l1,
-                total_chars=total_chars,
-                stderr=serr,
-            )
-            _write_hook_audit_record(
-                hook=AUDIT_HOOK_USER_PROMPT_SUBMIT,
-                prompt=prompt,
-                rendered_block=body,
-                # #1551: the beliefs the emitted block contains, not the
-                # ones retrieval returned. `aelf tail` prints `beliefs[]`
-                # as what was injected; a ceiling-dropped belief listed
-                # there is a row the reader cannot find in the block
-                # beside it.
-                n_beliefs=len(emitted_hits),
-                # `emitted_hits`, like `n_beliefs`: since #1639 the payload
-                # bound can cut a lock and name it instead, and a named lock
-                # was not shown. Counting from `hits` reported every lock as
-                # injected on the fires where some were cut.
-                n_locked=sum(
-                    1 for h in emitted_hits if h.lock_level == LOCK_USER
-                ),
-                session_id=session_id,
-                beliefs=emitted_hits,
-                latency_ms=latency_ms,
-                expansion_gate_reason=tel.expansion_gate_reason or None,
-                expansion_gate_skipped_bfs=tel.expansion_gate_skipped_bfs,
-                prompt_shape_gate_skip=gate_reason,
-                order_policy=_audit_order_policy(),
-                sidecar_outcome=_last_sidecar_outcome(),
-                seen_beliefs_excluded=seen_beliefs_excluded,
-                stderr=serr,
-            )
-            # #740: record the per-turn injected belief ids in the
-            # session ring so subsequent PreToolUse search-tool and Bash fires
-            # can dedup against the UPS-fire injection set. Locked ids
-            # carry a `locked: true` flag in the ring entry but consumers
-            # apply their own locked-set when filtering, so the ring is
-            # explicit about caller intent rather than authoritative.
-            #
-            # #1359: the off-switch gates the *ids*, not the call. This
-            # one call does two jobs. It records the dedup set of *this
-            # fire's injection*, which is false of a fire whose block
-            # never reached the prompt and would make the next PreToolUse
-            # fire dedup against beliefs the model never saw — so a
-            # suppressed fire contributes no ids. And it bumps
-            # `next_fire_idx`, which counts *fires*: a suppressed fire is
-            # still a fire, and the cadence dispatchers read that counter
-            # (`_maybe_run_ups_cadence_checkpoint`'s P1 and `p3_velocity`
-            # branches, `_maybe_fire_cadence_checkpoint` on the Stop side,
-            # all through `cadence.would_fire_p1`, which requires a
-            # positive index). Guarding the whole call froze
-            # it, which silently disabled the in-session
-            # `<cadence-checkpoint>` the switch documents as surviving.
-            # `append_ids` with an empty list is not a no-op: it persists
-            # the bump and records nothing, which is exactly the split.
-            try:
-                # #1551: `emitted_hits`, so a ceiling-dropped belief is
-                # not entered in the dedup ring. The ring's contract is
-                # "already shipped this session"; an id put there without
-                # being shipped suppresses the belief on the next
-                # PreToolUse fire, which is a silent drop rather than a
-                # deduplication.
-                injected_ids = [
-                    h.id for h in emitted_hits if getattr(h, "id", None)
-                ]
-                # `hits` for the same reason `n_locked` above uses it, and
-                # with the same #1558 exception: outside a reference lock
-                # carried by a shed recap, a locked belief does not reach
-                # `dropped_ids`, so the two lists carry the same locked
-                # rows.
-                locked_now = {
-                    h.id for h in hits if h.lock_level == LOCK_USER
-                }
-                _next_fire = _ring_append_ids(
-                    session_id,
-                    injected_ids if emit_memory_block else [],
-                    locked_ids=locked_now,
-                    stderr=serr,
-                )
-                if emit_memory_block and injected_ids:
-                    from aelfrice.session_ring import (  # noqa: PLC0415
-                        record_prompt_seen_ids,
-                    )
-
-                    record_prompt_seen_ids(session_id, injected_ids, stderr=serr)
-            except Exception:  # fail-soft: ring is noise reduction only
-                _next_fire = -1
-            # #816 hot-path: record belief_touches alongside the ring
-            # append, sharing the ring's fire_idx so JSON ring +
-            # sidecar table track the same monotonic counter. v1 is
-            # write-only; the originally-modelled rerank consumer is
-            # deferred-with-evidence post-R7c (see #848). Fail-soft:
-            # never breaks the hook.
-            #
-            # #1359: a `belief_touches` row is exposure credit — the
-            # claim that the model saw these beliefs — so it stays behind
-            # the switch even though the ring append above no longer
-            # does. `injected_ids` is the hits' ids on both paths here,
-            # so this guard is the only thing keeping the row off a
-            # suppressed fire.
-            # #1681: a user-store lock has no row of its own here. When the
-            # repository store holds an unlocked belief with the same text
-            # (and so the same id), the foreign key passes and the touch
-            # would be credited to a belief that was not what was shown.
-            # #1917: `belief_touches` writes are gated on an opt-in consumer
-            # flag (`[hot_path] record_touches` / `AELFRICE_HOT_PATH_TOUCHES`,
-            # default off) because no retrieval consumer has shipped.
-            if (
-                emit_memory_block
-                and _next_fire >= 1
-                and _hot_path_touches_enabled(start=payload_cwd, stderr=serr)
-            ):
-                from aelfrice.user_locks import (  # noqa: PLC0415
-                    is_user_scope_lock as _is_user_lock,
-                )
-                touch_ids = [
-                    h.id for h in emitted_hits
-                    if getattr(h, "id", None) and not _is_user_lock(h)
-                ]
-                if touch_ids:
-                    _record_touches(
-                        session_id=session_id,
-                        belief_ids=touch_ids,
-                        fire_idx=_next_fire - 1,
-                        stderr=serr,
-                        store=ups_store,
-                        start=payload_cwd,
-                    )
-            # #1382: record what this fire rendered VERBATIM, so the next
-            # turn can reference it instead of repeating it.
-            #
-            # Gated on `emit_memory_block` for the same reason the exposure
-            # writes above are, and the reason is sharper here: the ledger is
-            # a claim that the text is in the context window. A suppressed
-            # fire put nothing in the window, so recording it would make the
-            # next turn emit a `seen` reference to content the model was never
-            # shown. It is one of the ways this feature can under-inject; the
-            # others are epoch boundaries that never fire, which is why the
-            # feature is opt-in rather than default-on.
-            #
-            # `_verbatim_ids` is passed the same `already_rendered` the
-            # renderer used, so a belief that rendered as a reference this
-            # turn is not re-recorded and one suppressed this turn stays in
-            # the ledger through the union inside record_rendered.
-            #
-            # **It is the CALLER's set on purpose, and #1564 tested the
-            # alternative.** An adversarial read of this call site said the
-            # set should be the renderer's instead -- `already_rendered`
-            # unioned with the session-start sub-block's own ids, which is
-            # what `_format_hits_with_session_start` dedupes against --
-            # because the two derivations differ and #1382 AC4 asks for
-            # one. They differ on exactly the hits the sub-block rendered
-            # verbatim above the pack, and those are the hits whose text IS
-            # in the window: the sub-block put it there. Recording them is
-            # the true claim, and the union would drop it. Fired on an
-            # 80-lock / 20-core store with `AELFRICE_TURN_DIFFERENTIAL=1`,
-            # the union takes turn two's `seen` pointers to zero and the
-            # feature stops working across turns --
-            # `test_ups_seen_pointer_on_turn_two_names_a_belief_turn_one_rendered`
-            # in `test_hook_injection_ceiling_wiring.py` is the disproof,
-            # and `test_the_ledger_keeps_a_belief_the_sub_block_rendered`
-            # in `test_hook_recap_shed_order_1564.py` states the reason.
-            #
-            # The divergence is bounded by two properties that hold
-            # elsewhere, and the ledger is only sound while they do: a lock
-            # the payload bound cuts (#1639) joins the dropped ids that
-            # `emitted_hits` excludes, and `enforce_block_ceiling` removes
-            # a `seen` pointer with the element it names. So a surviving
-            # pointer's referent is always in this envelope, and a cut or
-            # dropped id never reaches `emitted_hits`.
-            _persist_ups_seen_beliefs(
-                session_id,
-                emitted_hits,
-                emit_memory_block=emit_memory_block,
-                enabled=skip_seen_enabled,
-            )
-            if emit_memory_block and _turn_differential_enabled():
-                try:
-                    from aelfrice.injection_ledger import (  # noqa: PLC0415
-                        record_rendered,
-                    )
-                    record_rendered(
-                        # #1551: `emitted_hits` again — the ledger is the
-                        # strongest of these claims ("this text is in the
-                        # context window"), so a ceiling-dropped belief
-                        # recorded here would make the next turn emit a
-                        # `seen` pointer to text that was never shown.
-                        session_id,
-                        _verbatim_ids(emitted_hits, already_rendered),
-                    )
-                except Exception as exc:  # fail-soft: costs a repeat, never a drop
-                    _log_ignored_exc("record_rendered failed", exc)
-        elif gate_skip:
-            # Gate fired, no BM25 hits. Emit rebuild_log with empty hits
-            # (no-op per its early-return guard on empty hits_pre_dedup).
-            # Write an audit record regardless so the skip reason is
-            # captured in the hook audit trail (#674). If this is also the
-            # first prompt of a session, still write the session-start
-            # sub-block so locked/core beliefs are not silently dropped.
-            _emit_user_prompt_submit_rebuild_log(
-                prompt=prompt,
-                session_id=session_id,
-                hits_pre_dedup=[],
-                hits_post_dedup=[],
-                # None, not `retrieval_query`: this is the gate-skip
-                # branch, so retrieval never ran and nothing was scored.
-                # `retrieval_query` is also unbound here — it is assigned
-                # only in the sibling branch — so naming it would raise
-                # NameError inside the hook.
-                scored_query=None,
-                stderr=serr,
-            )
-            latency_ms = int((time.monotonic() - retrieve_start) * 1000)
-            gate_triggered: list[Belief] = []
-            if emit_memory_block and not (gate_reason or "").startswith("system-tag:"):
-                from aelfrice.user_locks import l0_lock_set  # noqa: PLC0415
-
-                with _store_handle(ups_store) as trigger_store:
-                    if trigger_store is not None:
-                        all_l0 = l0_lock_set(trigger_store)
-                        if any(getattr(b, "lock_trigger", None) for b in all_l0):
-                            from aelfrice.lock_triggers import (  # noqa: PLC0415
-                                dedup_rules_once,
-                                lock_fires_on_prompt,
-                            )
-
-                            matched = [
-                                b
-                                for b in all_l0
-                                if getattr(b, "lock_trigger", None)
-                                and lock_fires_on_prompt(b.lock_trigger, prompt)
-                            ]
-                            if matched:
-                                matched = _filter_by_project_context(matched)
-                                matched = _filter_session_exclusions(
-                                    matched, session_id,
-                                )
-                                gate_triggered = dedup_rules_once(matched)
-            emitted_gate: list[Belief] = []
-            if emit_memory_block and (session_start_block or gate_triggered):
-                # #1359: the same <aelfrice-memory> envelope, so it carries
-                # the same hint and answers to the same off-switch.
-                # #1551: through `_write_memory_block`, because this
-                # branch emits the same envelope and was the larger of the
-                # two unbounded ones. It ships the whole `<locked>` and
-                # `<core>` sub-block on a session's first prompt whenever
-                # the #674 shape gate refuses BM25 — a first prompt under
-                # 12 characters, an acknowledgement — and on shipped
-                # defaults that is routine, not a corner. 17,201 estimated
-                # tokens from 300 user locks of 159 characters against a
-                # 6,000-token ceiling, with nothing on stderr; re-derive
-                # with `scripts/measure_block_ceiling.py --gate-skip`,
-                # which disables the ceiling to measure what this branch
-                # emitted before the routing below.
-                # <!-- derived: scripts/measure_block_ceiling.py#gate_skip_tokens_300_locks_150 = 17201 -->
-                capture_used_memory = _resolve_used_memory_capture(
-                    start=payload_cwd, stderr=serr,
-                )
-                if session_start_block:
-                    body = (
-                        _format_hits_with_session_start(
-                            gate_triggered, session_start_block,
-                            used_memory_capture=capture_used_memory,
-                        )
-                        + MEMORY_BLOCK_HINT
-                    )
-                else:
-                    body = (
-                        _format_hits(
-                            gate_triggered,
-                            used_memory_capture=capture_used_memory,
-                        )
-                        + MEMORY_BLOCK_HINT
-                    )
-                # Reassigned for the audit row below, as in the sibling
-                # branch. This branch writes no `beliefs[]` unless a
-                # triggered lock fired on the prompt; `rendered_block` is
-                # the description of it the log holds. The test that reds:
-                # test_gate_skip_audit_row_records_the_block_it_emitted
-                ctx_tok = _LOCK_RANK_CTX.set((prompt, None))
-                try:
-                    outcome = _write_memory_block(
-                        body, stdout=sout, stderr=serr, room_chars=envelope_room,
-                        user_scope_ids=(
-                            _user_scope_ids_of(gate_triggered)
-                            | session_start_user_ids
-                        ),
-                    )
-                finally:
-                    _LOCK_RANK_CTX.reset(ctx_tok)
-                body = outcome.body
-                if gate_triggered:
-                    dropped_ids = set(outcome.dropped_ids) | set(
-                        outcome.omitted_lock_ids
-                    )
-                    emitted_gate = (
-                        [b for b in gate_triggered if b.id not in dropped_ids]
-                        if dropped_ids
-                        else gate_triggered
-                    )
-            else:
-                body = ""
-            _write_hook_audit_record(
-                hook=AUDIT_HOOK_USER_PROMPT_SUBMIT,
-                prompt=prompt,
-                rendered_block=body,
-                n_beliefs=len(emitted_gate),
-                n_locked=len(emitted_gate),
-                session_id=session_id,
-                beliefs=emitted_gate,
-                latency_ms=latency_ms,
-                prompt_shape_gate_skip=gate_reason,
-                # #1407: a gate-skipped fire is not automatically a fire that
-                # did no index work. The cadence dispatch runs ABOVE the shape
-                # gate and reaches `BM25IndexCache.get()`, so a fire that paid
-                # a `full_rebuild` there and was then refused by the gate has
-                # a real outcome to record. Omitting it put exactly those
-                # fires in the benchmark's permanently-excluded bucket, which
-                # is where the expensive fires #1380 is priced on would hide.
-                # Still None on the ordinary skip, so absence keeps meaning
-                # "not measured".
-                sidecar_outcome=_last_sidecar_outcome(),
-                seen_beliefs_excluded=0,
-                stderr=serr,
-            )
-        else:
-            # #1528: retrieval RAN and returned zero hits, and the shape gate
-            # did not fire. Neither branch above matches, so before this the
-            # fire wrote no audit row at all — a silent hole in exactly the
-            # population an analysis wants most, the prompts where retrieval
-            # did full work and found nothing. Every rate derived from this
-            # log (hit rate, fires per session, #1407's cold rate) had that
-            # class missing from its denominator with nothing in the file
-            # indicating the absence.
-            #
-            # Same shape as its siblings, `n_beliefs: 0` — a measured zero
-            # rather than a gap. `rendered_block` is "" because nothing was
-            # rendered: there were no hits to format. Nothing else changes on
-            # this path; the row is the whole edit.
-            #
-            # SCOPE of the zero, so nobody over-reads it: `hits` is empty
-            # here for either of two reasons, and the row cannot tell them
-            # apart. BM25 returned nothing, or it returned something that
-            # `_filter_by_project_context` / `_filter_session_exclusions` /
-            # `_apply_category_boost` above then emptied. Both are a fire
-            # that injected nothing, which is what the denominator of a hit
-            # rate or a fires-per-session rate needs. Neither is "retrieval
-            # has no candidates for this prompt" — separating those would
-            # need a pre-filter count, which is a wider change than #1528
-            # and belongs with the lane telemetry that already carries
-            # per-lane counts.
-            latency_ms = int((time.monotonic() - retrieve_start) * 1000)
-            _write_hook_audit_record(
-                hook=AUDIT_HOOK_USER_PROMPT_SUBMIT,
-                prompt=prompt,
-                rendered_block="",
-                n_beliefs=0,
-                n_locked=0,
-                session_id=session_id,
-                beliefs=[],
-                latency_ms=latency_ms,
-                order_policy=_audit_order_policy(),
-                # Carried for the same reason the gate-skip branch carries
-                # it: a zero-hit fire can still have paid a full rebuild,
-                # and that is the fire #1380 is priced on.
-                sidecar_outcome=_last_sidecar_outcome(),
-                seen_beliefs_excluded=seen_beliefs_excluded,
-                stderr=serr,
-            )
-            # #1359 / #1960: when skip-seen filters every hit to 0, still bump
-            # `next_fire_idx` with an empty id list so cadence counters advance.
-            try:
-                _ring_append_ids(
-                    session_id,
-                    [],
-                    locked_ids=set(),
-                    stderr=serr,
-                )
-            except Exception as exc:  # fail-soft: ring is noise reduction only
-                _log_ignored_exc("ring_append_ids on gate_skip failed", exc)
-        # #980 phantom-opportunity trigger (it generates nothing): surface a
-        # phantom-opportunity note when a deterministic trigger fires and
-        # the opt-in flag is on. Skipped on gate_skip turns — a prompt the
-        # shape-gate refused to retrieve against is not a real "gap".
-        # Default-off, fail-soft: never blocks the turn.
-        # Computed above, before the envelope, so its room is known (#1639).
+        _finalize_ups_emit_plan(plan, outcome, retrieve_start)
         if phantom_block:
             sout.write(phantom_block)
-        # #1132 Q2 trigger-driven phantom promotion: surface a
-        # promotion-opportunity note for phantoms that have crossed the
-        # cross-session corroboration threshold, so the user can validate
-        # them. Store-state-driven (not prompt-driven); default-off,
-        # fail-soft.
         if promotion_block:
             sout.write(promotion_block)
-        for commit in note_commits:
-            try:
-                commit()
-            except Exception as exc:  # fail-soft: bookkeeping only
-                print(
-                    f"aelfrice: phantom note record failed (non-fatal): "
-                    f"{exc}",
-                    file=serr,
-                )
+        _commit_ups_note_commits(note_commits, serr)
     except ImportError as exc:
-        # #1527: the retrieval subtree resolves through `_lazy` and a few
-        # function-scope imports, so a partial install no longer trips the
-        # eager guard above -- it lands here instead. Same answer as that
-        # guard: one line, no traceback.
-        #
-        # Reported, NOT returned, in all three lanes that carry this arm. An
-        # `ImportError` from an optional dependency reached through a lazy
-        # call says nothing about the work that follows the `try`, and
-        # returning early here is what dropped `session_start`'s recap and
-        # auto-GC. Nothing follows this `try` in this lane today, so the
-        # shape is uniform rather than load-bearing -- which is the point.
         _ = _report_incomplete_install(exc, serr)
     except Exception:  # non-blocking: surface but do not fail
         _print_exc(serr)
     finally:
-        if kind_compression_token is not None:
-            _HOOK_KIND_COMPRESSION_OVERRIDE.reset(kind_compression_token)
-        if ups_store is not None:
-            try:
-                ups_store.close()
-            except Exception as exc:
-                _log_ignored_exc("ups_store.close failed", exc)
-        _fs_end = _fsites()
-        if _fs_end is not None:
-            _fs_end.end_tags()
-        if share_token is not None:
-            from aelfrice.user_locks import (  # noqa: PLC0415
-                unpin_user_lock_share,
-            )
-
-            unpin_user_lock_share(share_token)
-        if proj_token is not None:
-            from aelfrice.user_locks import (  # noqa: PLC0415
-                unpin_user_lock_project,
-            )
-
-            unpin_user_lock_project(proj_token)
+        _cleanup_ups_turn(
+            kind_compression_token, ups_store, share_token, proj_token,
+        )
     return 0
+
+
+@dataclass(frozen=True)
+class _UpsRunContext:
+    """Shared per-turn context for `user_prompt_submit` phase helpers."""
+
+    raw: str
+    prompt: str
+    session_id: str | None
+    payload_cwd: Path | None
+    ups_store: MemoryStore | None
+    config: Any
+    serr: IO[str]
+
+
+@dataclass
+class _UpsRetrievalState:
+    """Outputs of the UPS retrieval + filtering phase."""
+
+    hits: list[Belief]
+    retrieval_query: str | None
+    skip_seen_enabled: bool
+    seen_belief_ids: frozenset[str]
+    seen_beliefs_excluded: int
+    category_focus: list[str]
+
+
+@dataclass(frozen=True)
+class _UpsPreparedHits:
+    """Pre-ceiling rendered memory block and pre-dedup counts for UPS hits."""
+
+    body: str
+    hits: list[Belief]
+    n_returned: int
+    n_unique: int
+    n_l0: int
+    n_l1: int
+    total_chars: int
+    already_rendered: frozenset[str]
+    lock_contents: dict[str, str]
+
+
+def _maybe_check_for_update_async() -> None:
+    """Run TTL-gated detached PyPI update check unless opted out."""
+    if (
+        os.environ.get("AELF_NO_UPDATE_CHECK", "").strip().lower()
+        in {"1", "true", "yes", "on"}
+    ):
+        return
+    try:
+        from aelfrice.lifecycle import maybe_check_for_update_async
+
+        maybe_check_for_update_async()
+    except Exception as exc:
+        # Non-blocking update check must never interrupt prompt submission.
+        _log_ignored_exc("async update check failed", exc)
+
+
+def _begin_ups_prompt_turn(
+    raw: str,
+    prompt: str,
+    session_id: str | None,
+    host: str,
+    serr: IO[str],
+) -> bool:
+    """Gate Antigravity PreInvocation continuations (#2135 / #2189)."""
+    try:
+        from aelfrice.session_ring import begin_prompt_turn  # noqa: PLC0415
+
+        prompt_id_val: str | None = None
+        invocation_num: int | None = None
+        is_ag_turn = host == "antigravity"
+        try:
+            parsed_raw = json.loads(raw) if raw else {}
+        except json.JSONDecodeError:
+            parsed_raw = {}
+        if isinstance(parsed_raw, dict):
+            parsed_dict = cast(dict[str, object], parsed_raw)
+            prompt_id_val = payload_prompt_id(parsed_dict)
+            raw_inv = parsed_dict.get("invocationNum")
+            if (
+                isinstance(raw_inv, int)
+                and not isinstance(raw_inv, bool)
+                and raw_inv >= 0
+            ):
+                invocation_num = raw_inv
+            if not is_ag_turn:
+                is_ag_turn = is_antigravity_payload(parsed_dict, host=host)
+        if prompt_id_val:
+            prompt_key = f"id:{prompt_id_val}"
+        else:
+            raw_bytes = prompt.encode("utf-8", errors="surrogatepass")
+            h1 = 0xCBF29CE484222325
+            for b in raw_bytes:
+                h1 = ((h1 ^ b) * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+            prompt_key = f"txt:{len(raw_bytes)}:{h1:016x}"
+        if is_ag_turn:
+            return begin_prompt_turn(
+                session_id,
+                prompt_key=prompt_key,
+                explicit_new_prompt=None,
+                invocation_num=invocation_num,
+                stderr=serr,
+            )
+        begin_prompt_turn(
+            session_id,
+            prompt_key=prompt_key,
+            explicit_new_prompt=True,
+            invocation_num=None,
+            stderr=serr,
+        )
+        return True
+    except Exception as exc:
+        # fail-open: prompt-turn gate errors must never block the hook
+        _log_ignored_exc("begin_prompt_turn failed", exc)
+        return True
+
+
+def _detect_first_prompt(session_id: str | None, serr: IO[str]) -> bool:
+    """Stamp session-state file and return whether this is the session's first prompt."""
+    try:
+        return is_session_first_prompt(session_id)
+    except Exception as exc:
+        _log_ignored_exc("is_session_first_prompt failed", exc)
+        return False
+
+
+def _run_ups_command(
+    prompt: str,
+    session_id: str | None,
+    serr: IO[str],
+) -> CommandOutcome | None:
+    """Execute a typed `aelf` command in `prompt` and record its outcome (#1626)."""
+    _count_step("A02")
+    _count_step("A04")
+    try:
+        command_outcome = execute_aelf_command(
+            prompt, session_id=session_id, stderr=serr,
+        )
+    except Exception:
+        return None
+    if command_outcome is None:
+        return None
+    if command_outcome.took_effect:
+        _count("A02", "delivered", once=True)
+    try:
+        _write_command_outcome_record(
+            command_outcome, session_id=session_id, stderr=serr,
+        )
+    except Exception as exc:
+        _log_ignored_exc("write_command_outcome_record failed", exc)
+    return command_outcome
+
+
+def _stamp_ups_bash_turn(
+    is_new_prompt: bool,
+    session_id: str | None,
+    serr: IO[str],
+) -> None:
+    """Reset PreToolUse Bash fire cap at the turn boundary (#1522)."""
+    if not is_new_prompt:
+        return
+    try:
+        from aelfrice.session_ring import stamp_bash_turn  # noqa: PLC0415
+
+        stamp_bash_turn(session_id, stderr=serr)
+    except Exception as exc:
+        _log_ignored_exc("stamp_bash_turn failed", exc)
+
+
+def _extract_ups_payload_cwd(raw: str) -> Path | None:
+    """Extract normalized `cwd` Path from UPS stdin JSON, or None."""
+    try:
+        payload_obj = json.loads(raw) if raw else {}
+        if isinstance(payload_obj, dict):
+            norm_payload = normalize_hook_payload(
+                cast(dict[str, object], payload_obj),
+            )
+            cwd_field = norm_payload.get(_CWD_KEY)
+        else:
+            cwd_field = None
+        if isinstance(cwd_field, str) and cwd_field:
+            return Path(cwd_field)
+    except Exception:
+        return None
+    return None
+
+
+def _pin_ups_lock_tokens(
+    payload_cwd: Path | None,
+    serr: IO[str],
+) -> tuple[Token[Any] | None, Token[Any] | None]:
+    """Pin user-lock share and project filter for this UPS turn (#1944)."""
+    try:
+        from aelfrice.user_locks import (  # noqa: PLC0415
+            pin_user_lock_project,
+            pin_user_lock_share,
+        )
+        return pin_user_lock_share(payload_cwd, serr), pin_user_lock_project(payload_cwd)
+    except Exception:  # fail-soft: an unpinned read uses the default chain
+        return None, None
+
+
+def _unpin_ups_lock_tokens(
+    share_token: Token[Any] | None,
+    proj_token: Token[Any] | None,
+) -> None:
+    """Release user-lock share and project filter tokens in `finally`."""
+    if share_token is not None:
+        from aelfrice.user_locks import (  # noqa: PLC0415
+            unpin_user_lock_share,
+        )
+        unpin_user_lock_share(share_token)
+    if proj_token is not None:
+        from aelfrice.user_locks import (  # noqa: PLC0415
+            unpin_user_lock_project,
+        )
+        unpin_user_lock_project(proj_token)
+
+
+def _build_ups_session_start_subblock(
+    first_prompt: bool,
+    payload_cwd: Path | None,
+    ups_store: MemoryStore | None,
+    serr: IO[str],
+) -> tuple[str, frozenset[str]]:
+    """Build first-prompt `<session-start>` + cadence-resume sub-blocks."""
+    session_start_block = ""
+    session_start_user_ids: frozenset[str] = frozenset()
+    _prime_user_locks(serr)
+    try:
+        if first_prompt:
+            ss_user_ids: set[str] = set()
+            session_start_block = _retrieve_session_start_block(
+                serr, cwd=payload_cwd, store=ups_store,
+                user_scope_ids=ss_user_ids,
+            )
+            session_start_user_ids = frozenset(ss_user_ids)
+            cadence_resume_block = _maybe_read_cadence_resume(serr)
+            if cadence_resume_block:
+                _block_step("P14")
+                if session_start_block:
+                    session_start_block = (
+                        cadence_resume_block + "\n\n" + session_start_block
+                    )
+                else:
+                    session_start_block = cadence_resume_block
+    except Exception as exc:
+        _log_ignored_exc("session_start subblock failed", exc)
+    return session_start_block, session_start_user_ids
+
+
+def _build_ups_cadence_checkpoint(
+    raw: str,
+    session_id: str | None,
+    payload_used: int,
+    serr: IO[str],
+) -> str:
+    """Reset sidecar outcome and build `<cadence-checkpoint>` if triggered."""
+    try:
+        from aelfrice.sidecar_outcome import (  # noqa: PLC0415
+            reset_sidecar_outcome,
+        )
+        reset_sidecar_outcome()
+    except Exception as exc:
+        _log_ignored_exc("reset_sidecar_outcome failed", exc)
+    try:
+        payload_obj: Any = json.loads(raw) if raw.strip() else {}
+        if isinstance(payload_obj, dict):
+            payload_dict = cast(dict[str, object], payload_obj)
+            ck_room = (
+                HOOK_PAYLOAD_CHAR_LIMIT
+                - payload_used
+                - CADENCE_ENVELOPE_RESERVE_CHARS
+                - len("<cadence-checkpoint>\n\n</cadence-checkpoint>\n\n")
+            )
+            ck_body = _maybe_run_ups_cadence_checkpoint(
+                payload_dict, session_id or "", serr,
+                room_chars=max(0, ck_room),
+            )
+            if ck_body:
+                _block_step("P14")
+                return f"<cadence-checkpoint>\n{ck_body}\n</cadence-checkpoint>"
+    except Exception:
+        _print_exc(serr)
+    return ""
+
+
+def _resolve_ups_retrieval_query(ctx: _UpsRunContext) -> str:
+    """Build conversation-aware BM25 query when enabled, falling back to `prompt`."""
+    retrieval_query = ctx.prompt
+    if not ctx.config.conversation_aware_query_enabled:
+        return retrieval_query
+    _count_step("L13")
+    try:
+        payload_for_turns: dict[str, object] = (
+            cast(dict[str, object], json.loads(ctx.raw))
+            if ctx.raw.strip()
+            else {}
+        )
+        recent_turns = _read_recent_for_pre_compact(
+            payload_for_turns,
+            ctx.config.conversation_aware_turn_window,
+        )
+        if recent_turns:
+            return _build_conversation_aware_query(
+                ctx.prompt,
+                recent_turns,
+                turn_window=ctx.config.conversation_aware_turn_window,
+                prompt_weight=ctx.config.conversation_aware_prompt_weight,
+            )
+    except Exception:
+        _print_exc(ctx.serr)
+    return ctx.prompt
+
+
+def _run_ups_retrieval(
+    ctx: _UpsRunContext,
+    budget: int,
+    gated_locks_active: bool,
+) -> _UpsRetrievalState:
+    """Run main UPS retrieval, context filters, category boost, and seen-filter."""
+    skip_seen_enabled, seen_belief_ids = _load_ups_seen_beliefs(
+        ctx.payload_cwd,
+        ctx.session_id,
+        explicit=ctx.config.skip_seen_beliefs_enabled,
+        stderr=ctx.serr,
+    )
+    from aelfrice.retrieval import (  # noqa: PLC0415
+        LaneTelemetry as _LaneTelemetry,
+        _reset_last_telemetry,
+    )
+    _reset_last_telemetry(_LaneTelemetry())
+    retrieval_query = _resolve_ups_retrieval_query(ctx)
+    from aelfrice.lock_triggers import prompt_override_scope  # noqa: PLC0415
+
+    _fs = _fsites()
+    _l13_tagging = False
+    if _fs is not None and _fs.collecting():
+        _fs.reset_belief_tags()
+        _l13_tagging = retrieval_query != ctx.prompt
+    with prompt_override_scope(ctx.prompt):
+        retrieve_kwargs: dict[str, Any] = {}
+        if seen_belief_ids:
+            retrieve_kwargs["exclude_ids"] = seen_belief_ids
+        if gated_locks_active:
+            toml_cfg = _load_aelfrice_toml(start=ctx.payload_cwd, stderr=ctx.serr)
+            retrieve_kwargs["gate_locks"] = True
+            retrieve_kwargs["category_config"] = toml_cfg
+        hits = _retrieve(
+            retrieval_query,
+            budget,
+            store=ctx.ups_store,
+            **retrieve_kwargs,
+        )
+    try:
+        from aelfrice.retrieval import (  # noqa: PLC0415
+            last_lane_telemetry as _read_tel_pre,
+        )
+        seen_beliefs_excluded = _read_tel_pre().seen_beliefs_excluded
+    except Exception:
+        seen_beliefs_excluded = 0
+    if _l13_tagging:
+        _tag_step("L13", [h for h in hits if not _is_user_locked(h)])
+    _count_step("A01")
+    hits = _filter_by_project_context(hits)
+    _count_step("A03")
+    _n_before_exclusions = len(hits)
+    hits = _filter_session_exclusions(hits, ctx.session_id)
+    if len(hits) < _n_before_exclusions:
+        _block_step("A03")
+    hits, category_focus = _apply_category_boost(
+        hits,
+        ctx.prompt,
+        ctx.payload_cwd,
+        ctx.session_id,
+        ctx.serr,
+        gate_locks=gated_locks_active,
+    )
+    hits, cat_dropped = _filter_seen_beliefs(
+        hits, seen_belief_ids, enabled=skip_seen_enabled,
+    )
+    seen_beliefs_excluded += cat_dropped
+    return _UpsRetrievalState(
+        hits=hits,
+        retrieval_query=retrieval_query,
+        skip_seen_enabled=skip_seen_enabled,
+        seen_belief_ids=seen_belief_ids,
+        seen_beliefs_excluded=seen_beliefs_excluded,
+        category_focus=category_focus,
+    )
+
+
+def _compute_ups_phantom_notes(
+    ctx: _UpsRunContext,
+    hit_count: int,
+    gate_skip: bool,
+    payload_used: int,
+) -> tuple[str, str, list[Callable[[], None]]]:
+    """Compute optional phantom opportunity & promotion blocks before envelope trim."""
+    note_commits: list[Callable[[], None]] = []
+    if gate_skip:
+        return "", "", note_commits
+    notes_room = max(
+        0,
+        HOOK_PAYLOAD_CHAR_LIMIT
+        - payload_used
+        - CADENCE_ENVELOPE_RESERVE_CHARS,
+    )
+    phantom_block = _maybe_phantom_opportunity_block(
+        prompt=ctx.prompt,
+        session_id=ctx.session_id,
+        hit_count=hit_count,
+        cwd=ctx.payload_cwd,
+        stderr=ctx.serr,
+        room_chars=notes_room,
+        commits=note_commits,
+    ) or ""
+    promotion_block = _maybe_phantom_promotion_block(
+        session_id=ctx.session_id,
+        cwd=ctx.payload_cwd,
+        stderr=ctx.serr,
+        room_chars=notes_room - len(phantom_block),
+        commits=note_commits,
+    ) or ""
+    return phantom_block, promotion_block, note_commits
+
+
+def _prepare_ups_hits_block(
+    ctx: _UpsRunContext,
+    ret: _UpsRetrievalState,
+    session_start_block: str,
+    emit_memory_block: bool,
+) -> _UpsPreparedHits:
+    """Dedup, explore, log, and render the pre-ceiling memory block for `ret.hits`."""
+    hits = ret.hits
+    prompt = ctx.prompt
+    session_id = ctx.session_id
+    ups_store = ctx.ups_store
+    serr = ctx.serr
+    payload_cwd = ctx.payload_cwd
+    n_returned = len(hits)
+    unique_hashes = {hashlib.sha256(h.content.encode()).hexdigest() for h in hits}
+    n_unique = len(unique_hashes)
+    n_l0 = sum(1 for h in hits if h.lock_level == LOCK_USER)
+    n_l1 = n_returned - n_l0
+    hits_pre_dedup = list(hits)
+    if ctx.config.collapse_duplicate_hashes:
+        _count_step("P13")
+        _n_before_dedup = len(hits)
+        hits = _dedup_by_content_hash(hits)
+        if len(hits) < _n_before_dedup:
+            _count("P13", "delivered", once=True)
+    hits = _dedup_by_rendered_text(hits)
+    from aelfrice.lock_triggers import dedup_rules_once  # noqa: PLC0415
+
+    hits = dedup_rules_once(hits)
+    if emit_memory_block:
+        pre_already_rendered = _session_start_dedupe_ids(session_start_block)
+        if ret.seen_belief_ids:
+            pre_already_rendered = pre_already_rendered | ret.seen_belief_ids
+        if _turn_differential_enabled():
+            from aelfrice.injection_ledger import read_rendered  # noqa: PLC0415
+
+            pre_already_rendered = pre_already_rendered | read_rendered(session_id)
+        hits = _substitute_exploration_slots(
+            hits,
+            session_id=session_id,
+            query=prompt,
+            store=ups_store,
+            serr=serr,
+            cwd=payload_cwd,
+            already_rendered=pre_already_rendered,
+        )
+    _emit_user_prompt_submit_rebuild_log(
+        prompt=prompt,
+        session_id=session_id,
+        hits_pre_dedup=hits_pre_dedup,
+        hits_post_dedup=hits,
+        scored_query=ret.retrieval_query,
+        stderr=serr,
+    )
+    already_rendered: frozenset[str] = frozenset()
+    if _turn_differential_enabled():
+        _count_step("P12")
+        from aelfrice.injection_ledger import read_rendered  # noqa: PLC0415
+
+        already_rendered = read_rendered(session_id)
+        if already_rendered and _tags_collecting() and any(
+            h.id in already_rendered for h in hits
+        ):
+            _block_step("P12")
+    capture_used_memory = _resolve_used_memory_capture(start=payload_cwd, stderr=serr)
+    if session_start_block:
+        body = _format_hits_with_session_start(
+            hits, session_start_block,
+            already_rendered=already_rendered,
+            used_memory_capture=capture_used_memory,
+        )
+    else:
+        body = _format_hits(
+            hits,
+            already_rendered=already_rendered,
+            used_memory_capture=capture_used_memory,
+        )
+    if ret.category_focus:
+        focus = ", ".join(ret.category_focus)
+        noun = "category" if len(ret.category_focus) == 1 else "categories"
+        body = (
+            f"<category-focus>Your prompt matched belief {noun}: "
+            f"{focus}. Their rules lead the beliefs below — treat "
+            f"them as the active rules for this action."
+            f"</category-focus>\n"
+        ) + body
+    from aelfrice.retrieval import last_lane_telemetry  # noqa: PLC0415
+
+    tel = last_lane_telemetry()
+    coverage = _coverage_line(len(hits), tel, prompt)
+    if coverage:
+        body = body + coverage
+    body = body + MEMORY_BLOCK_HINT
+    if not emit_memory_block:
+        body = ""
+    lock_contents = {h.id: h.content for h in hits if h.lock_level == LOCK_USER}
+    return _UpsPreparedHits(
+        body=body,
+        hits=hits,
+        n_returned=n_returned,
+        n_unique=n_unique,
+        n_l0=n_l0,
+        n_l1=n_l1,
+        total_chars=0,
+        already_rendered=already_rendered,
+        lock_contents=lock_contents,
+    )
+
+
+def _finalize_ups_hits_emit(
+    ctx: _UpsRunContext,
+    ret: _UpsRetrievalState,
+    prep: _UpsPreparedHits,
+    outcome: BlockCeilingOutcome,
+    retrieve_start: float,
+    emit_memory_block: bool,
+    gate_reason: str | None,
+) -> None:
+    """Record exposure, telemetry, audit row, session ring, touches, and ledger."""
+    body = outcome.body
+    dropped_ids = set(outcome.dropped_ids) | set(outcome.omitted_lock_ids)
+    emitted_hits = (
+        [h for h in prep.hits if h.id not in dropped_ids]
+        if dropped_ids
+        else prep.hits
+    )
+    total_chars = prep.total_chars
+    if emit_memory_block:
+        with _store_handle(ctx.ups_store) as exposure_store:
+            if exposure_store is not None:
+                _lazy("record_retrieval")(
+                    exposure_store, emitted_hits, stderr=ctx.serr,
+                )
+        total_chars = sum(len(_rendered_content(h)) for h in emitted_hits)
+        _injection_turn_id = (
+            _extract_prompt_id(ctx.raw) or _new_injection_event_turn_id()
+        )
+        _record_injection_events(
+            session_id=ctx.session_id,
+            turn_id=_injection_turn_id,
+            hits=emitted_hits,
+            source="ups",
+            active_consumers=[],
+            stderr=ctx.serr,
+            store=ctx.ups_store,
+        )
+    latency_ms = int((time.monotonic() - retrieve_start) * 1000)
+    _write_telemetry(
+        prompt=ctx.prompt,
+        n_returned=prep.n_returned,
+        n_unique_content_hashes=prep.n_unique,
+        n_l0=prep.n_l0,
+        n_l1=prep.n_l1,
+        total_chars=total_chars,
+        stderr=ctx.serr,
+    )
+    from aelfrice.retrieval import last_lane_telemetry  # noqa: PLC0415
+
+    tel = last_lane_telemetry()
+    _write_hook_audit_record(
+        hook=AUDIT_HOOK_USER_PROMPT_SUBMIT,
+        prompt=ctx.prompt,
+        rendered_block=body,
+        n_beliefs=len(emitted_hits),
+        n_locked=sum(1 for h in emitted_hits if h.lock_level == LOCK_USER),
+        session_id=ctx.session_id,
+        beliefs=emitted_hits,
+        latency_ms=latency_ms,
+        expansion_gate_reason=tel.expansion_gate_reason or None,
+        expansion_gate_skipped_bfs=tel.expansion_gate_skipped_bfs,
+        prompt_shape_gate_skip=gate_reason,
+        order_policy=_audit_order_policy(),
+        sidecar_outcome=_last_sidecar_outcome(),
+        seen_beliefs_excluded=ret.seen_beliefs_excluded,
+        stderr=ctx.serr,
+    )
+    try:
+        injected_ids = [h.id for h in emitted_hits if getattr(h, "id", None)]
+        locked_now = {h.id for h in prep.hits if h.lock_level == LOCK_USER}
+        _next_fire = _ring_append_ids(
+            ctx.session_id,
+            injected_ids if emit_memory_block else [],
+            locked_ids=locked_now,
+            stderr=ctx.serr,
+        )
+        if emit_memory_block and injected_ids:
+            from aelfrice.session_ring import (  # noqa: PLC0415
+                record_prompt_seen_ids,
+            )
+            record_prompt_seen_ids(ctx.session_id, injected_ids, stderr=ctx.serr)
+    except Exception:  # fail-soft: ring is noise reduction only
+        _next_fire = -1
+    if (
+        emit_memory_block
+        and _next_fire >= 1
+        and _hot_path_touches_enabled(start=ctx.payload_cwd, stderr=ctx.serr)
+    ):
+        from aelfrice.user_locks import (  # noqa: PLC0415
+            is_user_scope_lock as _is_user_lock,
+        )
+        touch_ids = [
+            h.id for h in emitted_hits
+            if getattr(h, "id", None) and not _is_user_lock(h)
+        ]
+        if touch_ids:
+            _record_touches(
+                session_id=ctx.session_id,
+                belief_ids=touch_ids,
+                fire_idx=_next_fire - 1,
+                stderr=ctx.serr,
+                store=ctx.ups_store,
+                start=ctx.payload_cwd,
+            )
+    _persist_ups_seen_beliefs(
+        ctx.session_id,
+        emitted_hits,
+        emit_memory_block=emit_memory_block,
+        enabled=ret.skip_seen_enabled,
+    )
+    if emit_memory_block and _turn_differential_enabled():
+        try:
+            from aelfrice.injection_ledger import record_rendered  # noqa: PLC0415
+
+            record_rendered(
+                ctx.session_id,
+                _verbatim_ids(emitted_hits, prep.already_rendered),
+            )
+        except Exception as exc:  # fail-soft: costs a repeat, never a drop
+            _log_ignored_exc("record_rendered failed", exc)
+
+
+def _prepare_gate_skip_block(
+    ctx: _UpsRunContext,
+    session_start_block: str,
+    emit_memory_block: bool,
+    gate_reason: str | None,
+) -> tuple[str, list[Belief]]:
+    """Log empty rebuild_log, collect prompt-triggered locks, and format gate-skip body."""
+    _emit_user_prompt_submit_rebuild_log(
+        prompt=ctx.prompt,
+        session_id=ctx.session_id,
+        hits_pre_dedup=[],
+        hits_post_dedup=[],
+        scored_query=None,
+        stderr=ctx.serr,
+    )
+    gate_triggered: list[Belief] = []
+    if emit_memory_block and not (gate_reason or "").startswith("system-tag:"):
+        from aelfrice.user_locks import l0_lock_set  # noqa: PLC0415
+
+        with _store_handle(ctx.ups_store) as trigger_store:
+            if trigger_store is not None:
+                all_l0 = l0_lock_set(trigger_store)
+                if any(getattr(b, "lock_trigger", None) for b in all_l0):
+                    from aelfrice.lock_triggers import (  # noqa: PLC0415
+                        dedup_rules_once,
+                        lock_fires_on_prompt,
+                    )
+                    matched = [
+                        b for b in all_l0
+                        if getattr(b, "lock_trigger", None)
+                        and lock_fires_on_prompt(b.lock_trigger, ctx.prompt)
+                    ]
+                    if matched:
+                        matched = _filter_by_project_context(matched)
+                        matched = _filter_session_exclusions(matched, ctx.session_id)
+                        gate_triggered = dedup_rules_once(matched)
+    if not (emit_memory_block and (session_start_block or gate_triggered)):
+        return "", gate_triggered
+    capture_used_memory = _resolve_used_memory_capture(
+        start=ctx.payload_cwd, stderr=ctx.serr,
+    )
+    if session_start_block:
+        body = (
+            _format_hits_with_session_start(
+                gate_triggered, session_start_block,
+                used_memory_capture=capture_used_memory,
+            )
+            + MEMORY_BLOCK_HINT
+        )
+    else:
+        body = (
+            _format_hits(
+                gate_triggered,
+                used_memory_capture=capture_used_memory,
+            )
+            + MEMORY_BLOCK_HINT
+        )
+    return body, gate_triggered
+
+
+def _finalize_gate_skip_emit(
+    ctx: _UpsRunContext,
+    gate_triggered: list[Belief],
+    outcome: BlockCeilingOutcome | None,
+    retrieve_start: float,
+    gate_reason: str | None,
+) -> None:
+    """Write the gate-skip hook audit row with emitted triggered locks."""
+    latency_ms = int((time.monotonic() - retrieve_start) * 1000)
+    body = outcome.body if outcome is not None else ""
+    emitted_gate: list[Belief] = []
+    if outcome is not None and gate_triggered:
+        dropped_ids = set(outcome.dropped_ids) | set(outcome.omitted_lock_ids)
+        emitted_gate = (
+            [b for b in gate_triggered if b.id not in dropped_ids]
+            if dropped_ids
+            else gate_triggered
+        )
+    _write_hook_audit_record(
+        hook=AUDIT_HOOK_USER_PROMPT_SUBMIT,
+        prompt=ctx.prompt,
+        rendered_block=body,
+        n_beliefs=len(emitted_gate),
+        n_locked=len(emitted_gate),
+        session_id=ctx.session_id,
+        beliefs=emitted_gate,
+        latency_ms=latency_ms,
+        prompt_shape_gate_skip=gate_reason,
+        sidecar_outcome=_last_sidecar_outcome(),
+        seen_beliefs_excluded=0,
+        stderr=ctx.serr,
+    )
+
+
+def _finalize_zero_hits_emit(
+    ctx: _UpsRunContext,
+    ret: _UpsRetrievalState,
+    retrieve_start: float,
+) -> None:
+    """Write audit row and bump cadence ring when retrieval ran and yielded 0 hits."""
+    latency_ms = int((time.monotonic() - retrieve_start) * 1000)
+    _write_hook_audit_record(
+        hook=AUDIT_HOOK_USER_PROMPT_SUBMIT,
+        prompt=ctx.prompt,
+        rendered_block="",
+        n_beliefs=0,
+        n_locked=0,
+        session_id=ctx.session_id,
+        beliefs=[],
+        latency_ms=latency_ms,
+        order_policy=_audit_order_policy(),
+        sidecar_outcome=_last_sidecar_outcome(),
+        seen_beliefs_excluded=ret.seen_beliefs_excluded,
+        stderr=ctx.serr,
+    )
+    try:
+        _ring_append_ids(
+            ctx.session_id,
+            [],
+            locked_ids=set(),
+            stderr=ctx.serr,
+        )
+    except Exception as exc:  # fail-soft: ring is noise reduction only
+        _log_ignored_exc("ring_append_ids on gate_skip failed", exc)
+
+
+def _commit_ups_note_commits(
+    note_commits: list[Callable[[], None]],
+    serr: IO[str],
+) -> None:
+    """Run deferred bookkeeping callbacks after phantom notes have been written."""
+    for commit in note_commits:
+        try:
+            commit()
+        except Exception as exc:  # fail-soft: bookkeeping only
+            print(
+                f"aelfrice: phantom note record failed (non-fatal): {exc}",
+                file=serr,
+            )
+
+
+@dataclass(frozen=True)
+class _UpsEmitPlan:
+    """Prepared memory-block payload and branch metadata for `user_prompt_submit`."""
+
+    ctx: _UpsRunContext
+    ret: _UpsRetrievalState
+    gate_skip: bool
+    gate_reason: str | None
+    emit_memory_block: bool
+    body: str
+    lock_contents: dict[str, str] | None
+    user_scope_ids: frozenset[str]
+    prep: _UpsPreparedHits | None = None
+    gate_triggered: tuple[Belief, ...] = ()
+
+
+def _prepare_ups_command_phase(
+    prompt: str,
+    session_id: str | None,
+    serr: IO[str],
+) -> tuple[bool, CommandOutcome | None]:
+    """Run first-prompt detection, stage tag begin, and typed command executor."""
+    first_prompt = _detect_first_prompt(session_id, serr)
+    _fs_begin = _fsites()
+    if _fs_begin is not None:
+        _fs_begin.begin_tags()
+    return first_prompt, _run_ups_command(prompt, session_id, serr)
+
+
+@dataclass(frozen=True)
+class _UpsPipelineArgs:
+    """Inputs for `_run_ups_pipeline`."""
+
+    raw: str
+    prompt: str
+    session_id: str | None
+    payload_cwd: Path | None
+    ups_store: MemoryStore | None
+    first_prompt: bool
+    token_budget: int | None
+    serr: IO[str]
+
+
+def _run_ups_pipeline(
+    args: _UpsPipelineArgs,
+) -> tuple[_UpsRunContext, Token[bool | None], bool, str | None, float, bool, _UpsRetrievalState]:
+    """Load config, run sentiment + shape gate + retrieval, and return turn state."""
+    budget = args.token_budget if args.token_budget is not None else DEFAULT_HOOK_TOKEN_BUDGET
+    config = load_user_prompt_submit_config(start=args.payload_cwd, stderr=args.serr)
+    kind_token = _HOOK_KIND_COMPRESSION_OVERRIDE.set(config.kind_compression)
+    emit_memory_block = memory_block_enabled(start=args.payload_cwd, stderr=args.serr)
+    apply_sentiment_feedback(args.prompt, args.session_id, stderr=args.serr)
+    gate_skip = False
+    gate_reason: str | None = None
+    if config.prompt_shape_gate_enabled:
+        _count_step("L12")
+        gate_skip, gate_reason = _should_skip_bm25(args.prompt)
+    retrieve_start = time.monotonic()
+    gated_locks_active = (
+        not args.first_prompt
+        and is_gated_locks_enabled(
+            args.payload_cwd,
+            explicit=config.gated_locks,
+            stderr=args.serr,
+        )
+    )
+    ctx = _UpsRunContext(
+        raw=args.raw, prompt=args.prompt, session_id=args.session_id,
+        payload_cwd=args.payload_cwd, ups_store=args.ups_store,
+        config=config, serr=args.serr,
+    )
+    if gate_skip:
+        ret = _UpsRetrievalState(
+            hits=[], retrieval_query=None, skip_seen_enabled=False,
+            seen_belief_ids=frozenset(), seen_beliefs_excluded=0,
+            category_focus=[],
+        )
+    else:
+        ret = _run_ups_retrieval(ctx, budget, gated_locks_active)
+    return (
+        ctx, kind_token, gate_skip, gate_reason,
+        retrieve_start, emit_memory_block, ret,
+    )
+
+
+def _read_ups_turn_input(
+    stdin: IO[str] | None,
+    serr: IO[str],
+    host: str,
+) -> tuple[str, str, str | None, bool] | None:
+    """Read UPS payload and run the Antigravity pre-invocation turn gate."""
+    sin = stdin if stdin is not None else sys.stdin
+    raw = read_payload_text(sin, serr) or ""
+    prompt = _extract_prompt(raw)
+    if prompt is None:
+        return None
+    session_id = _extract_session_id(raw)
+    is_new_prompt = _begin_ups_prompt_turn(raw, prompt, session_id, host, serr)
+    return raw, prompt, session_id, is_new_prompt
+
+
+def _prepare_ups_cwd_and_tokens(
+    raw: str,
+    serr: IO[str],
+) -> tuple[Path | None, Token[Any] | None, Token[Any] | None]:
+    """Extract `payload_cwd` and pin user-lock share/project tokens."""
+    payload_cwd = _extract_ups_payload_cwd(raw)
+    share_token, proj_token = _pin_ups_lock_tokens(payload_cwd, serr)
+    return payload_cwd, share_token, proj_token
+
+
+def _build_ups_emit_plan(
+    *,
+    ctx: _UpsRunContext,
+    ret: _UpsRetrievalState,
+    session_start_block: str,
+    session_start_user_ids: frozenset[str],
+    emit_memory_block: bool,
+    gate_skip: bool,
+    gate_reason: str | None,
+) -> _UpsEmitPlan:
+    """Prepare the envelope body and ceiling inputs for hits / gate-skip / zero-hits."""
+    if ret.hits:
+        prep = _prepare_ups_hits_block(
+            ctx, ret, session_start_block, emit_memory_block,
+        )
+        return _UpsEmitPlan(
+            ctx=ctx, ret=ret, gate_skip=gate_skip, gate_reason=gate_reason,
+            emit_memory_block=emit_memory_block,
+            body=prep.body,
+            lock_contents=prep.lock_contents,
+            user_scope_ids=_user_scope_ids_of(prep.hits) | session_start_user_ids,
+            prep=prep,
+        )
+    if gate_skip:
+        gate_body, gate_triggered = _prepare_gate_skip_block(
+            ctx, session_start_block, emit_memory_block, gate_reason,
+        )
+        return _UpsEmitPlan(
+            ctx=ctx, ret=ret, gate_skip=gate_skip, gate_reason=gate_reason,
+            emit_memory_block=emit_memory_block,
+            body=gate_body,
+            lock_contents=None,
+            user_scope_ids=(
+                _user_scope_ids_of(gate_triggered) | session_start_user_ids
+            ),
+            gate_triggered=tuple(gate_triggered),
+        )
+    return _UpsEmitPlan(
+        ctx=ctx, ret=ret, gate_skip=gate_skip, gate_reason=gate_reason,
+        emit_memory_block=emit_memory_block,
+        body="", lock_contents=None, user_scope_ids=frozenset(),
+    )
+
+
+def _finalize_ups_emit_plan(
+    plan: _UpsEmitPlan,
+    outcome: BlockCeilingOutcome | None,
+    retrieve_start: float,
+) -> None:
+    """Dispatch post-emit logging/audit/ring updates for the active UPS branch."""
+    if plan.prep is not None and outcome is not None:
+        _finalize_ups_hits_emit(
+            plan.ctx, plan.ret, plan.prep, outcome, retrieve_start,
+            plan.emit_memory_block, plan.gate_reason,
+        )
+    elif plan.gate_skip:
+        _finalize_gate_skip_emit(
+            plan.ctx, list(plan.gate_triggered), outcome,
+            retrieve_start, plan.gate_reason,
+        )
+    else:
+        _finalize_zero_hits_emit(plan.ctx, plan.ret, retrieve_start)
+
+
+def _cleanup_ups_turn(
+    kind_compression_token: Token[bool | None] | None,
+    ups_store: MemoryStore | None,
+    share_token: Token[Any] | None,
+    proj_token: Token[Any] | None,
+) -> None:
+    """Release per-turn contextvars, store handle, and feature-site collection."""
+    if kind_compression_token is not None:
+        _HOOK_KIND_COMPRESSION_OVERRIDE.reset(kind_compression_token)
+    if ups_store is not None:
+        try:
+            ups_store.close()
+        except Exception as exc:
+            _log_ignored_exc("ups_store.close failed", exc)
+    _fs_end = _fsites()
+    if _fs_end is not None:
+        _fs_end.end_tags()
+    _unpin_ups_lock_tokens(share_token, proj_token)
 
 
 def _maybe_phantom_opportunity_block(
@@ -6642,6 +6425,71 @@ def _negative_targets(session_id: str, *, stderr: IO[str]) -> list[str]:
         return []
 
 
+def _record_disabled_negative_sentiment(
+    prompt: str,
+    session_id: str,
+    signal: Any,
+    serr: IO[str],
+) -> None:
+    """Write the abstention audit row when negative sentiment is disabled (#1677)."""
+    from aelfrice.hook_audit import load_hook_audit_config as _audit_cfg  # noqa: PLC0415
+
+    if not _audit_cfg(stderr=serr).enabled:
+        return
+    _write_sentiment_feedback_audit(
+        prompt=prompt,
+        session_id=session_id,
+        signal=signal,
+        applied_ids=[],
+        stderr=serr,
+        abstained="negative_disabled",
+        target_ids=_negative_targets(session_id, stderr=serr),
+    )
+
+
+def _apply_sentiment_to_prior(
+    sf: Any,
+    prompt: str,
+    session_id: str,
+    signal: Any,
+    serr: IO[str],
+) -> int:
+    """Apply detected sentiment signal to the prior UPS turn's beliefs."""
+    prior_ids = _load_prior_ups_belief_ids(session_id, stderr=serr)
+    if not prior_ids:
+        # Abstain, but on the record (#1291). Nothing to attribute
+        # the correction to; without this row the audit shows only
+        # the corrections that landed.
+        _write_sentiment_feedback_audit(
+            prompt=prompt,
+            session_id=session_id,
+            signal=signal,
+            applied_ids=[],
+            stderr=serr,
+            abstained="no_prior_injection",
+        )
+        return 0
+    store = _open_store()
+    try:
+        results = sf.apply_sentiment_to_pending(
+            store=store,
+            signal=signal,
+            pending_belief_ids=prior_ids,
+        )
+    finally:
+        store.close()
+    applied_ids = [r.belief_id for r in results]
+    _write_sentiment_feedback_audit(
+        prompt=prompt,
+        session_id=session_id,
+        signal=signal,
+        applied_ids=applied_ids,
+        stderr=serr,
+        abstained=None if applied_ids else "candidates_gone",
+    )
+    return len(applied_ids)
+
+
 def apply_sentiment_feedback(
     prompt: str,
     session_id: str | None,
@@ -6681,63 +6529,9 @@ def apply_sentiment_feedback(
         if signal is None:
             return 0
         if signal.sentiment == sf.NEGATIVE and not sf.is_negative_enabled(toml_cfg):
-            # #1647: negative fires measured short of the precision bar,
-            # so they move nothing by default. The row still lands, and
-            # it is what a later re-measurement of the lane reads. #1677:
-            # it names the beliefs the fire would have demoted, so each
-            # fire can be graded against its targets. With the audit off
-            # there's no row, so the targets aren't looked up.
-            from aelfrice.hook_audit import load_hook_audit_config as _audit_cfg  # noqa: PLC0415
-
-            if not _audit_cfg(stderr=serr).enabled:
-                return 0
-            _write_sentiment_feedback_audit(
-                prompt=prompt,
-                session_id=session_id,
-                signal=signal,
-                applied_ids=[],
-                stderr=serr,
-                abstained="negative_disabled",
-                target_ids=_negative_targets(session_id, stderr=serr),
-            )
+            _record_disabled_negative_sentiment(prompt, session_id, signal, serr)
             return 0
-        prior_ids = _load_prior_ups_belief_ids(session_id, stderr=serr)
-        if not prior_ids:
-            # Abstain, but on the record (#1291). Nothing to attribute
-            # the correction to; without this row the audit shows only
-            # the corrections that landed.
-            _write_sentiment_feedback_audit(
-                prompt=prompt,
-                session_id=session_id,
-                signal=signal,
-                applied_ids=[],
-                stderr=serr,
-                abstained="no_prior_injection",
-            )
-            return 0
-        store = _open_store()
-        try:
-            results = sf.apply_sentiment_to_pending(
-                store=store,
-                signal=signal,
-                pending_belief_ids=prior_ids,
-            )
-        finally:
-            store.close()
-        applied_ids = [r.belief_id for r in results]
-        _write_sentiment_feedback_audit(
-            prompt=prompt,
-            session_id=session_id,
-            signal=signal,
-            applied_ids=applied_ids,
-            stderr=serr,
-            # Every candidate has been deleted since it was injected.
-            # The row was already written with n_beliefs=0; naming the
-            # reason is what distinguishes it from a signal that had
-            # candidates and moved none.
-            abstained=None if applied_ids else "candidates_gone",
-        )
-        return len(applied_ids)
+        return _apply_sentiment_to_prior(sf, prompt, session_id, signal, serr)
     except Exception as exc:
         print(
             f"aelfrice: sentiment-feedback hook failed (non-fatal): {exc}",
@@ -7936,7 +7730,7 @@ def _read_recent_for_pre_compact(
     return []
 
 
-def _rebuild_and_format(
+def _rebuild_and_format(  # noqa: PLR0913 -- keyword signature pinned by claims_ledger L26 and cadence tests
     recent: list[RecentTurn],
     token_budget: int,
     *,
@@ -8215,6 +8009,192 @@ def session_start(
     )
 
 
+def _read_session_start_recap(recap_enabled: bool) -> str | None:
+    """Build the SessionStart belief recap line when enabled."""
+    if not recap_enabled:
+        return None
+    _count("B07")
+    try:
+        from aelfrice.feed_log import (  # noqa: PLC0415
+            feed_path as _feed_path,
+            read_rows as _read_rows,
+        )
+        return build_session_start_recap_line(
+            feed_rows=_read_rows(_feed_path()),
+            last_ts=_read_recap_last_ts(),
+            threshold=_recap_threshold(),
+        )
+    except Exception:
+        # never break SessionStart on recap-side errors
+        return None
+
+
+def _read_session_start_payload(
+    sin: IO[str],
+    serr: IO[str],
+    tally: _SessionStartTally | None,
+) -> tuple[str | None, dict[str, Any], str, Path | None]:
+    """Read SessionStart stdin payload and extract `(session_id, payload, source, cwd)`."""
+    raw = ""
+    try:
+        raw = read_payload_text(sin, serr) or ""
+    except Exception:  # non-blocking: log but continue
+        _print_exc(serr)
+    session_id = _extract_session_id(raw)
+    payload = _parse_pre_compact_payload(raw) or {}
+    source_obj = payload.get(_SOURCE_KEY)
+    source = source_obj if isinstance(source_obj, str) else ""
+    cwd_obj = payload.get(_CWD_KEY)
+    payload_cwd = Path(cwd_obj) if isinstance(cwd_obj, str) and cwd_obj else None
+    if tally is not None:
+        tally.cwd = cwd_obj if isinstance(cwd_obj, str) and cwd_obj else None
+    return session_id, payload, source, payload_cwd
+
+
+def _session_start_non_compact_trusted(
+    hits: list[Belief],
+    body: str,
+    session_id: str | None,
+    capture_used_memory: bool,
+    serr: IO[str],
+) -> tuple[list[Belief], str]:
+    """Append trusted unlocked memories on non-compaction SessionStart (#2037)."""
+    try:
+        trusted_hits = _filter_session_exclusions(
+            _retrieve_session_start_trusted_beliefs({h.id for h in hits}),
+            session_id,
+        )
+        if trusted_hits:
+            combined_hits = [*hits, *trusted_hits]
+            combined_body = _format_baseline_hits(
+                combined_hits,
+                used_memory_capture=capture_used_memory,
+            )
+            return combined_hits, combined_body
+    except Exception as exc:
+        print(
+            "aelfrice: session-start trusted memories failed "
+            f"(non-fatal): {exc}",
+            file=serr,
+        )
+    return hits, body
+
+
+@dataclass(frozen=True)
+class _SessionStartEmitCtx:
+    """Context for `_emit_session_start_baseline`."""
+
+    session_id: str | None
+    source: str
+    payload_room: int
+    retrieve_start: float
+    sout: IO[str]
+    serr: IO[str]
+    tally: _SessionStartTally | None
+
+
+def _emit_session_start_baseline(
+    hits: list[Belief],
+    body: str,
+    emit_ctx: _SessionStartEmitCtx,
+) -> tuple[list[Belief], str]:
+    """Write the SessionStart baseline block, epoch ledger, and audit row."""
+    if not body:
+        return hits, body
+    latency_ms = int((time.monotonic() - emit_ctx.retrieve_start) * 1000)
+    ss_outcome = _write_memory_block(
+        body, stdout=emit_ctx.sout, stderr=emit_ctx.serr,
+        room_chars=emit_ctx.payload_room,
+    )
+    body = ss_outcome.body
+    not_shown = set(ss_outcome.omitted_lock_ids) | set(ss_outcome.dropped_ids)
+    if not_shown:
+        hits = [h for h in hits if h.id not in not_shown]
+    _begin_injection_epoch(emit_ctx.session_id, hits)
+    if emit_ctx.tally is not None:
+        for h in hits:
+            emit_ctx.tally.note(h.id, h.lock_level == LOCK_USER)
+    _ss_row_written = _write_hook_audit_record(
+        hook=AUDIT_HOOK_SESSION_START,
+        prompt="",
+        rendered_block=body,
+        n_beliefs=len(hits),
+        n_locked=sum(1 for h in hits if h.lock_level == LOCK_USER),
+        session_id=emit_ctx.session_id,
+        beliefs=hits,
+        latency_ms=latency_ms,
+        order_policy=_audit_order_policy(),
+        source=emit_ctx.source,
+        stderr=emit_ctx.serr,
+    )
+    if _ss_row_written:
+        _count("H02", "first_delivery")
+    return hits, body
+
+
+def _emit_session_start_compaction_rebuild(
+    *,
+    payload: dict[str, Any],
+    hits: list[Belief],
+    body: str,
+    payload_room: int,
+    sout: IO[str],
+    serr: IO[str],
+    tally: _SessionStartTally | None,
+) -> None:
+    """Emit the post-compaction context-rebuilder block on `SessionStart`."""
+    shown_lock_ids = frozenset(h.id for h in hits if h.lock_level == LOCK_USER)
+    ctx_token = _COMPACTION_SHOWN_LOCKS_CTX.set(shown_lock_ids)
+    try:
+        rebuild_block = _build_rebuild_block_from_payload(payload)
+    except Exception as exc:  # non-blocking: surface but do not fail
+        rebuild_block = ""
+        _print_exc(serr)
+        if tally is not None:
+            tally.failed = type(exc).__name__
+    finally:
+        _COMPACTION_SHOWN_LOCKS_CTX.reset(ctx_token)
+    if not rebuild_block:
+        return
+    sep = "\n\n" if body else ""
+    rebuild_block = _fit_to_room(
+        rebuild_block,
+        max(0, payload_room - len(body) - len(sep)),
+        recompute_budget=True,
+    )
+    if not rebuild_block:
+        return
+    if sep:
+        sout.write(sep)
+    sout.write(rebuild_block)
+    if tally is not None:
+        tally.note_block(rebuild_block)
+
+
+def _emit_session_start_notices(
+    sout: IO[str],
+    notices: tuple[tuple[str, str | None], ...],
+    recap_enabled: bool,
+    recap_line: str | None,
+) -> None:
+    """Print trailing SessionStart notices and recap line."""
+    for label, line in notices:
+        if not line:
+            continue
+        try:
+            print(line, file=sout)
+        except Exception as exc:
+            _log_ignored_exc(f"{label} print failed", exc)
+    if recap_enabled:
+        try:
+            if recap_line:
+                print(recap_line, file=sout)
+                _count("B07", "delivered")
+            _write_recap_last_ts(_utc_now_iso())
+        except Exception as exc:
+            _log_ignored_exc("recap notice/timestamp failed", exc)
+
+
 def _session_start_impl(
     *,
     stdin: IO[str] | None = None,
@@ -8228,42 +8208,18 @@ def _session_start_impl(
     sout = stdout if stdout is not None else sys.stdout
     # #1639: the recap line is printed last, after both blocks, but it is
     # priced first so they leave it room -- and before the retrieval `try`,
-    # because the recap is independent of retrieval (#1527). `print` adds
-    # the newline counted here.
-    recap_line: str | None = None
+    # because the recap is independent of retrieval (#1527).
     recap_enabled = _recap_enabled()
-    if recap_enabled:
-        _count("B07")
-        try:
-            from aelfrice.feed_log import (  # noqa: PLC0415
-                feed_path as _feed_path,
-                read_rows as _read_rows,
-            )
-            recap_line = build_session_start_recap_line(
-                feed_rows=_read_rows(_feed_path()),
-                last_ts=_read_recap_last_ts(),
-                threshold=_recap_threshold(),
-            )
-        except Exception:
-            # never break SessionStart on recap-side errors
-            recap_line = None
+    recap_line = _read_session_start_recap(recap_enabled)
     serr = stderr if stderr is not None else sys.stderr
     if not _IMPORTS_OK:
         if tally is not None:
             tally.failed = type(_IMPORT_ERR).__name__
         return _report_incomplete_install(_IMPORT_ERR, serr)
-    # #1513: spawn the detached BM25 sidecar warm FIRST, so the child has
-    # the whole of this hook's own work plus the user's first typing pause
-    # to build in. Never blocks and never raises; see `sidecar_warm`.
     _spawn_sidecar_warm()
-    # #1622: one line while a typed lock that failed is still unapplied.
-    # After the warm spawn, because the detector reads the outcome log and
-    # the store. Priced before the blocks with the recap, for the same
-    # reason: it is printed after both blocks, so they must leave it room.
     try:
         lock_gap_line = build_lock_gap_notice(stderr=stderr)
     except Exception:
-        # never break SessionStart on a notice
         lock_gap_line = None
     payload_room = HOOK_PAYLOAD_CHAR_LIMIT - (
         len(recap_line) + 1 if recap_line else 0
@@ -8272,42 +8228,16 @@ def _session_start_impl(
     stale_onboard_line: str | None = None
     ss_proj_token: Token[Any] | None = None
     try:
-        # Drain stdin so the hook protocol is honored. We read the
-        # session_id (audit cross-reference) and, on a post-compaction
-        # fire (#1031), the `source`/`cwd`/`transcript_path` fields the
-        # rebuild path needs.
-        raw = ""
-        try:
-            raw = read_payload_text(sin, serr) or ""
-        except Exception:  # non-blocking: log but continue
-            # A read failure drops both `session_id` (audit) and the
-            # `source`/`cwd` fields the compact-rebuild path needs, so
-            # surface it on stderr instead of swallowing silently.
-            _print_exc(serr)
-        session_id = _extract_session_id(raw)
-        payload = _parse_pre_compact_payload(raw) or {}
-        source_obj = payload.get(_SOURCE_KEY)
-        source = source_obj if isinstance(source_obj, str) else ""
-        cwd_obj = payload.get(_CWD_KEY)
-        payload_cwd = (
-            Path(cwd_obj) if isinstance(cwd_obj, str) and cwd_obj else None
+        session_id, payload, source, payload_cwd = _read_session_start_payload(
+            sin, serr, tally,
         )
-        if tally is not None:
-            tally.cwd = cwd_obj if isinstance(cwd_obj, str) and cwd_obj else None
         try:
             from aelfrice.user_locks import (  # noqa: PLC0415
                 pin_user_lock_project,
             )
-
             ss_proj_token = pin_user_lock_project(payload_cwd)
         except Exception:
             ss_proj_token = None
-        # #1652: a `$HOME/.aelfrice.toml` that #1582 stopped reading. Not on
-        # a post-compaction fire, which would only repeat it; resolved from
-        # the agent's cwd, the project whose config applies. Printed last on
-        # stdout, like the lock notice: a hook's stderr on exit 0 reaches
-        # only the host's debug log. Priced here, before the blocks, so
-        # they leave it room.
         if source != _SESSION_SOURCE_COMPACT:
             home_config_line = _ignored_home_config_line(payload.get(_CWD_KEY))
             if home_config_line:
@@ -8315,21 +8245,6 @@ def _session_start_impl(
             stale_onboard_line = _stale_onboard_slash_line(host=host)
             if stale_onboard_line:
                 payload_room = max(0, payload_room - (len(stale_onboard_line) + 1))
-        # #1382: this fire is the epoch boundary — the event after which
-        # earlier verbatim text can no longer be assumed present in the window.
-        #
-        # Cleared to EMPTY **before** the store read, not after it, and that
-        # ordering is the correctness argument. `_retrieve_baseline_with_block`
-        # opens the store, which is a write (DDL plus migrations), so it can
-        # raise; the whole body shares one `except` below. Reset afterwards and
-        # any failure in the read skips the boundary, leaving the previous
-        # epoch's ledger live under an unchanged `session_id` — which is the
-        # under-injection this feature must not have. The same applies if the
-        # hook is killed at its timeout mid-retrieve, which on a large store is
-        # likelier than an exception.
-        #
-        # Clearing first is safe in the other direction too: the worst outcome
-        # is an empty ledger, which renders everything verbatim.
         _begin_injection_epoch(session_id, stderr=serr)
         _reset_seen_beliefs(stderr=serr)
         _reset_prompt_turn_state(
@@ -8338,140 +8253,41 @@ def _session_start_impl(
             stderr=serr,
         )
         retrieve_start = time.monotonic()
-        # Preserve SessionStart partial-install reporting when numpy is absent
-        # without eagerly importing numpy on UserPromptSubmit (#1913, #1934).
         import importlib.util  # noqa: PLC0415
 
         if importlib.util.find_spec("numpy") is None:
             raise ImportError("No module named 'numpy'", name="numpy")
-        # #1681: see `_prime_user_locks`.
         _prime_user_locks(serr)
         hits, body = (
             _retrieve_compaction_baseline_with_block()
             if source == _SESSION_SOURCE_COMPACT
             else _retrieve_baseline_with_block()
         )
-        ss_cwd_obj = payload.get(_CWD_KEY)
-        ss_cwd = (
-            Path(ss_cwd_obj)
-            if isinstance(ss_cwd_obj, str) and ss_cwd_obj
-            else None
-        )
         capture_used_memory = _resolve_used_memory_capture(
-            start=ss_cwd, stderr=serr,
+            start=payload_cwd, stderr=serr,
         )
         if source != _SESSION_SOURCE_COMPACT:
-            # #2037 (IB-22): non-compaction session start carries the locked
-            # rules first, then the most-trusted unlocked memories. Fail soft
-            # so an error selecting trusted beliefs never drops locked rules.
-            try:
-                trusted_hits = _filter_session_exclusions(
-                    _retrieve_session_start_trusted_beliefs({h.id for h in hits}),
-                    session_id,
-                )
-                if trusted_hits:
-                    combined_hits = [*hits, *trusted_hits]
-                    combined_body = _format_baseline_hits(
-                        combined_hits,
-                        used_memory_capture=capture_used_memory,
-                    )
-                    hits = combined_hits
-                    body = combined_body
-            except Exception as exc:
-                print(
-                    "aelfrice: session-start trusted memories failed "
-                    f"(non-fatal): {exc}",
-                    file=serr,
-                )
+            hits, body = _session_start_non_compact_trusted(
+                hits, body, session_id, capture_used_memory, serr,
+            )
         if body and capture_used_memory and hits:
             body = _inject_used_memory_instruction(
                 body, close_tag=SESSION_START_CLOSE_TAG,
             )
-        if body:
-            latency_ms = int((time.monotonic() - retrieve_start) * 1000)
-            # #1551 / #1639 / #2037 / #2039: bound the emitted baseline block
-            # and exclude omitted locks or trimmed core/trusted beliefs from
-            # both the epoch ledger and the hook audit record.
-            ss_outcome = _write_memory_block(
-                body, stdout=sout, stderr=serr, room_chars=payload_room,
-            )
-            body = ss_outcome.body
-            not_shown = (
-                set(ss_outcome.omitted_lock_ids) | set(ss_outcome.dropped_ids)
-            )
-            if not_shown:
-                hits = [h for h in hits if h.id not in not_shown]
-            # Now that the baseline is on stdout, record what it showed
-            # verbatim. Only reachable once the bytes are written.
-            _begin_injection_epoch(session_id, hits)
-            if tally is not None:
-                for h in hits:
-                    tally.note(h.id, h.lock_level == LOCK_USER)
-            # #280 mitigation 3: per-turn audit of the rendered block.
-            # #321 additive fields: beliefs[], latency_ms, tokens.
-            _ss_row_written = _write_hook_audit_record(
-                hook=AUDIT_HOOK_SESSION_START,
-                prompt="",
-                rendered_block=body,
-                n_beliefs=len(hits),
-                n_locked=sum(1 for h in hits if h.lock_level == LOCK_USER),
-                session_id=session_id,
-                beliefs=hits,
-                latency_ms=latency_ms,
-                order_policy=_audit_order_policy(),
-                source=source,
-                stderr=serr,
-            )
-            if _ss_row_written:
-                # Stage 0: H02's first-delivery line comes with every
-                # `session_start` row.
-                _count("H02", "first_delivery")
-        # #1031: carry the context-rebuilder block on the post-compaction
-        # SessionStart, the channel the harness honors (PreCompact cannot
-        # inject `additionalContext`). Raw stdout here is added to context
-        # exactly as the baseline block above. Trigger-mode gating lives
-        # in the helper.
+        hits, body = _emit_session_start_baseline(
+            hits, body,
+            _SessionStartEmitCtx(
+                session_id=session_id, source=source,
+                payload_room=payload_room, retrieve_start=retrieve_start,
+                sout=sout, serr=serr, tally=tally,
+            ),
+        )
         if source == _SESSION_SOURCE_COMPACT:
-            shown_lock_ids = frozenset(
-                h.id for h in hits if h.lock_level == LOCK_USER
+            _emit_session_start_compaction_rebuild(
+                payload=payload, hits=hits, body=body,
+                payload_room=payload_room, sout=sout, serr=serr, tally=tally,
             )
-            ctx_token = _COMPACTION_SHOWN_LOCKS_CTX.set(shown_lock_ids)
-            try:
-                rebuild_block = _build_rebuild_block_from_payload(payload)
-            except Exception as exc:  # non-blocking: surface but do not fail
-                rebuild_block = ""
-                _print_exc(serr)
-                if tally is not None:
-                    tally.failed = type(exc).__name__
-            finally:
-                _COMPACTION_SHOWN_LOCKS_CTX.reset(ctx_token)
-            if rebuild_block:
-                # #1639: the rebuild block shares the hook's output limit
-                # with the baseline written above, and gets what it left.
-                sep = "\n\n" if body else ""
-                rebuild_block = _fit_to_room(
-                    rebuild_block,
-                    max(0, payload_room - len(body) - len(sep)),
-                    recompute_budget=True,
-                )
-                if rebuild_block:
-                    if sep:
-                        sout.write(sep)
-                    sout.write(rebuild_block)
-                    if tally is not None:
-                        tally.note_block(rebuild_block)
     except ImportError as exc:
-        # #1527: the retrieval subtree resolves through `_lazy` and a few
-        # function-scope imports, so a partial install no longer trips the
-        # eager guard above -- it lands here instead. Same answer as that
-        # guard: one line, no traceback.
-        #
-        # Reported, NOT returned. Everything below this `try` -- the belief
-        # recap and the wonder auto-GC -- is independent of retrieval and ran
-        # before #1527, when this exception was caught by the broad handler
-        # below and fell through. Returning here would make one absent
-        # optional dependency reachable through a lazy retrieval call (numpy,
-        # say) silently delete two unrelated features.
         _ = _report_incomplete_install(exc, serr)
         if tally is not None:
             tally.failed = type(exc).__name__
@@ -8484,35 +8300,17 @@ def _session_start_impl(
             from aelfrice.user_locks import (  # noqa: PLC0415
                 unpin_user_lock_project,
             )
-
             unpin_user_lock_project(ss_proj_token)
-    if lock_gap_line:
-        try:
-            print(lock_gap_line, file=sout)
-        except Exception as exc:
-            # never break SessionStart on a notice
-            _log_ignored_exc("lock_gap_line print failed", exc)
-    if home_config_line:
-        try:
-            print(home_config_line, file=sout)
-        except Exception as exc:
-            # never break SessionStart on a notice
-            _log_ignored_exc("home_config_line print failed", exc)
-    if stale_onboard_line:
-        try:
-            print(stale_onboard_line, file=sout)
-        except Exception as exc:
-            # never break SessionStart on a notice
-            _log_ignored_exc("stale_onboard_line print failed", exc)
-    if recap_enabled:
-        try:
-            if recap_line:
-                print(recap_line, file=sout)
-                _count("B07", "delivered")
-            _write_recap_last_ts(_utc_now_iso())
-        except Exception as exc:
-            # never break SessionStart on recap-side errors
-            _log_ignored_exc("recap notice/timestamp failed", exc)
+    _emit_session_start_notices(
+        sout,
+        (
+            ("lock_gap_line", lock_gap_line),
+            ("home_config_line", home_config_line),
+            ("stale_onboard_line", stale_onboard_line),
+        ),
+        recap_enabled,
+        recap_line,
+    )
     _maybe_run_wonder_autogc(serr)
     return 0
 
@@ -9413,78 +9211,15 @@ def _core_gate_label_in_background(
     return batch_id
 
 
-def _maybe_core_gate_session_end(
+def _can_run_core_gate_session_end(
     store: "MemoryStore",
     payload: dict[str, Any],
     session_id: str,
     *,
     env: dict[str, str] | None,
-    stdout: IO[str],
     stderr: IO[str],
 ) -> bool:
-    """Emit the core-gate batch for this session's unclaimed candidates.
-
-    Runs on every Stop, and acts on any Stop that finds candidates no
-    label or open batch covers: by default it labels them in a detached
-    child with nothing written to stdout (step 5, #1741); the
-    continuation (steps 6-9) runs only when that doesn't and the user
-    opted in (off by default, #1740). The transcript logger starts a
-    background ingest of the session's turns only every few turns
-    (`STOP_FLUSH_TURNS`), so this acts at most once per ingest. The host
-    runs a Stop's hooks in parallel, so the ingest usually lands after
-    this hook has looked, and the batch fires on the next Stop. Returns
-    True when it wrote the continuation to `stdout`. In order:
-
-    1. `stop_hook_active` set: return. The host sets it while a Stop hook
-       is already continuing the conversation, so this never continues
-       twice in a row.
-    2. A headless host entrypoint (#1634, `print_mode.is_headless_hook_env`):
-       return. Nobody is there to see the turn it would add.
-    3. The Codex host (`print_mode.CODEX_TURN_ID_KEY` in the payload):
-       return. Codex documents `decision` and the common output fields for
-       Stop, but not `hookSpecificOutput.additionalContext`, so the
-       session-end batch is not emitted there: an unsupported field could
-       fail the hook run, and the batch row would be written for a prompt
-       no model sees.
-    4. Collect candidates with one indexed query on this session's rows.
-       None: return. This is the non-firing path every Stop takes once a
-       flush's candidates are batched, so the config reads below stay
-       off it.
-    5. (#1741) Background labeling on (`core_gate_background.
-       background_enabled`, default on) and `claude` on PATH:
-       `_core_gate_label_in_background` records the batch and starts the
-       child; return without writing.
-    6. `AELFRICE_CORE_GATE_SESSION_END` off: return.
-    7. Env var unset and `[core_gate] session_end` not `true` (the
-       default, #1740): return.
-    8. In one `BEGIN IMMEDIATE` transaction: collect again, so a
-       concurrent Stop that batched first leaves nothing, fit a batch to
-       the char budget, build its context, and record the batch
-       (`origin='session_end'`, this session's id). An exception anywhere
-       in the block rolls the batch back.
-    9. Write `{"hookSpecificOutput": {"hookEventName": "Stop",
-       "additionalContext": ...}}` to stdout; the caller returns exit 0.
-       The write comes after the commit, so the context never names a
-       batch that doesn't exist. A failure between the two (a closed
-       pipe, a host timeout) leaves an open batch nobody was asked about;
-       it claims its beliefs, so no later Stop asks either, and
-       `aelf doctor core-gate --emit` batches them again. There is no
-       Stop-side retry: it would re-ask a model that declined on purpose,
-       and the drain covers every unanswered batch.
-
-    `additionalContext` rather than `decision: "block"`: the host's
-    "Stop decision control" section documents it as non-error feedback
-    for the model: the conversation continues so the model can act on it,
-    and unlike `decision: "block"` "it is shown in the transcript as hook
-    feedback rather than a hook error". It also "keeps the
-    conversation going through the same loop protections as
-    `decision: "block"`, namely the `stop_hook_active` input and the
-    8-consecutive-continuation cap"
-    (https://code.claude.com/docs/en/hooks.md). Labeling is the hook
-    working as designed, not an error the model must fix.
-
-    Uses the caller's store handle, so it never opens one of its own.
-    """
+    """Check pre-conditions and dispatch background labeling before Stop continuation."""
     if payload.get(_STOP_HOOK_ACTIVE_KEY):
         return False
     from aelfrice.print_mode import (  # noqa: PLC0415
@@ -9492,22 +9227,16 @@ def _maybe_core_gate_session_end(
         is_headless_hook_env,
     )
 
-    if is_headless_hook_env(env):
-        return False
-    if CODEX_TURN_ID_KEY in payload:
+    if is_headless_hook_env(env) or CODEX_TURN_ID_KEY in payload:
         return False
     if not _collect_core_gate_session_candidates(store, session_id):
         return False
     cwd = payload.get(_CWD_KEY)
     start = Path(cwd) if isinstance(cwd, str) and cwd else None
-    # #1741: label in a detached child when the host CLI is there to run
-    # the classifier. Nothing goes to stdout, so no turn is added.
     from aelfrice import core_gate_background as background  # noqa: PLC0415
 
     if background.background_enabled(env, start, stderr):
         claude = background.find_claude()
-        # A `:memory:` store is private to this process, so a child could
-        # not see the batch.
         if claude is not None and store.db_path != ":memory:":
             _core_gate_label_in_background(
                 store, session_id, claude, stderr, env=env, start=start,
@@ -9516,10 +9245,16 @@ def _maybe_core_gate_session_end(
     override = _core_gate_session_end_env(env)
     if override is False:
         return False
-    if override is None and not _core_gate_session_end_toml_enabled(start, stderr):
-        return False
-    _count("B03")
+    return not (
+        override is None and not _core_gate_session_end_toml_enabled(start, stderr)
+    )
 
+
+def _commit_core_gate_session_end_batch(
+    store: "MemoryStore",
+    session_id: str,
+) -> str | None:
+    """Create the Stop continuation core-gate batch inside an IMMEDIATE transaction."""
     from aelfrice.core_gate import current_classifier_version  # noqa: PLC0415
     from aelfrice.models import (  # noqa: PLC0415
         CORE_GATE_ORIGIN_SESSION_END,
@@ -9527,7 +9262,6 @@ def _maybe_core_gate_session_end(
     )
     from aelfrice.store import core_gate_batch_id  # noqa: PLC0415
 
-    # The candidate check above already returned when the version is None.
     classifier_version = current_classifier_version()
     created_at = _utc_now_iso()
 
@@ -9539,10 +9273,10 @@ def _maybe_core_gate_session_end(
     with store.transaction(immediate=True):
         candidates = _collect_core_gate_session_candidates(store, session_id)
         if len(candidates) < CORE_GATE_SESSION_END_N_MIN:
-            return False
+            return None
         batch, context = _fit_core_gate_batch(candidates, batch_id_for)
         if not batch:
-            return False
+            return None
         store.create_core_gate_batch(
             [
                 CoreGateBatchItem(index=i, belief_id=b.id, content_hash=b.content_hash)
@@ -9553,6 +9287,27 @@ def _maybe_core_gate_session_end(
             session_id=session_id,
             created_at=created_at,
         )
+    return context
+
+
+def _maybe_core_gate_session_end(
+    store: "MemoryStore",
+    payload: dict[str, Any],
+    session_id: str,
+    *,
+    env: dict[str, str] | None,
+    stdout: IO[str],
+    stderr: IO[str],
+) -> bool:
+    """Emit the core-gate batch for this session's unclaimed candidates."""
+    if not _can_run_core_gate_session_end(
+        store, payload, session_id, env=env, stderr=stderr,
+    ):
+        return False
+    _count("B03")
+    context = _commit_core_gate_session_end_batch(store, session_id)
+    if context is None:
+        return False
     stdout.write(json.dumps({
         "hookSpecificOutput": {
             "hookEventName": "Stop",
@@ -9562,6 +9317,23 @@ def _maybe_core_gate_session_end(
     stdout.write("\n")
     _count("B03", "delivered")
     return True
+
+
+def _extract_stop_additional_context(raw_out: str) -> str | None:
+    """Extract `hookSpecificOutput.additionalContext` from Stop JSON stdout."""
+    if not raw_out:
+        return None
+    try:
+        parsed = json.loads(raw_out)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    hs = cast(dict[str, object], parsed).get("hookSpecificOutput")
+    if not isinstance(hs, dict):
+        return None
+    ctx = cast(dict[str, object], hs).get("additionalContext")
+    return ctx if isinstance(ctx, str) and ctx else None
 
 
 def stop(
@@ -9577,22 +9349,10 @@ def stop(
         sout = stdout if stdout is not None else sys.stdout
         buf = io.StringIO()
         rc = _stop_impl(stdin=stdin, stdout=buf, stderr=stderr, env=env)
-        raw_out = buf.getvalue().strip()
-        if raw_out:
-            try:
-                parsed = json.loads(raw_out)
-                if isinstance(parsed, dict):
-                    hs = cast(dict[str, object], parsed).get("hookSpecificOutput")
-                    if isinstance(hs, dict):
-                        ctx = cast(dict[str, object], hs).get("additionalContext")
-                        if isinstance(ctx, str) and ctx:
-                            sout.write(
-                                json.dumps(format_antigravity_stop("continue", ctx)) + "\n"
-                            )
-                            return rc
-            except json.JSONDecodeError:
-                # Non-JSON inner output falls back to an empty Antigravity Stop envelope.
-                pass
+        ctx = _extract_stop_additional_context(buf.getvalue().strip())
+        if ctx:
+            sout.write(json.dumps(format_antigravity_stop("continue", ctx)) + "\n")
+            return rc
         sout.write(json.dumps(format_antigravity_stop()) + "\n")
         return rc
     return _stop_impl(stdin=stdin, stdout=stdout, stderr=stderr, env=env)
@@ -9893,6 +9653,223 @@ def _maybe_read_cadence_resume(serr: IO[str]) -> str:
         return ""
 
 
+def _payload_transcript_path(payload: Mapping[str, object]) -> Path | None:
+    """Resolve `transcript_path` from a hook payload (str or PathLike)."""
+    tp_obj = payload.get(_TRANSCRIPT_PATH_KEY)
+    if isinstance(tp_obj, str) and tp_obj:
+        return Path(tp_obj)
+    if isinstance(tp_obj, os.PathLike):
+        return Path(tp_obj)
+    return None
+
+
+def _parse_p3_velocity_state(
+    state: object,
+) -> tuple[int, int, int] | None:
+    """Extract `(next_fire_idx, bytes_at_last_fire, turns_since_last_fire)` or None."""
+    if not isinstance(state, dict):
+        return None
+    raw_next: Any = state.get("next_fire_idx")
+    raw_bytes_last: Any = state.get("bytes_at_last_fire", 0)
+    raw_fire_last: Any = state.get("fire_idx_at_last_fire", 0)
+    if (
+        isinstance(raw_next, bool) or not isinstance(raw_next, int)
+        or isinstance(raw_bytes_last, bool) or not isinstance(raw_bytes_last, int)
+        or isinstance(raw_fire_last, bool) or not isinstance(raw_fire_last, int)
+    ):
+        return None
+    turns_since = raw_next - raw_fire_last
+    if turns_since <= 0:
+        return None
+    return raw_next, raw_bytes_last, turns_since
+
+
+def _fire_stop_cadence_p1(
+    payload: dict[str, object],
+    cwd: Path,
+    session_id: str,
+    serr: IO[str],
+) -> None:
+    from aelfrice.cadence import (  # noqa: PLC0415
+        CadenceConfig,
+        POLICY_P1_EVERY_K_TURNS,
+        resolve_cadence_k,
+        should_fire,
+    )
+    from aelfrice.session_ring import read_ring_state  # noqa: PLC0415
+
+    k = resolve_cadence_k(start=cwd)
+    cfg = CadenceConfig(enabled=True, policy=POLICY_P1_EVERY_K_TURNS, k=k)
+    state = read_ring_state(session_id)
+    raw_idx: Any = state.get("next_fire_idx") if isinstance(state, dict) else None
+    if isinstance(raw_idx, bool) or not isinstance(raw_idx, int):
+        return
+    if not should_fire(raw_idx, cfg):
+        return
+    body = _run_cadence_rebuild(payload, cwd)
+    if body is None:
+        return
+    _write_cadence_resume_cache(body, session_id, POLICY_P1_EVERY_K_TURNS, serr)
+    print(
+        f"aelfrice: cadence checkpoint fired @ fire_idx={raw_idx} "
+        f"(policy={POLICY_P1_EVERY_K_TURNS}, k={k})",
+        file=serr,
+    )
+
+
+def _fire_stop_cadence_p2(
+    payload: dict[str, object],
+    cwd: Path,
+    session_id: str,
+    serr: IO[str],
+) -> None:
+    from aelfrice.cadence import (  # noqa: PLC0415
+        CadenceConfig,
+        POLICY_P2_CTX_THRESHOLD,
+        estimate_transcript_bytes,
+        read_last_user_prompt,
+        resolve_cadence_ctx_byte_window,
+        resolve_cadence_ctx_threshold,
+        should_fire_p2,
+    )
+
+    ctx_threshold = resolve_cadence_ctx_threshold(start=cwd)
+    ctx_byte_window = resolve_cadence_ctx_byte_window(start=cwd)
+    cfg = CadenceConfig(
+        enabled=True,
+        policy=POLICY_P2_CTX_THRESHOLD,
+        ctx_threshold=ctx_threshold,
+        ctx_byte_window=ctx_byte_window,
+    )
+    tp = _payload_transcript_path(payload)
+    last_prompt = read_last_user_prompt(tp)
+    if not should_fire_p2(transcript_path=tp, last_user_prompt=last_prompt, config=cfg):
+        return
+    body = _run_cadence_rebuild(payload, cwd)
+    if body is None:
+        return
+    _write_cadence_resume_cache(body, session_id, POLICY_P2_CTX_THRESHOLD, serr)
+    bytes_used = estimate_transcript_bytes(tp)
+    ctx_pct = bytes_used / max(1, ctx_byte_window) * 100
+    boundary_snippet = (last_prompt or "").strip().replace("\n", " ")[:40]
+    print(
+        f"aelfrice: cadence boundary @ ctx≈{ctx_pct:.0f}% "
+        f"({bytes_used}/{ctx_byte_window} bytes), "
+        f"boundary {boundary_snippet!r}.\n"
+        f"  → /clear now to compact — UPS will inject rebuilder "
+        f"synthesis on your next prompt.",
+        file=serr,
+    )
+
+
+def _fire_stop_cadence_p3_velocity(
+    payload: dict[str, object],
+    cwd: Path,
+    session_id: str,
+    serr: IO[str],
+) -> None:
+    from aelfrice.cadence import (  # noqa: PLC0415
+        CadenceConfig,
+        POLICY_P3_VELOCITY,
+        estimate_transcript_bytes,
+        resolve_cadence_p3_velocity_threshold,
+        should_fire_p3_velocity,
+    )
+    from aelfrice.session_ring import (  # noqa: PLC0415
+        read_ring_state,
+        update_p3_velocity_state,
+    )
+
+    threshold = resolve_cadence_p3_velocity_threshold(start=cwd)
+    cfg = CadenceConfig(
+        enabled=True, policy=POLICY_P3_VELOCITY, p3_velocity_threshold=threshold,
+    )
+    parsed = _parse_p3_velocity_state(read_ring_state(session_id))
+    if parsed is None:
+        return
+    next_fire_idx, bytes_at_last_fire, turns_since = parsed
+    tp = _payload_transcript_path(payload)
+    transcript_bytes = estimate_transcript_bytes(tp)
+    if not should_fire_p3_velocity(
+        bytes_at_last_fire=bytes_at_last_fire,
+        transcript_bytes=transcript_bytes,
+        turns_since_last_fire=turns_since,
+        config=cfg,
+    ):
+        return
+    body = _run_cadence_rebuild(payload, cwd)
+    if body is None:
+        return
+    _write_cadence_resume_cache(body, session_id, POLICY_P3_VELOCITY, serr)
+    update_p3_velocity_state(
+        session_id,
+        transcript_bytes=transcript_bytes,
+        fire_idx=next_fire_idx,
+        stderr=serr,
+    )
+    density = (transcript_bytes - bytes_at_last_fire) / turns_since
+    print(
+        f"aelfrice: cadence checkpoint fired @ fire_idx={next_fire_idx} "
+        f"(policy={POLICY_P3_VELOCITY}, velocity={density:.1f} bytes/turn, "
+        f"threshold={threshold})",
+        file=serr,
+    )
+
+
+def _fire_stop_cadence_p3_substantive(
+    payload: dict[str, object],
+    cwd: Path,
+    session_id: str,
+    serr: IO[str],
+) -> None:
+    from aelfrice.cadence import (  # noqa: PLC0415
+        CadenceConfig,
+        POLICY_P3_SUBSTANTIVE,
+        is_substantive_turn,
+        read_last_user_prompt,
+        resolve_cadence_p3_substantive_threshold,
+        resolve_cadence_p3_substantive_window,
+        should_fire_p3_substantive,
+    )
+    from aelfrice.session_ring import (  # noqa: PLC0415
+        push_classification,
+        read_ring_state,
+    )
+
+    window = resolve_cadence_p3_substantive_window(start=cwd)
+    threshold = resolve_cadence_p3_substantive_threshold(start=cwd)
+    cfg = CadenceConfig(
+        enabled=True,
+        policy=POLICY_P3_SUBSTANTIVE,
+        p3_substantive_window=window,
+        p3_substantive_threshold=threshold,
+    )
+    last_prompt = read_last_user_prompt(_payload_transcript_path(payload))
+    push_classification(
+        session_id,
+        is_substantive_turn(last_prompt),
+        window_cap=window,
+        stderr=serr,
+    )
+    state = read_ring_state(session_id)
+    classifications = state.get("classifications") if isinstance(state, dict) else None
+    if not isinstance(classifications, list):
+        return
+    substantive_count = sum(1 for c in classifications[-window:] if c is True)
+    if not should_fire_p3_substantive(substantive_count=substantive_count, config=cfg):
+        return
+    body = _run_cadence_rebuild(payload, cwd)
+    if body is None:
+        return
+    _write_cadence_resume_cache(body, session_id, POLICY_P3_SUBSTANTIVE, serr)
+    print(
+        f"aelfrice: cadence checkpoint fired "
+        f"(policy={POLICY_P3_SUBSTANTIVE}, substantive={substantive_count}/{window}, "
+        f"threshold={threshold})",
+        file=serr,
+    )
+
+
 def _maybe_fire_cadence_checkpoint(
     payload: dict[str, object],
     session_id: str,
@@ -9900,58 +9877,16 @@ def _maybe_fire_cadence_checkpoint(
 ) -> None:
     """Dispatch to the active cadence policy's fire logic.
 
-    P1 (every-K-turns, #749 / #869): fires deterministically at
-    ``fire_idx % k == 0`` boundaries from the monotonic session-ring
-    counter. Value: rebuild_log entry + touch-state refresh.
-
-    P2 (ctx-threshold + phase-boundary, #871): fires when transcript
-    byte-count exceeds ``ctx_threshold × ctx_byte_window`` AND the
-    most-recent user prompt looks like a task-boundary signal. Value:
-    operator-visible stderr nudge recommending manual ``/clear``,
-    plus a resume-cache file the UPS hook injects on the next
-    session's first prompt.
-
-    Both policies also write the resume cache so the UPS-side resume
-    injection works regardless of which policy fired.
-
     Fail-soft: any error short-circuits with a stderr trace; never
     raises. Default-OFF: unset ``[cadence] enabled`` returns early.
     """
-    # Local imports keep the Stop hot path free of cadence overhead
-    # when the feature is unused.
     from aelfrice.cadence import (  # noqa: PLC0415
-        CadenceConfig,
-        POLICY_OFF,
         POLICY_P1_EVERY_K_TURNS,
         POLICY_P2_CTX_THRESHOLD,
         POLICY_P3_SUBSTANTIVE,
         POLICY_P3_VELOCITY,
-        append_shadow_row,
-        estimate_transcript_bytes,
-        format_shadow_row,
-        is_substantive_turn,
-        read_last_user_prompt,
-        resolve_cadence_ctx_byte_window,
-        resolve_cadence_ctx_threshold,
         resolve_cadence_enabled,
-        resolve_cadence_k,
-        resolve_cadence_p3_substantive_threshold,
-        resolve_cadence_p3_substantive_window,
-        resolve_cadence_p3_velocity_threshold,
         resolve_cadence_policy,
-        resolve_cadence_shadow_mode_enabled,
-        shadow_log_path,
-        should_fire,
-        should_fire_p2,
-        should_fire_p3_substantive,
-        should_fire_p3_velocity,
-        would_fire_p1,
-        would_fire_p2,
-    )
-    from aelfrice.session_ring import (  # noqa: PLC0415
-        push_classification,
-        read_ring_state,
-        update_p3_velocity_state,
     )
 
     cwd_obj = payload.get(_CWD_KEY)
@@ -9963,10 +9898,6 @@ def _maybe_fire_cadence_checkpoint(
         return
     policy = resolve_cadence_policy(start=cwd)
 
-    # #875 shadow-evaluation mode: when [cadence] shadow_mode_enabled is
-    # opt-in true, log every implemented policy's would_fire decision on
-    # this tick. Selected policy still drives live firing below; the
-    # shadow log is purely diagnostic. Fail-soft.
     _maybe_log_cadence_shadow_tick(
         cwd=cwd,
         payload=payload,
@@ -9975,184 +9906,15 @@ def _maybe_fire_cadence_checkpoint(
         serr=serr,
     )
 
-    if policy == POLICY_P1_EVERY_K_TURNS:
-        k = resolve_cadence_k(start=cwd)
-        cfg = CadenceConfig(enabled=True, policy=policy, k=k)
-        state = read_ring_state(session_id)
-        raw_idx: Any = state.get("next_fire_idx") if isinstance(state, dict) else None
-        if isinstance(raw_idx, bool) or not isinstance(raw_idx, int):
-            return
-        fire_idx = raw_idx
-        if not should_fire(fire_idx, cfg):
-            return
-        body = _run_cadence_rebuild(payload, cwd)
-        if body is None:
-            return
-        _write_cadence_resume_cache(body, session_id, policy, serr)
-        print(
-            f"aelfrice: cadence checkpoint fired @ fire_idx={fire_idx} "
-            f"(policy={policy}, k={k})",
-            file=serr,
-        )
-        return
-
-    if policy == POLICY_P2_CTX_THRESHOLD:
-        ctx_threshold = resolve_cadence_ctx_threshold(start=cwd)
-        ctx_byte_window = resolve_cadence_ctx_byte_window(start=cwd)
-        cfg = CadenceConfig(
-            enabled=True,
-            policy=policy,
-            ctx_threshold=ctx_threshold,
-            ctx_byte_window=ctx_byte_window,
-        )
-        tp_obj = payload.get(_TRANSCRIPT_PATH_KEY)
-        # Accept both str (the JSON-payload form) and PathLike (test /
-        # replay callers that pass a real Path object). Bot review
-        # caught the str-only check missing the PathLike case.
-        tp: Path | None
-        if isinstance(tp_obj, str) and tp_obj:
-            tp = Path(tp_obj)
-        elif isinstance(tp_obj, os.PathLike):
-            tp = Path(tp_obj)
-        else:
-            tp = None
-        last_prompt = read_last_user_prompt(tp)
-        if not should_fire_p2(
-            transcript_path=tp,
-            last_user_prompt=last_prompt,
-            config=cfg,
-        ):
-            return
-        body = _run_cadence_rebuild(payload, cwd)
-        if body is None:
-            return
-        _write_cadence_resume_cache(body, session_id, policy, serr)
-        bytes_used = estimate_transcript_bytes(tp)
-        ctx_pct = bytes_used / max(1, ctx_byte_window) * 100
-        boundary_snippet = (last_prompt or "").strip().replace("\n", " ")[:40]
-        print(
-            f"aelfrice: cadence boundary @ ctx≈{ctx_pct:.0f}% "
-            f"({bytes_used}/{ctx_byte_window} bytes), "
-            f"boundary {boundary_snippet!r}.\n"
-            f"  → /clear now to compact — UPS will inject rebuilder "
-            f"synthesis on your next prompt.",
-            file=serr,
-        )
-        return
-
-    if policy == POLICY_P3_VELOCITY:
-        threshold = resolve_cadence_p3_velocity_threshold(start=cwd)
-        cfg = CadenceConfig(
-            enabled=True, policy=policy, p3_velocity_threshold=threshold,
-        )
-        state = read_ring_state(session_id)
-        if not isinstance(state, dict):
-            return
-        raw_next: Any = state.get("next_fire_idx")
-        raw_bytes_last: Any = state.get("bytes_at_last_fire", 0)
-        raw_fire_last: Any = state.get("fire_idx_at_last_fire", 0)
-        if (
-            isinstance(raw_next, bool) or not isinstance(raw_next, int)
-            or isinstance(raw_bytes_last, bool) or not isinstance(raw_bytes_last, int)
-            or isinstance(raw_fire_last, bool) or not isinstance(raw_fire_last, int)
-        ):
-            return
-        next_fire_idx = raw_next
-        bytes_at_last_fire = raw_bytes_last
-        fire_idx_at_last_fire = raw_fire_last
-        turns_since_last_fire = next_fire_idx - fire_idx_at_last_fire
-        if turns_since_last_fire <= 0:
-            return
-        tp_obj = payload.get(_TRANSCRIPT_PATH_KEY)
-        tp: Path | None
-        if isinstance(tp_obj, str) and tp_obj:
-            tp = Path(tp_obj)
-        elif isinstance(tp_obj, os.PathLike):
-            tp = Path(tp_obj)
-        else:
-            tp = None
-        transcript_bytes = estimate_transcript_bytes(tp)
-        if not should_fire_p3_velocity(
-            bytes_at_last_fire=bytes_at_last_fire,
-            transcript_bytes=transcript_bytes,
-            turns_since_last_fire=turns_since_last_fire,
-            config=cfg,
-        ):
-            return
-        body = _run_cadence_rebuild(payload, cwd)
-        if body is None:
-            return
-        _write_cadence_resume_cache(body, session_id, policy, serr)
-        # Update both p3-velocity state slots atomically so the next fire's
-        # density calculation sees consistent (bytes, fire_idx) inputs.
-        update_p3_velocity_state(
-            session_id,
-            transcript_bytes=transcript_bytes,
-            fire_idx=next_fire_idx,
-            stderr=serr,
-        )
-        density = (transcript_bytes - bytes_at_last_fire) / turns_since_last_fire
-        print(
-            f"aelfrice: cadence checkpoint fired @ fire_idx={next_fire_idx} "
-            f"(policy={policy}, velocity={density:.1f} bytes/turn, "
-            f"threshold={threshold})",
-            file=serr,
-        )
-        return
-
-    if policy == POLICY_P3_SUBSTANTIVE:
-        window = resolve_cadence_p3_substantive_window(start=cwd)
-        threshold = resolve_cadence_p3_substantive_threshold(start=cwd)
-        cfg = CadenceConfig(
-            enabled=True,
-            policy=policy,
-            p3_substantive_window=window,
-            p3_substantive_threshold=threshold,
-        )
-        tp_obj = payload.get(_TRANSCRIPT_PATH_KEY)
-        tp: Path | None
-        if isinstance(tp_obj, str) and tp_obj:
-            tp = Path(tp_obj)
-        elif isinstance(tp_obj, os.PathLike):
-            tp = Path(tp_obj)
-        else:
-            tp = None
-        last_prompt = read_last_user_prompt(tp)
-        # Stop owns the per-turn classification push; UPS reads the window
-        # without pushing so the rolling history advances exactly once per
-        # turn — a double-push would distort the substantive ratio. The push
-        # happens every turn the policy is active, regardless of fire.
-        push_classification(
-            session_id,
-            is_substantive_turn(last_prompt),
-            window_cap=window,
-            stderr=serr,
-        )
-        state = read_ring_state(session_id)
-        if not isinstance(state, dict):
-            return
-        classifications = state.get("classifications")
-        if not isinstance(classifications, list):
-            return
-        substantive_count = sum(1 for c in classifications[-window:] if c is True)
-        if not should_fire_p3_substantive(
-            substantive_count=substantive_count,
-            config=cfg,
-        ):
-            return
-        body = _run_cadence_rebuild(payload, cwd)
-        if body is None:
-            return
-        _write_cadence_resume_cache(body, session_id, policy, serr)
-        print(
-            f"aelfrice: cadence checkpoint fired "
-            f"(policy={policy}, substantive={substantive_count}/{window}, "
-            f"threshold={threshold})",
-            file=serr,
-        )
-        return
-
-    # Unknown policy / POLICY_OFF — no-op.
+    handlers = {
+        POLICY_P1_EVERY_K_TURNS: _fire_stop_cadence_p1,
+        POLICY_P2_CTX_THRESHOLD: _fire_stop_cadence_p2,
+        POLICY_P3_VELOCITY: _fire_stop_cadence_p3_velocity,
+        POLICY_P3_SUBSTANTIVE: _fire_stop_cadence_p3_substantive,
+    }
+    handler = handlers.get(policy)
+    if handler is not None:
+        handler(payload, cwd, session_id, serr)
 
 
 def _recompute_budget_used(body: str) -> str:
@@ -10221,6 +9983,176 @@ def _fit_to_room(
     return body[: cut if cut > 0 else keep] + marker
 
 
+def _run_ups_cadence_p1(
+    payload: dict[str, object],
+    cwd: Path,
+    session_id: str,
+    serr: IO[str],
+    room_chars: int | None,
+) -> str | None:
+    from aelfrice.cadence import (  # noqa: PLC0415
+        CadenceConfig,
+        POLICY_P1_EVERY_K_TURNS,
+        resolve_cadence_k,
+        should_fire,
+    )
+    from aelfrice.session_ring import read_ring_state  # noqa: PLC0415
+
+    k = resolve_cadence_k(start=cwd)
+    cfg = CadenceConfig(enabled=True, policy=POLICY_P1_EVERY_K_TURNS, k=k)
+    state = read_ring_state(session_id)
+    raw_idx: Any = state.get("next_fire_idx") if isinstance(state, dict) else None
+    if isinstance(raw_idx, bool) or not isinstance(raw_idx, int):
+        return None
+    if not should_fire(raw_idx, cfg):
+        return None
+    body = _run_cadence_rebuild(payload, cwd, room_chars=room_chars)
+    if body is None:
+        return None
+    print(
+        f"aelfrice: ups cadence checkpoint fired @ fire_idx={raw_idx} "
+        f"(policy={POLICY_P1_EVERY_K_TURNS}, k={k})",
+        file=serr,
+    )
+    return body
+
+
+def _run_ups_cadence_p2(
+    payload: dict[str, object],
+    cwd: Path,
+    _session_id: str,
+    serr: IO[str],
+    room_chars: int | None,
+) -> str | None:
+    from aelfrice.cadence import (  # noqa: PLC0415
+        CadenceConfig,
+        POLICY_P2_CTX_THRESHOLD,
+        read_last_user_prompt,
+        resolve_cadence_ctx_byte_window,
+        resolve_cadence_ctx_threshold,
+        should_fire_p2,
+    )
+
+    cfg = CadenceConfig(
+        enabled=True,
+        policy=POLICY_P2_CTX_THRESHOLD,
+        ctx_threshold=resolve_cadence_ctx_threshold(start=cwd),
+        ctx_byte_window=resolve_cadence_ctx_byte_window(start=cwd),
+    )
+    tp = _payload_transcript_path(payload)
+    if not should_fire_p2(
+        transcript_path=tp,
+        last_user_prompt=read_last_user_prompt(tp),
+        config=cfg,
+    ):
+        return None
+    body = _run_cadence_rebuild(payload, cwd, room_chars=room_chars)
+    if body is None:
+        return None
+    print(
+        f"aelfrice: ups cadence checkpoint fired (policy={POLICY_P2_CTX_THRESHOLD})",
+        file=serr,
+    )
+    return body
+
+
+def _run_ups_cadence_p3_velocity(
+    payload: dict[str, object],
+    cwd: Path,
+    session_id: str,
+    serr: IO[str],
+    room_chars: int | None,
+) -> str | None:
+    from aelfrice.cadence import (  # noqa: PLC0415
+        CadenceConfig,
+        POLICY_P3_VELOCITY,
+        estimate_transcript_bytes,
+        resolve_cadence_p3_velocity_threshold,
+        should_fire_p3_velocity,
+    )
+    from aelfrice.session_ring import (  # noqa: PLC0415
+        read_ring_state,
+        update_p3_velocity_state,
+    )
+
+    threshold = resolve_cadence_p3_velocity_threshold(start=cwd)
+    cfg = CadenceConfig(
+        enabled=True, policy=POLICY_P3_VELOCITY, p3_velocity_threshold=threshold,
+    )
+    parsed = _parse_p3_velocity_state(read_ring_state(session_id))
+    if parsed is None:
+        return None
+    next_fire_idx, bytes_at_last_fire, turns_since = parsed
+    transcript_bytes = estimate_transcript_bytes(_payload_transcript_path(payload))
+    if not should_fire_p3_velocity(
+        bytes_at_last_fire=bytes_at_last_fire,
+        transcript_bytes=transcript_bytes,
+        turns_since_last_fire=turns_since,
+        config=cfg,
+    ):
+        return None
+    body = _run_cadence_rebuild(payload, cwd, room_chars=room_chars)
+    if body is None:
+        return None
+    update_p3_velocity_state(
+        session_id,
+        transcript_bytes=transcript_bytes,
+        fire_idx=next_fire_idx,
+        stderr=serr,
+    )
+    density = (transcript_bytes - bytes_at_last_fire) / turns_since
+    print(
+        f"aelfrice: ups cadence checkpoint fired @ fire_idx={next_fire_idx} "
+        f"(policy={POLICY_P3_VELOCITY}, velocity={density:.1f} bytes/turn, "
+        f"threshold={threshold})",
+        file=serr,
+    )
+    return body
+
+
+def _run_ups_cadence_p3_substantive(
+    payload: dict[str, object],
+    cwd: Path,
+    session_id: str,
+    serr: IO[str],
+    room_chars: int | None,
+) -> str | None:
+    from aelfrice.cadence import (  # noqa: PLC0415
+        CadenceConfig,
+        POLICY_P3_SUBSTANTIVE,
+        resolve_cadence_p3_substantive_threshold,
+        resolve_cadence_p3_substantive_window,
+        should_fire_p3_substantive,
+    )
+    from aelfrice.session_ring import read_ring_state  # noqa: PLC0415
+
+    window = resolve_cadence_p3_substantive_window(start=cwd)
+    threshold = resolve_cadence_p3_substantive_threshold(start=cwd)
+    cfg = CadenceConfig(
+        enabled=True,
+        policy=POLICY_P3_SUBSTANTIVE,
+        p3_substantive_window=window,
+        p3_substantive_threshold=threshold,
+    )
+    state = read_ring_state(session_id)
+    classifications = state.get("classifications") if isinstance(state, dict) else None
+    if not isinstance(classifications, list):
+        return None
+    substantive_count = sum(1 for c in classifications[-window:] if c is True)
+    if not should_fire_p3_substantive(substantive_count=substantive_count, config=cfg):
+        return None
+    body = _run_cadence_rebuild(payload, cwd, room_chars=room_chars)
+    if body is None:
+        return None
+    print(
+        f"aelfrice: ups cadence checkpoint fired "
+        f"(policy={POLICY_P3_SUBSTANTIVE}, substantive={substantive_count}/{window}, "
+        f"threshold={threshold})",
+        file=serr,
+    )
+    return body
+
+
 def _maybe_run_ups_cadence_checkpoint(
     payload: dict[str, object],
     session_id: str,
@@ -10230,52 +10162,19 @@ def _maybe_run_ups_cadence_checkpoint(
 ) -> str | None:
     """UPS-side cadence dispatch — return body to inject or None.
 
-    Mirrors :func:`_maybe_fire_cadence_checkpoint` (Stop-side) but
-    returns the rebuilder body for in-session UPS injection via
-    ``additionalContext`` rather than only writing the resume cache.
-    Closes the loop #870 framed: the rebuilder synthesis lands inside
-    the live conversation at K-boundaries (P1) or ctx-threshold
-    boundaries (P2) instead of only on the next session start.
-
-    Counter sharing: reads ``next_fire_idx`` from the same session ring
-    Stop reads. The read happens *before* this turn's
-    :func:`_ring_append_ids`, so UPS sees the same fire_idx Stop saw
-    at end of the prior turn — the two consumers fire on the same
-    boundary by construction. The Stop-side fire still writes the
-    resume cache; UPS does not, so the cache stays single-sourced.
-
     Fail-soft: returns None on any error. Default-OFF: returns None
     when ``[cadence] enabled`` is unset. The caller is responsible
     for wrapping / injecting the returned body.
     """
     if not session_id:
         return None
-    # Local imports keep the UPS hot path free of cadence overhead
-    # when the feature is unused, matching Stop-side discipline.
     from aelfrice.cadence import (  # noqa: PLC0415
-        CadenceConfig,
         POLICY_P1_EVERY_K_TURNS,
         POLICY_P2_CTX_THRESHOLD,
         POLICY_P3_SUBSTANTIVE,
         POLICY_P3_VELOCITY,
-        estimate_transcript_bytes,
-        read_last_user_prompt,
-        resolve_cadence_ctx_byte_window,
-        resolve_cadence_ctx_threshold,
         resolve_cadence_enabled,
-        resolve_cadence_k,
-        resolve_cadence_p3_substantive_threshold,
-        resolve_cadence_p3_substantive_window,
-        resolve_cadence_p3_velocity_threshold,
         resolve_cadence_policy,
-        should_fire,
-        should_fire_p2,
-        should_fire_p3_substantive,
-        should_fire_p3_velocity,
-    )
-    from aelfrice.session_ring import (  # noqa: PLC0415
-        read_ring_state,
-        update_p3_velocity_state,
     )
 
     cwd_obj = payload.get(_CWD_KEY)
@@ -10288,159 +10187,16 @@ def _maybe_run_ups_cadence_checkpoint(
     _count_step("P14")
     policy = resolve_cadence_policy(start=cwd)
 
-    if policy == POLICY_P1_EVERY_K_TURNS:
-        k = resolve_cadence_k(start=cwd)
-        cfg = CadenceConfig(enabled=True, policy=policy, k=k)
-        state = read_ring_state(session_id)
-        raw_idx: Any = state.get("next_fire_idx") if isinstance(state, dict) else None
-        if isinstance(raw_idx, bool) or not isinstance(raw_idx, int):
-            return None
-        fire_idx = raw_idx
-        if not should_fire(fire_idx, cfg):
-            return None
-        body = _run_cadence_rebuild(payload, cwd, room_chars=room_chars)
-        if body is None:
-            return None
-        print(
-            f"aelfrice: ups cadence checkpoint fired @ fire_idx={fire_idx} "
-            f"(policy={policy}, k={k})",
-            file=serr,
-        )
-        return body
-
-    if policy == POLICY_P2_CTX_THRESHOLD:
-        ctx_threshold = resolve_cadence_ctx_threshold(start=cwd)
-        ctx_byte_window = resolve_cadence_ctx_byte_window(start=cwd)
-        cfg = CadenceConfig(
-            enabled=True,
-            policy=policy,
-            ctx_threshold=ctx_threshold,
-            ctx_byte_window=ctx_byte_window,
-        )
-        tp_obj = payload.get(_TRANSCRIPT_PATH_KEY)
-        tp: Path | None
-        if isinstance(tp_obj, str) and tp_obj:
-            tp = Path(tp_obj)
-        elif isinstance(tp_obj, os.PathLike):
-            tp = Path(tp_obj)
-        else:
-            tp = None
-        last_prompt = read_last_user_prompt(tp)
-        if not should_fire_p2(
-            transcript_path=tp,
-            last_user_prompt=last_prompt,
-            config=cfg,
-        ):
-            return None
-        body = _run_cadence_rebuild(payload, cwd, room_chars=room_chars)
-        if body is None:
-            return None
-        print(
-            f"aelfrice: ups cadence checkpoint fired (policy={policy})",
-            file=serr,
-        )
-        return body
-
-    if policy == POLICY_P3_VELOCITY:
-        threshold = resolve_cadence_p3_velocity_threshold(start=cwd)
-        cfg = CadenceConfig(
-            enabled=True, policy=policy, p3_velocity_threshold=threshold,
-        )
-        state = read_ring_state(session_id)
-        if not isinstance(state, dict):
-            return None
-        raw_next: Any = state.get("next_fire_idx")
-        raw_bytes_last: Any = state.get("bytes_at_last_fire", 0)
-        raw_fire_last: Any = state.get("fire_idx_at_last_fire", 0)
-        if (
-            isinstance(raw_next, bool) or not isinstance(raw_next, int)
-            or isinstance(raw_bytes_last, bool) or not isinstance(raw_bytes_last, int)
-            or isinstance(raw_fire_last, bool) or not isinstance(raw_fire_last, int)
-        ):
-            return None
-        next_fire_idx = raw_next
-        bytes_at_last_fire = raw_bytes_last
-        fire_idx_at_last_fire = raw_fire_last
-        turns_since_last_fire = next_fire_idx - fire_idx_at_last_fire
-        if turns_since_last_fire <= 0:
-            return None
-        tp_obj = payload.get(_TRANSCRIPT_PATH_KEY)
-        tp: Path | None
-        if isinstance(tp_obj, str) and tp_obj:
-            tp = Path(tp_obj)
-        elif isinstance(tp_obj, os.PathLike):
-            tp = Path(tp_obj)
-        else:
-            tp = None
-        transcript_bytes = estimate_transcript_bytes(tp)
-        if not should_fire_p3_velocity(
-            bytes_at_last_fire=bytes_at_last_fire,
-            transcript_bytes=transcript_bytes,
-            turns_since_last_fire=turns_since_last_fire,
-            config=cfg,
-        ):
-            return None
-        body = _run_cadence_rebuild(payload, cwd, room_chars=room_chars)
-        if body is None:
-            return None
-        # Update both p3-velocity state slots atomically — mirrors Stop-side.
-        # When Stop and UPS both fire on the same boundary (the post-#874
-        # counter-sharing pattern), the second writer just overwrites with
-        # identical values, so the race is benign.
-        update_p3_velocity_state(
-            session_id,
-            transcript_bytes=transcript_bytes,
-            fire_idx=next_fire_idx,
-            stderr=serr,
-        )
-        density = (transcript_bytes - bytes_at_last_fire) / turns_since_last_fire
-        print(
-            f"aelfrice: ups cadence checkpoint fired @ fire_idx={next_fire_idx} "
-            f"(policy={policy}, velocity={density:.1f} bytes/turn, "
-            f"threshold={threshold})",
-            file=serr,
-        )
-        return body
-
-    if policy == POLICY_P3_SUBSTANTIVE:
-        window = resolve_cadence_p3_substantive_window(start=cwd)
-        threshold = resolve_cadence_p3_substantive_threshold(start=cwd)
-        cfg = CadenceConfig(
-            enabled=True,
-            policy=policy,
-            p3_substantive_window=window,
-            p3_substantive_threshold=threshold,
-        )
-        # Stop owns the per-turn classification push (see Stop-side note);
-        # UPS reads the window only. The window therefore reflects
-        # classifications through the prior turn's Stop tick — a one-turn
-        # read lag, consistent with the p3_velocity counter-sharing
-        # semantics above.
-        state = read_ring_state(session_id)
-        if not isinstance(state, dict):
-            return None
-        classifications = state.get("classifications")
-        if not isinstance(classifications, list):
-            return None
-        substantive_count = sum(1 for c in classifications[-window:] if c is True)
-        if not should_fire_p3_substantive(
-            substantive_count=substantive_count,
-            config=cfg,
-        ):
-            return None
-        body = _run_cadence_rebuild(payload, cwd, room_chars=room_chars)
-        if body is None:
-            return None
-        print(
-            f"aelfrice: ups cadence checkpoint fired "
-            f"(policy={policy}, substantive={substantive_count}/{window}, "
-            f"threshold={threshold})",
-            file=serr,
-        )
-        return body
-
-    # Unknown policy / POLICY_OFF — no-op.
-    return None
+    handlers = {
+        POLICY_P1_EVERY_K_TURNS: _run_ups_cadence_p1,
+        POLICY_P2_CTX_THRESHOLD: _run_ups_cadence_p2,
+        POLICY_P3_VELOCITY: _run_ups_cadence_p3_velocity,
+        POLICY_P3_SUBSTANTIVE: _run_ups_cadence_p3_substantive,
+    }
+    handler = handlers.get(policy)
+    if handler is None:
+        return None
+    return handler(payload, cwd, session_id, serr, room_chars)
 
 
 

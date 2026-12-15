@@ -175,7 +175,7 @@ def _bayesian_update(b: Belief, valence: float) -> tuple[float, float]:
     return (b.alpha + d_alpha, b.beta + d_beta)
 
 
-def apply_feedback(
+def apply_feedback(  # noqa: PLR0913 -- public feedback API signature preserved for callers
     store: MemoryStore,
     belief_id: str,
     valence: float,

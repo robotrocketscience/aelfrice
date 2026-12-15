@@ -647,6 +647,51 @@ def _windows(user: _Analysis, target: _Analysis) -> list[tuple[int, int]]:
     return sorted(runs)
 
 
+def _veto_structure(
+    user: _Analysis,
+    target: _Analysis,
+    held: frozenset[_Anchor],
+) -> str | None:
+    """Check script, lookalike, negation, and quantifier vetoes in order."""
+    if target.mixed_script:
+        return REJECT_MIXED_SCRIPT
+    if (not target.foreign <= user.foreign
+            or not target.digit_spelled <= frozenset(user.signals.tokens)):
+        return REJECT_LOOKALIKE
+    if user.signals.has_negation != target.signals.has_negation:
+        return REJECT_NEGATION_MISMATCH
+    if not all(
+        _anchor_held(anchor, held)
+        for anchors in user.clause_anchors for anchor in anchors
+    ):
+        return REJECT_NEGATION_SCOPE
+    if user.quantifiers != target.quantifiers:
+        return REJECT_QUANTIFIER_MISMATCH
+    return None
+
+
+def _veto_semantics(
+    user: _Analysis,
+    user_set: frozenset[str],
+    target: _Analysis,
+    run: tuple[int, int],
+) -> str | None:
+    """Check polarity, value conflict, and residual word-order vetoes in order."""
+    if user.polarity != target.polarity or (target.question and not user.question):
+        return REJECT_POLARITY_MISMATCH
+    if not user.numbers <= target.numbers:
+        return REJECT_VALUE_CONFLICT
+    if _values_conflict(extract_values(user.text), extract_values(target.text)):
+        return REJECT_VALUE_CONFLICT
+    window = tuple(
+        stem for clause in target.clauses[run[0]:run[1] + 1] for stem in clause
+    )
+    if (_first_occurrences(user.residual, user_set)
+            != _first_occurrences(window, user_set)):
+        return REJECT_ORDER_MISMATCH
+    return None
+
+
 def _veto(
     user: _Analysis,
     user_set: frozenset[str],
@@ -662,33 +707,9 @@ def _veto(
     held = frozenset[_Anchor]().union(
         *target.clause_anchors[run[0]:run[1] + 1]
     )
-    if target.mixed_script:
-        return REJECT_MIXED_SCRIPT
-    if (not target.foreign <= user.foreign
-            or not target.digit_spelled <= frozenset(user.signals.tokens)):
-        return REJECT_LOOKALIKE
-    if user.signals.has_negation != target.signals.has_negation:
-        return REJECT_NEGATION_MISMATCH
-    if not all(
-        _anchor_held(anchor, held)
-        for anchors in user.clause_anchors for anchor in anchors
-    ):
-        return REJECT_NEGATION_SCOPE
-    if user.quantifiers != target.quantifiers:
-        return REJECT_QUANTIFIER_MISMATCH
-    if user.polarity != target.polarity or (target.question and not user.question):
-        return REJECT_POLARITY_MISMATCH
-    if not user.numbers <= target.numbers:
-        return REJECT_VALUE_CONFLICT
-    if _values_conflict(extract_values(user.text), extract_values(target.text)):
-        return REJECT_VALUE_CONFLICT
-    window = tuple(
-        stem for clause in target.clauses[run[0]:run[1] + 1] for stem in clause
+    return _veto_structure(user, target, held) or _veto_semantics(
+        user, user_set, target, run,
     )
-    if (_first_occurrences(user.residual, user_set)
-            != _first_occurrences(window, user_set)):
-        return REJECT_ORDER_MISMATCH
-    return None
 
 
 def _content_stems(user: _Analysis) -> frozenset[str]:

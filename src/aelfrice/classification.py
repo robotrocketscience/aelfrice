@@ -525,6 +525,37 @@ def _source_key(source: str) -> str:
     return source if rel is None else f"{source.split(':', 1)[0]}:{rel}"
 
 
+def _rare_terms_and_groups(
+    items: list[PoolItem],
+    hashes: list[str],
+) -> tuple[list[list[str]], dict[str, list[int]]]:
+    """Extract per-item rare terms and group item indices by source key."""
+    terms = [frozenset(_TERM_RE.findall(it.text.lower())) for it in items]
+    df: dict[str, int] = {}
+    for ts in terms:
+        for t in ts:
+            df[t] = df.get(t, 0) + 1
+    rare = [[t for t in ts if df[t] <= _RARE_TERM_MAX_DF] for ts in terms]
+    groups: dict[str, list[int]] = {}
+    for i, it in enumerate(items):
+        groups.setdefault(_source_key(it.source), []).append(i)
+    for key in groups:
+        groups[key].sort(key=lambda i: hashes[i])
+    return rare, groups
+
+
+def _group_postings(
+    members: list[int],
+    rare: list[list[str]],
+) -> dict[str, list[int]]:
+    """Map each rare term in `members` to its member positions."""
+    postings: dict[str, list[int]] = {}
+    for x, i in enumerate(members):
+        for t in rare[i]:
+            postings.setdefault(t, []).append(x)
+    return postings
+
+
 def select_candidate_pairs(
     items: list[PoolItem], labeled: set[str]
 ) -> list[OnboardPair]:
@@ -535,26 +566,15 @@ def select_candidate_pairs(
     order. Pairs in `labeled` (by `_pair_key`) are left out before the
     caps apply.
     """
-    terms = [frozenset(_TERM_RE.findall(it.text.lower())) for it in items]
-    df: dict[str, int] = {}
-    for ts in terms:
-        for t in ts:
-            df[t] = df.get(t, 0) + 1
-    rare = [[t for t in ts if df[t] <= _RARE_TERM_MAX_DF] for ts in terms]
     hashes = [_content_hash(it.text) for it in items]
-    groups: dict[str, list[int]] = {}
-    for i, it in enumerate(items):
-        groups.setdefault(_source_key(it.source), []).append(i)
+    rare, groups = _rare_terms_and_groups(items, hashes)
     per_item = [0] * len(items)
     pairs: list[OnboardPair] = []
     for key in sorted(groups):
-        members = sorted(groups[key], key=lambda i: hashes[i])
+        members = groups[key]
         # A rare term is in at most _RARE_TERM_MAX_DF items, so each
         # item's partners come from its terms' postings, not the group.
-        postings: dict[str, list[int]] = {}
-        for x, i in enumerate(members):
-            for t in rare[i]:
-                postings.setdefault(t, []).append(x)
+        postings = _group_postings(members, rare)
         for x, i in enumerate(members):
             later = sorted({y for t in rare[i] for y in postings[t] if y > x})
             for y in later:
@@ -651,32 +671,28 @@ def _parse_opt_str(value: Any) -> tuple[bool, str | None]:
     return False, None
 
 
-def _load_valid_onboard_plan(
-    plan_file: Path,
+def _parse_plan_header(
+    data: dict[str, Any],
     *,
     store: "MemoryStore",
     recorded_root: str,
     force: bool,
-) -> tuple[list[OnboardSentence], list[OnboardPair], int, int] | None:
-    try:
-        raw = json.loads(plan_file.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-        return None
-    if not isinstance(raw, dict):
-        return None
-    data = cast(dict[str, Any], raw)
+) -> tuple[int, int, list[Any], list[Any]] | None:
     version = data.get("version")
-    if isinstance(version, bool) or version != ONBOARD_PLAN_VERSION:
-        return None
-    if data.get("repo_path") != recorded_root:
-        return None
     plan_force = data.get("force")
-    if not isinstance(plan_force, bool) or plan_force != bool(force):
-        return None
-    if data.get("store_fingerprint") != store.onboard_plan_fingerprint():
+    if (
+        isinstance(version, bool)
+        or version != ONBOARD_PLAN_VERSION
+        or data.get("repo_path") != recorded_root
+        or not isinstance(plan_force, bool)
+        or plan_force != bool(force)
+        or data.get("store_fingerprint") != store.onboard_plan_fingerprint()
+    ):
         return None
     n_present = data.get("n_already_present")
     n_rejected = data.get("n_already_rejected")
+    raw_sentences = data.get("sentences")
+    raw_pairs = data.get("pairs")
     if (
         isinstance(n_present, bool)
         or not isinstance(n_present, int)
@@ -684,15 +700,21 @@ def _load_valid_onboard_plan(
         or isinstance(n_rejected, bool)
         or not isinstance(n_rejected, int)
         or n_rejected < 0
+        or not isinstance(raw_sentences, list)
+        or not isinstance(raw_pairs, list)
     ):
         return None
-    raw_sentences = data.get("sentences")
-    raw_pairs = data.get("pairs")
-    if not isinstance(raw_sentences, list) or not isinstance(raw_pairs, list):
-        return None
+    return (
+        n_present,
+        n_rejected,
+        cast(list[Any], raw_sentences),
+        cast(list[Any], raw_pairs),
+    )
 
+
+def _parse_plan_sentences(raw_sentences: list[Any]) -> list[OnboardSentence] | None:
     sentences: list[OnboardSentence] = []
-    for item in cast(list[Any], raw_sentences):
+    for item in raw_sentences:
         if not isinstance(item, dict):
             return None
         row = cast(dict[str, Any], item)
@@ -717,9 +739,12 @@ def _load_valid_onboard_plan(
                 commit_date=commit_date,
             )
         )
+    return sentences
 
+
+def _parse_plan_pairs(raw_pairs: list[Any]) -> list[OnboardPair] | None:
     pairs: list[OnboardPair] = []
-    for item in cast(list[Any], raw_pairs):
+    for item in raw_pairs:
         if not isinstance(item, dict):
             return None
         row = cast(dict[str, Any], item)
@@ -754,7 +779,37 @@ def _load_valid_onboard_plan(
                 dst_date=dst_date,
             )
         )
+    return pairs
 
+
+def _load_valid_onboard_plan(
+    plan_file: Path,
+    *,
+    store: "MemoryStore",
+    recorded_root: str,
+    force: bool,
+) -> tuple[list[OnboardSentence], list[OnboardPair], int, int] | None:
+    try:
+        raw = json.loads(plan_file.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(raw, dict):
+        return None
+    header = _parse_plan_header(
+        cast(dict[str, Any], raw),
+        store=store,
+        recorded_root=recorded_root,
+        force=force,
+    )
+    if header is None:
+        return None
+    n_present, n_rejected, raw_sentences, raw_pairs = header
+    sentences = _parse_plan_sentences(raw_sentences)
+    if sentences is None:
+        return None
+    pairs = _parse_plan_pairs(raw_pairs)
+    if pairs is None:
+        return None
     return sentences, pairs, n_present, n_rejected
 
 
@@ -1020,6 +1075,78 @@ def _write_edge_labels(
     return n
 
 
+def _index_valid_classifications(
+    classifications: list[HostClassification],
+    handed_indices: set[int],
+) -> dict[int, HostClassification]:
+    by_index: dict[int, HostClassification] = {}
+    for c in classifications:
+        idx_obj = cast(object, c.index)
+        persist_obj = cast(object, c.persist)
+        if isinstance(idx_obj, bool) or not isinstance(idx_obj, int) or idx_obj < 0:
+            raise ValueError(f"invalid classification index: {c.index!r}")
+        if not isinstance(persist_obj, bool):
+            raise ValueError(f"invalid classification persist: {c.persist!r}")
+        if idx_obj in by_index:
+            raise ValueError(f"duplicate classification index: {idx_obj}")
+        if idx_obj not in handed_indices:
+            raise ValueError(f"unknown classification index: {idx_obj}")
+        if c.model is not None and not isinstance(cast(object, c.model), str):
+            raise ValueError(f"invalid classification model: {c.model!r}")
+        if c.prompt is not None and not isinstance(cast(object, c.prompt), str):
+            raise ValueError(f"invalid classification prompt: {c.prompt!r}")
+        by_index[idx_obj] = c
+    return by_index
+
+
+def _resolve_prompt_hash(
+    c: HostClassification,
+    default_prompt_hash: str | None,
+) -> tuple[str, str | None]:
+    if c.prompt is not None and c.prompt.strip():
+        return hashlib.sha256(c.prompt.encode("utf-8")).hexdigest(), default_prompt_hash
+    if default_prompt_hash is None:
+        default_prompt_hash = onboard_typing_prompt_hash()
+    return default_prompt_hash, default_prompt_hash
+
+
+def _derive_and_count_beliefs(
+    store: "MemoryStore",
+    persisting_log_ids: list[tuple[int, str]],
+    ids_before: set[str],
+) -> tuple[dict[int, str], int, int]:
+    # Lazy import: derivation_worker -> derivation -> classification (this
+    # module). Importing at module load forms a cycle.
+    from aelfrice.derivation_worker import run_worker  # noqa: PLC0415
+
+    belief_of_index: dict[int, str] = {}
+    inserted = 0
+    skipped_existing = 0
+    if not persisting_log_ids:
+        return belief_of_index, inserted, skipped_existing
+    run_worker(store)
+    for idx, log_id in persisting_log_ids:
+        entry = store.get_ingest_log_entry(log_id)
+        if entry is None:
+            continue
+        ids = entry.get("derived_belief_ids") or []
+        if not isinstance(ids, list):
+            continue
+        for bid in ids:
+            if not isinstance(bid, str):
+                continue
+            belief_of_index.setdefault(idx, bid)
+            if bid in ids_before:
+                skipped_existing += 1
+            else:
+                inserted += 1
+                # Subsequent log rows that resolve to the same bid
+                # in this batch should count as skipped_existing,
+                # matching the pre-#264 per-iteration contract.
+                ids_before.add(bid)
+    return belief_of_index, inserted, skipped_existing
+
+
 def accept_classifications(
     store: "MemoryStore",
     session_id: str,
@@ -1066,34 +1193,12 @@ def accept_classifications(
             raise ValueError(f"unknown belief_type: {c.belief_type}")
     sentences_data = json.loads(session.candidates_json)
     handed_indices = {int(sd["index"]) for sd in sentences_data}
-    by_index: dict[int, HostClassification] = {}
-    for c in classifications:
-        idx_obj = cast(object, c.index)
-        persist_obj = cast(object, c.persist)
-        if isinstance(idx_obj, bool) or not isinstance(idx_obj, int) or idx_obj < 0:
-            raise ValueError(f"invalid classification index: {c.index!r}")
-        if not isinstance(persist_obj, bool):
-            raise ValueError(f"invalid classification persist: {c.persist!r}")
-        if idx_obj in by_index:
-            raise ValueError(f"duplicate classification index: {idx_obj}")
-        if idx_obj not in handed_indices:
-            raise ValueError(f"unknown classification index: {idx_obj}")
-        if c.model is not None and not isinstance(cast(object, c.model), str):
-            raise ValueError(f"invalid classification model: {c.model!r}")
-        if c.prompt is not None and not isinstance(cast(object, c.prompt), str):
-            raise ValueError(f"invalid classification prompt: {c.prompt!r}")
-        by_index[idx_obj] = c
+    by_index = _index_valid_classifications(classifications, handed_indices)
 
     timestamp = now if now is not None else _utc_now_iso()
 
-    inserted = 0
     skipped_non_persisting = 0
-    skipped_existing = 0
     skipped_unclassified = 0
-
-    # Lazy import: derivation_worker -> derivation -> classification (this
-    # module). Importing at module load forms a cycle.
-    from aelfrice.derivation_worker import run_worker  # noqa: PLC0415
 
     # #264 slice 2: route through the derivation worker. Each persisting
     # sentence appends one ingest_log row carrying the host-decided
@@ -1133,12 +1238,9 @@ def accept_classifications(
         # and surfaced again via --force. Drop the stale ledger entry so
         # the ledger only carries currently-rejected candidates.
         store.delete_onboard_rejection(_derive_belief_id(text, source))
-        if c.prompt is not None and c.prompt.strip():
-            prompt_hash = hashlib.sha256(c.prompt.encode("utf-8")).hexdigest()
-        else:
-            if default_prompt_hash is None:
-                default_prompt_hash = onboard_typing_prompt_hash()
-            prompt_hash = default_prompt_hash
+        prompt_hash, default_prompt_hash = _resolve_prompt_hash(
+            c, default_prompt_hash,
+        )
         ingest_meta: dict[str, Any] = {
             "call_site": CORROBORATION_SOURCE_FILESYSTEM_INGEST,
             "override_belief_type": c.belief_type,
@@ -1158,28 +1260,9 @@ def accept_classifications(
         )
         persisting_log_ids.append((idx, log_id))
 
-    belief_of_index: dict[int, str] = {}
-    if persisting_log_ids:
-        run_worker(store)
-        for idx, log_id in persisting_log_ids:
-            entry = store.get_ingest_log_entry(log_id)
-            if entry is None:
-                continue
-            ids = entry.get("derived_belief_ids") or []
-            if not isinstance(ids, list):
-                continue
-            for bid in ids:
-                if not isinstance(bid, str):
-                    continue
-                belief_of_index.setdefault(idx, bid)
-                if bid in ids_before:
-                    skipped_existing += 1
-                else:
-                    inserted += 1
-                    # Subsequent log rows that resolve to the same bid
-                    # in this batch should count as skipped_existing,
-                    # matching the pre-#264 per-iteration contract.
-                    ids_before.add(bid)
+    belief_of_index, inserted, skipped_existing = _derive_and_count_beliefs(
+        store, persisting_log_ids, ids_before,
+    )
 
     n = _write_edge_labels(
         store, edge_labels, _handed_out(session.pairs_json),

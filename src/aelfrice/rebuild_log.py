@@ -346,6 +346,83 @@ class RebuilderConfig:
     in .aelfrice.toml."""
 
 
+def _read_rebuilder_toml(
+    candidate: Path, serr: IO[str],
+) -> dict[str, Any] | None:
+    try:
+        raw = candidate.read_bytes()
+    except OSError as exc:
+        print(
+            f"aelfrice rebuilder: cannot read {candidate}: {exc}",
+            file=serr,
+        )
+        return None
+    try:
+        return tomllib.loads(raw.decode("utf-8", errors="replace"))
+    except tomllib.TOMLDecodeError as exc:
+        print(
+            f"aelfrice rebuilder: malformed TOML in {candidate}: {exc}",
+            file=serr,
+        )
+        return None
+
+
+def _read_positive_int(
+    section: dict[str, Any],
+    key: str,
+    default: int,
+    candidate: Path,
+    serr: IO[str],
+) -> int:
+    obj: Any = section.get(key, default)
+    if isinstance(obj, bool) or not isinstance(obj, int) or obj <= 0:
+        print(
+            f"aelfrice rebuilder: ignoring [{REBUILDER_SECTION}] "
+            f"{key} in {candidate} (expected positive int)",
+            file=serr,
+        )
+        return default
+    return obj
+
+
+def _read_non_negative_float(
+    section: dict[str, Any],
+    key: str,
+    default: float,
+    candidate: Path,
+    serr: IO[str],
+) -> float:
+    obj: Any = section.get(key, default)
+    if isinstance(obj, bool) or not isinstance(obj, (int, float)) or float(obj) < 0.0:
+        print(
+            f"aelfrice rebuilder: ignoring [{REBUILD_FLOOR_SECTION}] "
+            f"{key} in {candidate} (expected non-negative number)",
+            file=serr,
+        )
+        return default
+    return float(obj)
+
+
+def _read_str_choice(
+    section: dict[str, Any],
+    key: str,
+    default: str,
+    allowed: object,
+    expected_desc: str,
+    candidate: Path,
+    serr: IO[str],
+) -> str:
+    obj: Any = section.get(key, default)
+    if not isinstance(obj, str) or obj not in allowed:  # type: ignore[operator]
+        print(
+            f"aelfrice rebuilder: ignoring [{REBUILDER_SECTION}] "
+            f"{key} in {candidate} (expected one of {expected_desc})",
+            file=serr,
+        )
+        return default
+    return obj
+
+
 def load_rebuilder_config(start: Path | None = None) -> RebuilderConfig:
     """Walk up from `start` looking for `.aelfrice.toml`.
 
@@ -359,169 +436,86 @@ def load_rebuilder_config(start: Path | None = None) -> RebuilderConfig:
     # the loop this replaces already stopped at the first
     # `.aelfrice.toml` it found and never continued past it.
     candidate = discover_config(start)
-    if candidate is not None:
-        try:
-            raw = candidate.read_bytes()
-        except OSError as exc:
-            print(
-                f"aelfrice rebuilder: cannot read {candidate}: {exc}",
-                file=serr,
-            )
-            return RebuilderConfig()
-        try:
-            parsed: dict[str, Any] = tomllib.loads(
-                raw.decode("utf-8", errors="replace"),
-            )
-        except tomllib.TOMLDecodeError as exc:
-            print(
-                f"aelfrice rebuilder: malformed TOML in {candidate}: {exc}",
-                file=serr,
-            )
-            return RebuilderConfig()
-        section_obj: Any = parsed.get(REBUILDER_SECTION, {})
-        if not isinstance(section_obj, dict):
-            return RebuilderConfig()
-        section = cast(dict[str, Any], section_obj)
-        n_obj: Any = section.get(TURN_WINDOW_KEY, DEFAULT_TURN_WINDOW_N)
-        b_obj: Any = section.get(
-            TOKEN_BUDGET_KEY, DEFAULT_REBUILDER_TOKEN_BUDGET,
+    if candidate is None:
+        return RebuilderConfig()
+    parsed = _read_rebuilder_toml(candidate, serr)
+    if parsed is None:
+        return RebuilderConfig()
+    section_obj: Any = parsed.get(REBUILDER_SECTION, {})
+    if not isinstance(section_obj, dict):
+        return RebuilderConfig()
+    section = cast(dict[str, Any], section_obj)
+    n_resolved = _read_positive_int(
+        section, TURN_WINDOW_KEY, DEFAULT_TURN_WINDOW_N, candidate, serr,
+    )
+    b_resolved = _read_positive_int(
+        section, TOKEN_BUDGET_KEY, DEFAULT_REBUILDER_TOKEN_BUDGET, candidate, serr,
+    )
+    mode_resolved = _read_str_choice(
+        section, TRIGGER_MODE_KEY, DEFAULT_TRIGGER_MODE,
+        VALID_TRIGGER_MODES, str(VALID_TRIGGER_MODES), candidate, serr,
+    )
+    frac_obj: Any = section.get(
+        THRESHOLD_FRACTION_KEY, DEFAULT_THRESHOLD_FRACTION,
+    )
+    if (
+        isinstance(frac_obj, bool)
+        or not isinstance(frac_obj, (int, float))
+        or not (0.0 < float(frac_obj) <= 1.0)
+    ):
+        print(
+            f"aelfrice rebuilder: ignoring [{REBUILDER_SECTION}] "
+            f"{THRESHOLD_FRACTION_KEY} in {candidate} "
+            f"(expected float in (0.0, 1.0])",
+            file=serr,
         )
-        mode_obj: Any = section.get(
-            TRIGGER_MODE_KEY, DEFAULT_TRIGGER_MODE,
+        frac_resolved = DEFAULT_THRESHOLD_FRACTION
+    else:
+        frac_resolved = float(frac_obj)
+    log_section_obj: Any = parsed.get(REBUILD_LOG_SECTION, {})
+    log_enabled_resolved: bool = DEFAULT_REBUILD_LOG_ENABLED
+    if isinstance(log_section_obj, dict):
+        log_section = cast(dict[str, Any], log_section_obj)
+        log_enabled_obj: Any = log_section.get(
+            REBUILD_LOG_ENABLED_KEY, DEFAULT_REBUILD_LOG_ENABLED,
         )
-        frac_obj: Any = section.get(
-            THRESHOLD_FRACTION_KEY, DEFAULT_THRESHOLD_FRACTION,
+        if isinstance(log_enabled_obj, bool):
+            log_enabled_resolved = log_enabled_obj
+        else:
+            print(
+                f"aelfrice rebuilder: ignoring "
+                f"[{REBUILD_LOG_SECTION}] "
+                f"{REBUILD_LOG_ENABLED_KEY} in {candidate} "
+                f"(expected bool)",
+                file=serr,
+            )
+    floor_section_obj: Any = parsed.get(REBUILD_FLOOR_SECTION, {})
+    floor_session_resolved: float = DEFAULT_FLOOR_SESSION
+    floor_l1_resolved: float = DEFAULT_FLOOR_L1
+    if isinstance(floor_section_obj, dict):
+        floor_section = cast(dict[str, Any], floor_section_obj)
+        floor_session_resolved = _read_non_negative_float(
+            floor_section, REBUILD_FLOOR_SESSION_KEY, DEFAULT_FLOOR_SESSION,
+            candidate, serr,
         )
-        if isinstance(n_obj, bool) or not isinstance(n_obj, int) or n_obj <= 0:
-            print(
-                f"aelfrice rebuilder: ignoring [{REBUILDER_SECTION}] "
-                f"{TURN_WINDOW_KEY} in {candidate} "
-                f"(expected positive int)",
-                file=serr,
-            )
-            n_resolved = DEFAULT_TURN_WINDOW_N
-        else:
-            n_resolved = n_obj
-        if isinstance(b_obj, bool) or not isinstance(b_obj, int) or b_obj <= 0:
-            print(
-                f"aelfrice rebuilder: ignoring [{REBUILDER_SECTION}] "
-                f"{TOKEN_BUDGET_KEY} in {candidate} "
-                f"(expected positive int)",
-                file=serr,
-            )
-            b_resolved = DEFAULT_REBUILDER_TOKEN_BUDGET
-        else:
-            b_resolved = b_obj
-        if (
-            not isinstance(mode_obj, str)
-            or mode_obj not in VALID_TRIGGER_MODES
-        ):
-            print(
-                f"aelfrice rebuilder: ignoring [{REBUILDER_SECTION}] "
-                f"{TRIGGER_MODE_KEY} in {candidate} "
-                f"(expected one of {VALID_TRIGGER_MODES})",
-                file=serr,
-            )
-            mode_resolved = DEFAULT_TRIGGER_MODE
-        else:
-            mode_resolved = mode_obj
-        if (
-            isinstance(frac_obj, bool)
-            or not isinstance(frac_obj, (int, float))
-            or not (0.0 < float(frac_obj) <= 1.0)
-        ):
-            print(
-                f"aelfrice rebuilder: ignoring [{REBUILDER_SECTION}] "
-                f"{THRESHOLD_FRACTION_KEY} in {candidate} "
-                f"(expected float in (0.0, 1.0])",
-                file=serr,
-            )
-            frac_resolved = DEFAULT_THRESHOLD_FRACTION
-        else:
-            frac_resolved = float(frac_obj)
-        log_section_obj: Any = parsed.get(REBUILD_LOG_SECTION, {})
-        log_enabled_resolved: bool = DEFAULT_REBUILD_LOG_ENABLED
-        if isinstance(log_section_obj, dict):
-            log_section = cast(dict[str, Any], log_section_obj)
-            log_enabled_obj: Any = log_section.get(
-                REBUILD_LOG_ENABLED_KEY, DEFAULT_REBUILD_LOG_ENABLED,
-            )
-            if isinstance(log_enabled_obj, bool):
-                log_enabled_resolved = log_enabled_obj
-            else:
-                print(
-                    f"aelfrice rebuilder: ignoring "
-                    f"[{REBUILD_LOG_SECTION}] "
-                    f"{REBUILD_LOG_ENABLED_KEY} in {candidate} "
-                    f"(expected bool)",
-                    file=serr,
-                )
-        floor_section_obj: Any = parsed.get(REBUILD_FLOOR_SECTION, {})
-        floor_session_resolved: float = DEFAULT_FLOOR_SESSION
-        floor_l1_resolved: float = DEFAULT_FLOOR_L1
-        if isinstance(floor_section_obj, dict):
-            floor_section = cast(dict[str, Any], floor_section_obj)
-            fs_obj: Any = floor_section.get(
-                REBUILD_FLOOR_SESSION_KEY, DEFAULT_FLOOR_SESSION,
-            )
-            fl_obj: Any = floor_section.get(
-                REBUILD_FLOOR_L1_KEY, DEFAULT_FLOOR_L1,
-            )
-            if (
-                isinstance(fs_obj, bool)
-                or not isinstance(fs_obj, (int, float))
-                or float(fs_obj) < 0.0
-            ):
-                print(
-                    f"aelfrice rebuilder: ignoring "
-                    f"[{REBUILD_FLOOR_SECTION}] "
-                    f"{REBUILD_FLOOR_SESSION_KEY} in {candidate} "
-                    f"(expected non-negative number)",
-                    file=serr,
-                )
-            else:
-                floor_session_resolved = float(fs_obj)
-            if (
-                isinstance(fl_obj, bool)
-                or not isinstance(fl_obj, (int, float))
-                or float(fl_obj) < 0.0
-            ):
-                print(
-                    f"aelfrice rebuilder: ignoring "
-                    f"[{REBUILD_FLOOR_SECTION}] "
-                    f"{REBUILD_FLOOR_L1_KEY} in {candidate} "
-                    f"(expected non-negative number)",
-                    file=serr,
-                )
-            else:
-                floor_l1_resolved = float(fl_obj)
-        qs_obj: Any = section.get(
-            QUERY_STRATEGY_KEY, DEFAULT_QUERY_STRATEGY,
+        floor_l1_resolved = _read_non_negative_float(
+            floor_section, REBUILD_FLOOR_L1_KEY, DEFAULT_FLOOR_L1,
+            candidate, serr,
         )
-        if (
-            not isinstance(qs_obj, str)
-            or qs_obj not in VALID_STRATEGIES
-        ):
-            print(
-                f"aelfrice rebuilder: ignoring [{REBUILDER_SECTION}] "
-                f"{QUERY_STRATEGY_KEY} in {candidate} "
-                f"(expected one of {sorted(VALID_STRATEGIES)})",
-                file=serr,
-            )
-            qs_resolved = DEFAULT_QUERY_STRATEGY
-        else:
-            qs_resolved = qs_obj
-        return RebuilderConfig(
-            turn_window_n=n_resolved,
-            token_budget=b_resolved,
-            trigger_mode=mode_resolved,
-            threshold_fraction=frac_resolved,
-            rebuild_log_enabled=log_enabled_resolved,
-            floor_session=floor_session_resolved,
-            floor_l1=floor_l1_resolved,
-            query_strategy=qs_resolved,
-        )
-    return RebuilderConfig()
+    qs_resolved = _read_str_choice(
+        section, QUERY_STRATEGY_KEY, DEFAULT_QUERY_STRATEGY,
+        VALID_STRATEGIES, str(sorted(VALID_STRATEGIES)), candidate, serr,
+    )
+    return RebuilderConfig(
+        turn_window_n=n_resolved,
+        token_budget=b_resolved,
+        trigger_mode=mode_resolved,
+        threshold_fraction=frac_resolved,
+        rebuild_log_enabled=log_enabled_resolved,
+        floor_session=floor_session_resolved,
+        floor_l1=floor_l1_resolved,
+        query_strategy=qs_resolved,
+    )
 
 
 def _query_tokens(recent_turns: list[RecentTurn]) -> list[str]:
@@ -794,7 +788,7 @@ def _append_rebuild_log_record(
         )
 
 
-def record_user_prompt_submit_log(
+def record_user_prompt_submit_log(  # noqa: PLR0913 -- public logging API called from hook and tests
     *,
     prompt: str,
     session_id: str | None,

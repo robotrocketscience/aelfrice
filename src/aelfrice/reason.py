@@ -192,6 +192,78 @@ def _compound_paths_tie(a: float, b: float) -> bool:
     return abs(a - b) / denom < COMPOUND_TIE_REL_TOL
 
 
+def _collect_contradiction_impasses(
+    contradiction_hops: list[ScoredHop],
+) -> list[Impasse]:
+    """Emit CONSTRAINT_FAILURE and posterior-mean TIE impasses from CONTRADICTS hops."""
+    out: list[Impasse] = []
+    for h in contradiction_hops:
+        if h.belief.lock_level == LOCK_USER:
+            out.append(
+                Impasse(
+                    kind=ImpasseKind.CONSTRAINT_FAILURE,
+                    belief_ids=(h.belief.id,),
+                    note="path blocked by a locked belief via CONTRADICTS",
+                )
+            )
+    for i in range(len(contradiction_hops)):
+        for j in range(i + 1, len(contradiction_hops)):
+            a = contradiction_hops[i].belief
+            b = contradiction_hops[j].belief
+            if abs(_mean(a) - _mean(b)) < CLOSE_MEAN_DELTA:
+                out.append(
+                    Impasse(
+                        kind=ImpasseKind.TIE,
+                        belief_ids=tuple(sorted([a.id, b.id])),
+                        note="contradicting beliefs at similar posterior means",
+                    )
+                )
+    return out
+
+
+def _collect_fork_tie_impasses(paths: list[ConsequencePath]) -> list[Impasse]:
+    """Emit TIE impasses for CONTRADICTS-forked paths with comparable compound confidence."""
+    out: list[Impasse] = []
+    by_parent: dict[str, list[ConsequencePath]] = {}
+    for p in paths:
+        if p.fork_from is not None:
+            by_parent.setdefault(p.fork_from, []).append(p)
+    for siblings in by_parent.values():
+        for i in range(len(siblings)):
+            for j in range(i + 1, len(siblings)):
+                a = siblings[i]
+                b = siblings[j]
+                if _compound_paths_tie(a.compound_confidence, b.compound_confidence):
+                    out.append(
+                        Impasse(
+                            kind=ImpasseKind.TIE,
+                            belief_ids=tuple(sorted([a.belief_ids[-1], b.belief_ids[-1]])),
+                            note=(
+                                "forked CONTRADICTS branches with "
+                                "comparable compound_confidence"
+                            ),
+                        )
+                    )
+    return out
+
+
+def _resolve_verdict(impasses: list[Impasse], hops: list[ScoredHop]) -> Verdict:
+    """Derive the overall verdict from collected impasses and visited hops."""
+    kinds = {imp.kind for imp in impasses}
+    has_confident_hop = any(not _is_low_evidence(h.belief) for h in hops)
+    if ImpasseKind.TIE in kinds:
+        return Verdict.CONTRADICTORY
+    if ImpasseKind.NO_CHANGE in kinds:
+        return Verdict.INSUFFICIENT
+    if ImpasseKind.CONSTRAINT_FAILURE in kinds:
+        return Verdict.PARTIAL
+    if ImpasseKind.GAP in kinds and not has_confident_hop:
+        return Verdict.UNCERTAIN
+    if impasses and has_confident_hop:
+        return Verdict.PARTIAL
+    return Verdict.SUFFICIENT
+
+
 def classify(
     seeds: list[Belief],
     hops: list[ScoredHop],
@@ -223,8 +295,6 @@ def classify(
     #658 acceptance criterion. Backwards-compat: when ``paths`` is
     ``None`` the R1-only behaviour holds.
     """
-    impasses: list[Impasse] = []
-
     if not hops:
         return Verdict.INSUFFICIENT, [
             Impasse(
@@ -234,6 +304,7 @@ def classify(
             )
         ]
 
+    impasses: list[Impasse] = []
     all_low = all(_is_low_evidence(h.belief) for h in hops) and all(
         _is_low_evidence(s) for s in seeds
     )
@@ -242,38 +313,14 @@ def classify(
             Impasse(
                 kind=ImpasseKind.NO_CHANGE,
                 belief_ids=tuple(sorted(h.belief.id for h in hops)),
-                note=(
-                    f"every visited belief has alpha+beta < {CONFIDENT_TRIALS_MIN}"
-                ),
+                note=f"every visited belief has alpha+beta < {CONFIDENT_TRIALS_MIN}",
             )
         )
 
     contradiction_hops = [
         h for h in hops if h.path and h.path[-1] == EDGE_CONTRADICTS
     ]
-
-    for h in contradiction_hops:
-        if h.belief.lock_level == LOCK_USER:
-            impasses.append(
-                Impasse(
-                    kind=ImpasseKind.CONSTRAINT_FAILURE,
-                    belief_ids=(h.belief.id,),
-                    note="path blocked by a locked belief via CONTRADICTS",
-                )
-            )
-
-    for i in range(len(contradiction_hops)):
-        for j in range(i + 1, len(contradiction_hops)):
-            a = contradiction_hops[i].belief
-            b = contradiction_hops[j].belief
-            if abs(_mean(a) - _mean(b)) < CLOSE_MEAN_DELTA:
-                impasses.append(
-                    Impasse(
-                        kind=ImpasseKind.TIE,
-                        belief_ids=tuple(sorted([a.id, b.id])),
-                        note="contradicting beliefs at similar posterior means",
-                    )
-                )
+    impasses.extend(_collect_contradiction_impasses(contradiction_hops))
 
     for h in hops:
         if _is_low_evidence(h.belief) and not store.edges_from(h.belief.id):
@@ -286,54 +333,9 @@ def classify(
             )
 
     if paths:
-        forks = [p for p in paths if p.fork_from is not None]
-        by_parent: dict[str, list[ConsequencePath]] = {}
-        for p in forks:
-            assert p.fork_from is not None
-            by_parent.setdefault(p.fork_from, []).append(p)
-        for parent_id, siblings in by_parent.items():
-            for i in range(len(siblings)):
-                for j in range(i + 1, len(siblings)):
-                    a = siblings[i]
-                    b = siblings[j]
-                    if _compound_paths_tie(
-                        a.compound_confidence, b.compound_confidence
-                    ):
-                        impasses.append(
-                            Impasse(
-                                kind=ImpasseKind.TIE,
-                                belief_ids=tuple(
-                                    sorted(
-                                        [a.belief_ids[-1], b.belief_ids[-1]]
-                                    )
-                                ),
-                                note=(
-                                    "forked CONTRADICTS branches with "
-                                    "comparable compound_confidence"
-                                ),
-                            )
-                        )
+        impasses.extend(_collect_fork_tie_impasses(paths))
 
-    has_tie = any(i.kind == ImpasseKind.TIE for i in impasses)
-    has_cf = any(i.kind == ImpasseKind.CONSTRAINT_FAILURE for i in impasses)
-    has_gap = any(i.kind == ImpasseKind.GAP for i in impasses)
-    has_no_change = any(i.kind == ImpasseKind.NO_CHANGE for i in impasses)
-    has_confident_hop = any(not _is_low_evidence(h.belief) for h in hops)
-
-    if has_tie:
-        verdict = Verdict.CONTRADICTORY
-    elif has_no_change:
-        verdict = Verdict.INSUFFICIENT
-    elif has_cf:
-        verdict = Verdict.PARTIAL
-    elif has_gap and not has_confident_hop:
-        verdict = Verdict.UNCERTAIN
-    elif impasses and has_confident_hop:
-        verdict = Verdict.PARTIAL
-    else:
-        verdict = Verdict.SUFFICIENT
-
-    return verdict, impasses
+    return _resolve_verdict(impasses, hops), impasses
 
 
 class SubagentRole(str, Enum):

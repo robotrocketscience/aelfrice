@@ -108,7 +108,7 @@ def _atom_id(topic: int, idx: int) -> str:
     return f"t{topic:02d}_a{idx:03d}"
 
 
-def build_corpus(
+def build_corpus(  # noqa: PLR0913 -- public synthetic corpus builder API
     *,
     rng: random.Random,
     n_topics: int = 8,

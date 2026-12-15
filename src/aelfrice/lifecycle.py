@@ -1138,6 +1138,82 @@ def _dotdir_top_level(relpath: str) -> str:
     return relpath.split("/", 1)[0]
 
 
+def _collect_empty_dotdir_parents(
+    home: Path,
+    planned: list[Path],
+    skip_set: set[Path],
+) -> None:
+    """Append top-level directories under `home` whose contents are all `planned`."""
+    planned_set = set(planned)
+    for relpath in _DOTDIR_INSTALL_STATE + _DOTDIR_DATA:
+        if "/" not in relpath:
+            continue
+        parent = home / _dotdir_top_level(relpath)
+        if not parent.is_dir() or parent in planned_set or parent in skip_set:
+            continue
+        try:
+            contents = set(parent.iterdir())
+        except OSError:
+            continue
+        if contents and contents <= planned_set:
+            planned.append(parent)
+            planned_set.add(parent)
+
+
+def _collect_stray_dotdir_children(
+    home: Path,
+    planned_set: set[Path],
+    skip_set: set[Path],
+    unrecognised: list[Path],
+) -> None:
+    """Append unrecognised children inside kept dotdir parent folders."""
+    seen_unrecognised: set[Path] = set()
+    for relpath in _DOTDIR_INSTALL_STATE + _DOTDIR_DATA:
+        if "/" not in relpath:
+            continue
+        parent = home / _dotdir_top_level(relpath)
+        if parent in planned_set or parent in skip_set or not parent.is_dir():
+            continue
+        try:
+            strays = sorted(
+                c for c in parent.iterdir()
+                if c not in planned_set and c not in skip_set
+            )
+        except OSError:
+            continue
+        # Dedup against a set, not the list. `s not in unrecognised`
+        # rescans a list that grows as the loop runs, so classifying a
+        # directory cost O(n^2) path comparisons — 0.5s at 4k strays,
+        # and `logs/` on a long-lived store reaches five figures, which
+        # made `aelf uninstall` look hung before printing anything
+        # (#1202). The list still carries the order.
+        for stray in strays:
+            if stray not in seen_unrecognised:
+                seen_unrecognised.add(stray)
+                unrecognised.append(stray)
+
+
+def _collect_top_level_dotdir_entries(
+    home: Path,
+    accounted: set[str],
+    skip_set: set[Path],
+    preserved: list[Path],
+    unrecognised: list[Path],
+) -> None:
+    """Classify top-level entries in `home` outside the accounted folders."""
+    try:
+        entries = sorted(home.iterdir())
+    except OSError:
+        return
+    for entry in entries:
+        if entry in skip_set or entry.name in accounted:
+            continue
+        if entry.name in _DOTDIR_PRESERVED:
+            preserved.append(entry)
+        else:
+            unrecognised.append(entry)
+
+
 def dotdir_plan(
     home: Path,
     *,
@@ -1183,18 +1259,7 @@ def dotdir_plan(
     # removal order) so the gate discloses it rather than the disposition
     # deleting something the manifest never mentioned. A directory holding
     # anything *not* in `planned` fails the subset test and is left alone.
-    for relpath in _DOTDIR_INSTALL_STATE + _DOTDIR_DATA:
-        if "/" not in relpath:
-            continue
-        parent = home / _dotdir_top_level(relpath)
-        if not parent.is_dir() or parent in planned or parent in skip_set:
-            continue
-        try:
-            contents = set(parent.iterdir())
-        except OSError:
-            continue
-        if contents and contents <= set(planned):
-            planned.append(parent)
+    _collect_empty_dotdir_parents(home, planned, skip_set)
 
     # Everything else at the top level: recognised-and-kept, or unknown.
     #
@@ -1208,42 +1273,10 @@ def dotdir_plan(
     accounted = {
         _dotdir_top_level(r) for r in _DOTDIR_INSTALL_STATE + _DOTDIR_DATA
     }
-    planned_set = set(planned)
-    seen_unrecognised: set[Path] = set()
-    for relpath in _DOTDIR_INSTALL_STATE + _DOTDIR_DATA:
-        if "/" not in relpath:
-            continue
-        parent = home / _dotdir_top_level(relpath)
-        if parent in planned_set or parent in skip_set or not parent.is_dir():
-            continue
-        try:
-            strays = sorted(
-                c for c in parent.iterdir()
-                if c not in planned_set and c not in skip_set
-            )
-        except OSError:
-            continue
-        # Dedup against a set, not the list. `s not in unrecognised`
-        # rescans a list that grows as the loop runs, so classifying a
-        # directory cost O(n^2) path comparisons — 0.5s at 4k strays,
-        # and `logs/` on a long-lived store reaches five figures, which
-        # made `aelf uninstall` look hung before printing anything
-        # (#1202). The list still carries the order.
-        for stray in strays:
-            if stray not in seen_unrecognised:
-                seen_unrecognised.add(stray)
-                unrecognised.append(stray)
-    try:
-        entries = sorted(home.iterdir())
-    except OSError:
-        entries = []
-    for entry in entries:
-        if entry in skip_set or entry.name in accounted:
-            continue
-        if entry.name in _DOTDIR_PRESERVED:
-            preserved.append(entry)
-        else:
-            unrecognised.append(entry)
+    _collect_stray_dotdir_children(home, set(planned), skip_set, unrecognised)
+    _collect_top_level_dotdir_entries(
+        home, accounted, skip_set, preserved, unrecognised,
+    )
 
     return tuple(planned), tuple(preserved), tuple(unrecognised)
 

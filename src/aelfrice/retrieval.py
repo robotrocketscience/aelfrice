@@ -2782,22 +2782,26 @@ def _store_scoped_hrr_struct_cache(
     return cache
 
 
+@dataclass(frozen=True)
+class _StructuralRouteOptions:
+    top_k: int
+    include_locked: bool
+    budget: int
+    manifest_reference_locks: bool = False
+    user_locks: Sequence[Belief] = ()
+    trigger_prompt: str | None = None
+    action_payload: Mapping[str, object] | None = None
+    exclude_ids: AbstractSet[str] = frozenset()
+    excluded_out: set[str] | None = None
+    gate_locks: bool = False
+    category_config: Mapping[str, object] | None = None
+
+
 def _route_structural_query(
     store: MemoryStore,
     query: str,
     cache: HRRStructIndexCache | None,
-    *,
-    top_k: int,
-    include_locked: bool,
-    budget: int,
-    manifest_reference_locks: bool = False,
-    user_locks: Sequence[Belief] = (),
-    trigger_prompt: str | None = None,
-    action_payload: Mapping[str, object] | None = None,
-    exclude_ids: AbstractSet[str] = frozenset(),
-    excluded_out: set[str] | None = None,
-    gate_locks: bool = False,
-    category_config: Mapping[str, object] | None = None,
+    opts: _StructuralRouteOptions,
 ) -> RetrievalResult | None:
     """Probe the HRR structural lane and pack results to budget.
 
@@ -2838,12 +2842,12 @@ def _route_structural_query(
     idx = cache.get()
     hits = _widen_excluding_ids(
         lambda lim: idx.probe(kind, target_id, top_k=lim),
-        limit=top_k,
+        limit=opts.top_k,
         item_id=lambda pair: pair[0],
-        exclude_ids=exclude_ids,
-        excluded_out=excluded_out,
-    ) if exclude_ids else idx.probe(kind, target_id, top_k=top_k)
-    if not hits and not (exclude_ids and excluded_out):
+        exclude_ids=opts.exclude_ids,
+        excluded_out=opts.excluded_out,
+    ) if opts.exclude_ids else idx.probe(kind, target_id, top_k=opts.top_k)
+    if not hits and not (opts.exclude_ids and opts.excluded_out):
         # Marker parsed but the (kind, target) pair is unknown to the
         # index (no edges of that type touch target_id). Fall through
         # so the caller can try the textual lane on the literal
@@ -2858,15 +2862,15 @@ def _route_structural_query(
 
     # #1681: the same L0 set the textual lane packs, user locks included.
     all_locked: list[Belief] = merge_lock_sets(
-        store.list_locked_beliefs(), user_locks,
+        store.list_locked_beliefs(), opts.user_locks,
     )
-    if include_locked and gate_locks:
+    if opts.include_locked and opts.gate_locks:
         from aelfrice.gated_locks import partition_locks  # noqa: PLC0415
 
         _override = current_prompt_override()
         effective_prompt: str = (
-            trigger_prompt
-            if trigger_prompt is not None
+            opts.trigger_prompt
+            if opts.trigger_prompt is not None
             else (_override if _override is not None else query)
         )
         part = partition_locks(
@@ -2874,9 +2878,9 @@ def _route_structural_query(
             all_locked,
             effective_prompt=effective_prompt,
             query_nonempty=bool(query.strip()),
-            action_payload=action_payload,
+            action_payload=opts.action_payload,
             gate_locks=True,
-            category_config=category_config,
+            category_config=opts.category_config,
         )
         locked = part.pinned
         locked_ids = part.excluded_ids
@@ -2886,24 +2890,24 @@ def _route_structural_query(
             filter_active_locks(
                 all_locked,
                 query=query,
-                trigger_prompt=trigger_prompt,
-                action_payload=action_payload,
+                trigger_prompt=opts.trigger_prompt,
+                action_payload=opts.action_payload,
             )
-            if include_locked else []
+            if opts.include_locked else []
         )
-    if excluded_out is not None:
-        excluded_out -= locked_ids
+    if opts.excluded_out is not None:
+        opts.excluded_out.difference_update(locked_ids)
     # #1944: user locks are charged up to their share of the budget.
     locked_used: int = l0_charge(
         locked,
         lambda b: lock_injection_tokens(
-            b, manifest_reference_locks=manifest_reference_locks
+            b, manifest_reference_locks=opts.manifest_reference_locks
         ),
-        budget,
+        opts.budget,
     )
     relevance_budget: int = max(
-        int(budget * RELEVANCE_BUDGET_FLOOR_FRACTION),
-        budget - locked_used,
+        int(opts.budget * RELEVANCE_BUDGET_FLOOR_FRACTION),
+        opts.budget - locked_used,
     )
     tail_cap: int = locked_used + relevance_budget
     used: int = locked_used
@@ -3516,7 +3520,7 @@ def is_bfs_enabled(
 # --- Retrieval -----------------------------------------------------------
 
 
-def _l25_hits(
+def _l25_hits(  # noqa: PLR0913 -- lane entry point; callers and tests pass keyword arguments
     store: MemoryStore,
     query: str,
     *,
@@ -3954,7 +3958,309 @@ def _fetch_excluding_superseded(
 
 
 
-def _l1_hits(
+@dataclass(frozen=True)
+class _L1RerankConfig:
+    l1_limit: int
+    posterior_weight: float
+    eigenbasis_cache: GraphEigenbasisCache | None
+    heat_active: bool
+    gamma_temperature: float | None
+    zeta_params: tuple[float, float, float] | None
+    use_entity_persist_demote: bool
+    use_origin_tiebreak: bool
+    use_supersession_demote: bool
+    supersession_treatment: str
+    supersession_factor: float
+    utterance_prior_weight: float
+    up_penalty_fn: Callable[[Any, str, float], float] | None
+    hash_n_literals: frozenset[str]
+
+
+@dataclass(frozen=True)
+class _L1FetchContext:
+    exclude_ids: AbstractSet[str]
+    locked_ids: AbstractSet[str]
+    excluded_out: set[str] | None
+    effective_now_ts: int
+    use_origin_tiebreak: bool
+
+
+def _collect_user_lock_candidates(
+    query: str,
+    unpinned_user_locks: Sequence[Belief],
+) -> list[tuple[Belief, float]]:
+    if not unpinned_user_locks:
+        return []
+    from aelfrice.hook_payload import score_lock_relevance  # noqa: PLC0415
+
+    rel_scores = score_lock_relevance(
+        query, [(b.id, b.content) for b in unpinned_user_locks],
+    )
+    out: list[tuple[Belief, float]] = []
+    for ul in unpinned_user_locks:
+        rel_val = rel_scores.get(ul.id, 0.0)
+        if rel_val > 0.0:
+            out.append((ul, rel_val))
+    return out
+
+
+def _update_bm25f_l0_ratio_meta(
+    store: MemoryStore,
+    scored_pairs: list[tuple[str, float]],
+    effective_now_ts: int,
+) -> None:
+    global _l1_meta_steps
+    if not is_meta_belief_bm25f_anchor_weight_enabled():
+        return
+    _fsites.step_ran("L17")
+    _l1_meta_steps = ("L17",)
+    try:
+        locked_at_query = list(store.list_locked_beliefs())
+        if locked_at_query:
+            bm25f_top_ids = {bid for bid, _ in scored_pairs}
+            hits = sum(
+                1 for b in locked_at_query if b.id in bm25f_top_ids
+            )
+            evidence = hits / len(locked_at_query)
+            from aelfrice.meta_beliefs import SIGNAL_BM25_L0_RATIO
+            store.update_meta_belief(
+                META_BM25F_ANCHOR_WEIGHT_KEY,
+                SIGNAL_BM25_L0_RATIO,
+                evidence=evidence,
+                now_ts=effective_now_ts,
+            )
+    except Exception as exc:  # noqa: BLE001
+        print(
+            "aelfrice retrieval: meta-belief bm25_l0_ratio "
+            f"update failed: {exc}",
+            file=sys.stderr,
+        )
+
+
+def _should_short_circuit_l1(
+    cfg: _L1RerankConfig,
+    user_lock_candidates: list[tuple[Belief, float]],
+) -> bool:
+    return (
+        cfg.posterior_weight == 0.0
+        and not cfg.heat_active
+        and not cfg.hash_n_literals
+        and cfg.gamma_temperature is None
+        and cfg.zeta_params is None
+        and not cfg.use_entity_persist_demote
+        and not cfg.use_supersession_demote
+        and cfg.utterance_prior_weight == 0.0
+        and not user_lock_candidates
+    )
+
+
+def _rerank_l1_candidates(
+    store: MemoryStore,
+    base_hits: list[tuple[Belief, float]],
+    fetch_candidates: Callable[[int], list[tuple[Belief, float]]],
+    user_lock_candidates: list[tuple[Belief, float]],
+    cfg: _L1RerankConfig,
+    *,
+    bm25_is_positive: bool,
+) -> list[Belief]:
+    """Resolve supersession, apply posterior/heat/demotion scoring, and sort."""
+    sup: frozenset[str] | None = None
+    if base_hits and cfg.use_supersession_demote:
+        if cfg.supersession_treatment == SUPERSESSION_TREATMENT_EXCLUDE:
+            base_hits, sup = _fetch_excluding_superseded(
+                store, fetch_candidates, cfg.l1_limit,
+            )
+            if not base_hits and not user_lock_candidates:
+                return []
+        else:
+            sup = frozenset(
+                store.superseded_belief_ids([b.id for b, _ in base_hits])
+            )
+
+    if bm25_is_positive:
+        bm25_pos_by_id = {b.id: float(raw) for b, raw in base_hits}
+        merged: list[tuple[Belief, float]] = [*base_hits, *user_lock_candidates]
+    else:
+        bm25_pos_by_id = {b.id: max(-raw, 1e-9) for b, raw in base_hits}
+        merged = [
+            *base_hits,
+            *[(b, -rel_val) for b, rel_val in user_lock_candidates],
+        ]
+
+    heat_map = (
+        _heat_by_id(cfg.eigenbasis_cache, bm25_pos_by_id)  # type: ignore[arg-type]
+        if cfg.heat_active and base_hits else None
+    )
+    _record_heat_used(heat_map is not None)
+    ep = (
+        store.entity_persistence_scores([b.id for b, _ in base_hits])
+        if cfg.use_entity_persist_demote and base_hits else None
+    )
+    up = (
+        _store_scoped_utterance_prior(store)
+        if cfg.utterance_prior_weight != 0.0 else None
+    )
+
+    keyed: list[tuple[float, str, Belief]] = []
+    for b, raw in merged:
+        pos_bm25 = max(float(raw), 1e-9) if bm25_is_positive else max(-raw, 1e-9)
+        neg_bm25 = -raw if bm25_is_positive else raw
+        if heat_map is not None:
+            from aelfrice import graph_spectral as _gs  # noqa: PLC0415
+
+            s = _gs.combine_log_scores(
+                bm25f=pos_bm25,
+                heat=heat_map.get(b.id, _gs.HEAT_SCORE_FLOOR),
+                posterior=posterior_mean(b.alpha, b.beta),
+                heat_weight=_gs.DEFAULT_HEAT_KERNEL_WEIGHT,
+                posterior_weight=(
+                    cfg.posterior_weight if cfg.posterior_weight > 0.0
+                    else _gs.DEFAULT_POSTERIOR_LOG_WEIGHT
+                ),
+            )
+        elif cfg.gamma_temperature is not None:
+            _record_lane_fired("gamma_rerank_scored")
+            _fsites.tag_ids("P07", (b.id,))
+            s = gamma_posterior_score(
+                neg_bm25, b.alpha, b.beta, cfg.gamma_temperature,
+            )
+        elif cfg.zeta_params is not None:
+            _record_lane_fired("zeta_rerank_scored")
+            _fsites.tag_ids("P08", (b.id,))
+            ζα, ζβ, ζscale = cfg.zeta_params
+            s = zeta_posterior_score(
+                neg_bm25, ζα, ζβ, ζscale,
+                posterior_mean(b.alpha, b.beta),
+            )
+        else:
+            s = partial_bayesian_score(
+                neg_bm25, b.alpha, b.beta, cfg.posterior_weight,
+            )
+        s = _hash_n_boosted(s, b.content, cfg.hash_n_literals)
+        s += _entity_persist_penalty(ep, b.id)
+        s += _supersession_penalty(sup, b.id, cfg.supersession_factor)
+        if cfg.up_penalty_fn is not None:
+            s += cfg.up_penalty_fn(up, b.content, cfg.utterance_prior_weight)
+        keyed.append((s, b.id, b))
+
+    if cfg.use_origin_tiebreak:
+        keyed.sort(
+            key=lambda x: (-x[0], -_origin_priority(x[2].origin), x[1])
+        )
+        _record_lane_fired(
+            "origin_tiebreak_decided", _origin_tiebreak_decisions(keyed),
+        )
+    else:
+        keyed.sort(key=lambda x: (-x[0], x[1]))
+    return [b for _, _, b in keyed[:cfg.l1_limit]]
+
+
+def _run_bm25f_l1(
+    store: MemoryStore,
+    query: str,
+    bm25f_cache: BM25IndexCache | None,
+    fetch_ctx: _L1FetchContext,
+    user_lock_candidates: list[tuple[Belief, float]],
+    cfg: _L1RerankConfig,
+) -> list[Belief]:
+    cache = (
+        bm25f_cache_for_lane(store, now_ts=fetch_ctx.effective_now_ts)
+        if bm25f_cache is None
+        else bm25f_cache
+    )
+    index = cache.get()
+    scored_pairs = index.score(query, top_k=cfg.l1_limit)
+    _update_bm25f_l0_ratio_meta(
+        store, scored_pairs, fetch_ctx.effective_now_ts,
+    )
+
+    def _bm25f_candidates(top_k: int) -> list[tuple[Belief, float]]:
+        if fetch_ctx.exclude_ids:
+            pairs = _widen_excluding_ids(
+                lambda lim: (
+                    scored_pairs if lim == cfg.l1_limit
+                    else index.score(query, top_k=lim)
+                ),
+                limit=top_k,
+                item_id=lambda pair: pair[0],
+                exclude_ids=fetch_ctx.exclude_ids,
+                protected_ids=fetch_ctx.locked_ids,
+                excluded_out=fetch_ctx.excluded_out,
+            )
+        else:
+            pairs = (
+                scored_pairs if top_k == cfg.l1_limit
+                else index.score(query, top_k=top_k)
+            )
+        out: list[tuple[Belief, float]] = []
+        for bid, raw in pairs:
+            b = store.get_belief(bid)
+            if b is None:
+                continue
+            out.append((b, raw))
+        return out
+
+    beliefs = _bm25f_candidates(cfg.l1_limit)
+    if not beliefs and not user_lock_candidates:
+        return []
+    if _should_short_circuit_l1(cfg, user_lock_candidates):
+        return [b for b, _ in beliefs]
+    return _rerank_l1_candidates(
+        store,
+        beliefs,
+        _bm25f_candidates,
+        user_lock_candidates,
+        cfg,
+        bm25_is_positive=True,
+    )
+
+
+def _run_fts5_l1(
+    store: MemoryStore,
+    query: str,
+    fetch_ctx: _L1FetchContext,
+    user_lock_candidates: list[tuple[Belief, float]],
+    cfg: _L1RerankConfig,
+) -> list[Belief]:
+    if _should_short_circuit_l1(cfg, user_lock_candidates):
+        return _widen_excluding_ids(
+            lambda lim: store.search_beliefs(
+                query, limit=lim, origin_tiebreak=fetch_ctx.use_origin_tiebreak,
+            ),
+            limit=cfg.l1_limit,
+            item_id=lambda b: b.id,
+            exclude_ids=fetch_ctx.exclude_ids,
+            protected_ids=fetch_ctx.locked_ids,
+            excluded_out=fetch_ctx.excluded_out,
+        )
+
+    def _fts_scored(lim: int) -> list[tuple[Belief, float]]:
+        return _widen_excluding_ids(
+            lambda inner_lim: store.search_beliefs_scored(
+                query, limit=inner_lim,
+                origin_tiebreak=fetch_ctx.use_origin_tiebreak,
+            ),
+            limit=lim,
+            item_id=lambda pair: pair[0].id,
+            exclude_ids=fetch_ctx.exclude_ids,
+            protected_ids=fetch_ctx.locked_ids,
+            excluded_out=fetch_ctx.excluded_out,
+        )
+
+    scored = _fts_scored(cfg.l1_limit)
+    if not scored and not user_lock_candidates:
+        return []
+    return _rerank_l1_candidates(
+        store,
+        scored,
+        _fts_scored,
+        user_lock_candidates,
+        cfg,
+        bm25_is_positive=False,
+    )
+
+
+def _l1_hits(  # noqa: PLR0913 -- lane entry point; callers and tests pass keyword arguments
     store: MemoryStore,
     query: str,
     *,
@@ -4061,359 +4367,43 @@ def _l1_hits(
     # the bm25_l0_ratio signal write see the same timestamp.
     effective_now_ts = now_ts if now_ts is not None else int(time.time())
 
-    user_lock_candidates: list[tuple[Belief, float]] = []
-    if unpinned_user_locks:
-        from aelfrice.hook_payload import score_lock_relevance  # noqa: PLC0415
-
-        rel_scores = score_lock_relevance(
-            query, [(b.id, b.content) for b in unpinned_user_locks],
-        )
-        for ul in unpinned_user_locks:
-            rel_val = rel_scores.get(ul.id, 0.0)
-            if rel_val > 0.0:
-                user_lock_candidates.append((ul, rel_val))
-
+    user_lock_candidates = _collect_user_lock_candidates(
+        query, unpinned_user_locks,
+    )
+    cfg = _L1RerankConfig(
+        l1_limit=l1_limit,
+        posterior_weight=posterior_weight,
+        eigenbasis_cache=eigenbasis_cache,
+        heat_active=heat_active,
+        gamma_temperature=gamma_temperature,
+        zeta_params=zeta_params,
+        use_entity_persist_demote=use_entity_persist_demote,
+        use_origin_tiebreak=use_origin_tiebreak,
+        use_supersession_demote=use_supersession_demote,
+        supersession_treatment=supersession_treatment,
+        supersession_factor=supersession_factor,
+        utterance_prior_weight=utterance_prior_weight,
+        up_penalty_fn=up_penalty_fn,
+        hash_n_literals=hash_n_literals,
+    )
+    fetch_ctx = _L1FetchContext(
+        exclude_ids=exclude_ids,
+        locked_ids=locked_ids,
+        excluded_out=excluded_out,
+        effective_now_ts=effective_now_ts,
+        use_origin_tiebreak=use_origin_tiebreak,
+    )
     if use_bm25f_anchors:
-        # The cache lazy-builds the index on first call and is
-        # invalidated by store mutations. The rerank below uses the
-        # raw BM25F score in the same `bm25_raw` slot the FTS5 path
-        # uses for ``bm25(beliefs_fts)``; see partial_bayesian_score
-        # for the log-additive composition.
-        #
-        # #757 wire-in: when no cache is supplied, resolve the
-        # anchor_weight through the meta-belief consumer; an explicit
-        # caller-supplied cache is honoured as-is (the bench harness
-        # and unit tests pin specific anchor_weights via the cache).
-        # #1135: the fallback cache is store-scoped and reused across
-        # calls — constructing one per retrieve leaked an invalidation
-        # callback per query and rebuilt the index every time on
-        # long-running processes; with the sidecar (bm25.py) a fresh
-        # hook process loads the persisted index instead of building.
-        if bm25f_cache is None:
-            # #1513: the same call the out-of-band sidecar warm makes, so
-            # the two cannot resolve different tokenisation parameters.
-            cache = bm25f_cache_for_lane(store, now_ts=effective_now_ts)
-        else:
-            cache = bm25f_cache
-        index = cache.get()
-        scored_pairs = index.score(query, top_k=l1_limit)
-        # #757 bm25_l0_ratio signal update. Only fires when the
-        # meta-belief feature flag is on; the env check matches the
-        # resolver above so the read/write paths flip together.
-        # update_meta_belief is a no-op when the row isn't installed
-        # (returns False), so this is safe without an explicit
-        # existence check. Fail-soft: a store error here must never
-        # break retrieval — mirrors the #756 latency-signal posture
-        # in retrieve_v2.
-        if is_meta_belief_bm25f_anchor_weight_enabled():
-            _fsites.step_ran("L17")
-            _l1_meta_steps = ("L17",)
-            try:
-                locked_at_query = list(store.list_locked_beliefs())
-                if locked_at_query:
-                    bm25f_top_ids = {bid for bid, _ in scored_pairs}
-                    hits = sum(
-                        1 for b in locked_at_query
-                        if b.id in bm25f_top_ids
-                    )
-                    evidence = hits / len(locked_at_query)
-                    from aelfrice.meta_beliefs import SIGNAL_BM25_L0_RATIO
-                    store.update_meta_belief(
-                        META_BM25F_ANCHOR_WEIGHT_KEY,
-                        SIGNAL_BM25_L0_RATIO,
-                        evidence=evidence,
-                        now_ts=effective_now_ts,
-                    )
-            except Exception as exc:  # noqa: BLE001
-                print(
-                    "aelfrice retrieval: meta-belief bm25_l0_ratio "
-                    f"update failed: {exc}",
-                    file=sys.stderr,
-                )
-        def _bm25f_candidates(top_k: int) -> list[tuple[Belief, float]]:
-            """Materialise the top-`top_k` BM25F hits as (belief, raw).
-
-            Factored out so the #1187 exclusion arm and #1960 seen-belief
-            exclusion can widen `top_k` and refetch instead of filtering a
-            fixed-size slice. At `top_k == l1_limit` it reuses the scores
-            already computed above rather than re-scoring the index.
-            """
-            if exclude_ids:
-                pairs = _widen_excluding_ids(
-                    lambda lim: (
-                        scored_pairs if lim == l1_limit
-                        else index.score(query, top_k=lim)
-                    ),
-                    limit=top_k,
-                    item_id=lambda pair: pair[0],
-                    exclude_ids=exclude_ids,
-                    protected_ids=locked_ids,
-                    excluded_out=excluded_out,
-                )
-            else:
-                pairs = (
-                    scored_pairs if top_k == l1_limit
-                    else index.score(query, top_k=top_k)
-                )
-            out: list[tuple[Belief, float]] = []
-            for bid, raw in pairs:
-                b = store.get_belief(bid)
-                if b is None:
-                    continue
-                out.append((b, raw))
-            return out
-
-        beliefs: list[tuple[Belief, float]] = _bm25f_candidates(l1_limit)
-        if not beliefs and not user_lock_candidates:
-            return []
-        # γ / ζ are opt-in; when either is set it forces the rerank
-        # loop so the byte-identical short-circuit can't bypass the
-        # posterior reweighting.
-        if (
-            posterior_weight == 0.0
-            and not heat_active
-            and not hash_n_literals
-            and gamma_temperature is None
-            and zeta_params is None
-            and not use_entity_persist_demote
-            and not use_supersession_demote
-            and utterance_prior_weight == 0.0
-            and not user_lock_candidates
-        ):
-            return [b for b, _ in beliefs]
-        # BM25F scores are non-negative; the rerank uses `raw` as the
-        # positive-magnitude relevance signal directly (the FTS5 path
-        # has to negate first because SQLite returns smaller-negative
-        # for stronger matches; BM25F doesn't).
-        # #1187: resolve supersession before anything downstream reads the
-        # candidate set, so the exclusion arm also keeps superseded beliefs
-        # out of the heat-kernel seeds rather than only out of the ranking.
-        sup: frozenset[str] | None = None
-        if beliefs and use_supersession_demote:
-            if supersession_treatment == SUPERSESSION_TREATMENT_EXCLUDE:
-                # Widen and retry rather than filtering in place, so the
-                # pack backfills from below the cutoff instead of
-                # shrinking. See `_fetch_excluding_superseded`.
-                beliefs, sup = _fetch_excluding_superseded(
-                    store, _bm25f_candidates, l1_limit,
-                )
-                if not beliefs and not user_lock_candidates:
-                    return []
-            else:
-                sup = frozenset(
-                    store.superseded_belief_ids([b.id for b, _ in beliefs])
-                )
-        bm25_pos_by_id: dict[str, float] = {b.id: float(raw) for b, raw in beliefs}
-        heat_map = (
-            _heat_by_id(eigenbasis_cache, bm25_pos_by_id)  # type: ignore[arg-type]
-            if heat_active and beliefs else None
+        return _run_bm25f_l1(
+            store, query, bm25f_cache, fetch_ctx, user_lock_candidates, cfg,
         )
-        _record_heat_used(heat_map is not None)
-        ep = (
-            store.entity_persistence_scores([b.id for b, _ in beliefs])
-            if use_entity_persist_demote and beliefs else None
-        )
-        up = (
-            _store_scoped_utterance_prior(store)
-            if utterance_prior_weight != 0.0 else None
-        )
-        keyed: list[tuple[float, str, Belief]] = []
-        for b, raw in [*beliefs, *user_lock_candidates]:
-            if heat_map is not None:
-                from aelfrice import graph_spectral as _gs  # noqa: PLC0415
-
-                s = _gs.combine_log_scores(
-                    bm25f=max(float(raw), 1e-9),
-                    heat=heat_map.get(b.id, _gs.HEAT_SCORE_FLOOR),
-                    posterior=posterior_mean(b.alpha, b.beta),
-                    heat_weight=_gs.DEFAULT_HEAT_KERNEL_WEIGHT,
-                    posterior_weight=(
-                        posterior_weight if posterior_weight > 0.0
-                        else _gs.DEFAULT_POSTERIOR_LOG_WEIGHT
-                    ),
-                )
-            elif gamma_temperature is not None:
-                # #1366 leaf record: inside the branch, so a call where
-                # heat dominates γ (the branch above wins) records
-                # nothing — which is the truth about that call.
-                _record_lane_fired("gamma_rerank_scored")
-                _fsites.tag_ids("P07", (b.id,))
-                s = gamma_posterior_score(
-                    -raw, b.alpha, b.beta, gamma_temperature,
-                )
-            elif zeta_params is not None:
-                _record_lane_fired("zeta_rerank_scored")
-                _fsites.tag_ids("P08", (b.id,))
-                ζα, ζβ, ζscale = zeta_params
-                s = zeta_posterior_score(
-                    -raw, ζα, ζβ, ζscale,
-                    posterior_mean(b.alpha, b.beta),
-                )
-            else:
-                s = partial_bayesian_score(
-                    -raw, b.alpha, b.beta, posterior_weight,
-                )
-            s = _hash_n_boosted(s, b.content, hash_n_literals)
-            s += _entity_persist_penalty(ep, b.id)
-            s += _supersession_penalty(sup, b.id, supersession_factor)
-            if up_penalty_fn is not None:
-                s += up_penalty_fn(
-                    up, b.content, utterance_prior_weight,
-                )
-            keyed.append((s, b.id, b))
-        if use_origin_tiebreak:
-            keyed.sort(
-                key=lambda x: (-x[0], -_origin_priority(x[2].origin), x[1])
-            )
-            # #1366 leaf record. Counted *after* the sort, from the order
-            # the sort produced: the number of adjacent pairs the origin
-            # term actually decided. Recording `use_origin_tiebreak`
-            # here instead would just be the flag with extra steps.
-            _record_lane_fired(
-                "origin_tiebreak_decided", _origin_tiebreak_decisions(keyed),
-            )
-        else:
-            keyed.sort(key=lambda x: (-x[0], x[1]))
-        return [b for _, _, b in keyed[:l1_limit]]
-
-    if (
-        posterior_weight == 0.0
-        and not heat_active
-        and not hash_n_literals
-        and gamma_temperature is None
-        and zeta_params is None
-        and not use_entity_persist_demote
-        and not use_supersession_demote
-        and utterance_prior_weight == 0.0
-        and not user_lock_candidates
-    ):
-        return _widen_excluding_ids(
-            lambda lim: store.search_beliefs(
-                query, limit=lim, origin_tiebreak=use_origin_tiebreak,
-            ),
-            limit=l1_limit,
-            item_id=lambda b: b.id,
-            exclude_ids=exclude_ids,
-            protected_ids=locked_ids,
-            excluded_out=excluded_out,
-        )
-    def _fts_scored(lim: int) -> list[tuple[Belief, float]]:
-        return _widen_excluding_ids(
-            lambda inner_lim: store.search_beliefs_scored(
-                query, limit=inner_lim, origin_tiebreak=use_origin_tiebreak,
-            ),
-            limit=lim,
-            item_id=lambda pair: pair[0].id,
-            exclude_ids=exclude_ids,
-            protected_ids=locked_ids,
-            excluded_out=excluded_out,
-        )
-
-    scored = _fts_scored(l1_limit)
-    if not scored and not user_lock_candidates:
-        return []
-    # #1187: as on the BM25F path, resolve and apply exclusion before the
-    # candidate set is read downstream.
-    sup: frozenset[str] | None = None
-    if scored and use_supersession_demote:
-        if supersession_treatment == SUPERSESSION_TREATMENT_EXCLUDE:
-            # Widen and retry rather than filtering in place, so the pack
-            # backfills from below the cutoff instead of shrinking. See
-            # `_fetch_excluding_superseded`.
-            scored, sup = _fetch_excluding_superseded(
-                store,
-                _fts_scored,
-                l1_limit,
-            )
-            if not scored and not user_lock_candidates:
-                return []
-        else:
-            sup = frozenset(
-                store.superseded_belief_ids([b.id for b, _ in scored])
-            )
-    # FTS5 path: bm25_raw is non-positive (SQLite convention). Negate
-    # to get a positive relevance magnitude, same convention used by
-    # `partial_bayesian_score` internally.
-    bm25_pos_by_id = {b.id: max(-bm25_raw, 1e-9) for b, bm25_raw in scored}
-    heat_map = (
-        _heat_by_id(eigenbasis_cache, bm25_pos_by_id)  # type: ignore[arg-type]
-        if heat_active and scored else None
+    return _run_fts5_l1(
+        store, query, fetch_ctx, user_lock_candidates, cfg,
     )
-    _record_heat_used(heat_map is not None)
-    ep = (
-        store.entity_persistence_scores([b.id for b, _ in scored])
-        if use_entity_persist_demote and scored else None
-    )
-    up = (
-        _store_scoped_utterance_prior(store)
-        if utterance_prior_weight != 0.0 else None
-    )
-    keyed: list[tuple[float, str, Belief]] = []
-    merged_fts: list[tuple[Belief, float]] = [
-        *scored,
-        *[(b, -rel_val) for b, rel_val in user_lock_candidates],
-    ]
-    for b, bm25_raw in merged_fts:
-        if heat_map is not None:
-            from aelfrice import graph_spectral as _gs  # noqa: PLC0415
-
-            s = _gs.combine_log_scores(
-                bm25f=max(-bm25_raw, 1e-9),
-                heat=heat_map.get(b.id, _gs.HEAT_SCORE_FLOOR),
-                posterior=posterior_mean(b.alpha, b.beta),
-                heat_weight=_gs.DEFAULT_HEAT_KERNEL_WEIGHT,
-                posterior_weight=(
-                    posterior_weight if posterior_weight > 0.0
-                    else _gs.DEFAULT_POSTERIOR_LOG_WEIGHT
-                ),
-            )
-        elif gamma_temperature is not None:
-            # #1366 leaf record — see the BM25F arm above.
-            _record_lane_fired("gamma_rerank_scored")
-            _fsites.tag_ids("P07", (b.id,))
-            s = gamma_posterior_score(
-                bm25_raw, b.alpha, b.beta, gamma_temperature,
-            )
-        elif zeta_params is not None:
-            _record_lane_fired("zeta_rerank_scored")
-            _fsites.tag_ids("P08", (b.id,))
-            ζα, ζβ, ζscale = zeta_params
-            s = zeta_posterior_score(
-                bm25_raw, ζα, ζβ, ζscale,
-                posterior_mean(b.alpha, b.beta),
-            )
-        else:
-            s = partial_bayesian_score(
-                bm25_raw, b.alpha, b.beta, posterior_weight,
-            )
-        s = _hash_n_boosted(s, b.content, hash_n_literals)
-        s += _entity_persist_penalty(ep, b.id)
-        s += _supersession_penalty(sup, b.id, supersession_factor)
-        if up_penalty_fn is not None:
-            s += up_penalty_fn(
-                up, b.content, utterance_prior_weight,
-            )
-        keyed.append((s, b.id, b))
-    # Higher score = more relevant. Tie-break on id ASC for
-    # determinism (matches the convention in bfs_multihop and L2.5).
-    # #1089 axis 2: when enabled, break a composite-score tie by origin
-    # priority first (curated user_validated over conversational
-    # user_transcript), then id — a pure tie-break, never a primary term.
-    if use_origin_tiebreak:
-        keyed.sort(
-            key=lambda x: (-x[0], -_origin_priority(x[2].origin), x[1])
-        )
-        # #1366 leaf record — see the BM25F arm above.
-        _record_lane_fired(
-            "origin_tiebreak_decided", _origin_tiebreak_decisions(keyed),
-        )
-    else:
-        keyed.sort(key=lambda x: (-x[0], x[1]))
-    return [b for _, _, b in keyed[:l1_limit]]
 
 
 @_memoize_config_discovery
-def retrieve(
+def retrieve(  # noqa: PLR0913 -- public retrieval API; callers pass keyword arguments
     store: MemoryStore,
     query: str,
     token_budget: int | None = None,
@@ -4610,8 +4600,399 @@ def retrieve(
     return out
 
 
+@dataclass(frozen=True)
+class _TierFlagOverrides:
+    entity_index_enabled: bool | None
+    bfs_enabled: bool | None
+    use_bm25f_anchors: bool | None
+    posterior_weight: float | None
+    l1_limit: int | None
+    token_budget: int | None
+    budget_defaulted: bool | None
+    heat_kernel_enabled: bool | None
+    use_type_aware_compression: bool | None
+    use_intentional_clustering: bool | None
+    use_entity_persist_demote: bool
+    use_supersession_demote: bool
+    use_origin_tiebreak: bool
+
+
+@dataclass(frozen=True)
+class _TierRunConfig:
+    enabled: bool
+    bfs_on: bool
+    bm25f_on: bool
+    weight: float
+    l1_limit: int
+    token_budget: int
+    budget_defaulted: bool
+    heat_on: bool
+    gamma_t: float | None
+    zeta_params: tuple[float, float, float] | None
+    gate_reason: str
+    gate_skipped_bfs: bool
+    compress_on: bool
+    cluster_on: bool
+    max_coverage_on: bool
+
+
+def _resolve_tier_run_config(
+    query: str,
+    ov: _TierFlagOverrides,
+) -> _TierRunConfig:
+    enabled = is_entity_index_enabled(ov.entity_index_enabled)
+    bfs_on = is_bfs_enabled(ov.bfs_enabled)
+    bm25f_on = resolve_use_bm25f_anchors(ov.use_bm25f_anchors)
+    if enabled:
+        _fsites.step_ran("L01")
+    if bfs_on:
+        _fsites.step_ran("L04")
+    if bm25f_on:
+        _fsites.step_ran("L02")
+    weight = resolve_posterior_weight(ov.posterior_weight)
+    l1_limit = resolve_l1_limit(ov.l1_limit)
+    token_budget, self_defaulted = resolve_token_budget_with_provenance(
+        ov.token_budget,
+    )
+    budget_defaulted = (
+        self_defaulted if ov.budget_defaulted is None else ov.budget_defaulted
+    )
+    heat_on = is_heat_kernel_enabled(ov.heat_kernel_enabled)
+    gamma_on = resolve_use_gamma_posterior_temperature()
+    if gamma_on:
+        _fsites.step_ran("P07")
+    gamma_t = 1.0 if gamma_on else None
+    zeta_on = resolve_use_zeta_posterior_rerank()
+    if zeta_on:
+        _fsites.step_ran("P08")
+    _assert_gamma_zeta_mutual_exclusion(gamma_on, zeta_on)
+    zeta_params = (
+        (ZETA_ALPHA_DEFAULT, ZETA_BETA_DEFAULT, ZETA_SCALE_DEFAULT)
+        if zeta_on else None
+    )
+    from aelfrice.expansion_gate import should_run_expansion
+
+    gate_decision = should_run_expansion(query)
+    if gate_decision.reason not in (
+        "env-no-gate", "toml-disabled", "env-force-expansion",
+    ):
+        _fsites.step_ran("L11")
+    gate_skipped_bfs = bfs_on and not gate_decision.run_bfs
+    bfs_on = bfs_on and gate_decision.run_bfs
+    compress_on = resolve_use_type_aware_compression(
+        ov.use_type_aware_compression,
+    )
+    cluster_on = resolve_use_intentional_clustering(
+        ov.use_intentional_clustering,
+    )
+    max_coverage_on = is_max_coverage_pack_enabled()
+    if compress_on:
+        _fsites.step_ran("P01")
+    if max_coverage_on:
+        _fsites.step_ran("P03")
+    elif cluster_on:
+        _fsites.step_ran("P02")
+    if ov.use_entity_persist_demote:
+        _fsites.step_ran("P04")
+    if ov.use_supersession_demote:
+        _fsites.step_ran("P05")
+    if ov.use_origin_tiebreak:
+        _fsites.step_ran("P06")
+    warn_placeholder_flags()
+    return _TierRunConfig(
+        enabled=enabled,
+        bfs_on=bfs_on,
+        bm25f_on=bm25f_on,
+        weight=weight,
+        l1_limit=l1_limit,
+        token_budget=token_budget,
+        budget_defaulted=budget_defaulted,
+        heat_on=heat_on,
+        gamma_t=gamma_t,
+        zeta_params=zeta_params,
+        gate_reason=gate_decision.reason,
+        gate_skipped_bfs=gate_skipped_bfs,
+        compress_on=compress_on,
+        cluster_on=cluster_on,
+        max_coverage_on=max_coverage_on,
+    )
+
+
+@dataclass(frozen=True)
+class _LockFilterContext:
+    query: str
+    trigger_prompt: str | None
+    action_payload: Mapping[str, object] | None
+    gate_locks: bool
+    bm25f_cache: BM25IndexCache | None
+    category_config: Mapping[str, object] | None
+    effective_now_ts: int
+
+
+def _partition_or_filter_locks(
+    store: MemoryStore,
+    all_locked: list[Belief],
+    ctx: _LockFilterContext,
+) -> tuple[list[Belief], set[str], list[Belief]]:
+    if not ctx.gate_locks:
+        locked_ids = {b.id for b in all_locked}
+        locked = filter_active_locks(
+            all_locked,
+            query=ctx.query,
+            trigger_prompt=ctx.trigger_prompt,
+            action_payload=ctx.action_payload,
+        )
+        return locked, locked_ids, []
+
+    from aelfrice.gated_locks import (  # noqa: PLC0415
+        KEYWORD_SMALL_STORE_FLOOR,
+        partition_locks,
+    )
+
+    _override = current_prompt_override()
+    effective_prompt: str = (
+        ctx.trigger_prompt
+        if ctx.trigger_prompt is not None
+        else (_override if _override is not None else ctx.query)
+    )
+    gate_cache = ctx.bm25f_cache
+    if (
+        gate_cache is None
+        and ctx.query.strip()
+        and effective_prompt.strip()
+        and store.count_active_beliefs() >= KEYWORD_SMALL_STORE_FLOOR
+    ):
+        gate_cache = bm25f_cache_for_lane(store, now_ts=ctx.effective_now_ts)
+    part = partition_locks(
+        store,
+        all_locked,
+        effective_prompt=effective_prompt,
+        query_nonempty=bool(ctx.query.strip()),
+        action_payload=ctx.action_payload,
+        gate_locks=True,
+        bm25f_cache=gate_cache,
+        category_config=ctx.category_config,
+    )
+    return part.pinned, part.excluded_ids, part.unpinned_user_locks
+
+
+@dataclass
+class _TierPackState:
+    out: list[Belief]
+    used: int
+    budget_cap: int
+    cost_fn: Callable[[Belief], int]
+    seen_ids: set[str]
+    effective_exclude: frozenset[str]
+    excluded_seen: set[str]
+
+
+def _pack_l1_tier(
+    store: MemoryStore,
+    query: str,
+    l1: list[Belief],
+    state: _TierPackState,
+    *,
+    cluster_on: bool,
+    max_coverage_on: bool,
+    bm25f_cache: BM25IndexCache | None,
+) -> tuple[list[Belief], list[str]]:
+    l1_ids_list: list[str] = []
+    l1_packed: list[Belief] = []
+    if max_coverage_on and l1:
+        l1_remaining_budget = max(0, state.budget_cap - state.used)
+        cov_map, cov_weights = _coverage_inputs(query, l1, bm25f_cache)
+        l1_packed = pack_max_coverage(
+            l1,
+            token_budget=l1_remaining_budget,
+            coverage=cov_map,
+            term_weights=cov_weights,
+            cost_fn=state.cost_fn,
+        )
+        _record_lane_fired("max_coverage_packed", len(l1_packed))
+        _fsites.tag("P03", l1_packed)
+        for b in l1_packed:
+            state.out.append(b)
+            state.used += state.cost_fn(b)
+            l1_ids_list.append(b.id)
+    elif cluster_on and l1:
+        cluster_scores: dict[str, float] = {
+            b.id: float(len(l1) - i) for i, b in enumerate(l1)
+        }
+        l1_edges = store.edges_for_beliefs([b.id for b in l1])
+        clusters = cluster_candidates(
+            l1, cluster_scores, edges=l1_edges,
+            edge_weight_floor=DEFAULT_CLUSTER_EDGE_FLOOR,
+        )
+        l1_by_id: dict[str, Belief] = {b.id: b for b in l1}
+        l1_remaining_budget = max(0, state.budget_cap - state.used)
+        l1_packed = pack_with_clusters(
+            clusters, l1_by_id,
+            token_budget=l1_remaining_budget,
+            cluster_diversity_target=DEFAULT_CLUSTER_DIVERSITY_TARGET,
+            cost_fn=state.cost_fn,
+        )
+        _record_lane_fired("cluster_packed", len(l1_packed))
+        _fsites.tag("P02", l1_packed)
+        for b in l1_packed:
+            state.out.append(b)
+            state.used += state.cost_fn(b)
+            l1_ids_list.append(b.id)
+    else:
+        for b in l1:
+            cost: int = state.cost_fn(b)
+            if state.used + cost > state.budget_cap:
+                break
+            state.out.append(b)
+            l1_packed.append(b)
+            state.used += cost
+            l1_ids_list.append(b.id)
+    state.seen_ids.update(l1_ids_list)
+    return l1_packed, l1_ids_list
+
+
+def _pack_hrr_tier(
+    store: MemoryStore,
+    query: str,
+    l1_packed: list[Belief],
+    state: _TierPackState,
+    *,
+    hrr_expand_enabled: bool | None,
+    hrr_struct_index_cache: HRRStructIndexCache | None,
+) -> tuple[list[Belief], list[str]]:
+    hrr_expand_ids_list: list[str] = []
+    hrr_expanded: list[Belief] = []
+    _hrr_expand_on = is_hrr_expand_enabled(hrr_expand_enabled)
+    if _hrr_expand_on:
+        _fsites.step_ran("L06")
+    if not (
+        _hrr_expand_on
+        and query.strip()
+        and hrr_struct_index_cache is not None
+        and l1_packed
+    ):
+        return hrr_expanded, hrr_expand_ids_list
+
+    from aelfrice.hrr_expand import expand_seeds
+
+    for b in expand_seeds(
+        store,
+        hrr_struct_index_cache.get(),
+        [b.id for b in l1_packed],
+        exclude_ids=state.effective_exclude,
+        excluded_out=state.excluded_seen,
+    ):
+        if b.id in state.seen_ids:
+            continue
+        cost = state.cost_fn(b)
+        if state.used + cost > state.budget_cap:
+            break
+        state.out.append(b)
+        hrr_expanded.append(b)
+        hrr_expand_ids_list.append(b.id)
+        _fsites.tag("L06", (b,))
+        state.seen_ids.add(b.id)
+        state.used += cost
+    return hrr_expanded, hrr_expand_ids_list
+
+
+def _pack_temporal_spine_tier(
+    store: MemoryStore,
+    query: str,
+    l1_packed: list[Belief],
+    state: _TierPackState,
+    *,
+    temporal_spine_enabled: bool | None,
+    temporal_spine_depth: int | None,
+    temporal_spine_node_budget: int | None,
+) -> tuple[list[str], int]:
+    temporal_spine_ids_list: list[str] = []
+    n_spine_candidates = 0
+    _spine_on = is_temporal_spine_enabled(temporal_spine_enabled)
+    if _spine_on:
+        _fsites.step_ran("L08")
+    if not (
+        _spine_on
+        and query.strip()
+        and l1_packed
+        and store.has_edge_type(EDGE_TEMPORAL_NEXT)
+    ):
+        return temporal_spine_ids_list, n_spine_candidates
+
+    from aelfrice.temporal_spine import (
+        DEFAULT_SPINE_DEPTH,
+        DEFAULT_SPINE_SEED_COUNT,
+        spine_neighbors,
+    )
+
+    spine_hits = spine_neighbors(
+        store,
+        [b.id for b in l1_packed[:DEFAULT_SPINE_SEED_COUNT]],
+        depth=(
+            temporal_spine_depth if temporal_spine_depth is not None
+            else DEFAULT_SPINE_DEPTH
+        ),
+        node_budget=resolve_temporal_spine_budget(temporal_spine_node_budget),
+        exclude_ids=state.effective_exclude,
+        excluded_out=state.excluded_seen,
+    )
+    n_spine_candidates = len(spine_hits)
+    for b in spine_hits:
+        if b.id in state.seen_ids:
+            continue
+        cost = state.cost_fn(b)
+        if state.used + cost > state.budget_cap:
+            break
+        state.out.append(b)
+        temporal_spine_ids_list.append(b.id)
+        _fsites.tag("L08", (b,))
+        state.seen_ids.add(b.id)
+        state.used += cost
+    return temporal_spine_ids_list, n_spine_candidates
+
+
+def _pack_bfs_tier(
+    store: MemoryStore,
+    query: str,
+    seeds: list[Belief],
+    state: _TierPackState,
+    *,
+    bfs_on: bool,
+    bfs_meta_on: bool,
+    bfs_params: tuple[int, int, int, float],
+) -> list[list[str]]:
+    bfs_chains: list[list[str]] = []
+    if not (bfs_on and query.strip() and seeds):
+        return bfs_chains
+    max_depth, nodes_per_hop, total_budget, min_path_score = bfs_params
+    hops = expand_bfs(
+        seeds,
+        store,
+        max_depth=max_depth,
+        nodes_per_hop=nodes_per_hop,
+        total_budget=total_budget,
+        min_path_score=min_path_score,
+        exclude_ids=state.effective_exclude,
+        excluded_out=state.excluded_seen,
+    )
+    for hop in hops:
+        if hop.belief.id in state.seen_ids:
+            continue
+        cost = state.cost_fn(hop.belief)
+        if state.used + cost > state.budget_cap:
+            break
+        state.out.append(hop.belief)
+        bfs_chains.append(list(hop.path))
+        _fsites.tag("L04", (hop.belief,))
+        if bfs_meta_on:
+            _fsites.tag("L18", (hop.belief,))
+        state.seen_ids.add(hop.belief.id)
+        state.used += cost
+    return bfs_chains
+
+
 @_memoize_config_discovery
-def retrieve_with_tiers(
+def retrieve_with_tiers(  # noqa: PLR0913 -- public retrieval API; callers pass keyword arguments
     store: MemoryStore,
     query: str,
     token_budget: int | None = None,
@@ -4699,85 +5080,24 @@ def retrieve_with_tiers(
     # pinned outer call performs no wall-clock read anywhere in the
     # tiered path (γ resolver, expansion gate, L1 meta-resolvers).
     effective_now_ts = now_ts if now_ts is not None else int(time.time())
-    enabled = is_entity_index_enabled(entity_index_enabled)
-    bfs_on = is_bfs_enabled(bfs_enabled)
-    bm25f_on = resolve_use_bm25f_anchors(use_bm25f_anchors)
-    # Stage 0 step ran lines (K01 only; `run.writes` drops them in any
-    # other process). Each is written where the step's own switch has
-    # been read as on.
-    if enabled:
-        _fsites.step_ran("L01")
-    if bfs_on:
-        _fsites.step_ran("L04")
-    if bm25f_on:
-        _fsites.step_ran("L02")
-    weight = resolve_posterior_weight(posterior_weight)
-    # #1045 wide-retrieval knobs — same resolution as `retrieve()`.
-    l1_limit = resolve_l1_limit(l1_limit)
-    token_budget, _self_defaulted = resolve_token_budget_with_provenance(
-        token_budget,
+    rc = _resolve_tier_run_config(
+        query,
+        _TierFlagOverrides(
+            entity_index_enabled=entity_index_enabled,
+            bfs_enabled=bfs_enabled,
+            use_bm25f_anchors=use_bm25f_anchors,
+            posterior_weight=posterior_weight,
+            l1_limit=l1_limit,
+            token_budget=token_budget,
+            budget_defaulted=budget_defaulted,
+            heat_kernel_enabled=heat_kernel_enabled,
+            use_type_aware_compression=use_type_aware_compression,
+            use_intentional_clustering=use_intentional_clustering,
+            use_entity_persist_demote=use_entity_persist_demote,
+            use_supersession_demote=use_supersession_demote,
+            use_origin_tiebreak=use_origin_tiebreak,
+        ),
     )
-    # `retrieve()` resolves the budget before delegating, so by the time
-    # the sentinel arrives here it is always a concrete int and the
-    # provenance computed above is always False. It passes the fact down
-    # explicitly instead; None means "nobody told me, work it out".
-    if budget_defaulted is None:
-        budget_defaulted = _self_defaulted
-    heat_on = is_heat_kernel_enabled(heat_kernel_enabled)
-    # #796 γ rerank — same resolution as `retrieve()`.
-    gamma_on = resolve_use_gamma_posterior_temperature()
-    if gamma_on:
-        _fsites.step_ran("P07")
-    # `T` was meant to be learned from the relevance signal (#758), which
-    # #1655 removed; it has always been the cold-start 1.0.
-    gamma_t = 1.0 if gamma_on else None
-    # #817 ζ rerank — same resolution as `retrieve()`.
-    zeta_on = resolve_use_zeta_posterior_rerank()
-    if zeta_on:
-        _fsites.step_ran("P08")
-    _assert_gamma_zeta_mutual_exclusion(gamma_on, zeta_on)
-    zeta_params = (
-        (ZETA_ALPHA_DEFAULT, ZETA_BETA_DEFAULT, ZETA_SCALE_DEFAULT)
-        if zeta_on else None
-    )
-    # #741 adaptive expansion-gate. Same shape as retrieve(): short-
-    # circuit BFS on broad prompts; L0 / L1 / L2.5-entity unaffected.
-    from aelfrice.expansion_gate import should_run_expansion
-    gate_decision = should_run_expansion(query)
-    if gate_decision.reason not in (
-        "env-no-gate", "toml-disabled", "env-force-expansion",
-    ):
-        _fsites.step_ran("L11")
-    gate_skipped_bfs = bfs_on and not gate_decision.run_bfs
-    bfs_on = bfs_on and gate_decision.run_bfs
-    compress_on = resolve_use_type_aware_compression(
-        use_type_aware_compression,
-    )
-    cluster_on = resolve_use_intentional_clustering(
-        use_intentional_clustering,
-    )
-    # #1176 proposal 2. Resolved next to `cluster_on` because it is the
-    # alternative answer to the same question, and takes precedence.
-    max_coverage_on = is_max_coverage_pack_enabled()
-    if compress_on:
-        _fsites.step_ran("P01")
-    if max_coverage_on:
-        _fsites.step_ran("P03")
-    elif cluster_on:
-        _fsites.step_ran("P02")
-    if use_entity_persist_demote:
-        _fsites.step_ran("P04")
-    if use_supersession_demote:
-        _fsites.step_ran("P05")
-    if use_origin_tiebreak:
-        _fsites.step_ran("P06")
-    # #878: compose-reconciliation. The cluster pack reads the same
-    # _cost closure the non-cluster L1 path uses; both arms account
-    # in the same currency (raw token estimate or compressed
-    # rendered_tokens depending on compress_on). The v2.0.0 mutex
-    # (clustering + compression → ValueError) is dropped now that the
-    # currencies match.
-    warn_placeholder_flags()
 
     def _cost(b: Belief) -> int:
         """Per-belief pack cost. Compressed render when flag ON,
@@ -4803,33 +5123,11 @@ def retrieve_with_tiers(
         """
         if belief_cost_fn is not None:
             return belief_cost_fn(b)
-        if not compress_on:
+        if not rc.compress_on:
             return _belief_tokens(b)
         cb = compress_for_retrieval(
             b, locked=(b.lock_level == LOCK_USER),
         )
-        # #1366 leaf record: one per `_cost` call whose render came back
-        # shortened — NOT one per belief. `_cost` is the shared `cost_fn`
-        # and is unmemoised, so a single belief is costed several times
-        # per call: once inside the packer, again in the `used += _cost(b)`
-        # accumulate loop, and once more for each candidate the budget
-        # loop rejects. Measured on 6 snapshot-class beliefs: 12 in the
-        # cluster arm, 29 in max_coverage. The magnitude is therefore
-        # arm-dependent and is NOT comparable with the adjacent
-        # `cluster_packed` / `max_coverage_packed` fields, which are exact
-        # belief counts. Only the `> 0` predicate is consumed (the probe's
-        # `observed=` lambda), and that is true iff at least one belief was
-        # shortened, which is the property this field exists to report.
-        # `STRATEGY_VERBATIM` returns `rendered_tokens =
-        # _estimate_tokens(content)` (compression.py:143-149), which is the
-        # uncompressed content cost — so counting it would report a fire for
-        # a call that shortened nothing, and the rate would restate "the flag
-        # is on" the way the three `tracks_flag` lanes do. (#1526 note: on
-        # that arm this branch returns the content cost plus the wrapper
-        # cost, which is `_belief_tokens` give or take the extra round-up
-        # named above. It is no longer identical to it, but it is still the
-        # same render, which is what "changed no cost" means here.) Held to the same standard as
-        # `entity_persist_demoted`: record only when the work landed.
         if cb.strategy != STRATEGY_VERBATIM:
             _record_lane_fired("compression_renders")
             _fsites.block_step("P01")
@@ -4842,48 +5140,19 @@ def retrieve_with_tiers(
     )
     # Keep ALL locks (including non-firing triggered locks) in `locked_ids`
     # so L2.5/L1/BFS never surface a triggered lock when its trigger missed.
-    unpinned_user_locks: list[Belief] = []
-    if gate_locks:
-        from aelfrice.gated_locks import (  # noqa: PLC0415
-            KEYWORD_SMALL_STORE_FLOOR,
-            partition_locks,
-        )
-
-        _override = current_prompt_override()
-        effective_prompt: str = (
-            trigger_prompt
-            if trigger_prompt is not None
-            else (_override if _override is not None else query)
-        )
-        gate_cache = bm25f_cache
-        if (
-            gate_cache is None
-            and query.strip()
-            and effective_prompt.strip()
-            and store.count_active_beliefs() >= KEYWORD_SMALL_STORE_FLOOR
-        ):
-            gate_cache = bm25f_cache_for_lane(store, now_ts=effective_now_ts)
-        part = partition_locks(
-            store,
-            all_locked,
-            effective_prompt=effective_prompt,
-            query_nonempty=bool(query.strip()),
-            action_payload=action_payload,
-            gate_locks=True,
-            bm25f_cache=gate_cache,
-            category_config=category_config,
-        )
-        locked = part.pinned
-        locked_ids = part.excluded_ids
-        unpinned_user_locks = part.unpinned_user_locks
-    else:
-        locked_ids = {b.id for b in all_locked}
-        locked = filter_active_locks(
-            all_locked,
+    locked, locked_ids, unpinned_user_locks = _partition_or_filter_locks(
+        store,
+        all_locked,
+        _LockFilterContext(
             query=query,
             trigger_prompt=trigger_prompt,
             action_payload=action_payload,
-        )
+            gate_locks=gate_locks,
+            bm25f_cache=bm25f_cache,
+            category_config=category_config,
+            effective_now_ts=effective_now_ts,
+        ),
+    )
     locked_ids_list: list[str] = [b.id for b in locked]
 
     effective_exclude: frozenset[str] = (
@@ -4891,26 +5160,11 @@ def retrieve_with_tiers(
     )
     excluded_seen: set[str] = set()
 
-    # #1271: the legacy downgrade is for "nobody asked", not "the number
-    # happens to be the default". Keying on the value silently turned an
-    # explicit `token_budget=2400` into 2000 while 2399 and 2401 both
-    # survived (2400 was the default when #1271 was written; #1526 moved it) — discontinuous at precisely the default, and it
-    # invalidated a measurement on #1269 before it was found.
     effective_budget = (
-        token_budget
-        if (enabled or not budget_defaulted)
+        rc.token_budget
+        if (rc.enabled or not rc.budget_defaulted)
         else LEGACY_TOKEN_BUDGET
     )
-    # #1016-B parity with retrieve(): when manifest_reference_locks is on
-    # (the hook injection paths), reference-tier locks cost only their
-    # one-line manifest entry, freeing relevance budget. Frozen locks (the
-    # default) still cost full content, so this is byte-identical unless a
-    # lock is demoted to the reference tier.
-    # `belief_cost_fn` covers the locks too: a lane that renders its own
-    # line shape renders locks in that shape as well, so charging them the
-    # `<belief …>` shape reserves budget against bytes it never emits.
-    # #1944: user locks are charged up to their share of the budget, so a
-    # large user store leaves the hits more than the relevance floor.
     locked_used: int = l0_charge(
         locked,
         lambda b: (
@@ -4922,9 +5176,6 @@ def retrieve_with_tiers(
         ),
         effective_budget,
     )
-    # #379 locks are uncapped + never trimmed; reserve a relevance floor so
-    # they can't starve L2.5/L1 to zero. No-op (byte-identical) unless locks
-    # leave less than the floor — see RELEVANCE_BUDGET_FLOOR_FRACTION.
     relevance_budget: int = max(
         int(effective_budget * RELEVANCE_BUDGET_FLOOR_FRACTION),
         effective_budget - locked_used,
@@ -4932,7 +5183,7 @@ def retrieve_with_tiers(
     l25_room: int = max(0, relevance_budget)
     effective_l25_subbudget: int = min(l25_token_subbudget, l25_room)
 
-    if enabled and query.strip():
+    if rc.enabled and query.strip():
         l25 = _l25_hits(
             store,
             query,
@@ -4954,17 +5205,15 @@ def retrieve_with_tiers(
     _fsites.tag("L01", l25)
 
     l1: list[Belief] = []
-    # #1162. False when the L1 lane did not run at all, which is also
-    # the honest answer: no L1 pass, no heat propagation.
     heat_used = False
     if query.strip():
         raw_l1: list[Belief] = _l1_hits(
             store, query,
-            l1_limit=l1_limit, posterior_weight=weight,
-            use_bm25f_anchors=bm25f_on, bm25f_cache=bm25f_cache,
-            eigenbasis_cache=eigenbasis_cache, heat_kernel_on=heat_on,
-            gamma_temperature=gamma_t,
-            zeta_params=zeta_params,
+            l1_limit=rc.l1_limit, posterior_weight=rc.weight,
+            use_bm25f_anchors=rc.bm25f_on, bm25f_cache=bm25f_cache,
+            eigenbasis_cache=eigenbasis_cache, heat_kernel_on=rc.heat_on,
+            gamma_temperature=rc.gamma_t,
+            zeta_params=rc.zeta_params,
             use_entity_persist_demote=use_entity_persist_demote,
             use_origin_tiebreak=use_origin_tiebreak,
             use_supersession_demote=use_supersession_demote,
@@ -4985,226 +5234,73 @@ def retrieve_with_tiers(
         ]
         heat_used = _LAST_HEAT_USED
 
-    used: int = locked_used + sum(_cost(b) for b in l25)
-    out: list[Belief] = list(locked) + list(l25)
-    l1_ids_list: list[str] = []
-    l1_packed: list[Belief] = []
-    if max_coverage_on and l1:
-        # #1176 proposal 2. Budgeted maximum coverage over query terms,
-        # ahead of the cluster branch because the two are alternative
-        # answers to the same question and running both would pack twice.
-        l1_remaining_budget = max(0, locked_used + relevance_budget - used)
-        cov_map, cov_weights = _coverage_inputs(query, l1, bm25f_cache)
-        l1_packed = pack_max_coverage(
-            l1,
-            token_budget=l1_remaining_budget,
-            coverage=cov_map,
-            term_weights=cov_weights,
-            cost_fn=_cost,
-        )
-        # #1366 leaf record: what this selector actually packed. Reaching
-        # the branch is not firing — a zero budget reaches it and packs
-        # nothing.
-        _record_lane_fired("max_coverage_packed", len(l1_packed))
-        _fsites.tag("P03", l1_packed)
-        for b in l1_packed:
-            out.append(b)
-            used += _cost(b)
-            l1_ids_list.append(b.id)
-    elif cluster_on and l1:
-        # Diversity-aware fill over the candidate-induced edge subgraph
-        # (#436). Rank-position-as-score: l1 is already sorted descending
-        # by the rerank, so position is a monotone proxy for score and
-        # only the ordering matters to cluster_candidates / Stage 1.
-        cluster_scores: dict[str, float] = {
-            b.id: float(len(l1) - i) for i, b in enumerate(l1)
-        }
-        l1_edges = store.edges_for_beliefs([b.id for b in l1])
-        clusters = cluster_candidates(
-            l1, cluster_scores, edges=l1_edges,
-            edge_weight_floor=DEFAULT_CLUSTER_EDGE_FLOOR,
-        )
-        l1_by_id: dict[str, Belief] = {b.id: b for b in l1}
-        l1_remaining_budget = max(0, locked_used + relevance_budget - used)
-        l1_packed = pack_with_clusters(
-            clusters, l1_by_id,
-            token_budget=l1_remaining_budget,
-            cluster_diversity_target=DEFAULT_CLUSTER_DIVERSITY_TARGET,
-            cost_fn=_cost,
-        )
-        # #1366 leaf record — see the max-coverage arm above.
-        _record_lane_fired("cluster_packed", len(l1_packed))
-        _fsites.tag("P02", l1_packed)
-        for b in l1_packed:
-            out.append(b)
-            used += _cost(b)
-            l1_ids_list.append(b.id)
-    else:
-        for b in l1:
-            cost: int = _cost(b)
-            if used + cost > locked_used + relevance_budget:
-                break
-            out.append(b)
-            l1_packed.append(b)
-            used += cost
-            l1_ids_list.append(b.id)
-
-    # #981 HRR vocabulary-bridge expansion lane (additive, default-OFF).
-    # Probes the shared struct index for single-hop semantic neighbours of
-    # the FTS5 seeds (the packed L1 hits) and merges them into the candidate
-    # set before BFS. On a miss — flag off (the default), no index cache, no
-    # seeds, or an empty index — it is a no-op and the output is byte-
-    # identical to the pre-#981 path. The lane is deterministic (numpy FFT /
-    # matvec over the seeded struct index; no random / betavariate).
-    if bm25f_on and l1_packed:
+    pack_state = _TierPackState(
+        out=list(locked) + list(l25),
+        used=locked_used + sum(_cost(b) for b in l25),
+        budget_cap=locked_used + relevance_budget,
+        cost_fn=_cost,
+        seen_ids=locked_ids | l25_ids,
+        effective_exclude=effective_exclude,
+        excluded_seen=excluded_seen,
+    )
+    l1_packed, l1_ids_list = _pack_l1_tier(
+        store,
+        query,
+        l1,
+        pack_state,
+        cluster_on=rc.cluster_on,
+        max_coverage_on=rc.max_coverage_on,
+        bm25f_cache=bm25f_cache,
+    )
+    if rc.bm25f_on and l1_packed:
         _fsites.tag("L02", l1_packed)
         for _meta_row in _l1_meta_steps:
             _fsites.tag(_meta_row, l1_packed)
-    hrr_expand_ids_list: list[str] = []
-    hrr_expanded: list[Belief] = []
-    _hrr_expand_on = is_hrr_expand_enabled(hrr_expand_enabled)
-    if _hrr_expand_on:
-        _fsites.step_ran("L06")
-    if (
-        _hrr_expand_on
-        and query.strip()
-        and hrr_struct_index_cache is not None
-        and l1_packed
-    ):
-        from aelfrice.hrr_expand import expand_seeds
-
-        seen_pre: set[str] = locked_ids | l25_ids | set(l1_ids_list)
-        for b in expand_seeds(
-            store,
-            hrr_struct_index_cache.get(),
-            [b.id for b in l1_packed],
-            exclude_ids=effective_exclude,
-            excluded_out=excluded_seen,
-        ):
-            if b.id in seen_pre:
-                continue
-            cost = _cost(b)
-            if used + cost > locked_used + relevance_budget:
-                break
-            out.append(b)
-            hrr_expanded.append(b)
-            hrr_expand_ids_list.append(b.id)
-            _fsites.tag("L06", (b,))
-            seen_pre.add(b.id)
-            used += cost
-
-    # #1064 temporal-spine lane (additive, default-ON since #1107 Phase 2).
-    # Traverses TEMPORAL_NEXT chains from the top-5 packed L1 seeds, both
-    # directions, depth 1 by default, and appends the neighbours after
-    # the L1 candidates — never displacing them pre-packing. No-op
-    # guard: a store with zero TEMPORAL_NEXT edges skips the traversal
-    # entirely (LIMIT-1 existence probe), so spineless stores get byte-
-    # identical output at ~zero cost. Spine hits deliberately do NOT
-    # seed the BFS expansion below: the #1064 confirmatory evidence
-    # measured the lane as a depth-1 append-after-L1 source with BFS
-    # untouched, and feeding BFS is unmeasured surface (#977 keeps
-    # generic BFS off anyway).
-    temporal_spine_ids_list: list[str] = []
-    n_spine_candidates = 0
-    _spine_on = is_temporal_spine_enabled(temporal_spine_enabled)
-    if _spine_on:
-        _fsites.step_ran("L08")
-    if (
-        _spine_on
-        and query.strip()
-        and l1_packed
-        and store.has_edge_type(EDGE_TEMPORAL_NEXT)
-    ):
-        from aelfrice.temporal_spine import (
-            DEFAULT_SPINE_DEPTH,
-            DEFAULT_SPINE_SEED_COUNT,
-            spine_neighbors,
-        )
-
-        spine_hits = spine_neighbors(
-            store,
-            [b.id for b in l1_packed[:DEFAULT_SPINE_SEED_COUNT]],
-            depth=(
-                temporal_spine_depth if temporal_spine_depth is not None
-                else DEFAULT_SPINE_DEPTH
-            ),
-            node_budget=resolve_temporal_spine_budget(
-                temporal_spine_node_budget,
-            ),
-            exclude_ids=effective_exclude,
-            excluded_out=excluded_seen,
-        )
-        n_spine_candidates = len(spine_hits)
-        seen_spine: set[str] = (
-            locked_ids | l25_ids | set(l1_ids_list)
-            | set(hrr_expand_ids_list)
-        )
-        for b in spine_hits:
-            if b.id in seen_spine:
-                continue
-            cost = _cost(b)
-            if used + cost > locked_used + relevance_budget:
-                break
-            out.append(b)
-            temporal_spine_ids_list.append(b.id)
-            _fsites.tag("L08", (b,))
-            seen_spine.add(b.id)
-            used += cost
-
-    bfs_chains: list[list[str]] = []
-    if bfs_on and query.strip():
-        seeds: list[Belief] = (
-            list(locked) + list(l25) + list(l1_packed) + list(hrr_expanded)
-        )
-        if seeds:
-            hops = expand_bfs(
-                seeds,
-                store,
-                max_depth=bfs_max_depth,
-                nodes_per_hop=bfs_nodes_per_hop,
-                total_budget=bfs_total_budget_nodes,
-                min_path_score=bfs_min_path_score,
-                exclude_ids=effective_exclude,
-                excluded_out=excluded_seen,
-            )
-            seen_ids: set[str] = (
-                locked_ids | l25_ids | set(l1_ids_list)
-                | set(hrr_expand_ids_list)
-                | set(temporal_spine_ids_list)
-            )
-            for hop in hops:
-                if hop.belief.id in seen_ids:
-                    continue
-                cost = _cost(hop.belief)
-                if used + cost > locked_used + relevance_budget:
-                    break
-                out.append(hop.belief)
-                bfs_chains.append(list(hop.path))
-                _fsites.tag("L04", (hop.belief,))
-                if bfs_meta_on:
-                    _fsites.tag("L18", (hop.belief,))
-                seen_ids.add(hop.belief.id)
-                used += cost
+    hrr_expanded, hrr_expand_ids_list = _pack_hrr_tier(
+        store,
+        query,
+        l1_packed,
+        pack_state,
+        hrr_expand_enabled=hrr_expand_enabled,
+        hrr_struct_index_cache=hrr_struct_index_cache,
+    )
+    temporal_spine_ids_list, n_spine_candidates = _pack_temporal_spine_tier(
+        store,
+        query,
+        l1_packed,
+        pack_state,
+        temporal_spine_enabled=temporal_spine_enabled,
+        temporal_spine_depth=temporal_spine_depth,
+        temporal_spine_node_budget=temporal_spine_node_budget,
+    )
+    bfs_chains = _pack_bfs_tier(
+        store,
+        query,
+        list(locked) + list(l25) + list(l1_packed) + list(hrr_expanded),
+        pack_state,
+        bfs_on=rc.bfs_on,
+        bfs_meta_on=bfs_meta_on,
+        bfs_params=(
+            bfs_max_depth,
+            bfs_nodes_per_hop,
+            bfs_total_budget_nodes,
+            bfs_min_path_score,
+        ),
+    )
     _LAST_TELEMETRY = LaneTelemetry(
         locked=len(locked_ids_list),
         l25=len(l25_ids_list),
         l1=len(l1_ids_list),
         bfs=len(bfs_chains),
-        bm25f_used=bm25f_on,
-        posterior_weight=weight,
-        expansion_gate_reason=gate_decision.reason,
-        expansion_gate_skipped_bfs=gate_skipped_bfs,
+        bm25f_used=rc.bm25f_on,
+        posterior_weight=rc.weight,
+        expansion_gate_reason=rc.gate_reason,
+        expansion_gate_skipped_bfs=rc.gate_skipped_bfs,
         l1_candidates=len(l1),
         hrr_expand=len(hrr_expand_ids_list),
         temporal_spine=len(temporal_spine_ids_list),
         temporal_spine_candidates=n_spine_candidates,
         heat_used=heat_used,
-        # #1366. Read straight off the leaf counters — nothing here is
-        # recomputed from a flag or a tier count, so a lane that stops
-        # being reachable stops reporting. `hrr_structural_hit` is
-        # deliberately absent: the structural lane returns from
-        # `retrieve_v2` before this function runs, so its honest value
-        # here is the field default, False.
         compression_renders=_lane_fired("compression_renders"),
         cluster_packed=_lane_fired("cluster_packed"),
         max_coverage_packed=_lane_fired("max_coverage_packed"),
@@ -5216,11 +5312,11 @@ def retrieve_with_tiers(
         fan_effect_hits_consumed=_lane_fired("fan_effect_hits_consumed"),
         seen_beliefs_excluded=len(excluded_seen),
     )
-    return out, locked_ids_list, l25_ids_list, l1_ids_list, bfs_chains
+    return pack_state.out, locked_ids_list, l25_ids_list, l1_ids_list, bfs_chains
 
 
 @_memoize_config_discovery
-def retrieve_v2(
+def retrieve_v2(  # noqa: PLR0913 -- public retrieval API; callers pass keyword arguments
     store: MemoryStore,
     query: str,
     budget: int | None = None,
@@ -5388,18 +5484,22 @@ def retrieve_v2(
         _reset_lane_firings()
         struct_excluded: set[str] = set()
         struct_result = _route_structural_query(
-            store, query, hrr_struct_index_cache,
-            top_k=l1_limit,
-            include_locked=include_locked,
-            budget=budget,
-            manifest_reference_locks=manifest_reference_locks,
-            user_locks=user_locks,
-            trigger_prompt=trigger_prompt,
-            action_payload=action_payload,
-            exclude_ids=exclude_ids,
-            excluded_out=struct_excluded,
-            gate_locks=gate_locks,
-            category_config=category_config,
+            store,
+            query,
+            hrr_struct_index_cache,
+            _StructuralRouteOptions(
+                top_k=l1_limit,
+                include_locked=include_locked,
+                budget=budget,
+                manifest_reference_locks=manifest_reference_locks,
+                user_locks=user_locks,
+                trigger_prompt=trigger_prompt,
+                action_payload=action_payload,
+                exclude_ids=exclude_ids,
+                excluded_out=struct_excluded,
+                gate_locks=gate_locks,
+                category_config=category_config,
+            ),
         )
         if struct_result is not None:
             # #1366: the structural lane took the whole call, so

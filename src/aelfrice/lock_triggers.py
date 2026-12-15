@@ -280,6 +280,29 @@ def _extract_action_fields(
     return tool_name, command, paths
 
 
+def _command_matches_action_pattern(
+    command: str, cmd_lower: str, pat: str, pat_lower: str,
+) -> bool:
+    if not command:
+        return False
+    if _has_glob(pat):
+        return fnmatch.fnmatchcase(cmd_lower, pat_lower)
+    kw_pat = _compile_keywords((pat,))
+    return kw_pat is not None and kw_pat.search(command) is not None
+
+
+def _paths_match_action_pattern(
+    paths: list[str], pat: str, pat_lower: str,
+) -> bool:
+    check_basename = "/" not in pat and "\\" not in pat
+    for p in paths:
+        if fnmatch.fnmatchcase(p.lower(), pat_lower):
+            return True
+        if check_basename and fnmatch.fnmatchcase(Path(p).name.lower(), pat_lower):
+            return True
+    return False
+
+
 def action_matches(trigger: LockTrigger, payload: Mapping[str, object]) -> bool:
     """True when a PreToolUse ``payload`` matches any action trigger pattern."""
     if not trigger.actions:
@@ -291,25 +314,13 @@ def action_matches(trigger: LockTrigger, payload: Mapping[str, object]) -> bool:
     cmd_lower = command.lower()
     for pat in trigger.actions:
         pat_lower = pat.lower()
-        if pat_lower in _ANY_ACTION_TOKENS:
+        if (
+            pat_lower in _ANY_ACTION_TOKENS
+            or fnmatch.fnmatchcase(tool_lower, pat_lower)
+            or _command_matches_action_pattern(command, cmd_lower, pat, pat_lower)
+            or _paths_match_action_pattern(paths, pat, pat_lower)
+        ):
             return True
-        if fnmatch.fnmatchcase(tool_lower, pat_lower):
-            return True
-        if command:
-            if _has_glob(pat):
-                if fnmatch.fnmatchcase(cmd_lower, pat_lower):
-                    return True
-            else:
-                kw_pat = _compile_keywords((pat,))
-                if kw_pat is not None and kw_pat.search(command):
-                    return True
-        for p in paths:
-            p_lower = p.lower()
-            if fnmatch.fnmatchcase(p_lower, pat_lower):
-                return True
-            if "/" not in pat and "\\" not in pat:
-                if fnmatch.fnmatchcase(Path(p).name.lower(), pat_lower):
-                    return True
     return False
 
 

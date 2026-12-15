@@ -1396,13 +1396,14 @@ class GroupRenderer:
 
     # -- delivered sources --------------------------------------------------
 
-    def delivered_source(self, row: str) -> Source:
+    _DELIVERED_TABLE_SPECS: Final[dict[str, tuple[str, str, str]]] = {
+        "L09": ("exploration_events", "created_at", ""),
+        "F03": ("deferred_feedback_queue", "applied_at", "applied_at IS NOT NULL"),
+        "W03": ("belief_support_evidence", "created_at", ""),
+    }
+
+    def _delivered_jsonl_source(self, row: str) -> Source | None:
         d = self.data
-        rule = _audit_delivery_rule(row)
-        if rule is not None:
-            return d.audit_source(rule, off=self.audit_off)
-        if row == "H04":
-            return self.turn_log_source()
         if row == "H07":
             # hook_search_tool's writer: beside the store, in `telemetry/`.
             return d.jsonl_source(
@@ -1411,24 +1412,6 @@ class GroupRenderer:
                 key="timestamp",
                 fields={"injected_l0": int, "injected_l1": int},
             )
-        if row == "L09":
-            return d.table_source("exploration_events", "created_at")
-        if row == "P15":
-            from aelfrice.cadence import CADENCE_SHADOW_DIRNAME
-
-            return d.folder_source(d.folder / CADENCE_SHADOW_DIRNAME)
-        if row == "P18":
-            from aelfrice.promotion import SOURCE_PROMOTE_EVIDENCE
-
-            return d.table_source("feedback_history", "created_at", "source = ?",
-                                  (SOURCE_PROMOTE_EVIDENCE,))
-        if row == "F03":
-            return d.table_source("deferred_feedback_queue", "applied_at",
-                                  "applied_at IS NOT NULL")
-        if row == "W03":
-            return d.table_source("belief_support_evidence", "created_at")
-        if row == "B01":
-            return d.counter_source(row, _EVENT_FINISHED)
         if row == "B02":
             from aelfrice.core_gate_background import LOG_FILENAME
 
@@ -1436,10 +1419,39 @@ class GroupRenderer:
         if row == "B06":
             from aelfrice.feed_log import FEED_FILENAME
 
-            return d.jsonl_source(d.folder / FEED_FILENAME,
-                                  lambda r: r.get("event") == "wonder.gc",
-                                  off=self.states["G03"] == "off",
-                                  fields={"event": str})
+            return d.jsonl_source(
+                d.folder / FEED_FILENAME,
+                lambda r: r.get("event") == "wonder.gc",
+                off=self.states["G03"] == "off",
+                fields={"event": str},
+            )
+        return None
+
+    def delivered_source(self, row: str) -> Source:
+        d = self.data
+        rule = _audit_delivery_rule(row)
+        if rule is not None:
+            return d.audit_source(rule, off=self.audit_off)
+        table_spec = self._DELIVERED_TABLE_SPECS.get(row)
+        if table_spec is not None:
+            return d.table_source(*table_spec)
+        jsonl_src = self._delivered_jsonl_source(row)
+        if jsonl_src is not None:
+            return jsonl_src
+        if row == "H04":
+            return self.turn_log_source()
+        if row == "P15":
+            from aelfrice.cadence import CADENCE_SHADOW_DIRNAME
+
+            return d.folder_source(d.folder / CADENCE_SHADOW_DIRNAME)
+        if row == "P18":
+            from aelfrice.promotion import SOURCE_PROMOTE_EVIDENCE
+
+            return d.table_source(
+                "feedback_history", "created_at", "source = ?", (SOURCE_PROMOTE_EVIDENCE,),
+            )
+        if row == "B01":
+            return d.counter_source(row, _EVENT_FINISHED)
         return d.counter_source(row, _EVENT_DELIVERED)
 
     def turn_log_source(self) -> Source:

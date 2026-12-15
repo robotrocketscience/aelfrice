@@ -20,7 +20,7 @@ from __future__ import annotations
 import json
 import os
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Final, cast
@@ -781,6 +781,35 @@ class AntigravityDoctorReport:
         return reasons
 
 
+def _handler_command_key(cmd: str, *, windows: bool | None = None) -> str:
+    return _owned_command_key(cmd, windows=windows) or command_launcher_key(
+        cmd, windows=windows,
+    )
+
+
+def _iter_event_handlers(
+    event: str, raw_val: object,
+) -> Iterator[dict[str, object]]:
+    if not isinstance(raw_val, list):
+        return
+    if event in _FLAT_EVENTS:
+        for handler in cast(list[object], raw_val):
+            if isinstance(handler, dict):
+                yield cast(dict[str, object], handler)
+        return
+    if event not in _GROUPED_EVENTS:
+        return
+    for group in cast(list[object], raw_val):
+        if not isinstance(group, dict):
+            continue
+        handlers = cast(dict[str, object], group).get("hooks")
+        if not isinstance(handlers, list):
+            continue
+        for handler in cast(list[object], handlers):
+            if isinstance(handler, dict):
+                yield cast(dict[str, object], handler)
+
+
 def _expected_keys_for_event(
     desired: dict[str, object], *, windows: bool | None = None,
 ) -> dict[str, set[str]]:
@@ -788,33 +817,108 @@ def _expected_keys_for_event(
     for event, val in desired.items():
         if event == "enabled":
             continue
-        keys: set[str] = set()
-        if event in _FLAT_EVENTS and isinstance(val, list):
-            for h in cast(list[object], val):
-                if isinstance(h, dict):
-                    cmd = cast(dict[str, object], h).get("command")
-                    if isinstance(cmd, str):
-                        keys.add(
-                            _owned_command_key(cmd, windows=windows)
-                            or command_launcher_key(cmd, windows=windows)
-                        )
-        elif event in _GROUPED_EVENTS and isinstance(val, list):
-            for group in cast(list[object], val):
-                if not isinstance(group, dict):
-                    continue
-                handlers = cast(dict[str, object], group).get("hooks")
-                if not isinstance(handlers, list):
-                    continue
-                for h in cast(list[object], handlers):
-                    if isinstance(h, dict):
-                        cmd = cast(dict[str, object], h).get("command")
-                        if isinstance(cmd, str):
-                            keys.add(
-                                _owned_command_key(cmd, windows=windows)
-                                or command_launcher_key(cmd, windows=windows)
-                            )
+        keys = {
+            _handler_command_key(cmd, windows=windows)
+            for handler in _iter_event_handlers(event, val)
+            if isinstance(cmd := handler.get("command"), str)
+        }
         expected[event] = keys
     return expected
+
+
+def _read_antigravity_hooks_entry(
+    hooks_path: Path, report: AntigravityDoctorReport,
+) -> dict[str, object]:
+    if not report.hooks_file_present:
+        return {}
+    aelf_entry: dict[str, object] = {}
+    try:
+        parsed = json.loads(hooks_path.read_text(encoding="utf-8"))
+        if isinstance(parsed, dict):
+            report.hooks_file_valid = True
+            obj = cast(dict[str, object], parsed).get(ANTIGRAVITY_HOOK_KEY)
+            if isinstance(obj, dict):
+                aelf_entry = cast(dict[str, object], obj)
+        else:
+            report.parse_error = "top-level JSON is not an object"
+    except (json.JSONDecodeError, OSError) as exc:
+        report.parse_error = str(exc)
+    if not report.hooks_file_valid:
+        report.warnings.append(
+            f"{hooks_path} is unreadable as hooks config "
+            f"({report.parse_error}); Antigravity will ignore or reject it",
+        )
+    if aelf_entry:
+        enabled_val = aelf_entry.get("enabled")
+        report.hook_enabled = True if enabled_val is None else (enabled_val is True)
+        if report.hook_enabled is False:
+            report.warnings.append(
+                f"{ANTIGRAVITY_HOOK_KEY}.enabled is false in {hooks_path}"
+            )
+    return aelf_entry
+
+
+def _record_antigravity_handler(
+    event: str,
+    handler: dict[str, object],
+    report: AntigravityDoctorReport,
+    covered: set[str],
+    found_keys: dict[str, set[str]],
+    *,
+    windows: bool | None = None,
+) -> None:
+    if not _handler_is_owned(handler, windows=windows):
+        return
+    covered.add(event)
+    report.owned_handler_count += 1
+    cmd = handler.get("command")
+    if not isinstance(cmd, str):
+        return
+    found_keys.setdefault(event, set()).add(
+        _handler_command_key(cmd, windows=windows)
+    )
+    if is_unquoted_spaced_command(cmd, windows=windows):
+        if cmd not in report.unquoted_commands:
+            report.unquoted_commands.append(cmd)
+        return
+    exe = Path(program_token(cmd, windows=windows))
+    if (
+        exe.is_absolute()
+        and not program_exists(cmd, windows=windows)
+        and cmd not in report.stale_commands
+    ):
+        report.stale_commands.append(cmd)
+
+
+def _append_antigravity_doctor_warnings(
+    report: AntigravityDoctorReport, hooks_path: Path,
+) -> None:
+    for cmd in report.stale_commands:
+        report.warnings.append(f"hook command not found on disk: {cmd}")
+    for cmd in report.unquoted_commands:
+        report.warnings.append(
+            f"hook command has unquoted spaces (shell will split it): {cmd} "
+            "— re-run `aelf setup --host antigravity`",
+        )
+    if not report.missing_events:
+        return
+    if report.owned_handler_count:
+        report.warnings.append(
+            "aelfrice hook coverage incomplete; missing events: "
+            + ", ".join(report.missing_events),
+        )
+    elif report.hooks_file_present and report.hooks_file_valid:
+        report.warnings.append(
+            "no aelfrice hook handlers recognised in "
+            f"{hooks_path}; expected events are all missing "
+            "(run `aelf setup --host antigravity`)",
+        )
+    elif not report.hooks_file_present:
+        report.warnings.append(
+            f"{hooks_path} does not exist; no aelfrice hooks are "
+            "installed for the Antigravity host "
+            "(run `aelf setup --host antigravity`)",
+        )
 
 
 def doctor_antigravity(
@@ -843,32 +947,7 @@ def doctor_antigravity(
         return report
 
     report.hooks_file_present = hooks_path.is_file()
-    aelf_entry: dict[str, object] = {}
-    if report.hooks_file_present:
-        try:
-            parsed = json.loads(hooks_path.read_text(encoding="utf-8"))
-            if isinstance(parsed, dict):
-                report.hooks_file_valid = True
-                obj = cast(dict[str, object], parsed).get(ANTIGRAVITY_HOOK_KEY)
-                if isinstance(obj, dict):
-                    aelf_entry = cast(dict[str, object], obj)
-            else:
-                report.parse_error = "top-level JSON is not an object"
-        except (json.JSONDecodeError, OSError) as exc:
-            report.parse_error = str(exc)
-        if not report.hooks_file_valid:
-            report.warnings.append(
-                f"{hooks_path} is unreadable as hooks config "
-                f"({report.parse_error}); Antigravity will ignore or reject it",
-            )
-
-    if aelf_entry:
-        enabled_val = aelf_entry.get("enabled")
-        report.hook_enabled = True if enabled_val is None else (enabled_val is True)
-        if report.hook_enabled is False:
-            report.warnings.append(
-                f"{ANTIGRAVITY_HOOK_KEY}.enabled is false in {hooks_path}"
-            )
+    aelf_entry = _read_antigravity_hooks_entry(hooks_path, report)
 
     desired = desired_antigravity_hooks()
     expected_keys = _expected_keys_for_event(desired, windows=windows)
@@ -876,45 +955,11 @@ def doctor_antigravity(
     covered: set[str] = set()
     found_keys: dict[str, set[str]] = {}
 
-    def _scan_handler(event: str, handler: object) -> None:
-        if not _handler_is_owned(handler, windows=windows):
-            return
-        covered.add(event)
-        report.owned_handler_count += 1
-        cmd = cast(dict[str, object], handler).get("command")
-        if isinstance(cmd, str):
-            found_keys.setdefault(event, set()).add(
-                _owned_command_key(cmd, windows=windows)
-                or command_launcher_key(cmd, windows=windows)
-            )
-            if is_unquoted_spaced_command(cmd, windows=windows):
-                if cmd not in report.unquoted_commands:
-                    report.unquoted_commands.append(cmd)
-            else:
-                exe = Path(program_token(cmd, windows=windows))
-                if (
-                    exe.is_absolute()
-                    and not program_exists(cmd, windows=windows)
-                    and cmd not in report.stale_commands
-                ):
-                    report.stale_commands.append(cmd)
-
     for event in expected_events:
-        raw_val = aelf_entry.get(event)
-        if not isinstance(raw_val, list):
-            continue
-        if event in _FLAT_EVENTS:
-            for h in cast(list[object], raw_val):
-                _scan_handler(event, h)
-        elif event in _GROUPED_EVENTS:
-            for group in cast(list[object], raw_val):
-                if not isinstance(group, dict):
-                    continue
-                handlers = cast(dict[str, object], group).get("hooks")
-                if not isinstance(handlers, list):
-                    continue
-                for h in cast(list[object], handlers):
-                    _scan_handler(event, h)
+        for handler in _iter_event_handlers(event, aelf_entry.get(event)):
+            _record_antigravity_handler(
+                event, handler, report, covered, found_keys, windows=windows,
+            )
 
     report.missing_events = sorted(expected_events - covered)
     report.missing_handlers = sorted(
@@ -923,31 +968,7 @@ def doctor_antigravity(
         if event in covered
         for key in sorted(expected_keys[event] - found_keys.get(event, set()))
     )
-    for cmd in report.stale_commands:
-        report.warnings.append(f"hook command not found on disk: {cmd}")
-    for cmd in report.unquoted_commands:
-        report.warnings.append(
-            f"hook command has unquoted spaces (shell will split it): {cmd} "
-            "— re-run `aelf setup --host antigravity`",
-        )
-    if report.missing_events:
-        if report.owned_handler_count:
-            report.warnings.append(
-                "aelfrice hook coverage incomplete; missing events: "
-                + ", ".join(report.missing_events),
-            )
-        elif report.hooks_file_present and report.hooks_file_valid:
-            report.warnings.append(
-                "no aelfrice hook handlers recognised in "
-                f"{hooks_path}; expected events are all missing "
-                "(run `aelf setup --host antigravity`)",
-            )
-        elif not report.hooks_file_present:
-            report.warnings.append(
-                f"{hooks_path} does not exist; no aelfrice hooks are "
-                "installed for the Antigravity host "
-                "(run `aelf setup --host antigravity`)",
-            )
+    _append_antigravity_doctor_warnings(report, hooks_path)
     return report
 
 

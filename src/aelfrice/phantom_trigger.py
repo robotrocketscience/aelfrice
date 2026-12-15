@@ -310,7 +310,7 @@ def detect_new_contradicts(
 # ---------------------------------------------------------------------------
 
 
-def evaluate_opportunities(
+def evaluate_opportunities(  # noqa: PLR0913 -- public phantom opportunity API called from hook and tests
     *,
     prompt: str,
     store: "MemoryStore",

@@ -381,6 +381,234 @@ def _is_known_corroboration(c: _CorroborationRow) -> bool:
     )
 
 
+@dataclass(frozen=True)
+class _LegacySnapshot:
+    beliefs: list[Belief]
+    normalized_by_belief: dict[str, int]
+    edges: list[Edge]
+    corroborations: list[_CorroborationRow]
+    ingest_logs_by_belief: dict[str, list[_IngestLogRow]]
+
+
+def _read_legacy_snapshot(legacy_path: Path) -> _LegacySnapshot:
+    """Read legacy beliefs, edges, corroborations, and ingest_log rows read-only."""
+    legacy_uri = read_only_uri(str(legacy_path))
+    legacy_conn = sqlite3.connect(legacy_uri, uri=True)
+    legacy_conn.row_factory = sqlite3.Row
+    # #970: stamp source-'' project rows with the SOURCE repo identity so
+    # provenance survives the merge instead of collapsing to ''. '' for a
+    # home-dir / non-repo source.
+    source_identity = repo_identity_from_db_path(legacy_path)
+    try:
+        beliefs, normalized = _read_legacy_beliefs(
+            legacy_conn, source_identity=source_identity,
+        )
+        edges = _read_legacy_edges(legacy_conn)
+        corroborations = _read_legacy_corroborations(legacy_conn)
+        ingest_logs = _read_legacy_ingest_logs(legacy_conn)
+    finally:
+        legacy_conn.close()
+    return _LegacySnapshot(
+        beliefs=beliefs,
+        normalized_by_belief=normalized,
+        edges=edges,
+        corroborations=corroborations,
+        ingest_logs_by_belief=ingest_logs,
+    )
+
+
+def _group_legacy_corroborations(
+    legacy_corroborations: list[_CorroborationRow],
+) -> tuple[dict[str, list[_CorroborationRow]], dict[str, int]]:
+    """Deduplicate known corroboration rows per belief and count unknown rows."""
+    by_belief: dict[str, list[_CorroborationRow]] = {}
+    unknown: dict[str, int] = {}
+    # A source from before v3.8.0 can hold duplicate rows for one source.
+    # `record_corroboration` keeps the first row per this key, the key of
+    # `uq_belief_corroborations_source`, so the dry run counts it once too.
+    # That index exempts consolidation_migration rows: #219 writes one per
+    # merged duplicate, so every one of them copies and counts. A user
+    # write wins, as in `record_corroboration`: a duplicate from the user
+    # makes the kept row the user's.
+    kept_at: dict[tuple[str, str, str, str], int] = {}
+    for c in legacy_corroborations:
+        if not _is_known_corroboration(c):
+            unknown[c.belief_id] = unknown.get(c.belief_id, 0) + 1
+            continue
+        kept = by_belief.setdefault(c.belief_id, [])
+        if c.source_type != CORROBORATION_SOURCE_CONSOLIDATION_MIGRATION:
+            key = (
+                c.belief_id,
+                c.session_id or "",
+                c.source_path_hash or "",
+                c.source_type,
+            )
+            if key in kept_at:
+                if c.speaker == CORROBORATION_SPEAKER_USER:
+                    i = kept_at[key]
+                    kept[i] = dataclasses.replace(kept[i], speaker=c.speaker)
+                continue
+            kept_at[key] = len(kept)
+        kept.append(c)
+    return by_belief, unknown
+
+
+def _insert_migrated_belief_and_provenance(
+    target: MemoryStore,
+    b: Belief,
+    *,
+    corroborations: list[_CorroborationRow],
+    src_logs: list[_IngestLogRow],
+    legacy_path: Path,
+) -> None:
+    """Insert one belief, its corroboration rows, and its ingest_log provenance."""
+    if b.valid_to is None:
+        target.insert_belief(b)
+    else:
+        # A retired belief arrives retired, with the same valid_to. Retiring
+        # through the store also prunes the FTS row, as it does for the source.
+        target.insert_belief(dataclasses.replace(b, valid_to=None))
+        target.soft_delete_belief(b.id, ts=b.valid_to)
+    for c in corroborations:
+        target.record_corroboration(
+            c.belief_id,
+            source_type=c.source_type,
+            session_id=c.session_id,
+            source_path_hash=c.source_path_hash,
+            ts=c.ingested_at,
+            speaker=c.speaker,
+        )
+    # #1948: preserve matching ingest_log provenance (e.g. cli_remember on
+    # migrated locks), or write a legacy_unknown migration row when absent.
+    if src_logs:
+        for lg in src_logs:
+            target.copy_ingest_log_row(
+                log_id=lg.id,
+                ts=lg.ts,
+                source_kind=lg.source_kind,
+                raw_text=lg.raw_text,
+                source_path=lg.source_path,
+                raw_meta=_raw_meta_with_migrated_from(lg.raw_meta, legacy_path),
+                derived_belief_ids=lg.derived_belief_ids,
+                derived_edge_ids=lg.derived_edge_ids,
+                classifier_version=lg.classifier_version,
+                rule_set_hash=lg.rule_set_hash,
+                session_id=lg.session_id,
+            )
+        return
+    target.copy_ingest_log_row(
+        log_id=ulid(),
+        ts=b.created_at,
+        source_kind=INGEST_SOURCE_LEGACY_UNKNOWN,
+        raw_text=b.content,
+        raw_meta=json.dumps({"migrated_from": str(legacy_path)}),
+        derived_belief_ids=json.dumps([b.id]),
+        classifier_version=None,
+        rule_set_hash=None,
+        session_id=b.session_id,
+    )
+
+
+def _copy_one_legacy_edge(target: MemoryStore, e: Edge) -> bool:
+    """Copy a single legacy edge or POTENTIALLY_STALE log entry into `target`."""
+    with target.transaction(immediate=True):
+        if e.type == EDGE_POTENTIALLY_STALE:
+            # Migrate any legacy POTENTIALLY_STALE rows already sitting in
+            # `target.edges` before checking `edge_log`.
+            target.ensure_edge_log()
+            if (
+                target.get_edge_log(
+                    e.src, e.dst, e.type, include_onboard=True
+                )
+                is not None
+            ):
+                return False
+            return target.record_edge_log(
+                e.src,
+                e.dst,
+                e.type,
+                weight=e.weight,
+                anchor_text=e.anchor_text,
+                writer=e.writer,
+                applied=False,
+            )
+        if target.get_edge(e.src, e.dst, e.type) is not None:
+            return False
+        return target.insert_edge(e)
+
+
+def _copy_matched_edges(
+    target: MemoryStore,
+    legacy_edges: list[Edge],
+    matched: list[Belief],
+) -> tuple[int, int]:
+    """Copy edges whose endpoints landed in `target`, counting orphans skipped."""
+    valid_endpoints = {
+        b.id
+        for b in matched
+        if target.get_belief(b.id, include_retired=True) is not None
+    }
+    inserted_edges = 0
+    skipped_orphan_edges = 0
+    for e in legacy_edges:
+        if e.src not in valid_endpoints or e.dst not in valid_endpoints:
+            skipped_orphan_edges += 1
+        elif _copy_one_legacy_edge(target, e):
+            inserted_edges += 1
+    return inserted_edges, skipped_orphan_edges
+
+
+def _dry_run_migrate_counts(
+    target_path: Path,
+    matched: list[Belief],
+    snapshot: _LegacySnapshot,
+    corroborations_by_belief: dict[str, list[_CorroborationRow]],
+    unknown_corroborations: dict[str, int],
+) -> MigrateCounts:
+    """Compute dry-run migration counts without modifying `target_path`."""
+    if target_path.exists():
+        target = MemoryStore(str(target_path))
+        try:
+            would_insert = [
+                b for b in matched
+                if target.get_belief(b.id, include_retired=True) is None
+                and target.get_belief_by_content_hash(
+                    b.content_hash, include_retired=True
+                )
+                is None
+            ]
+        finally:
+            target.close()
+    else:
+        would_insert = matched
+
+    matched_ids: set[str] = {b.id for b in matched}
+    copied_corroborations = sum(
+        len(corroborations_by_belief.get(b.id, ())) for b in would_insert
+    )
+    skipped_unknown_corroborations = sum(
+        unknown_corroborations.get(b.id, 0) for b in would_insert
+    )
+    normalized_unknown_values = sum(
+        snapshot.normalized_by_belief.get(b.id, 0) for b in would_insert
+    )
+    inserted_edges = sum(
+        1 for e in snapshot.edges if e.src in matched_ids and e.dst in matched_ids
+    )
+    return MigrateCounts(
+        legacy_beliefs=len(snapshot.beliefs),
+        legacy_edges=len(snapshot.edges),
+        matched_beliefs=len(matched),
+        inserted_beliefs=len(would_insert),
+        skipped_existing_beliefs=len(matched) - len(would_insert),
+        inserted_edges=inserted_edges,
+        skipped_orphan_edges=len(snapshot.edges) - inserted_edges,
+        copied_corroborations=copied_corroborations,
+        skipped_unknown_corroborations=skipped_unknown_corroborations,
+        normalized_unknown_values=normalized_unknown_values,
+    )
+
+
 def migrate(
     *,
     legacy_path: Path,
@@ -414,58 +642,32 @@ def migrate(
 
     # Read-only connection to the legacy DB. The mode=ro URI rejects
     # writes at the SQLite layer.
-    legacy_uri = read_only_uri(str(legacy_path))
-    legacy_conn = sqlite3.connect(legacy_uri, uri=True)
-    legacy_conn.row_factory = sqlite3.Row
-    # #970: stamp source-'' project rows with the SOURCE repo identity so
-    # provenance survives the merge instead of collapsing to ''. '' for a
-    # home-dir / non-repo source.
-    source_identity = repo_identity_from_db_path(legacy_path)
-    try:
-        legacy_beliefs, normalized_by_belief = _read_legacy_beliefs(
-            legacy_conn, source_identity=source_identity,
-        )
-        legacy_edges = _read_legacy_edges(legacy_conn)
-        legacy_corroborations = _read_legacy_corroborations(legacy_conn)
-        ingest_logs_by_belief = _read_legacy_ingest_logs(legacy_conn)
-    finally:
-        legacy_conn.close()
-
+    snapshot = _read_legacy_snapshot(legacy_path)
     if copy_all:
-        matched = legacy_beliefs
+        matched = snapshot.beliefs
     else:
         matched = [
-            b for b in legacy_beliefs
+            b for b in snapshot.beliefs
             if _belongs_to_project(b.content, project_root)
         ]
-    matched_ids: set[str] = {b.id for b in matched}
-    corroborations_by_belief: dict[str, list[_CorroborationRow]] = {}
-    unknown_corroborations: dict[str, int] = {}
-    # A source from before v3.8.0 can hold duplicate rows for one source.
-    # `record_corroboration` keeps the first row per this key, the key of
-    # `uq_belief_corroborations_source`, so the dry run counts it once too.
-    # That index exempts consolidation_migration rows: #219 writes one per
-    # merged duplicate, so every one of them copies and counts. A user
-    # write wins, as in `record_corroboration`: a duplicate from the user
-    # makes the kept row the user's.
-    kept_at: dict[tuple[str, str, str, str], int] = {}
-    for c in legacy_corroborations:
-        if _is_known_corroboration(c):
-            kept = corroborations_by_belief.setdefault(c.belief_id, [])
-            if c.source_type != CORROBORATION_SOURCE_CONSOLIDATION_MIGRATION:
-                key = (c.belief_id, c.session_id or "",
-                       c.source_path_hash or "", c.source_type)
-                if key in kept_at:
-                    if c.speaker == CORROBORATION_SPEAKER_USER:
-                        i = kept_at[key]
-                        kept[i] = dataclasses.replace(kept[i], speaker=c.speaker)
-                    continue
-                kept_at[key] = len(kept)
-            kept.append(c)
-        else:
-            unknown_corroborations[c.belief_id] = (
-                unknown_corroborations.get(c.belief_id, 0) + 1
-            )
+    corroborations_by_belief, unknown_corroborations = _group_legacy_corroborations(
+        snapshot.corroborations,
+    )
+
+    if not apply:
+        counts = _dry_run_migrate_counts(
+            target_path,
+            matched,
+            snapshot,
+            corroborations_by_belief,
+            unknown_corroborations,
+        )
+        return MigrateReport(
+            legacy_path=legacy_path,
+            target_path=target_path,
+            counts=counts,
+            applied=False,
+        )
 
     inserted_beliefs = 0
     skipped_existing = 0
@@ -502,140 +704,34 @@ def migrate(
                     ):
                         skipped_existing += 1
                         continue
-                    if b.valid_to is None:
-                        target.insert_belief(b)
-                    else:
-                        # A retired belief arrives retired, with the same
-                        # valid_to. Retiring through the store also prunes
-                        # the FTS row, as it does for the source row.
-                        target.insert_belief(
-                            dataclasses.replace(b, valid_to=None),
-                        )
-                        target.soft_delete_belief(b.id, ts=b.valid_to)
-                    # A copied belief keeps its corroboration rows. A belief
-                    # the target already held is skipped above and keeps
-                    # the target's own rows.
-                    for c in corroborations_by_belief.get(b.id, ()):
-                        target.record_corroboration(
-                            c.belief_id, source_type=c.source_type,
-                            session_id=c.session_id,
-                            source_path_hash=c.source_path_hash,
-                            ts=c.ingested_at, speaker=c.speaker,
-                        )
-                    # #1948: preserve matching ingest_log provenance (e.g.
-                    # cli_remember on migrated locks), or write a legacy_unknown
-                    # migration row naming the source store when absent.
-                    src_logs = ingest_logs_by_belief.get(b.id, ())
-                    if src_logs:
-                        for lg in src_logs:
-                            target.copy_ingest_log_row(
-                                log_id=lg.id,
-                                ts=lg.ts,
-                                source_kind=lg.source_kind,
-                                raw_text=lg.raw_text,
-                                source_path=lg.source_path,
-                                raw_meta=_raw_meta_with_migrated_from(
-                                    lg.raw_meta, legacy_path,
-                                ),
-                                derived_belief_ids=lg.derived_belief_ids,
-                                derived_edge_ids=lg.derived_edge_ids,
-                                classifier_version=lg.classifier_version,
-                                rule_set_hash=lg.rule_set_hash,
-                                session_id=lg.session_id,
-                            )
-                    else:
-                        target.copy_ingest_log_row(
-                            log_id=ulid(),
-                            ts=b.created_at,
-                            source_kind=INGEST_SOURCE_LEGACY_UNKNOWN,
-                            raw_text=b.content,
-                            raw_meta=json.dumps({"migrated_from": str(legacy_path)}),
-                            derived_belief_ids=json.dumps([b.id]),
-                            classifier_version=None,
-                            rule_set_hash=None,
-                            session_id=b.session_id,
-                        )
+                    _insert_migrated_belief_and_provenance(
+                        target,
+                        b,
+                        corroborations=corroborations_by_belief.get(b.id, []),
+                        src_logs=snapshot.ingest_logs_by_belief.get(b.id, []),
+                        legacy_path=legacy_path,
+                    )
                 inserted_beliefs += 1
                 copied_corroborations += target.count_corroborations(b.id)
                 skipped_unknown_corroborations += unknown_corroborations.get(
                     b.id, 0,
                 )
-                normalized_unknown_values += normalized_by_belief.get(b.id, 0)
+                normalized_unknown_values += snapshot.normalized_by_belief.get(
+                    b.id, 0,
+                )
 
             # Copy edges only when both endpoints landed in the target.
             # Edges that reference an unmatched legacy belief are
             # skipped — they'd create orphan edges in the target.
-            target_existing_ids = {
-                b.id for b in matched if target.get_belief(b.id, include_retired=True) is not None
-            }
-            valid_endpoints = target_existing_ids
-            for e in legacy_edges:
-                if e.src in valid_endpoints and e.dst in valid_endpoints:
-                    with target.transaction(immediate=True):
-                        if e.type == EDGE_POTENTIALLY_STALE:
-                            # Migrate any legacy POTENTIALLY_STALE rows already
-                            # sitting in `target.edges` before checking `edge_log`.
-                            target.ensure_edge_log()
-                            if target.get_edge_log(
-                                e.src, e.dst, e.type, include_onboard=True
-                            ) is not None:
-                                continue
-                            if target.record_edge_log(
-                                e.src,
-                                e.dst,
-                                e.type,
-                                weight=e.weight,
-                                anchor_text=e.anchor_text,
-                                writer=e.writer,
-                                applied=False,
-                            ):
-                                inserted_edges += 1
-                            continue
-                        if target.get_edge(e.src, e.dst, e.type) is not None:
-                            continue
-                        if target.insert_edge(e):
-                            inserted_edges += 1
-                else:
-                    skipped_orphan_edges += 1
+            inserted_edges, skipped_orphan_edges = _copy_matched_edges(
+                target, snapshot.edges, matched,
+            )
         finally:
             target.close()
-    else:
-        # Dry-run: count what would happen without touching target.
-        target_exists = target_path.exists()
-        if target_exists:
-            target = MemoryStore(str(target_path))
-            try:
-                would_insert = [
-                    b for b in matched
-                    if target.get_belief(b.id, include_retired=True) is None
-                    and target.get_belief_by_content_hash(
-                        b.content_hash, include_retired=True
-                    )
-                    is None
-                ]
-            finally:
-                target.close()
-        else:
-            would_insert = matched
-        inserted_beliefs = len(would_insert)
-        skipped_existing = len(matched) - inserted_beliefs
-        for b in would_insert:
-            copied_corroborations += len(corroborations_by_belief.get(b.id, ()))
-            skipped_unknown_corroborations += unknown_corroborations.get(
-                b.id, 0,
-            )
-            normalized_unknown_values += normalized_by_belief.get(b.id, 0)
-        # Edges-would-copy = edges with both endpoints in matched_ids
-        # (deduplicated against existing target edges only when applying).
-        for e in legacy_edges:
-            if e.src in matched_ids and e.dst in matched_ids:
-                inserted_edges += 1
-            else:
-                skipped_orphan_edges += 1
 
     counts = MigrateCounts(
-        legacy_beliefs=len(legacy_beliefs),
-        legacy_edges=len(legacy_edges),
+        legacy_beliefs=len(snapshot.beliefs),
+        legacy_edges=len(snapshot.edges),
         matched_beliefs=len(matched),
         inserted_beliefs=inserted_beliefs,
         skipped_existing_beliefs=skipped_existing,
@@ -914,6 +1010,79 @@ def _store_fingerprint(conn: sqlite3.Connection) -> tuple[int, bytes]:
     return schema_version, h.digest()
 
 
+def _upgrade_copy_and_checkpoint(
+    copy_path: Path,
+    project_context_default: str,
+) -> dict[str, str]:
+    """Open `copy_path` to run schema upgrades, then truncate and close WAL."""
+    upgraded = MemoryStore(
+        str(copy_path),
+        project_context_default=project_context_default,
+        create=False,
+    )
+    try:
+        failed = upgraded.failed_migrations()
+    finally:
+        upgraded.close()
+
+    flush_conn = sqlite3.connect(str(copy_path))
+    try:
+        flush_conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        flush_conn.execute("PRAGMA journal_mode=DELETE")
+    finally:
+        flush_conn.close()
+    return failed
+
+
+def _swap_upgraded_copy(
+    dest: Path,
+    copy_path: Path,
+    store_path: Path,
+    before_fp: tuple[int, bytes],
+) -> None:
+    """Lock `dest` exclusively, verify fingerprint, and overwrite via SQLite backup."""
+    lock_conn = sqlite3.connect(str(dest), timeout=5.0)
+    try:
+        lock_conn.execute("PRAGMA locking_mode=EXCLUSIVE")
+        lock_conn.execute("BEGIN IMMEDIATE")
+        if _store_fingerprint(lock_conn) != before_fp:
+            lock_conn.execute("ROLLBACK")
+            raise ConcurrentStoreWriteError(
+                f"store {store_path} changed during confirmation; "
+                "aborting swap so concurrent writes are not lost"
+            )
+        # Hold the EXCLUSIVE OS lock across COMMIT so no writer can
+        # interleave between WAL teardown and the page-level swap.
+        uv = int(lock_conn.execute("PRAGMA user_version").fetchone()[0])
+        lock_conn.execute(f"PRAGMA user_version = {uv}")
+        lock_conn.execute("COMMIT")
+        lock_conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        lock_conn.execute("PRAGMA journal_mode=DELETE")
+        if _store_fingerprint(lock_conn) != before_fp:
+            raise ConcurrentStoreWriteError(
+                f"store {store_path} changed during WAL teardown; "
+                "aborting swap so concurrent writes are not lost"
+            )
+        copy_conn = sqlite3.connect(
+            read_only_uri(str(copy_path)), uri=True
+        )
+        try:
+            copy_conn.backup(lock_conn)
+        finally:
+            copy_conn.close()
+        Path(f"{dest}.bm25f").unlink(missing_ok=True)
+    except sqlite3.OperationalError as exc:
+        msg = str(exc).lower()
+        if "locked" in msg or "busy" in msg:
+            raise sqlite3.OperationalError(
+                f"{exc}; another process has {store_path} open, "
+                "close other sessions and rerun"
+            ) from exc
+        raise
+    finally:
+        lock_conn.close()
+
+
 def upgrade_store(
     store_path: Path,
     *,
@@ -959,24 +1128,9 @@ def upgrade_store(
             src_conn.close()
 
         before = _snapshot_store(copy_path, size_bytes=copy_path.stat().st_size)
-
-        upgraded = MemoryStore(
-            str(copy_path),
-            project_context_default=project_context_default,
-            create=False,
+        failed = _upgrade_copy_and_checkpoint(
+            copy_path, project_context_default,
         )
-        try:
-            failed = upgraded.failed_migrations()
-        finally:
-            upgraded.close()
-
-        flush_conn = sqlite3.connect(str(copy_path))
-        try:
-            flush_conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-            flush_conn.execute("PRAGMA journal_mode=DELETE")
-        finally:
-            flush_conn.close()
-
         after = _snapshot_store(copy_path, size_bytes=copy_path.stat().st_size)
         report = UpgradeReport(
             store_path=store_path,
@@ -992,45 +1146,6 @@ def upgrade_store(
             bool(confirm(report)) if confirm is not None else bool(yes)
         )
         if approved:
-            lock_conn = sqlite3.connect(str(dest), timeout=5.0)
-            try:
-                lock_conn.execute("PRAGMA locking_mode=EXCLUSIVE")
-                lock_conn.execute("BEGIN IMMEDIATE")
-                if _store_fingerprint(lock_conn) != before_fp:
-                    lock_conn.execute("ROLLBACK")
-                    raise ConcurrentStoreWriteError(
-                        f"store {store_path} changed during confirmation; "
-                        "aborting swap so concurrent writes are not lost"
-                    )
-                # Hold the EXCLUSIVE OS lock across COMMIT so no writer can
-                # interleave between WAL teardown and the page-level swap.
-                uv = int(lock_conn.execute("PRAGMA user_version").fetchone()[0])
-                lock_conn.execute(f"PRAGMA user_version = {uv}")
-                lock_conn.execute("COMMIT")
-                lock_conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-                lock_conn.execute("PRAGMA journal_mode=DELETE")
-                if _store_fingerprint(lock_conn) != before_fp:
-                    raise ConcurrentStoreWriteError(
-                        f"store {store_path} changed during WAL teardown; "
-                        "aborting swap so concurrent writes are not lost"
-                    )
-                copy_conn = sqlite3.connect(
-                    read_only_uri(str(copy_path)), uri=True
-                )
-                try:
-                    copy_conn.backup(lock_conn)
-                finally:
-                    copy_conn.close()
-                Path(f"{dest}.bm25f").unlink(missing_ok=True)
-            except sqlite3.OperationalError as exc:
-                msg = str(exc).lower()
-                if "locked" in msg or "busy" in msg:
-                    raise sqlite3.OperationalError(
-                        f"{exc}; another process has {store_path} open, "
-                        "close other sessions and rerun"
-                    ) from exc
-                raise
-            finally:
-                lock_conn.close()
+            _swap_upgraded_copy(dest, copy_path, store_path, before_fp)
             report = dataclasses.replace(report, swapped=True)
         return report

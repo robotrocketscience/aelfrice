@@ -156,7 +156,7 @@ def _category_matched_lock_ids(
     return matched_ids
 
 
-def partition_locks(
+def partition_locks(  # noqa: PLR0913 -- public lock-partitioning API called from retrieval
     store: MemoryStore,
     all_locked: Sequence[Belief],
     *,

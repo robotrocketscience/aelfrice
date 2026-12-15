@@ -1449,7 +1449,162 @@ class DoctorReport:
         return [f for f in self.findings if f.silent_failure]
 
 
-def diagnose(
+def _scan_settings_scopes(
+    report: DoctorReport,
+    user_path: Path,
+    project_path: Path,
+) -> list[tuple[str, str | None, str]]:
+    user_hooks: list[tuple[str, str | None, str]] = []
+    for scope, path in (("user", user_path), ("project", project_path)):
+        if not path.exists():
+            continue
+        report.scopes_scanned.append((scope, path))
+        report.findings.extend(_scan_settings(path))
+        user_hooks.extend(_scan_hook_entries(path))
+        report.duplicate_hook_entries.extend(find_duplicate_hook_entries(path))
+    return user_hooks
+
+
+def _populate_store_diagnostics(
+    report: DoctorReport,
+    store_path: str,
+    project_root: Path | None,
+    user_store_path: str | None,
+) -> None:
+    report.failed_store_migrations = _read_failed_store_migrations(store_path)
+    # #1375: dangling-edge count, same read-only handle policy.
+    report.dangling_edges = diagnose_dangling_edges(store_path)
+    # #2050: supersession graph counts, same read-only handle policy.
+    report.supersession = diagnose_supersession(store_path)
+    # #2026: edge declaration checks, same read-only handle policy.
+    report.edge_declarations = diagnose_edge_declarations(store_path)
+    # #1658: rule-set digest coverage, same read-only handle policy.
+    report.ingest_rule_set = diagnose_ingest_rule_set(store_path)
+    # #1650: logged reworded support, read-only, shown when the log is on.
+    report.reworded_support_logged = diagnose_reworded_support_log(
+        store_path, project_root,
+    )
+    # #1236: AELF-USED capture compliance stats, read-only.
+    report.used_memory_capture = diagnose_used_memory_capture(
+        store_path, project_root,
+    )
+    # #1622: unapplied typed locks, read-only, same policy. Guarded
+    # here as well: the detector reports its known failures as
+    # unknown, and anything it did not anticipate must not end the
+    # doctor run either.
+    try:
+        report.lock_gaps = diagnose_lock_gaps(
+            store_path, project_root, user_store_path,
+        )
+    except Exception as exc:  # noqa: BLE001 - fail-soft section
+        from aelfrice.lock_gaps import (  # noqa: PLC0415
+            LockGapReport as _LockGapReport,
+        )
+
+        report.lock_gaps = _LockGapReport(
+            known=False,
+            unknown_reason=f"the check failed: {type(exc).__name__}",
+        )
+    # #1681: read-only, and never creates the user store. Guarded
+    # like the lock-gap check: an unanticipated failure must not end
+    # the doctor run.
+    try:
+        report.user_lock_duplicates = diagnose_user_lock_duplicates(
+            store_path, user_store_path,
+        )
+    except Exception as exc:  # noqa: BLE001 - fail-soft section
+        report.user_lock_duplicates = UserLockDuplicateReport(
+            known=False,
+            unknown_reason=f"the check failed: {type(exc).__name__}",
+        )
+    # #1944: read-only like the check above, and fail-soft.
+    try:
+        report.user_lock_share = diagnose_user_lock_share(
+            store_path, user_store_path, project_root=project_root,
+        )
+    except Exception as exc:  # noqa: BLE001 - fail-soft section
+        report.user_lock_share = UserLockShareReport(
+            known=False,
+            unknown_reason=f"the check failed: {type(exc).__name__}",
+        )
+
+
+def _populate_telemetry_diagnostics(
+    report: DoctorReport,
+    store_path: str | None,
+    project_root: Path | None,
+    tel_path: Path | None,
+    ups_tel_path: Path | None,
+) -> None:
+    telemetry_store = (
+        _telemetry_store(store_path, project_root)
+        if tel_path is None or ups_tel_path is None
+        else None
+    )
+    if tel_path is None and telemetry_store is not None:
+        from aelfrice.hook_search_tool import telemetry_path_for_db  # noqa: PLC0415
+
+        tel_path = telemetry_path_for_db(telemetry_store)
+    if tel_path is not None:
+        report.search_tool_telemetry_path = tel_path
+        try:
+            report.search_tool_telemetry = diagnose_search_tool_telemetry(tel_path)
+        except (ValueError, TypeError, OSError):
+            report.search_tool_telemetry_corrupt = True
+    if ups_tel_path is None and telemetry_store is not None:
+        from aelfrice import hook_audit  # noqa: PLC0415
+
+        ups_tel_path = hook_audit.user_prompt_submit_telemetry_path(
+            telemetry_store,
+        )
+    if ups_tel_path is not None:
+        report.user_prompt_submit_telemetry_path = ups_tel_path
+        try:
+            report.user_prompt_submit_telemetry = (
+                diagnose_user_prompt_submit_telemetry(ups_tel_path)
+            )
+        except (ValueError, TypeError, OSError):
+            report.user_prompt_submit_telemetry_corrupt = True
+
+
+def _populate_config_and_mirror(
+    report: DoctorReport,
+    project_root: Path | None,
+) -> None:
+    # #1652: a per-user config the bounded walk no longer reads.
+    try:
+        from aelfrice.config_discovery import ignored_home_config  # noqa: PLC0415
+
+        report.ignored_home_config = ignored_home_config(
+            project_root if project_root is not None else Path.cwd(),
+        )
+    except Exception:  # noqa: BLE001 - fail-soft section
+        report.ignored_home_config = None
+    # #1657: an installed mirror hook that consent never switched on. The
+    # sentinel sits beside the store doctor opens (`db_path()`, from the cwd),
+    # like every other store check here; `project_root` picks the memory
+    # directory and the TOML.
+    try:
+        from aelfrice.claude_memory import (  # noqa: PLC0415
+            derive_memory_dir,
+            mirror_consent_missing,
+        )
+        from aelfrice.setup import CLAUDE_MEMORY_MIRROR_SCRIPT_NAME  # noqa: PLC0415
+
+        root = project_root if project_root is not None else Path.cwd()
+        hook_installed = any(
+            CLAUDE_MEMORY_MIRROR_SCRIPT_NAME in f.command for f in report.findings
+        )
+        report.mirror_consent_missing = (
+            hook_installed
+            and derive_memory_dir(root).is_dir()
+            and mirror_consent_missing(start=root)
+        )
+    except Exception:  # noqa: BLE001 - fail-soft section
+        report.mirror_consent_missing = False
+
+
+def diagnose(  # noqa: PLR0913 -- public diagnostic API with optional path overrides
     *,
     user_settings: Path | None = None,
     project_root: Path | None = None,
@@ -1501,22 +1656,8 @@ def diagnose(
     project_path = (
         project_root if project_root is not None else Path.cwd()
     ) / PROJECT_SETTINGS_RELPATH
-    user_hooks: list[tuple[str, str | None, str]] = []
     report = DoctorReport()
-    if user_path.exists():
-        report.scopes_scanned.append(("user", user_path))
-        report.findings.extend(_scan_settings(user_path))
-        user_hooks.extend(_scan_hook_entries(user_path))
-        report.duplicate_hook_entries.extend(
-            find_duplicate_hook_entries(user_path)
-        )
-    if project_path.exists():
-        report.scopes_scanned.append(("project", project_path))
-        report.findings.extend(_scan_settings(project_path))
-        user_hooks.extend(_scan_hook_entries(project_path))
-        report.duplicate_hook_entries.extend(
-            find_duplicate_hook_entries(project_path)
-        )
+    user_hooks = _scan_settings_scopes(report, user_path, project_path)
     report.cross_scope_logger_entries = find_cross_scope_logger_entries(
         user_path, project_path,
     )
@@ -1527,17 +1668,12 @@ def diagnose(
     report.hook_failures_tail = _tail_log(log_path, _HOOK_FAILURES_TAIL)
     report.missing_runtime_deps = _check_runtime_deps()
     (
-        missing_hooks,
-        superseded_hooks,
-        manifest_err,
-        opt_outs_err,
-        used_fallback,
+        report.missing_auto_capture_hooks,
+        report.superseded_auto_capture_hooks,
+        report.manifest_error,
+        report.opt_outs_error,
+        report.used_manifest_fallback,
     ) = _check_auto_capture_hooks_detailed(report.findings, user_hooks)
-    report.missing_auto_capture_hooks = missing_hooks
-    report.superseded_auto_capture_hooks = superseded_hooks
-    report.manifest_error = manifest_err
-    report.opt_outs_error = opt_outs_err
-    report.used_manifest_fallback = used_fallback
     # #589: scan per-project DBs for pre-v1.x schema (no `origin` column).
     _proj_dir = (
         aelfrice_projects_dir
@@ -1550,64 +1686,9 @@ def diagnose(
     # store that cannot be opened at all is already covered by the
     # legacy-schema and graph-health blocks.
     if store_path is not None:
-        report.failed_store_migrations = _read_failed_store_migrations(
-            store_path
+        _populate_store_diagnostics(
+            report, store_path, project_root, user_store_path,
         )
-        # #1375: dangling-edge count, same read-only handle policy.
-        report.dangling_edges = diagnose_dangling_edges(store_path)
-        # #2050: supersession graph counts, same read-only handle policy.
-        report.supersession = diagnose_supersession(store_path)
-        # #2026: edge declaration checks, same read-only handle policy.
-        report.edge_declarations = diagnose_edge_declarations(store_path)
-        # #1658: rule-set digest coverage, same read-only handle policy.
-        report.ingest_rule_set = diagnose_ingest_rule_set(store_path)
-        # #1650: logged reworded support, read-only, shown when the log is on.
-        report.reworded_support_logged = diagnose_reworded_support_log(
-            store_path, project_root,
-        )
-        # #1236: AELF-USED capture compliance stats, read-only.
-        report.used_memory_capture = diagnose_used_memory_capture(
-            store_path, project_root,
-        )
-        # #1622: unapplied typed locks, read-only, same policy. Guarded
-        # here as well: the detector reports its known failures as
-        # unknown, and anything it did not anticipate must not end the
-        # doctor run either.
-        try:
-            report.lock_gaps = diagnose_lock_gaps(
-                store_path, project_root, user_store_path,
-            )
-        except Exception as exc:  # noqa: BLE001 - fail-soft section
-            from aelfrice.lock_gaps import (  # noqa: PLC0415
-                LockGapReport as _LockGapReport,
-            )
-
-            report.lock_gaps = _LockGapReport(
-                known=False,
-                unknown_reason=f"the check failed: {type(exc).__name__}",
-            )
-        # #1681: read-only, and never creates the user store. Guarded
-        # like the lock-gap check: an unanticipated failure must not end
-        # the doctor run.
-        try:
-            report.user_lock_duplicates = diagnose_user_lock_duplicates(
-                store_path, user_store_path,
-            )
-        except Exception as exc:  # noqa: BLE001 - fail-soft section
-            report.user_lock_duplicates = UserLockDuplicateReport(
-                known=False,
-                unknown_reason=f"the check failed: {type(exc).__name__}",
-            )
-        # #1944: read-only like the check above, and fail-soft.
-        try:
-            report.user_lock_share = diagnose_user_lock_share(
-                store_path, user_store_path, project_root=project_root,
-            )
-        except Exception as exc:  # noqa: BLE001 - fail-soft section
-            report.user_lock_share = UserLockShareReport(
-                known=False,
-                unknown_reason=f"the check failed: {type(exc).__name__}",
-            )
     # #593: auto-migrate any detected legacy DBs in place. Operator
     # decision was "no prompt, no banner" — silent migration with a
     # `.pre-v1x.bak` backup hop. Failures degrade to the residual
@@ -1625,72 +1706,12 @@ def diagnose(
             slash_dir, known_cli_subcommands,
         )
         report.stale_slash_commands = _setup.scan_stale_slash_commands(slash_dir)
-    # v1.5.0 #155 AC8: populate search_tool_hook telemetry section.
-    # #2055: each telemetry file sits beside the store in use, found with
-    # the function its hook writes through.
-    tel_path = search_tool_telemetry_path
-    ups_tel_path = user_prompt_submit_telemetry_path
-    telemetry_store = (
-        _telemetry_store(store_path, project_root)
-        if tel_path is None or ups_tel_path is None
-        else None
+    # v1.5.0 #155 AC8 / #218 AC4 / #2055: telemetry sections.
+    _populate_telemetry_diagnostics(
+        report, store_path, project_root,
+        search_tool_telemetry_path, user_prompt_submit_telemetry_path,
     )
-    if tel_path is None and telemetry_store is not None:
-        from aelfrice.hook_search_tool import telemetry_path_for_db  # noqa: PLC0415
-
-        tel_path = telemetry_path_for_db(telemetry_store)
-    if tel_path is not None:
-        report.search_tool_telemetry_path = tel_path
-        try:
-            report.search_tool_telemetry = diagnose_search_tool_telemetry(tel_path)
-        except (ValueError, TypeError, OSError):
-            report.search_tool_telemetry_corrupt = True
-    # #1652: a per-user config the bounded walk no longer reads.
-    try:
-        from aelfrice.config_discovery import ignored_home_config  # noqa: PLC0415
-
-        report.ignored_home_config = ignored_home_config(
-            project_root if project_root is not None else Path.cwd(),
-        )
-    except Exception:  # noqa: BLE001 - fail-soft section
-        report.ignored_home_config = None
-    # #1657: an installed mirror hook that consent never switched on. The
-    # sentinel sits beside the store doctor opens (`db_path()`, from the cwd),
-    # like every other store check here; `project_root` picks the memory
-    # directory and the TOML.
-    try:
-        from aelfrice.claude_memory import (  # noqa: PLC0415
-            derive_memory_dir,
-            mirror_consent_missing,
-        )
-        from aelfrice.setup import CLAUDE_MEMORY_MIRROR_SCRIPT_NAME  # noqa: PLC0415
-
-        root = project_root if project_root is not None else Path.cwd()
-        hook_installed = any(
-            CLAUDE_MEMORY_MIRROR_SCRIPT_NAME in f.command for f in report.findings
-        )
-        report.mirror_consent_missing = (
-            hook_installed
-            and derive_memory_dir(root).is_dir()
-            and mirror_consent_missing(start=root)
-        )
-    except Exception:  # noqa: BLE001 - fail-soft section
-        report.mirror_consent_missing = False
-    # #218 AC4: populate user_prompt_submit_hook telemetry section.
-    if ups_tel_path is None and telemetry_store is not None:
-        from aelfrice import hook_audit  # noqa: PLC0415
-
-        ups_tel_path = hook_audit.user_prompt_submit_telemetry_path(
-            telemetry_store,
-        )
-    if ups_tel_path is not None:
-        report.user_prompt_submit_telemetry_path = ups_tel_path
-        try:
-            report.user_prompt_submit_telemetry = (
-                diagnose_user_prompt_submit_telemetry(ups_tel_path)
-            )
-        except (ValueError, TypeError, OSError):
-            report.user_prompt_submit_telemetry_corrupt = True
+    _populate_config_and_mirror(report, project_root)
     # #696: HRR persist-state block — populate when hrr_store_path is
     # provided. Uses a transient HRRStructIndexCache instance (read-only,
     # does not trigger any build or WARNING log).
@@ -1997,82 +2018,48 @@ def _is_aelf_finding(finding: CommandFinding) -> bool:
     return False
 
 
-def _inspect_command(
-    settings_path: Path, location: str, command: str
+@dataclass(frozen=True)
+class _CommandRef:
+    settings_path: Path
+    location: str
+    command: str
+    silent: bool
+
+    def finding(
+        self, program: str, status: Literal["ok", "broken", "skipped"], detail: str = "",
+    ) -> CommandFinding:
+        return CommandFinding(
+            settings_path=self.settings_path,
+            location=self.location,
+            command=self.command,
+            program=program,
+            status=status,
+            detail=detail,
+            silent_failure=self.silent,
+        )
+
+
+def _extract_interpreter_script_target(tokens: list[str]) -> str | None:
+    """Return the first script path argument after a script interpreter, if any."""
+    for tok in tokens:
+        if tok.startswith("-"):
+            continue
+        expanded_tok = _expand_shell_token(tok)
+        if ("/" in expanded_tok or "\\" in expanded_tok) and not _is_shell_meta_token(expanded_tok):
+            return expanded_tok
+        if _is_shell_meta_token(tok):
+            return None
+        return None
+    return None
+
+
+def _inspect_program_target(
+    ref: _CommandRef,
+    raw_program: str,
+    stripped: str,
+    is_first_token: bool,
 ) -> CommandFinding:
-    """Categorise a single command string."""
-    stripped = command.strip()
-    silent = _SILENT_FAILURE_MARKER in stripped
-    if not stripped:
-        return CommandFinding(
-            settings_path=settings_path, location=location,
-            command=command, program="",
-            status="broken",
-            detail="empty command string",
-            silent_failure=silent,
-        )
-    # #1412: NOT `shlex.split`. Its POSIX mode treats a backslash as an
-    # escape, so `C:\Scripts\aelf-hook.exe` tokenises to
-    # `C:Scriptsaelf-hook.exe` -- a path that does not exist. The hook is
-    # then classified broken, and `prune_broken_aelf_hooks` (which `aelf
-    # setup` runs unconditionally) DELETES a working Windows install on the
-    # next run. This is the destructive half of the issue.
-    try:
-        tokens = launcher.command_tokens(stripped)
-    except ValueError:
-        # Unparseable as shell tokens -- only safe to skip when no
-        # interpreter+script is recognisable from a token prefix.
-        return CommandFinding(
-            settings_path=settings_path, location=location,
-            command=command, program="",
-            status="broken",
-            detail="command is not parseable as shell tokens",
-            silent_failure=silent,
-        )
-    idx = 0
-    while idx < len(tokens) and _ENV_ASSIGN_RE.match(tokens[idx]):
-        idx += 1
-    if idx >= len(tokens):
-        return CommandFinding(
-            settings_path=settings_path, location=location,
-            command=command, program="",
-            status="broken",
-            detail="no program token",
-            silent_failure=silent,
-        )
-    raw_program = tokens[idx]
     program = _expand_shell_token(raw_program)
-    interpreter_basename = Path(program).name
-    has_shell_meta = any(tok in stripped for tok in _SHELL_INDICATORS)
-    if interpreter_basename in _SCRIPT_INTERPRETERS:
-        # `bash /abs/path.sh 2>/dev/null || true` -- check the script
-        # path even when shell metas appear later. The script vanishing
-        # is the failure mode we care about (issue #113); the wrapper
-        # is just noise around it.
-        for tok in tokens[idx + 1:]:
-            if tok.startswith("-"):
-                continue
-            expanded_tok = _expand_shell_token(tok)
-            if ("/" in expanded_tok or "\\" in expanded_tok) and not _is_shell_meta_token(expanded_tok):
-                finding = _check_path(
-                    settings_path, location, command, expanded_tok
-                )
-                if silent:
-                    finding = _with_silent_failure(finding)
-                return finding
-            if _is_shell_meta_token(tok):
-                # First non-flag token is shell-meta (e.g. `bash &&
-                # foo`). Fall through to the generic skip.
-                break
-            break  # first non-flag, non-path argument: stop scanning
-    if has_shell_meta:
-        return CommandFinding(
-            settings_path=settings_path, location=location,
-            command=command, program="",
-            status="skipped",
-            detail="contains shell metacharacters; not statically checked",
-            silent_failure=silent,
-        )
     # #1412: a Windows absolute path contains no forward slash, so it fell
     # through to the bare-name branch below and was reported as "not on
     # $PATH" however correctly it was installed.
@@ -2080,22 +2067,14 @@ def _inspect_command(
         # #1482: `_resolve_script` writes the resolved path unquoted, so a
         # space anywhere in it splits the command and `program` is a
         # fragment — `/home/first last/.venv/bin/aelf-hook` checks as
-        # `/home/first`, which does not exist. That reported a healthy
-        # install broken; harmless while the prune predicate could not
-        # recognise a spaced path as `aelf-*` at all, and a deletion the
-        # moment it could. Check the reading that names a real file, and
-        # keep reporting the raw token when none does.
-        if idx == 0 and program == raw_program and launcher.is_unquoted_spaced_command(stripped):
-            return CommandFinding(
-                settings_path=settings_path,
-                location=location,
-                command=command,
-                program=program,
-                status="broken",
-                detail="unquoted path contains spaces (shell will split it); re-run `aelf setup` to quote it",
-                silent_failure=silent,
+        # `/home/first`, which does not exist.
+        if is_first_token and program == raw_program and launcher.is_unquoted_spaced_command(stripped):
+            return ref.finding(
+                program,
+                "broken",
+                "unquoted path contains spaces (shell will split it); re-run `aelf setup` to quote it",
             )
-        if idx == 0 and program == raw_program:
+        if is_first_token and program == raw_program:
             # #1812: inside `aelf setup`'s uv migration prediction, a program
             # the install would write counts as present (`_setup.
             # predicted_program_at`), so the prune keeps what the install keeps.
@@ -2105,25 +2084,57 @@ def _inspect_command(
             target = program if resolved is None else str(resolved)
         else:
             target = program
-        finding = _check_path(settings_path, location, command, target)
-        return _with_silent_failure(finding) if silent else finding
+        finding = _check_path(ref.settings_path, ref.location, ref.command, target)
+        return _with_silent_failure(finding) if ref.silent else finding
     # Bare name -- $PATH lookup. Explicit `path=` (see launcher) keeps the
     # win32 current-directory search out of a diagnostic.
     resolved = launcher.which_on_path(
         program, installed_in=_setup.predicted_install_folder(program),
     )
     if resolved is None:
-        return CommandFinding(
-            settings_path=settings_path, location=location,
-            command=command, program=program, status="broken",
-            detail=f"{program!r} not on $PATH",
-            silent_failure=silent,
-        )
-    return CommandFinding(
-        settings_path=settings_path, location=location,
-        command=command, program=program, status="ok",
-        silent_failure=silent,
+        return ref.finding(program, "broken", f"{program!r} not on $PATH")
+    return ref.finding(program, "ok")
+
+
+def _inspect_command(
+    settings_path: Path, location: str, command: str
+) -> CommandFinding:
+    """Categorise a single command string."""
+    stripped = command.strip()
+    ref = _CommandRef(
+        settings_path=settings_path,
+        location=location,
+        command=command,
+        silent=_SILENT_FAILURE_MARKER in stripped,
     )
+    if not stripped:
+        return ref.finding("", "broken", "empty command string")
+    # #1412: NOT `shlex.split`. Its POSIX mode treats a backslash as an
+    # escape, so `C:\Scripts\aelf-hook.exe` tokenises to
+    # `C:Scriptsaelf-hook.exe` -- a path that does not exist.
+    try:
+        tokens = launcher.command_tokens(stripped)
+    except ValueError:
+        return ref.finding("", "broken", "command is not parseable as shell tokens")
+    idx = 0
+    while idx < len(tokens) and _ENV_ASSIGN_RE.match(tokens[idx]):
+        idx += 1
+    if idx >= len(tokens):
+        return ref.finding("", "broken", "no program token")
+    raw_program = tokens[idx]
+    interpreter_basename = Path(_expand_shell_token(raw_program)).name
+    if interpreter_basename in _SCRIPT_INTERPRETERS:
+        # `bash /abs/path.sh 2>/dev/null || true` -- check the script
+        # path even when shell metas appear later (issue #113).
+        script_target = _extract_interpreter_script_target(tokens[idx + 1:])
+        if script_target is not None:
+            finding = _check_path(settings_path, location, command, script_target)
+            return _with_silent_failure(finding) if ref.silent else finding
+    if any(tok in stripped for tok in _SHELL_INDICATORS):
+        return ref.finding(
+            "", "skipped", "contains shell metacharacters; not statically checked",
+        )
+    return _inspect_program_target(ref, raw_program, stripped, idx == 0)
 
 
 def _is_shell_meta_token(tok: str) -> bool:
@@ -2639,63 +2650,47 @@ def _format_stale_slash_commands_section(
     )
 
 
-def format_report(report: DoctorReport) -> str:
-    """Render a DoctorReport as a human-readable string for the CLI."""
-    lines: list[str] = []
-    if not report.scopes_scanned:
-        lines.append(
-            "no settings.json found at user or project scope -- nothing to check"
-        )
-        # Still render the telemetry sections if paths are available.
-        _format_telemetry_section(report, lines)
-        _format_user_prompt_submit_telemetry_section(report, lines)
-        # #236: render the missing-dep block too — the install-broken
-        # case is exactly when settings.json may be absent.
-        _format_missing_runtime_deps_section(report, lines)
-        _format_manifest_status_section(report, lines)
-        # #696: HRR block is independent of settings.json scan.
-        _format_hrr_section(report, lines)
-        # #1161: so is the store's migration state, and an install with
-        # no settings.json is exactly when the store may be the problem.
-        _format_failed_migrations_section(report, lines)
-        # #1375: store-derived, independent of settings.json.
-        _format_dangling_edges_section(report, lines)
-        # #2050: store-derived, independent of settings.json.
-        _format_supersession_section(report, lines)
-        # #2026: store-derived, independent of settings.json.
-        _format_edge_declarations_section(report, lines)
-        # #1658: store-derived, independent of settings.json.
-        _format_ingest_rule_set_section(report, lines)
-        # #1650: store-derived, independent of settings.json.
-        _format_reworded_support_section(report, lines)
-        # #1236: store-derived, independent of settings.json.
-        _format_used_memory_capture_section(report, lines)
-        # #1359: config-derived, independent of settings.json.
-        _format_memory_block_section(report, lines)
-        # #1622: store- and audit-derived, independent of settings.json.
-        _format_lock_gaps_section(report, lines)
-        # #1681: store-derived, independent of settings.json.
-        _format_user_lock_duplicates_section(report, lines)
-        # #1944: store-derived, independent of settings.json.
-        _format_user_lock_share_section(report, lines)
-        # #1652: config-derived, independent of settings.json.
-        _format_ignored_home_config_section(report, lines)
-        _format_stale_slash_commands_section(report, lines)
-        return "\n".join(lines)
-    for scope, path in report.scopes_scanned:
-        lines.append(f"scanned {scope}: {path}")
-    lines.append("")
-    lines.append(
-        f"summary: {report.ok_count} ok, "
-        f"{len(report.broken)} broken, {report.skipped_count} skipped"
-    )
+def _format_empty_scopes_report(report: DoctorReport) -> str:
+    lines: list[str] = [
+        "no settings.json found at user or project scope -- nothing to check",
+    ]
+    # Still render the telemetry sections if paths are available.
+    _format_telemetry_section(report, lines)
+    _format_user_prompt_submit_telemetry_section(report, lines)
+    # #236: render the missing-dep block too — the install-broken
+    # case is exactly when settings.json may be absent.
+    _format_missing_runtime_deps_section(report, lines)
+    _format_manifest_status_section(report, lines)
+    # #696: HRR block is independent of settings.json scan.
+    _format_hrr_section(report, lines)
+    # #1161: so is the store's migration state, and an install with
+    # no settings.json is exactly when the store may be the problem.
+    _format_failed_migrations_section(report, lines)
+    # #1375, #2050, #2026, #1658, #1650, #1236, #1359, #1622, #1681, #1944, #1652:
+    # store- and config-derived sections, independent of settings.json.
+    _format_dangling_edges_section(report, lines)
+    _format_supersession_section(report, lines)
+    _format_edge_declarations_section(report, lines)
+    _format_ingest_rule_set_section(report, lines)
+    _format_reworded_support_section(report, lines)
+    _format_used_memory_capture_section(report, lines)
+    _format_memory_block_section(report, lines)
+    _format_lock_gaps_section(report, lines)
+    _format_user_lock_duplicates_section(report, lines)
+    _format_user_lock_share_section(report, lines)
+    _format_ignored_home_config_section(report, lines)
+    _format_stale_slash_commands_section(report, lines)
+    return "\n".join(lines)
+
+
+def _format_command_findings_sections(
+    report: DoctorReport, lines: list[str],
+) -> None:
     if report.aelf_broken:
         lines.append("")
         lines.append("broken commands:")
         for f in report.aelf_broken:
-            lines.append(
-                f"  - {f.settings_path}:{f.location}"
-            )
+            lines.append(f"  - {f.settings_path}:{f.location}")
             lines.append(f"      command:  {f.command}")
             lines.append(f"      program:  {f.program or '(empty)'}")
             lines.append(f"      issue:    {f.detail}")
@@ -2708,9 +2703,7 @@ def format_report(report: DoctorReport) -> str:
         lines.append("")
         lines.append("warning: non-aelfrice broken hook command(s) (leaving exit code 0):")
         for f in report.third_party_broken:
-            lines.append(
-                f"  - {f.settings_path}:{f.location}"
-            )
+            lines.append(f"  - {f.settings_path}:{f.location}")
             lines.append(f"      command:  {f.command}")
             lines.append(f"      program:  {f.program or '(empty)'}")
             lines.append(f"      issue:    {f.detail}")
@@ -2721,9 +2714,7 @@ def format_report(report: DoctorReport) -> str:
             "breakage from you:"
         )
         for f in report.silent_failure:
-            lines.append(
-                f"  - {f.settings_path}:{f.location}"
-            )
+            lines.append(f"  - {f.settings_path}:{f.location}")
             lines.append(f"      command:  {f.command}")
         lines.append(
             "fix: rewrite the hook command to redirect stderr to "
@@ -2732,9 +2723,7 @@ def format_report(report: DoctorReport) -> str:
         )
     if report.hook_failures_tail:
         lines.append("")
-        lines.append(
-            f"recent hook failures ({report.hook_failures_log}):"
-        )
+        lines.append(f"recent hook failures ({report.hook_failures_log}):")
         for entry in report.hook_failures_tail:
             lines.append(f"  {entry}")
     if report.orphan_slash_commands:
@@ -2749,6 +2738,9 @@ def format_report(report: DoctorReport) -> str:
             "fix: upgrade aelfrice (`aelf upgrade`) so the slash file's "
             "feature is available, or remove the stale slash file."
         )
+
+
+def _format_tail_sections(report: DoctorReport, lines: list[str]) -> None:
     _format_stale_slash_commands_section(report, lines)
     _format_telemetry_section(report, lines)
     _format_user_prompt_submit_telemetry_section(report, lines)
@@ -2772,6 +2764,22 @@ def format_report(report: DoctorReport) -> str:
     _format_user_lock_share_section(report, lines)
     _format_ignored_home_config_section(report, lines)
     _format_mirror_consent_section(report, lines)
+
+
+def format_report(report: DoctorReport) -> str:
+    """Render a DoctorReport as a human-readable string for the CLI."""
+    if not report.scopes_scanned:
+        return _format_empty_scopes_report(report)
+    lines: list[str] = [
+        f"scanned {scope}: {path}" for scope, path in report.scopes_scanned
+    ]
+    lines.append("")
+    lines.append(
+        f"summary: {report.ok_count} ok, "
+        f"{len(report.broken)} broken, {report.skipped_count} skipped"
+    )
+    _format_command_findings_sections(report, lines)
+    _format_tail_sections(report, lines)
     return "\n".join(lines)
 
 

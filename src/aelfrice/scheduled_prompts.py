@@ -138,6 +138,42 @@ def _queued_prompt_key(rec: dict[str, object]) -> TurnKey | None:
     })
 
 
+def _scan_host_session_file(
+    path: Path,
+    scan: HostTurnScan,
+    flagged: set[TurnKey],
+    unflagged: set[TurnKey],
+) -> None:
+    """Scan one host session JSONL file for flagged/unflagged user turn keys."""
+    with path.open("r", encoding="utf-8", errors="replace") as f:
+        for raw in f:
+            if not raw.strip():
+                continue
+            try:
+                obj = json.loads(raw)  # pyright: ignore[reportAny]
+            except (json.JSONDecodeError, RecursionError):
+                # A line nested past the decoder's limit is bad too.
+                continue
+            if not isinstance(obj, dict):
+                continue
+            rec = cast(dict[str, object], obj)
+            if rec.get("type") == "attachment":
+                queued = _queued_prompt_key(rec)
+                if queued is not None:
+                    unflagged.add(queued)
+                continue
+            if rec.get("type") != "user":
+                continue
+            key = user_turn_key(rec)
+            if key is None:
+                continue
+            if is_scheduled_host_record(rec):
+                scan.flagged_records += 1
+                flagged.add(key)
+            else:
+                unflagged.add(key)
+
+
 def scan_host_sessions(paths: Iterable[Path]) -> HostTurnScan:
     """Collect the flagged turn keys from host session JSONL files.
 
@@ -152,33 +188,7 @@ def scan_host_sessions(paths: Iterable[Path]) -> HostTurnScan:
     unflagged: set[TurnKey] = set()
     for path in host_session_files(paths):
         try:
-            with path.open("r", encoding="utf-8", errors="replace") as f:
-                for raw in f:
-                    if not raw.strip():
-                        continue
-                    try:
-                        obj = json.loads(raw)  # pyright: ignore[reportAny]
-                    except (json.JSONDecodeError, RecursionError):
-                        # A line nested past the decoder's limit is bad too.
-                        continue
-                    if not isinstance(obj, dict):
-                        continue
-                    rec = cast(dict[str, object], obj)
-                    if rec.get("type") == "attachment":
-                        queued = _queued_prompt_key(rec)
-                        if queued is not None:
-                            unflagged.add(queued)
-                        continue
-                    if rec.get("type") != "user":
-                        continue
-                    key = user_turn_key(rec)
-                    if key is None:
-                        continue
-                    if is_scheduled_host_record(rec):
-                        scan.flagged_records += 1
-                        flagged.add(key)
-                    else:
-                        unflagged.add(key)
+            _scan_host_session_file(path, scan, flagged, unflagged)
         except OSError:
             scan.unreadable.append(str(path))
             continue

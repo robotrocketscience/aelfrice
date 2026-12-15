@@ -21,6 +21,7 @@ import sqlite3
 import sys
 from collections import deque
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import (
@@ -2273,6 +2274,23 @@ def _is_commit_self_reread(
 _SOURCE_REVERT_EVIDENCE: Final[str] = "promotion:revert_evidence"
 
 
+@dataclass(frozen=True)
+class _CommitTripleUndoBuckets:
+    belief_rows: list[tuple[str, str]]
+    fts_rows: list[tuple[str, str]]
+    edge_rows: list[tuple[str, str]]
+    edge_log_rows: list[tuple[str, str]]
+    child_rows: list[tuple[str, str]]
+    log_restores: list[str]
+
+
+@dataclass(frozen=True)
+class _IdenticalRestoreKeys:
+    belief_ids: set[str]
+    edge_keys: set[tuple[str, str, str]]
+    edge_log_keys: set[tuple[str, str, str]]
+
+
 class MemoryStore:
     """SQLite store. Pass `:memory:` for tests, a path otherwise."""
 
@@ -2353,88 +2371,12 @@ class MemoryStore:
         # fan-effect lane. `None` = not yet computed.
         self._active_count_memo: tuple[int, int] | None = None
         self._read_only: bool = read_only
-        if read_only and path != ":memory:":
-            # `mode=ro` requires the file to exist; a missing path raises
-            # here rather than silently creating an empty store, which is
-            # the right failure for a diagnostic pointed at the wrong file.
-            self._conn: sqlite3.Connection = sqlite3.connect(
-                read_only_uri(path), uri=True,
-                timeout=busy_timeout_ms / 1000.0,
-            )
-            # #1416: prove the handle can actually READ before handing it
-            # back. `sqlite3.connect` is lazy — it does not touch the
-            # pager — so a WAL store whose `-shm` cannot be created in a
-            # non-writable directory connects fine and then raises
-            # `SQLITE_READONLY_DIRECTORY` from the first SELECT, wherever
-            # that happens to be. One cheap probe here converts that into
-            # one actionable error at the open site.
-            try:
-                self._conn.execute("SELECT count(*) FROM sqlite_master")
-            except sqlite3.DatabaseError as exc:
-                self._conn.close()
-                if not is_readonly_open_failure(exc):
-                    raise
-                parent = os.path.dirname(os.path.abspath(path)) or "."
-                raise ReadOnlyStoreUnavailable(
-                    f"cannot read {path} without write access: SQLite needs "
-                    f"to create the WAL sidecars (memory.db-shm/-wal) in "
-                    f"{parent}, which is not writable, and no usable pair is "
-                    f"already present ({exc}). Grant write access to that "
-                    f"directory for one command, or run this against a store "
-                    f"whose sidecars exist."
-                ) from exc
-            # #1416 AC4: a read-only handle runs no migration, so a store
-            # older than the read surface must be refused *here* with a
-            # migration instruction, not left to die on `no such table`
-            # inside whichever command touched the missing one first.
-            missing = READ_ONLY_REQUIRED_TABLES - {
-                str(row[0])
-                for row in self._conn.execute(
-                    "SELECT name FROM sqlite_master "
-                    "WHERE type IN ('table', 'view')"
-                )
-            }
-            if missing:
-                self._conn.close()
-                raise StoreSchemaTooOld(
-                    f"{path} needs a migration this command cannot run: "
-                    f"the read-only handle found no "
-                    f"{', '.join(sorted(missing))} table. Opening the store "
-                    f"with write access once migrates it — grant write "
-                    f"access to the database and its directory, run any "
-                    f"aelfrice command, then retry."
-                )
-        elif create or path == ":memory:" or _is_unc_path(path):
-            # A UNC path keeps the plain open: its file URI would carry the
-            # server as a host part, which SQLite refuses off Windows
-            # ("invalid uri authority"); on Windows it is untested.
-            self._conn = sqlite3.connect(path, timeout=busy_timeout_ms / 1000.0)
-        else:
-            self._conn = sqlite3.connect(
-                _file_uri(path, "rw"), uri=True,
-                timeout=busy_timeout_ms / 1000.0,
-            )
-        self._conn.row_factory = sqlite3.Row
-        # WAL only meaningful on-disk; harmless on :memory:.
-        # The documented WAL pairing: fsync on checkpoint, not on every
-        # commit. Durability window is the WAL — an app crash loses
-        # nothing; an OS crash can lose the tail of the WAL, which for a
-        # memory store is re-derivable (ingest_log is append-only and
-        # re-ingest is idempotent). Measured ~2x cheaper per commit than
-        # the FULL default (#1135). Both are writes, so a read-only
-        # handle skips them rather than relying on the except below.
-        try:
-            if not read_only:
-                self._conn.execute("PRAGMA journal_mode=WAL")
-                self._conn.execute("PRAGMA synchronous=NORMAL")
-        except sqlite3.DatabaseError:
-            pass
-        # Block up to 5s waiting for a write lock instead of failing
-        # with `database is locked` immediately. Required for safe
-        # multi-worktree access where two processes share one .git/
-        # aelfrice/memory.db. Per the v1.1.0 #89 concurrency tests.
-        self._conn.execute(f"PRAGMA busy_timeout={int(busy_timeout_ms)}")
-        self._conn.execute("PRAGMA foreign_keys=ON")
+        self._conn: sqlite3.Connection = self._open_connection(
+            path,
+            read_only=read_only,
+            busy_timeout_ms=busy_timeout_ms,
+            create=create,
+        )
         self._invalidation_callbacks: list[Callable[[], None]] = []
         self._structural_invalidation_callbacks: list[Callable[[], None]] = []
         self._confidence_moved_cache: bool = False
@@ -2458,6 +2400,123 @@ class MemoryStore:
                 self._apply_open_schema
             )
             self._edges_has_writer = True
+        self._spine_backfill_result: object | None = None
+        self._run_open_migrations()
+        # #1135: process-lifetime BM25F cache slot, managed by
+        # `aelfrice.retrieval._store_scoped_bm25f_cache`. Typed loosely
+        # to avoid a store->bm25 import cycle. One cache per store also
+        # means one invalidation-callback subscription per store — the
+        # pre-#1135 per-retrieve construction leaked one callback per
+        # query on long-running processes.
+        self._bm25f_shared_cache: object | None = None
+        # #1893: process-lifetime HRR structural-index cache slot, managed
+        # by `aelfrice.retrieval._store_scoped_hrr_struct_cache`. Typed
+        # loosely to avoid a store->hrr_index import cycle.
+        self._hrr_struct_shared_cache: object | None = None
+        # #655 read-only federation. Peer DBs are opened on demand via
+        # `federation.open_peer_connection`; the deps list itself is
+        # cached eagerly so `aelf health` can report missing peers
+        # without paying a per-peer connect cost.
+        self._peer_deps: list = []  # list[federation.PeerDep]; lazy fill
+        self._peer_handles: dict[str, sqlite3.Connection] = {}
+        self._peer_deps_loaded: bool = False
+        # #2043 / #1959 / #1964: lazy schema helpers keep open-time statement counts at zero.
+
+    @staticmethod
+    def _open_connection(
+        path: str,
+        *,
+        read_only: bool,
+        busy_timeout_ms: int,
+        create: bool,
+    ) -> sqlite3.Connection:
+        """Open and configure the SQLite connection for `MemoryStore`."""
+        if read_only and path != ":memory:":
+            # `mode=ro` requires the file to exist; a missing path raises
+            # here rather than silently creating an empty store, which is
+            # the right failure for a diagnostic pointed at the wrong file.
+            conn = sqlite3.connect(
+                read_only_uri(path), uri=True,
+                timeout=busy_timeout_ms / 1000.0,
+            )
+            # #1416: prove the handle can actually READ before handing it
+            # back. `sqlite3.connect` is lazy — it does not touch the
+            # pager — so a WAL store whose `-shm` cannot be created in a
+            # non-writable directory connects fine and then raises
+            # `SQLITE_READONLY_DIRECTORY` from the first SELECT, wherever
+            # that happens to be. One cheap probe here converts that into
+            # one actionable error at the open site.
+            try:
+                conn.execute("SELECT count(*) FROM sqlite_master")
+            except sqlite3.DatabaseError as exc:
+                conn.close()
+                if not is_readonly_open_failure(exc):
+                    raise
+                parent = os.path.dirname(os.path.abspath(path)) or "."
+                raise ReadOnlyStoreUnavailable(
+                    f"cannot read {path} without write access: SQLite needs "
+                    f"to create the WAL sidecars (memory.db-shm/-wal) in "
+                    f"{parent}, which is not writable, and no usable pair is "
+                    f"already present ({exc}). Grant write access to that "
+                    f"directory for one command, or run this against a store "
+                    f"whose sidecars exist."
+                ) from exc
+            # #1416 AC4: a read-only handle runs no migration, so a store
+            # older than the read surface must be refused *here* with a
+            # migration instruction, not left to die on `no such table`
+            # inside whichever command touched the missing one first.
+            missing = READ_ONLY_REQUIRED_TABLES - {
+                str(row[0])
+                for row in conn.execute(
+                    "SELECT name FROM sqlite_master "
+                    "WHERE type IN ('table', 'view')"
+                )
+            }
+            if missing:
+                conn.close()
+                raise StoreSchemaTooOld(
+                    f"{path} needs a migration this command cannot run: "
+                    f"the read-only handle found no "
+                    f"{', '.join(sorted(missing))} table. Opening the store "
+                    f"with write access once migrates it — grant write "
+                    f"access to the database and its directory, run any "
+                    f"aelfrice command, then retry."
+                )
+        elif create or path == ":memory:" or _is_unc_path(path):
+            # A UNC path keeps the plain open: its file URI would carry the
+            # server as a host part, which SQLite refuses off Windows
+            # ("invalid uri authority"); on Windows it is untested.
+            conn = sqlite3.connect(path, timeout=busy_timeout_ms / 1000.0)
+        else:
+            conn = sqlite3.connect(
+                _file_uri(path, "rw"), uri=True,
+                timeout=busy_timeout_ms / 1000.0,
+            )
+        conn.row_factory = sqlite3.Row
+        # WAL only meaningful on-disk; harmless on :memory:.
+        # The documented WAL pairing: fsync on checkpoint, not on every
+        # commit. Durability window is the WAL — an app crash loses
+        # nothing; an OS crash can lose the tail of the WAL, which for a
+        # memory store is re-derivable (ingest_log is append-only and
+        # re-ingest is idempotent). Measured ~2x cheaper per commit than
+        # the FULL default (#1135). Both are writes, so a read-only
+        # handle skips them rather than relying on the except below.
+        try:
+            if not read_only:
+                conn.execute("PRAGMA journal_mode=WAL")
+                conn.execute("PRAGMA synchronous=NORMAL")
+        except sqlite3.DatabaseError:
+            pass
+        # Block up to 5s waiting for a write lock instead of failing
+        # with `database is locked` immediately. Required for safe
+        # multi-worktree access where two processes share one .git/
+        # aelfrice/memory.db. Per the v1.1.0 #89 concurrency tests.
+        conn.execute(f"PRAGMA busy_timeout={int(busy_timeout_ms)}")
+        conn.execute("PRAGMA foreign_keys=ON")
+        return conn
+
+    def _run_open_migrations(self) -> None:
+        """Run open-time guarded migrations and lock expiry sweep."""
         # #1161: every one-shot below runs through `_run_guarded_migration`
         # so a raising pass cannot make the store unopenable. Ordering is
         # unchanged and the guard does not alter the success path — see
@@ -2536,28 +2595,8 @@ class MemoryStore:
         self._run_guarded_migration(self._maybe_purge_pre_1946_ingest_text)
         # #2003 per-store one-shot temporal-spine backfill (after legacy log
         # synthesis and dedup so session_belief_ids_ordered sees canonical rows).
-        self._spine_backfill_result: object | None = None
         self._run_guarded_migration(self._maybe_backfill_temporal_spine)
         self._run_guarded_migration(self.sweep_expired_locks)
-        # #1135: process-lifetime BM25F cache slot, managed by
-        # `aelfrice.retrieval._store_scoped_bm25f_cache`. Typed loosely
-        # to avoid a store->bm25 import cycle. One cache per store also
-        # means one invalidation-callback subscription per store — the
-        # pre-#1135 per-retrieve construction leaked one callback per
-        # query on long-running processes.
-        self._bm25f_shared_cache: object | None = None
-        # #1893: process-lifetime HRR structural-index cache slot, managed
-        # by `aelfrice.retrieval._store_scoped_hrr_struct_cache`. Typed
-        # loosely to avoid a store->hrr_index import cycle.
-        self._hrr_struct_shared_cache: object | None = None
-        # #655 read-only federation. Peer DBs are opened on demand via
-        # `federation.open_peer_connection`; the deps list itself is
-        # cached eagerly so `aelf health` can report missing peers
-        # without paying a per-peer connect cost.
-        self._peer_deps: list = []  # list[federation.PeerDep]; lazy fill
-        self._peer_handles: dict[str, sqlite3.Connection] = {}
-        self._peer_deps_loaded: bool = False
-        # #2043 / #1959 / #1964: lazy schema helpers keep open-time statement counts at zero.
         self._lock_columns_checked: bool = False
         self._agent_type_column_checked: bool = False
         self._lock_trigger_proposals_ensured: bool = False
@@ -4899,6 +4938,144 @@ class MemoryStore:
         finally:
             self._restore_secure_delete(prior)
 
+    @staticmethod
+    def _scrub_log_row_meta(
+        raw_meta_blob: object,
+        scrubber: _StringScrubber | None,
+    ) -> tuple[dict[str, object] | None, bool, bool, bool]:
+        """Redact deleted `derived_from.prior_text` from one `ingest_log.raw_meta`."""
+        if not isinstance(raw_meta_blob, str) or not raw_meta_blob:
+            return (None, False, False, False)
+        try:
+            parsed = json.loads(raw_meta_blob)
+        except (json.JSONDecodeError, TypeError):
+            return (None, False, False, False)
+        if not isinstance(parsed, dict):
+            return (None, False, False, False)
+        meta_dict = cast(dict[str, object], parsed)
+        df = meta_dict.get("derived_from")
+        if not isinstance(df, dict):
+            return (meta_dict, False, False, False)
+        df_dict = cast(dict[str, object], df)
+        prior = df_dict.get("prior_text")
+        if not isinstance(prior, str) or not prior:
+            return (meta_dict, False, False, False)
+        if scrubber is not None and scrubber.contains_any(prior):
+            df_dict.pop("prior_text", None)
+            if not df_dict:
+                meta_dict.pop("derived_from", None)
+            return (meta_dict, True, True, False)
+        return (meta_dict, False, False, True)
+
+    @staticmethod
+    def _should_drop_derived_edge(
+        elem: list[object],
+        *,
+        deleted_ids: set[str],
+        live_ids: set[str] | None,
+        prior_cleared: bool,
+        has_live_prior: bool,
+    ) -> bool:
+        if len(elem) != 3:
+            return False
+        src_s = str(elem[0])
+        dst_s = str(elem[1])
+        etype_s = str(elem[2])
+        points_deleted = src_s in deleted_ids or dst_s in deleted_ids
+        if points_deleted and (prior_cleared or not has_live_prior):
+            return True
+        return bool(
+            prior_cleared
+            and etype_s == EDGE_DERIVED_FROM
+            and (live_ids is None or dst_s not in live_ids)
+        )
+
+    @classmethod
+    def _scrub_log_row_edges(
+        cls,
+        edge_blob: object,
+        *,
+        deleted_ids: set[str],
+        live_ids: set[str] | None,
+        prior_cleared: bool,
+        has_live_prior: bool,
+    ) -> tuple[str | None, bool]:
+        """Filter deleted or orphaned entries out of `ingest_log.derived_edge_ids`."""
+        new_edge_blob: str | None = (
+            str(edge_blob) if edge_blob is not None else None
+        )
+        if not isinstance(edge_blob, str) or not edge_blob:
+            return (new_edge_blob, False)
+        try:
+            parsed_edges = json.loads(edge_blob)
+        except (json.JSONDecodeError, TypeError):
+            return (new_edge_blob, False)
+        if not isinstance(parsed_edges, list):
+            return (new_edge_blob, False)
+
+        kept_edges: list[object] = []
+        edge_changed = False
+        for item in cast(list[object], parsed_edges):
+            if not isinstance(item, list):
+                kept_edges.append(item)
+                continue
+            elem = cast(list[object], item)
+            if cls._should_drop_derived_edge(
+                elem,
+                deleted_ids=deleted_ids,
+                live_ids=live_ids,
+                prior_cleared=prior_cleared,
+                has_live_prior=has_live_prior,
+            ):
+                edge_changed = True
+            else:
+                kept_edges.append(elem)
+        if edge_changed:
+            new_edge_blob = json.dumps(kept_edges)
+        return (new_edge_blob, edge_changed)
+
+    def _fetch_neighbor_scrub_log_rows(
+        self,
+        deleted_ids: set[str],
+    ) -> list[sqlite3.Row]:
+        """Fetch candidate `ingest_log` rows that may carry neighbor text or edges."""
+        if len(deleted_ids) == 1:
+            only_id = next(iter(deleted_ids))
+            return self._conn.execute(
+                "SELECT id, raw_meta, derived_edge_ids FROM ingest_log "
+                "WHERE (derived_edge_ids IS NOT NULL AND instr(derived_edge_ids, ?) > 0) "
+                "   OR (raw_meta IS NOT NULL AND instr(raw_meta, '\"derived_from\"') > 0)",
+                (only_id,),
+            ).fetchall()
+        return self._conn.execute(
+            "SELECT id, raw_meta, derived_edge_ids FROM ingest_log "
+            "WHERE (derived_edge_ids IS NOT NULL AND derived_edge_ids != '[]') "
+            "   OR (raw_meta IS NOT NULL AND instr(raw_meta, '\"derived_from\"') > 0)",
+        ).fetchall()
+
+    def _plan_edge_anchor_scrubs(
+        self,
+        scrubber: _StringScrubber,
+    ) -> list[tuple[str | None, str, str, str]]:
+        """Compute `edges.anchor_text` redactions for `scrubber`."""
+        edge_updates: list[tuple[str | None, str, str, str]] = []
+        for erow in self._conn.execute(
+            "SELECT src, dst, type, anchor_text FROM edges "
+            "WHERE anchor_text IS NOT NULL AND anchor_text != ''"
+        ):
+            anchor = str(erow["anchor_text"])
+            cleaned = scrubber.scrub_anchor(anchor)
+            if cleaned != anchor:
+                edge_updates.append(
+                    (
+                        cleaned,
+                        str(erow["src"]),
+                        str(erow["dst"]),
+                        str(erow["type"]),
+                    )
+                )
+        return edge_updates
+
     def _plan_neighbor_scrubs(
         self,
         *,
@@ -4914,90 +5091,21 @@ class MemoryStore:
         etc.) are preserved verbatim.
         """
         if log_rows is None:
-            if len(deleted_ids) == 1:
-                only_id = next(iter(deleted_ids))
-                log_rows = self._conn.execute(
-                    "SELECT id, raw_meta, derived_edge_ids FROM ingest_log "
-                    "WHERE (derived_edge_ids IS NOT NULL AND instr(derived_edge_ids, ?) > 0) "
-                    "   OR (raw_meta IS NOT NULL AND instr(raw_meta, '\"derived_from\"') > 0)",
-                    (only_id,),
-                ).fetchall()
-            else:
-                log_rows = self._conn.execute(
-                    "SELECT id, raw_meta, derived_edge_ids FROM ingest_log "
-                    "WHERE (derived_edge_ids IS NOT NULL AND derived_edge_ids != '[]') "
-                    "   OR (raw_meta IS NOT NULL AND instr(raw_meta, '\"derived_from\"') > 0)",
-                ).fetchall()
+            log_rows = self._fetch_neighbor_scrub_log_rows(deleted_ids)
 
         log_updates: list[tuple[str, str | None, str]] = []
         for row in log_rows:
             raw_meta_blob = row["raw_meta"]
-            edge_blob = row["derived_edge_ids"]
-            meta_dict: dict[str, object] | None = None
-            meta_changed = False
-            prior_cleared = False
-            has_live_prior = False
-
-            if isinstance(raw_meta_blob, str) and raw_meta_blob:
-                try:
-                    parsed = json.loads(raw_meta_blob)
-                except (json.JSONDecodeError, TypeError):
-                    parsed = None
-                if isinstance(parsed, dict):
-                    meta_dict = cast(dict[str, object], parsed)
-                    df = meta_dict.get("derived_from")
-                    if isinstance(df, dict):
-                        df_dict = cast(dict[str, object], df)
-                        prior = df_dict.get("prior_text")
-                        if isinstance(prior, str) and prior:
-                            if scrubber is not None and scrubber.contains_any(prior):
-                                df_dict.pop("prior_text", None)
-                                if not df_dict:
-                                    meta_dict.pop("derived_from", None)
-                                meta_changed = True
-                                prior_cleared = True
-                            else:
-                                has_live_prior = True
-
-            new_edge_blob: str | None = (
-                str(edge_blob) if edge_blob is not None else None
+            meta_dict, meta_changed, prior_cleared, has_live_prior = (
+                self._scrub_log_row_meta(raw_meta_blob, scrubber)
             )
-            edge_changed = False
-            if isinstance(edge_blob, str) and edge_blob:
-                try:
-                    parsed_edges = json.loads(edge_blob)
-                except (json.JSONDecodeError, TypeError):
-                    parsed_edges = None
-                if isinstance(parsed_edges, list):
-                    kept_edges: list[object] = []
-                    for item in cast(list[object], parsed_edges):
-                        drop = False
-                        if isinstance(item, list):
-                            elem = cast(list[object], item)
-                            if len(elem) == 3:
-                                src_s = str(elem[0])
-                                dst_s = str(elem[1])
-                                etype_s = str(elem[2])
-                                points_deleted = (
-                                    src_s in deleted_ids or dst_s in deleted_ids
-                                )
-                                if points_deleted and (prior_cleared or not has_live_prior):
-                                    drop = True
-                                elif (
-                                    prior_cleared
-                                    and etype_s == EDGE_DERIVED_FROM
-                                    and (live_ids is None or dst_s not in live_ids)
-                                ):
-                                    drop = True
-                            if drop:
-                                edge_changed = True
-                            else:
-                                kept_edges.append(elem)
-                        else:
-                            kept_edges.append(item)
-                    if edge_changed:
-                        new_edge_blob = json.dumps(kept_edges)
-
+            new_edge_blob, edge_changed = self._scrub_log_row_edges(
+                row["derived_edge_ids"],
+                deleted_ids=deleted_ids,
+                live_ids=live_ids,
+                prior_cleared=prior_cleared,
+                has_live_prior=has_live_prior,
+            )
             if meta_changed or edge_changed:
                 new_meta_str = (
                     json.dumps(meta_dict)
@@ -5006,23 +5114,11 @@ class MemoryStore:
                 )
                 log_updates.append((new_meta_str, new_edge_blob, str(row["id"])))
 
-        edge_updates: list[tuple[str | None, str, str, str]] = []
-        if scrubber is not None:
-            for erow in self._conn.execute(
-                "SELECT src, dst, type, anchor_text FROM edges "
-                "WHERE anchor_text IS NOT NULL AND anchor_text != ''"
-            ):
-                anchor = str(erow["anchor_text"])
-                cleaned = scrubber.scrub_anchor(anchor)
-                if cleaned != anchor:
-                    edge_updates.append(
-                        (
-                            cleaned,
-                            str(erow["src"]),
-                            str(erow["dst"]),
-                            str(erow["type"]),
-                        )
-                    )
+        edge_updates = (
+            self._plan_edge_anchor_scrubs(scrubber)
+            if scrubber is not None
+            else []
+        )
         return (log_updates, edge_updates)
 
     def delete_belief(self, belief_id: str) -> None:
@@ -7160,7 +7256,7 @@ class MemoryStore:
     # `belief_support_evidence` records each SUPPORTS match, logged or
     # applied. These methods write no edge and move no posterior.
 
-    def record_support_evidence(
+    def record_support_evidence(  # noqa: PLR0913 -- public MemoryStore API; external callers pass kwargs
         self,
         supporter_id: str,
         target_id: str,
@@ -7662,7 +7758,7 @@ class MemoryStore:
 
     # --- Ingest log (v2.0, #205) -----------------------------------------
 
-    def record_ingest(
+    def record_ingest(  # noqa: PLR0913 -- public MemoryStore API; external callers pass kwargs
         self,
         *,
         source_kind: str,
@@ -7725,7 +7821,7 @@ class MemoryStore:
         self._commit()
         return log_id
 
-    def copy_ingest_log_row(
+    def copy_ingest_log_row(  # noqa: PLR0913 -- public MemoryStore API; external callers pass kwargs
         self,
         *,
         log_id: str,
@@ -8066,7 +8162,7 @@ class MemoryStore:
         )
         return [_row_to_belief(r) for r in cur.fetchall()]
 
-    def session_fade_feedback_summary(
+    def session_fade_feedback_summary(  # noqa: PLR0913 -- public MemoryStore API; external callers pass kwargs
         self,
         session_id: str,
         belief_ids: Sequence[str],
@@ -8988,139 +9084,109 @@ class MemoryStore:
             self._commit()
         return len(cleared)
 
-    def _maybe_purge_pre_1946_ingest_text(self) -> int:
-        """#1984 one-time pass: clear log rows whose beliefs were deleted before #1946.
+    @staticmethod
+    def _find_deleted_ingest_belief_ids(
+        row: sqlite3.Row,
+        *,
+        live_ids: set[str],
+        live_hashes: set[str],
+    ) -> list[str] | None:
+        """Return deleted belief ids if `row` belongs to deleted beliefs (not #219 merged)."""
+        raw_text = str(row["raw_text"])
+        db_blob = row["derived_belief_ids"]
+        if not raw_text or not isinstance(db_blob, str) or not db_blob:
+            return None
+        try:
+            parsed_ids = json.loads(db_blob)
+        except (json.JSONDecodeError, TypeError):
+            return None
+        if not isinstance(parsed_ids, list) or not parsed_ids:
+            return None
+        names = [str(i) for i in cast(list[object], parsed_ids)]
+        if any(bid in live_ids for bid in names):
+            return None
+        text_sha = hashlib.sha256(
+            raw_text.encode("utf-8", errors="surrogatepass")
+        ).hexdigest()
+        if text_sha in live_hashes:
+            return None
+        if str(row["source_kind"]) == INGEST_SOURCE_GIT:
+            norm = " ".join(raw_text.split()).lower()
+            git_sha = hashlib.sha256(
+                norm.encode("utf-8", errors="surrogatepass")
+            ).hexdigest()
+            if git_sha in live_hashes:
+                return None
+        return names
 
-        Runs all reads before opening any write transaction so hooks are not
-        blocked behind a long scan on 20,000-belief stores. Preserves rows
-        whose `derived_belief_ids` name a #219 content-hash dedup merged id
-        whose text still lives in `beliefs`, preserves any text contained in
-        a live belief (including as part of a longer belief), and redacts
-        deleted text from neighbor `derived_from.prior_text`, `derived_edge_ids`,
-        and `edges.anchor_text`.
-        """
-        if self.get_schema_meta(SCHEMA_META_INGEST_DELETE_SCRUB_COMPLETE) is not None:
-            return 0
+    @staticmethod
+    def _has_live_derived_edge(edge_blob: object, live_ids: set[str]) -> bool:
+        """True if `edge_blob` references a live `EDGE_DERIVED_FROM` target."""
+        if not isinstance(edge_blob, str) or not edge_blob:
+            return False
+        try:
+            ep = json.loads(edge_blob)
+        except (json.JSONDecodeError, TypeError):
+            return False
+        if not isinstance(ep, list):
+            return False
+        for item in cast(list[object], ep):
+            if not isinstance(item, list):
+                continue
+            elem = cast(list[object], item)
+            if (
+                len(elem) == 3
+                and str(elem[2]) == EDGE_DERIVED_FROM
+                and str(elem[1]) in live_ids
+            ):
+                return True
+        return False
 
-        ts = datetime.now(timezone.utc).isoformat()
-        live_ids: set[str] = set()
-        live_hashes: set[str] = set()
-        live_contents: list[str] = []
-        for brow in self._conn.execute(
-            "SELECT id, content, content_hash FROM beliefs"
+    @classmethod
+    def _extract_unreferenced_prior_text(
+        cls,
+        row: sqlite3.Row,
+        *,
+        live_ids: set[str],
+        live_hashes: set[str],
+    ) -> str | None:
+        """Return deleted `derived_from.prior_text` from `row`, or None if still live."""
+        raw_meta_blob = row["raw_meta"]
+        if (
+            not isinstance(raw_meta_blob, str)
+            or '"derived_from"' not in raw_meta_blob
         ):
-            live_ids.add(str(brow["id"]))
-            live_hashes.add(str(brow["content_hash"]))
-            live_contents.append(str(brow["content"]))
+            return None
+        try:
+            parsed_meta = json.loads(raw_meta_blob)
+        except (json.JSONDecodeError, TypeError):
+            return None
+        if not isinstance(parsed_meta, dict):
+            return None
+        df = cast(dict[str, object], parsed_meta).get("derived_from")
+        if not isinstance(df, dict):
+            return None
+        prior = cast(dict[str, object], df).get("prior_text")
+        if not isinstance(prior, str) or not prior:
+            return None
+        prior_sha = hashlib.sha256(
+            prior.encode("utf-8", errors="surrogatepass")
+        ).hexdigest()
+        if prior_sha in live_hashes:
+            return None
+        if cls._has_live_derived_edge(row["derived_edge_ids"], live_ids):
+            return None
+        return prior
 
-        log_rows = self._conn.execute(
-            "SELECT id, source_kind, raw_text, raw_meta, derived_belief_ids, derived_edge_ids "
-            "FROM ingest_log "
-            "WHERE (raw_text != '' AND derived_belief_ids IS NOT NULL) "
-            "   OR (raw_meta IS NOT NULL AND instr(raw_meta, '\"derived_from\"') > 0) "
-            "   OR (derived_edge_ids IS NOT NULL AND derived_edge_ids != '[]')"
-        ).fetchall()
-
-        purge_rows: list[tuple[str, str]] = []
-        purge_ids_set: set[str] = set()
-        deleted_belief_ids: set[str] = set()
-        candidate_texts_set: set[str] = set()
-
-        for row in log_rows:
-            row_id = str(row["id"])
-            raw_text = str(row["raw_text"])
-            db_blob = row["derived_belief_ids"]
-            if raw_text and isinstance(db_blob, str) and db_blob:
-                try:
-                    parsed_ids = json.loads(db_blob)
-                except (json.JSONDecodeError, TypeError):
-                    parsed_ids = None
-                if isinstance(parsed_ids, list) and parsed_ids:
-                    names = [str(i) for i in cast(list[object], parsed_ids)]
-                    if not any(bid in live_ids for bid in names):
-                        text_sha = hashlib.sha256(
-                            raw_text.encode("utf-8", errors="surrogatepass")
-                        ).hexdigest()
-                        is_merged_219 = text_sha in live_hashes
-                        if not is_merged_219 and str(row["source_kind"]) == INGEST_SOURCE_GIT:
-                            norm = " ".join(raw_text.split()).lower()
-                            git_sha = hashlib.sha256(
-                                norm.encode("utf-8", errors="surrogatepass")
-                            ).hexdigest()
-                            is_merged_219 = git_sha in live_hashes
-                        if not is_merged_219:
-                            purge_rows.append((row_id, raw_text))
-                            purge_ids_set.add(row_id)
-                            deleted_belief_ids.update(names)
-                            candidate_texts_set.add(raw_text)
-                            continue
-
-            raw_meta_blob = row["raw_meta"]
-            if isinstance(raw_meta_blob, str) and '"derived_from"' in raw_meta_blob:
-                try:
-                    parsed_meta = json.loads(raw_meta_blob)
-                except (json.JSONDecodeError, TypeError):
-                    parsed_meta = None
-                if isinstance(parsed_meta, dict):
-                    df = cast(dict[str, object], parsed_meta).get("derived_from")
-                    if isinstance(df, dict):
-                        prior = cast(dict[str, object], df).get("prior_text")
-                        if isinstance(prior, str) and prior:
-                            prior_sha = hashlib.sha256(
-                                prior.encode("utf-8", errors="surrogatepass")
-                            ).hexdigest()
-                            if prior_sha not in live_hashes:
-                                # Also verify no live edge target in derived_edge_ids
-                                # keeps this prior text alive.
-                                edge_live = False
-                                edge_blob = row["derived_edge_ids"]
-                                if isinstance(edge_blob, str) and edge_blob:
-                                    try:
-                                        ep = json.loads(edge_blob)
-                                    except (json.JSONDecodeError, TypeError):
-                                        ep = None
-                                    if isinstance(ep, list):
-                                        for item in cast(list[object], ep):
-                                            if isinstance(item, list):
-                                                elem = cast(list[object], item)
-                                                if (
-                                                    len(elem) == 3
-                                                    and str(elem[2]) == EDGE_DERIVED_FROM
-                                                    and str(elem[1]) in live_ids
-                                                ):
-                                                    edge_live = True
-                                                    break
-                                if not edge_live:
-                                    candidate_texts_set.add(prior)
-
-        surviving_log_rows = [
-            r for r in log_rows if str(r["id"]) not in purge_ids_set
-        ]
-        candidate_texts = sorted(candidate_texts_set)
-        active_texts: list[str] = []
-        if candidate_texts:
-            live_matched = _StringScrubber(candidate_texts).matched_texts(
-                live_contents
-            )
-            active_texts = [t for t in candidate_texts if t not in live_matched]
-
-        scrubber = _StringScrubber(active_texts) if active_texts else None
-        log_updates, edge_updates = self._plan_neighbor_scrubs(
-            deleted_ids=deleted_belief_ids,
-            scrubber=scrubber,
-            live_ids=live_ids,
-            log_rows=surviving_log_rows,
-        )
-
-        has_changes = bool(purge_rows or log_updates or edge_updates)
-        if not has_changes:
-            self._conn.execute(
-                "INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?, ?)",
-                (SCHEMA_META_INGEST_DELETE_SCRUB_COMPLETE, ts),
-            )
-            self._commit()
-            return 0
-
+    def _apply_pre_1946_purge_writes(
+        self,
+        *,
+        ts: str,
+        purge_rows: list[tuple[str, str]],
+        log_updates: list[tuple[str, str | None, str]],
+        edge_updates: list[tuple[str | None, str, str, str]],
+    ) -> None:
+        """Execute transactional purges, redactions, FTS rebuild, and vacuum."""
         prior_secure_delete = self._set_secure_delete(True)
         try:
             with self._conn:
@@ -9174,6 +9240,95 @@ class MemoryStore:
         finally:
             self._restore_secure_delete(prior_secure_delete)
 
+    def _maybe_purge_pre_1946_ingest_text(self) -> int:
+        """#1984 one-time pass: clear log rows whose beliefs were deleted before #1946.
+
+        Runs all reads before opening any write transaction so hooks are not
+        blocked behind a long scan on 20,000-belief stores. Preserves rows
+        whose `derived_belief_ids` name a #219 content-hash dedup merged id
+        whose text still lives in `beliefs`, preserves any text contained in
+        a live belief (including as part of a longer belief), and redacts
+        deleted text from neighbor `derived_from.prior_text`, `derived_edge_ids`,
+        and `edges.anchor_text`.
+        """
+        if self.get_schema_meta(SCHEMA_META_INGEST_DELETE_SCRUB_COMPLETE) is not None:
+            return 0
+
+        ts = datetime.now(timezone.utc).isoformat()
+        live_ids: set[str] = set()
+        live_hashes: set[str] = set()
+        live_contents: list[str] = []
+        for brow in self._conn.execute(
+            "SELECT id, content, content_hash FROM beliefs"
+        ):
+            live_ids.add(str(brow["id"]))
+            live_hashes.add(str(brow["content_hash"]))
+            live_contents.append(str(brow["content"]))
+
+        log_rows = self._conn.execute(
+            "SELECT id, source_kind, raw_text, raw_meta, derived_belief_ids, derived_edge_ids "
+            "FROM ingest_log "
+            "WHERE (raw_text != '' AND derived_belief_ids IS NOT NULL) "
+            "   OR (raw_meta IS NOT NULL AND instr(raw_meta, '\"derived_from\"') > 0) "
+            "   OR (derived_edge_ids IS NOT NULL AND derived_edge_ids != '[]')"
+        ).fetchall()
+
+        purge_rows: list[tuple[str, str]] = []
+        purge_ids_set: set[str] = set()
+        deleted_belief_ids: set[str] = set()
+        candidate_texts_set: set[str] = set()
+
+        for row in log_rows:
+            row_id = str(row["id"])
+            raw_text = str(row["raw_text"])
+            deleted_names = self._find_deleted_ingest_belief_ids(
+                row, live_ids=live_ids, live_hashes=live_hashes,
+            )
+            if deleted_names is not None:
+                purge_rows.append((row_id, raw_text))
+                purge_ids_set.add(row_id)
+                deleted_belief_ids.update(deleted_names)
+                candidate_texts_set.add(raw_text)
+                continue
+            prior = self._extract_unreferenced_prior_text(
+                row, live_ids=live_ids, live_hashes=live_hashes,
+            )
+            if prior is not None:
+                candidate_texts_set.add(prior)
+
+        surviving_log_rows = [
+            r for r in log_rows if str(r["id"]) not in purge_ids_set
+        ]
+        candidate_texts = sorted(candidate_texts_set)
+        active_texts: list[str] = []
+        if candidate_texts:
+            live_matched = _StringScrubber(candidate_texts).matched_texts(
+                live_contents
+            )
+            active_texts = [t for t in candidate_texts if t not in live_matched]
+
+        scrubber = _StringScrubber(active_texts) if active_texts else None
+        log_updates, edge_updates = self._plan_neighbor_scrubs(
+            deleted_ids=deleted_belief_ids,
+            scrubber=scrubber,
+            live_ids=live_ids,
+            log_rows=surviving_log_rows,
+        )
+
+        if not (purge_rows or log_updates or edge_updates):
+            self._conn.execute(
+                "INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?, ?)",
+                (SCHEMA_META_INGEST_DELETE_SCRUB_COMPLETE, ts),
+            )
+            self._commit()
+            return 0
+
+        self._apply_pre_1946_purge_writes(
+            ts=ts,
+            purge_rows=purge_rows,
+            log_updates=log_updates,
+            edge_updates=edge_updates,
+        )
         return len(purge_rows) + len(log_updates) + len(edge_updates)
 
     def sweep_expired_locks(self, *, now: str | None = None) -> int:
@@ -10507,7 +10662,7 @@ class MemoryStore:
         except sqlite3.OperationalError:
             return []
 
-    def record_edge_log(
+    def record_edge_log(  # noqa: PLR0913 -- public MemoryStore API; external callers pass kwargs
         self,
         src: str,
         dst: str,
@@ -11410,6 +11565,87 @@ class MemoryStore:
 
     # --- Setr: propagate_valence -----------------------------------------
 
+    def _resolve_broker_confidence(
+        self,
+        current_id: str,
+        src_id: str,
+        src_confidence: float | None,
+    ) -> float | None:
+        """Return broker confidence `alpha / (alpha + beta)` for `current_id`."""
+        if current_id == src_id and src_confidence is not None:
+            return src_confidence
+        broker_belief = self.get_belief(current_id)
+        if broker_belief is None:
+            return None
+        broker_denom = broker_belief.alpha + broker_belief.beta
+        return (broker_belief.alpha / broker_denom) if broker_denom > 0 else 0.0
+
+    def _collect_valence_hop_candidates(
+        self,
+        frontier: list[tuple[str, float, int]],
+        *,
+        src_id: str,
+        max_hops: int,
+        min_threshold: float,
+        src_confidence: float | None,
+        visited: set[str],
+    ) -> list[tuple[str, float, int]]:
+        """Collect and sort strongest-first candidate deliveries for one BFS hop."""
+        candidates: list[tuple[str, float, int]] = []
+        for current_id, carried, hops in frontier:
+            if hops >= max_hops or abs(carried) < min_threshold:
+                continue
+            broker = self._resolve_broker_confidence(
+                current_id, src_id, src_confidence,
+            )
+            if broker is None:
+                continue
+            for edge in self.edges_from(current_id):
+                if edge.dst == src_id or edge.dst in visited:
+                    continue
+                multiplier = EDGE_VALENCE.get(edge.type, 0.0)
+                if multiplier == 0.0 or self.get_belief(edge.dst) is None:
+                    continue
+                delta = carried * multiplier * broker
+                if abs(delta) >= min_threshold:
+                    candidates.append((edge.dst, delta, hops + 1))
+        # Strongest path first; `dst` breaks ties into a total order.
+        candidates.sort(key=lambda c: (-abs(c[1]), c[0]))
+        return candidates
+
+    @staticmethod
+    def _apply_valence_hop_candidates(
+        candidates: list[tuple[str, float, int]],
+        *,
+        cap: float,
+        mass_used: float,
+        min_threshold: float,
+        visited: set[str],
+        applied: dict[str, float],
+    ) -> tuple[list[tuple[str, float, int]], float]:
+        """Credit one hop's sorted deliveries within the remaining mass budget."""
+        next_frontier: list[tuple[str, float, int]] = []
+        for dst_id, delta, next_hops in candidates:
+            if dst_id in visited:
+                continue
+            remaining = cap - mass_used
+            if remaining <= 0.0:
+                break
+            if abs(delta) > remaining:
+                # Clip to the budget rather than dropping the delivery.
+                # Skipping instead would make a cap below the first
+                # delta swallow the entire event — with the default cap
+                # the two are identical, because a single delta can
+                # never exceed abs(valence) <= abs(valence) * max_hops.
+                delta = remaining if delta > 0.0 else -remaining
+                if abs(delta) < min_threshold:
+                    break
+            visited.add(dst_id)
+            mass_used += abs(delta)
+            applied[dst_id] = delta
+            next_frontier.append((dst_id, delta, next_hops))
+        return next_frontier, mass_used
+
     def propagate_valence(
         self,
         src_id: str,
@@ -11506,60 +11742,22 @@ class MemoryStore:
             # hop must be credited once, by its strongest path. Across
             # hops the earlier (shallower) delivery wins — see the
             # shortest-path-wins note in the method docstring.
-            candidates: list[tuple[str, float, int]] = []
-            for current_id, carried, hops in frontier:
-                if hops >= max_hops:
-                    continue
-                if abs(carried) < min_threshold:
-                    continue
-                if current_id == src_id and src_confidence is not None:
-                    broker = src_confidence
-                else:
-                    broker_belief = self.get_belief(current_id)
-                    if broker_belief is None:
-                        continue
-                    broker_denom = broker_belief.alpha + broker_belief.beta
-                    broker = (
-                        (broker_belief.alpha / broker_denom)
-                        if broker_denom > 0 else 0.0
-                    )
-                for edge in self.edges_from(current_id):
-                    if edge.dst == src_id or edge.dst in visited:
-                        continue
-                    multiplier = EDGE_VALENCE.get(edge.type, 0.0)
-                    if multiplier == 0.0:
-                        continue
-                    if self.get_belief(edge.dst) is None:
-                        continue
-                    delta = carried * multiplier * broker
-                    if abs(delta) < min_threshold:
-                        continue
-                    candidates.append((edge.dst, delta, hops + 1))
-
-            # Strongest path first; `dst` breaks ties into a total order.
-            candidates.sort(key=lambda c: (-abs(c[1]), c[0]))
-
-            next_frontier: list[tuple[str, float, int]] = []
-            for dst_id, delta, next_hops in candidates:
-                if dst_id in visited:
-                    continue
-                remaining = cap - mass_used
-                if remaining <= 0.0:
-                    break
-                if abs(delta) > remaining:
-                    # Clip to the budget rather than dropping the delivery.
-                    # Skipping instead would make a cap below the first
-                    # delta swallow the entire event — with the default cap
-                    # the two are identical, because a single delta can
-                    # never exceed abs(valence) <= abs(valence) * max_hops.
-                    delta = remaining if delta > 0.0 else -remaining
-                    if abs(delta) < min_threshold:
-                        break
-                visited.add(dst_id)
-                mass_used += abs(delta)
-                applied[dst_id] = delta
-                next_frontier.append((dst_id, delta, next_hops))
-            frontier = next_frontier
+            candidates = self._collect_valence_hop_candidates(
+                frontier,
+                src_id=src_id,
+                max_hops=max_hops,
+                min_threshold=min_threshold,
+                src_confidence=src_confidence,
+                visited=visited,
+            )
+            frontier, mass_used = self._apply_valence_hop_candidates(
+                candidates,
+                cap=cap,
+                mass_used=mass_used,
+                min_threshold=min_threshold,
+                visited=visited,
+                applied=applied,
+            )
 
         return applied
 
@@ -12523,6 +12721,233 @@ class MemoryStore:
             return (0, 0)
         return (int(row[0]), int(row[1]))
 
+    def _expand_incident_edges(
+        self,
+        edge_set: set[tuple[str, str, str]],
+        unique_bids: Sequence[str],
+    ) -> list[tuple[str, str, str]]:
+        """Expand `edge_set` with any edges incident to `unique_bids`."""
+        expanded = set(edge_set)
+        for bid in unique_bids:
+            cur = self._conn.execute(
+                "SELECT src, dst, type FROM edges WHERE src = ? OR dst = ?",
+                (bid, bid),
+            )
+            for r in cur.fetchall():
+                expanded.add((str(r["src"]), str(r["dst"]), str(r["type"])))
+        return sorted(expanded)
+
+    def _capture_pre_purge_ingest_logs(
+        self,
+        unique_bids: Sequence[str],
+    ) -> dict[str, tuple[str, str | None]]:
+        """Snapshot pre-purge `ingest_log` payloads referencing `unique_bids`."""
+        pre_purge_logs: dict[str, tuple[str, str | None]] = {}
+        for bid in unique_bids:
+            cur = self._conn.execute(
+                "SELECT id, raw_text, raw_meta FROM ingest_log "
+                "WHERE raw_text != '' AND derived_belief_ids IS NOT NULL "
+                "AND instr(derived_belief_ids, ?) > 0",
+                (bid,),
+            )
+            for r in cur.fetchall():
+                lid = str(r["id"])
+                if lid not in pre_purge_logs:
+                    rm = r["raw_meta"]
+                    pre_purge_logs[lid] = (
+                        str(r["raw_text"]),
+                        str(rm) if rm is not None else None,
+                    )
+        return pre_purge_logs
+
+    def _snapshot_support_evidence_for_beliefs(
+        self,
+        unique_bids: Sequence[str],
+    ) -> None:
+        """Deduplicated snapshot of `belief_support_evidence` rows for deleted beliefs."""
+        if not unique_bids:
+            return
+        bid_set = set(unique_bids)
+        seen_support_evidence: set[tuple[object, ...]] = set()
+        for bid in unique_bids:
+            cur = self._conn.execute(
+                "SELECT * FROM belief_support_evidence "
+                "WHERE supporter_id = ? OR target_id = ?",
+                (bid, bid),
+            )
+            cols = [str(d[0]) for d in (cur.description or ())]
+            for r in cur.fetchall():
+                key = (
+                    r["supporter_id"],
+                    r["target_id"],
+                    r["kind"],
+                    r["target_sentence_index"],
+                )
+                if key in seen_support_evidence:
+                    continue
+                if (
+                    str(r["supporter_id"]) in bid_set
+                    or str(r["target_id"]) in bid_set
+                ):
+                    seen_support_evidence.add(key)
+                    vals = [self._encode_sqlite_val(r[c]) for c in cols]
+                    payload = json.dumps(
+                        {"cols": cols, "vals": vals},
+                        separators=(",", ":"),
+                    )
+                    self._conn.execute(
+                        f"INSERT INTO {self._COMMIT_TRIPLE_UNDO_TABLE} "  # noqa: S608 -- _COMMIT_TRIPLE_UNDO_TABLE is a class Final constant
+                        "(kind, table_name, row_json) VALUES (?, ?, ?)",
+                        ("child", "belief_support_evidence", payload),
+                    )
+
+    def _snapshot_deleted_beliefs(
+        self,
+        unique_bids: Sequence[str],
+    ) -> int:
+        """Snapshot beliefs and all belief-child rows before deletion."""
+        deleted_beliefs = 0
+        for bid in unique_bids:
+            deleted_beliefs += self._snapshot_cursor_rows(
+                "belief",
+                "beliefs",
+                self._conn.execute(
+                    "SELECT * FROM beliefs WHERE id = ?", (bid,)
+                ),
+            )
+            self._snapshot_cursor_rows(
+                "child",
+                "beliefs_fts",
+                self._conn.execute(
+                    "SELECT id, content FROM beliefs_fts WHERE id = ?",
+                    (bid,),
+                ),
+            )
+            for tbl in self._BELIEF_CHILD_TABLES:
+                self._snapshot_cursor_rows(
+                    "child",
+                    tbl,
+                    self._conn.execute(
+                        f"SELECT * FROM {tbl} WHERE belief_id = ?", (bid,)  # noqa: S608 -- tbl is from class Final tuple _BELIEF_CHILD_TABLES
+                    ),
+                )
+        self._snapshot_support_evidence_for_beliefs(unique_bids)
+        return deleted_beliefs
+
+    def _snapshot_deleted_edges_and_edge_log(
+        self,
+        sorted_edges: Sequence[tuple[str, str, str]],
+        edge_keys: Sequence[tuple[str, str, str]],
+        unique_bids: Sequence[str],
+    ) -> tuple[int, list[tuple[str, str, str]]]:
+        """Snapshot edges, `edge_versions`, and `edge_log` rows before deletion."""
+        deleted_edges = 0
+        for src, dst, etype in sorted_edges:
+            deleted_edges += self._snapshot_cursor_rows(
+                "edge",
+                "edges",
+                self._conn.execute(
+                    "SELECT * FROM edges WHERE src = ? AND dst = ? AND type = ?",
+                    (src, dst, etype),
+                ),
+            )
+            self._snapshot_cursor_rows(
+                "child",
+                "edge_versions",
+                self._conn.execute(
+                    "SELECT * FROM edge_versions "
+                    "WHERE src = ? AND dst = ? AND type = ?",
+                    (src, dst, etype),
+                ),
+            )
+
+        has_edge_log = (
+            self._conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'edge_log'"
+            ).fetchone()
+            is not None
+        )
+        sorted_edge_log: list[tuple[str, str, str]] = []
+        if has_edge_log:
+            edge_log_set: set[tuple[str, str, str]] = set(edge_keys)
+            for bid in unique_bids:
+                cur = self._conn.execute(
+                    "SELECT src, dst, type FROM edge_log WHERE src = ? OR dst = ?",
+                    (bid, bid),
+                )
+                for r in cur.fetchall():
+                    edge_log_set.add((str(r["src"]), str(r["dst"]), str(r["type"])))
+            sorted_edge_log = sorted(edge_log_set)
+            for src, dst, etype in sorted_edge_log:
+                self._snapshot_cursor_rows(
+                    "edge_log",
+                    "edge_log",
+                    self._conn.execute(
+                        "SELECT * FROM edge_log WHERE src = ? AND dst = ? AND type = ?",
+                        (src, dst, etype),
+                    ),
+                )
+        return (deleted_edges, sorted_edge_log)
+
+    def _delete_commit_triple_targets_and_record_log_undo(
+        self,
+        *,
+        sorted_edges: Sequence[tuple[str, str, str]],
+        sorted_edge_log: Sequence[tuple[str, str, str]],
+        unique_bids: Sequence[str],
+        pre_purge_logs: dict[str, tuple[str, str | None]],
+    ) -> None:
+        """Delete snapshotted edges/beliefs, purge `ingest_log`, and save log undo."""
+        for src, dst, etype in sorted_edges:
+            self._conn.execute(
+                "DELETE FROM edges WHERE src = ? AND dst = ? AND type = ?",
+                (src, dst, etype),
+            )
+            self._conn.execute(
+                "DELETE FROM edge_versions "
+                "WHERE src = ? AND dst = ? AND type = ?",
+                (src, dst, etype),
+            )
+        for src, dst, etype in sorted_edge_log:
+            self._conn.execute(
+                "DELETE FROM edge_log WHERE src = ? AND dst = ? AND type = ?",
+                (src, dst, etype),
+            )
+
+        for bid in unique_bids:
+            self._conn.execute("DELETE FROM beliefs_fts WHERE id = ?", (bid,))
+            self._conn.execute(
+                "DELETE FROM belief_support_evidence "
+                "WHERE supporter_id = ? OR target_id = ?",
+                (bid, bid),
+            )
+            for tbl in self._BELIEF_CHILD_TABLES:
+                self._conn.execute(
+                    f"DELETE FROM {tbl} WHERE belief_id = ?", (bid,)  # noqa: S608 -- tbl is from class Final tuple _BELIEF_CHILD_TABLES
+                )
+            self._conn.execute("DELETE FROM beliefs WHERE id = ?", (bid,))
+            self._purge_ingest_text(bid)
+
+        for lid in sorted(pre_purge_logs):
+            row_now = self._conn.execute(
+                "SELECT raw_text FROM ingest_log WHERE id = ?", (lid,)
+            ).fetchone()
+            if row_now is not None and str(row_now["raw_text"]) == "":
+                old_text, old_meta = pre_purge_logs[lid]
+                payload = json.dumps(
+                    {
+                        "id": lid,
+                        "raw_text": old_text,
+                        "raw_meta": old_meta,
+                    },
+                    separators=(",", ":"),
+                )
+                self._conn.execute(
+                    f"INSERT INTO {self._COMMIT_TRIPLE_UNDO_TABLE} "  # noqa: S608 -- _COMMIT_TRIPLE_UNDO_TABLE is a class Final constant
+                    "(kind, table_name, row_json) VALUES (?, ?, ?)",
+                    ("ingest_log_restore", "ingest_log", payload),
+                )
+
     def backup_and_delete_commit_triple_rows(
         self,
         edge_keys: Sequence[tuple[str, str, str]],
@@ -12542,203 +12967,246 @@ class MemoryStore:
 
         with self.transaction(immediate=True):
             self._ensure_commit_triple_undo_table()
-
-            # Expand edge_set with any remaining edges incident to beliefs
-            # being deleted so no dangling edge survives.
-            for bid in unique_bids:
-                cur = self._conn.execute(
-                    "SELECT src, dst, type FROM edges WHERE src = ? OR dst = ?",
-                    (bid, bid),
+            sorted_edges = self._expand_incident_edges(edge_set, unique_bids)
+            pre_purge_logs = self._capture_pre_purge_ingest_logs(unique_bids)
+            deleted_beliefs = self._snapshot_deleted_beliefs(unique_bids)
+            deleted_edges, sorted_edge_log = (
+                self._snapshot_deleted_edges_and_edge_log(
+                    sorted_edges, edge_keys, unique_bids,
                 )
-                for r in cur.fetchall():
-                    edge_set.add((str(r["src"]), str(r["dst"]), str(r["type"])))
-            sorted_edges = sorted(edge_set)
-
-            # Capture pre-purge ingest_log rows that reference deleted beliefs.
-            pre_purge_logs: dict[str, tuple[str, str | None]] = {}
-            for bid in unique_bids:
-                cur = self._conn.execute(
-                    "SELECT id, raw_text, raw_meta FROM ingest_log "
-                    "WHERE raw_text != '' AND derived_belief_ids IS NOT NULL "
-                    "AND instr(derived_belief_ids, ?) > 0",
-                    (bid,),
-                )
-                for r in cur.fetchall():
-                    lid = str(r["id"])
-                    if lid not in pre_purge_logs:
-                        rm = r["raw_meta"]
-                        pre_purge_logs[lid] = (
-                            str(r["raw_text"]),
-                            str(rm) if rm is not None else None,
-                        )
-
-            # Snapshot beliefs and all belief-child tables BEFORE deleting.
-            deleted_beliefs = 0
-            for bid in unique_bids:
-                deleted_beliefs += self._snapshot_cursor_rows(
-                    "belief",
-                    "beliefs",
-                    self._conn.execute(
-                        "SELECT * FROM beliefs WHERE id = ?", (bid,)
-                    ),
-                )
-                self._snapshot_cursor_rows(
-                    "child",
-                    "beliefs_fts",
-                    self._conn.execute(
-                        "SELECT id, content FROM beliefs_fts WHERE id = ?",
-                        (bid,),
-                    ),
-                )
-                for tbl in self._BELIEF_CHILD_TABLES:
-                    self._snapshot_cursor_rows(
-                        "child",
-                        tbl,
-                        self._conn.execute(
-                            f"SELECT * FROM {tbl} WHERE belief_id = ?", (bid,)  # noqa: S608 -- tbl is from class Final tuple _BELIEF_CHILD_TABLES
-                        ),
-                    )
-            # Deduplicated snapshot of belief_support_evidence touching any
-            # deleted belief (a pair of deleted stubs must not snapshot twice).
-            if unique_bids:
-                bid_set = set(unique_bids)
-                seen_support_evidence: set[tuple[object, ...]] = set()
-                for bid in unique_bids:
-                    cur = self._conn.execute(
-                        "SELECT * FROM belief_support_evidence "
-                        "WHERE supporter_id = ? OR target_id = ?",
-                        (bid, bid),
-                    )
-                    cols = [str(d[0]) for d in (cur.description or ())]
-                    for r in cur.fetchall():
-                        key = (
-                            r["supporter_id"],
-                            r["target_id"],
-                            r["kind"],
-                            r["target_sentence_index"],
-                        )
-                        if key in seen_support_evidence:
-                            continue
-                        if str(r["supporter_id"]) in bid_set or str(r["target_id"]) in bid_set:
-                            seen_support_evidence.add(key)
-                            vals = [self._encode_sqlite_val(r[c]) for c in cols]
-                            payload = json.dumps(
-                                {"cols": cols, "vals": vals},
-                                separators=(",", ":"),
-                            )
-                            self._conn.execute(
-                                f"INSERT INTO {self._COMMIT_TRIPLE_UNDO_TABLE} "  # noqa: S608 -- _COMMIT_TRIPLE_UNDO_TABLE is a class Final constant
-                                "(kind, table_name, row_json) VALUES (?, ?, ?)",
-                                ("child", "belief_support_evidence", payload),
-                            )
-
-            # Snapshot edges and edge_versions BEFORE deleting.
-            deleted_edges = 0
-            for src, dst, etype in sorted_edges:
-                deleted_edges += self._snapshot_cursor_rows(
-                    "edge",
-                    "edges",
-                    self._conn.execute(
-                        "SELECT * FROM edges WHERE src = ? AND dst = ? AND type = ?",
-                        (src, dst, etype),
-                    ),
-                )
-                self._snapshot_cursor_rows(
-                    "child",
-                    "edge_versions",
-                    self._conn.execute(
-                        "SELECT * FROM edge_versions "
-                        "WHERE src = ? AND dst = ? AND type = ?",
-                        (src, dst, etype),
-                    ),
-                )
-
-            # Snapshot & delete edge_log rows matching explicit edge_keys or deleted beliefs.
-            has_edge_log = (
-                self._conn.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'edge_log'"
-                ).fetchone()
-                is not None
             )
-            sorted_edge_log: list[tuple[str, str, str]] = []
-            if has_edge_log:
-                edge_log_set: set[tuple[str, str, str]] = set(edge_keys)
-                for bid in unique_bids:
-                    cur = self._conn.execute(
-                        "SELECT src, dst, type FROM edge_log WHERE src = ? OR dst = ?",
-                        (bid, bid),
-                    )
-                    for r in cur.fetchall():
-                        edge_log_set.add((str(r["src"]), str(r["dst"]), str(r["type"])))
-                sorted_edge_log = sorted(edge_log_set)
-                for src, dst, etype in sorted_edge_log:
-                    self._snapshot_cursor_rows(
-                        "edge_log",
-                        "edge_log",
-                        self._conn.execute(
-                            "SELECT * FROM edge_log WHERE src = ? AND dst = ? AND type = ?",
-                            (src, dst, etype),
-                        ),
-                    )
-
-            # Delete edges and edge_versions.
-            for src, dst, etype in sorted_edges:
-                self._conn.execute(
-                    "DELETE FROM edges WHERE src = ? AND dst = ? AND type = ?",
-                    (src, dst, etype),
-                )
-                self._conn.execute(
-                    "DELETE FROM edge_versions "
-                    "WHERE src = ? AND dst = ? AND type = ?",
-                    (src, dst, etype),
-                )
-            for src, dst, etype in sorted_edge_log:
-                self._conn.execute(
-                    "DELETE FROM edge_log WHERE src = ? AND dst = ? AND type = ?",
-                    (src, dst, etype),
-                )
-
-            # Delete beliefs and all child/index rows, then purge ingest_log.
-            for bid in unique_bids:
-                self._conn.execute(
-                    "DELETE FROM beliefs_fts WHERE id = ?", (bid,)
-                )
-                self._conn.execute(
-                    "DELETE FROM belief_support_evidence "
-                    "WHERE supporter_id = ? OR target_id = ?",
-                    (bid, bid),
-                )
-                for tbl in self._BELIEF_CHILD_TABLES:
-                    self._conn.execute(
-                        f"DELETE FROM {tbl} WHERE belief_id = ?", (bid,)  # noqa: S608 -- tbl is from class Final tuple _BELIEF_CHILD_TABLES
-                    )
-                self._conn.execute("DELETE FROM beliefs WHERE id = ?", (bid,))
-                self._purge_ingest_text(bid)
-
-            # Record pre-purge ingest_log values for any row that got cleared.
-            if pre_purge_logs:
-                for lid in sorted(pre_purge_logs):
-                    row_now = self._conn.execute(
-                        "SELECT raw_text FROM ingest_log WHERE id = ?", (lid,)
-                    ).fetchone()
-                    if row_now is not None and str(row_now["raw_text"]) == "":
-                        old_text, old_meta = pre_purge_logs[lid]
-                        payload = json.dumps(
-                            {
-                                "id": lid,
-                                "raw_text": old_text,
-                                "raw_meta": old_meta,
-                            },
-                            separators=(",", ":"),
-                        )
-                        self._conn.execute(
-                            f"INSERT INTO {self._COMMIT_TRIPLE_UNDO_TABLE} "  # noqa: S608 -- _COMMIT_TRIPLE_UNDO_TABLE is a class Final constant
-                            "(kind, table_name, row_json) VALUES (?, ?, ?)",
-                            ("ingest_log_restore", "ingest_log", payload),
-                        )
-
+            self._delete_commit_triple_targets_and_record_log_undo(
+                sorted_edges=sorted_edges,
+                sorted_edge_log=sorted_edge_log,
+                unique_bids=unique_bids,
+                pre_purge_logs=pre_purge_logs,
+            )
             self._commit_mutation(structural=True)
         return (deleted_edges, deleted_beliefs)
+
+    @staticmethod
+    def _partition_commit_triple_undo_rows(
+        rows: Sequence[sqlite3.Row],
+    ) -> _CommitTripleUndoBuckets:
+        """Group rows from `commit_triple_cleanup_undo` by restore phase."""
+        belief_rows: list[tuple[str, str]] = []
+        fts_rows: list[tuple[str, str]] = []
+        edge_rows: list[tuple[str, str]] = []
+        edge_log_rows: list[tuple[str, str]] = []
+        child_rows: list[tuple[str, str]] = []
+        log_restores: list[str] = []
+
+        for r in rows:
+            kind = str(r["kind"])
+            tbl = str(r["table_name"])
+            raw_json = str(r["row_json"])
+            if kind == "belief":
+                belief_rows.append((tbl, raw_json))
+            elif kind == "edge":
+                edge_rows.append((tbl, raw_json))
+            elif kind == "edge_log":
+                edge_log_rows.append((tbl, raw_json))
+            elif kind == "child":
+                if tbl == "beliefs_fts":
+                    fts_rows.append((tbl, raw_json))
+                else:
+                    child_rows.append((tbl, raw_json))
+            elif kind == "ingest_log_restore":
+                log_restores.append(raw_json)
+        return _CommitTripleUndoBuckets(
+            belief_rows=belief_rows,
+            fts_rows=fts_rows,
+            edge_rows=edge_rows,
+            edge_log_rows=edge_log_rows,
+            child_rows=child_rows,
+            log_restores=log_restores,
+        )
+
+    def _decode_undo_by_col(
+        self,
+        raw_json: str,
+    ) -> tuple[list[str], list[object], dict[str, object]]:
+        """Parse an undo JSON payload into `(cols, encoded_vals, by_col_encoded)`."""
+        payload = json.loads(raw_json)
+        cols = [str(c) for c in payload["cols"]]
+        saved_vals = list(payload["vals"])
+        by_col = dict(zip(cols, saved_vals, strict=True))
+        return (cols, saved_vals, by_col)
+
+    def _check_existing_undo_row(
+        self,
+        tbl: str,
+        pk_cols: tuple[str, ...],
+        payload_str: str,
+    ) -> tuple[bool, str | None]:
+        """Check whether a saved row already exists in `tbl` and whether it collides."""
+        cols, saved_vals, by_col = self._decode_undo_by_col(payload_str)
+        self._validate_restorable_cols(tbl, cols)
+        pk_vals = [self._decode_sqlite_val(by_col[k]) for k in pk_cols]
+        where_sql = " AND ".join(f"{k} = ?" for k in pk_cols)
+        cols_sql = ", ".join(cols)
+        existing = self._conn.execute(
+            f"SELECT {cols_sql} FROM {tbl} WHERE {where_sql}",  # noqa: S608 -- tbl in _RESTORABLE_TABLES; cols validated via PRAGMA table_info; pk_cols are literals
+            pk_vals,
+        ).fetchone()
+        if existing is None:
+            return (False, None)
+        live_vals = [self._encode_sqlite_val(existing[c]) for c in cols]
+        if live_vals != saved_vals:
+            key_desc = ", ".join(
+                f"{k}={self._decode_sqlite_val(by_col[k])!r}"
+                for k in pk_cols
+            )
+            return (True, f"{tbl}({key_desc})")
+        return (True, None)
+
+    def _extract_edge_undo_key(
+        self,
+        raw_json: str,
+    ) -> tuple[str, str, str]:
+        _, _, by_col = self._decode_undo_by_col(raw_json)
+        return (
+            str(self._decode_sqlite_val(by_col["src"])),
+            str(self._decode_sqlite_val(by_col["dst"])),
+            str(self._decode_sqlite_val(by_col["type"])),
+        )
+
+    def _collect_restore_conflicts(
+        self,
+        buckets: _CommitTripleUndoBuckets,
+    ) -> _IdenticalRestoreKeys:
+        """Verify no saved row collides with a modified live row; return identical keys."""
+        conflicts: list[str] = []
+        identical_belief_ids: set[str] = set()
+        identical_edge_keys: set[tuple[str, str, str]] = set()
+        identical_edge_log_keys: set[tuple[str, str, str]] = set()
+
+        for tbl, raw_json in buckets.belief_rows:
+            exists, conflict = self._check_existing_undo_row(
+                tbl, ("id",), raw_json,
+            )
+            if conflict is not None:
+                conflicts.append(conflict)
+            elif exists:
+                _, _, by_col = self._decode_undo_by_col(raw_json)
+                identical_belief_ids.add(
+                    str(self._decode_sqlite_val(by_col["id"]))
+                )
+
+        for tbl, raw_json in buckets.edge_rows:
+            exists, conflict = self._check_existing_undo_row(
+                tbl, ("src", "dst", "type"), raw_json,
+            )
+            if conflict is not None:
+                conflicts.append(conflict)
+            elif exists:
+                identical_edge_keys.add(self._extract_edge_undo_key(raw_json))
+
+        for tbl, raw_json in buckets.edge_log_rows:
+            exists, conflict = self._check_existing_undo_row(
+                tbl, ("src", "dst", "type"), raw_json,
+            )
+            if conflict is not None:
+                conflicts.append(conflict)
+            elif exists:
+                identical_edge_log_keys.add(
+                    self._extract_edge_undo_key(raw_json)
+                )
+
+        if conflicts:
+            joined = ", ".join(conflicts)
+            raise CommitTripleRestoreConflictError(
+                "restore aborted because live store rows collide with saved "
+                f"snapshot rows ({joined}); undo snapshot preserved"
+            )
+        return _IdenticalRestoreKeys(
+            belief_ids=identical_belief_ids,
+            edge_keys=identical_edge_keys,
+            edge_log_keys=identical_edge_log_keys,
+        )
+
+    def _insert_saved_undo_row(self, tbl: str, payload_str: str) -> int:
+        """Re-insert one snapshotted row into `tbl` via `INSERT OR IGNORE`."""
+        cols, saved_vals, _ = self._decode_undo_by_col(payload_str)
+        self._validate_restorable_cols(tbl, cols)
+        vals = [self._decode_sqlite_val(v) for v in saved_vals]
+        cols_sql = ", ".join(cols)
+        marks = ", ".join("?" * len(cols))
+        cur = self._conn.execute(
+            f"INSERT OR IGNORE INTO {tbl} ({cols_sql}) VALUES ({marks})",  # noqa: S608 -- tbl in _RESTORABLE_TABLES; cols validated via PRAGMA table_info; marks are '?' repeats
+            vals,
+        )
+        return int(cur.rowcount > 0)
+
+    def _restore_saved_edge_bucket(
+        self,
+        rows: Sequence[tuple[str, str]],
+        identical_keys: set[tuple[str, str, str]],
+    ) -> int:
+        """Restore `edges` or `edge_log` rows excluding identical live entries."""
+        restored = 0
+        for tbl, raw_json in rows:
+            if self._extract_edge_undo_key(raw_json) in identical_keys:
+                continue
+            restored += self._insert_saved_undo_row(tbl, raw_json)
+        return restored
+
+    def _apply_commit_triple_restores(
+        self,
+        buckets: _CommitTripleUndoBuckets,
+        identical: _IdenticalRestoreKeys,
+    ) -> tuple[int, int, int]:
+        """Apply all snapshotted restores and return `(edges, beliefs, edge_log)`."""
+        restored_beliefs = 0
+        restored_belief_ids: set[str] = set()
+        for tbl, raw_json in buckets.belief_rows:
+            _, _, by_col = self._decode_undo_by_col(raw_json)
+            bid = str(self._decode_sqlite_val(by_col["id"]))
+            if bid in identical.belief_ids:
+                continue
+            if self._insert_saved_undo_row(tbl, raw_json) > 0:
+                restored_beliefs += 1
+                restored_belief_ids.add(bid)
+
+        for _tbl, raw_json in buckets.fts_rows:
+            cols, saved_vals, _ = self._decode_undo_by_col(raw_json)
+            vals = [self._decode_sqlite_val(v) for v in saved_vals]
+            by_col = dict(zip(cols, vals, strict=True))
+            if str(by_col["id"]) not in restored_belief_ids:
+                continue
+            self._conn.execute(
+                "DELETE FROM beliefs_fts WHERE id = ?", (by_col["id"],)
+            )
+            self._conn.execute(
+                "INSERT INTO beliefs_fts (id, content) VALUES (?, ?)",
+                (by_col["id"], by_col["content"]),
+            )
+
+        restored_edges = self._restore_saved_edge_bucket(
+            buckets.edge_rows, identical.edge_keys,
+        )
+        restored_edge_log = self._restore_saved_edge_bucket(
+            buckets.edge_log_rows, identical.edge_log_keys,
+        )
+
+        for tbl, raw_json in buckets.child_rows:
+            _, _, by_col = self._decode_undo_by_col(raw_json)
+            if (
+                "belief_id" in by_col
+                and str(self._decode_sqlite_val(by_col["belief_id"]))
+                in identical.belief_ids
+            ):
+                continue
+            self._insert_saved_undo_row(tbl, raw_json)
+
+        for raw_json in reversed(buckets.log_restores):
+            rec = json.loads(raw_json)
+            self._conn.execute(
+                "UPDATE ingest_log SET raw_text = ?, raw_meta = ? "
+                "WHERE id = ?",
+                (rec["raw_text"], rec["raw_meta"], rec["id"]),
+            )
+        return (restored_edges, restored_beliefs, restored_edge_log)
 
     def restore_commit_triple_cleanup(self) -> tuple[int, int]:
         """Restore every row deleted by commit-triple cleanup byte-for-byte."""
@@ -12757,238 +13225,21 @@ class MemoryStore:
                 self._commit()
                 return (0, 0)
 
-            belief_rows: list[tuple[str, str]] = []
-            fts_rows: list[tuple[str, str]] = []
-            edge_rows: list[tuple[str, str]] = []
-            edge_log_rows: list[tuple[str, str]] = []
-            child_rows: list[tuple[str, str]] = []
-            log_restores: list[str] = []
-
-            for r in rows:
-                kind = str(r["kind"])
-                tbl = str(r["table_name"])
-                raw_json = str(r["row_json"])
-                if kind == "belief":
-                    belief_rows.append((tbl, raw_json))
-                elif kind == "edge":
-                    edge_rows.append((tbl, raw_json))
-                elif kind == "edge_log":
-                    edge_log_rows.append((tbl, raw_json))
-                elif kind == "child":
-                    if tbl == "beliefs_fts":
-                        fts_rows.append((tbl, raw_json))
-                    else:
-                        child_rows.append((tbl, raw_json))
-                elif kind == "ingest_log_restore":
-                    log_restores.append(raw_json)
-
-            def _check_existing(
-                tbl: str,
-                pk_cols: tuple[str, ...],
-                payload_str: str,
-            ) -> tuple[bool, str | None]:
-                payload = json.loads(payload_str)
-                cols = [str(c) for c in payload["cols"]]
-                self._validate_restorable_cols(tbl, cols)
-                saved_vals = list(payload["vals"])
-                by_col = dict(zip(cols, saved_vals, strict=True))
-                pk_vals = [self._decode_sqlite_val(by_col[k]) for k in pk_cols]
-                where_sql = " AND ".join(f"{k} = ?" for k in pk_cols)
-                cols_sql = ", ".join(cols)
-                existing = self._conn.execute(
-                    f"SELECT {cols_sql} FROM {tbl} WHERE {where_sql}",  # noqa: S608 -- tbl in _RESTORABLE_TABLES; cols validated via PRAGMA table_info; pk_cols are literals
-                    pk_vals,
-                ).fetchone()
-                if existing is None:
-                    return (False, None)
-                live_vals = [self._encode_sqlite_val(existing[c]) for c in cols]
-                if live_vals != saved_vals:
-                    key_desc = ", ".join(
-                        f"{k}={self._decode_sqlite_val(by_col[k])!r}"
-                        for k in pk_cols
-                    )
-                    return (True, f"{tbl}({key_desc})")
-                return (True, None)
-
-            conflicts: list[str] = []
-            identical_belief_ids: set[str] = set()
-            identical_edge_keys: set[tuple[str, str, str]] = set()
-            identical_edge_log_keys: set[tuple[str, str, str]] = set()
-            if edge_log_rows:
+            buckets = self._partition_commit_triple_undo_rows(rows)
+            if buckets.edge_log_rows:
                 self._ensure_edge_log_table()
-            for tbl, raw_json in belief_rows:
-                exists, conflict = _check_existing(tbl, ("id",), raw_json)
-                if conflict is not None:
-                    conflicts.append(conflict)
-                elif exists:
-                    payload = json.loads(raw_json)
-                    by_col = dict(
-                        zip(
-                            (str(c) for c in payload["cols"]),
-                            payload["vals"],
-                            strict=True,
-                        )
-                    )
-                    identical_belief_ids.add(
-                        str(self._decode_sqlite_val(by_col["id"]))
-                    )
-            for tbl, raw_json in edge_rows:
-                exists, conflict = _check_existing(
-                    tbl, ("src", "dst", "type"), raw_json,
-                )
-                if conflict is not None:
-                    conflicts.append(conflict)
-                elif exists:
-                    payload = json.loads(raw_json)
-                    by_col = dict(
-                        zip(
-                            (str(c) for c in payload["cols"]),
-                            payload["vals"],
-                            strict=True,
-                        )
-                    )
-                    identical_edge_keys.add((
-                        str(self._decode_sqlite_val(by_col["src"])),
-                        str(self._decode_sqlite_val(by_col["dst"])),
-                        str(self._decode_sqlite_val(by_col["type"])),
-                    ))
-            for tbl, raw_json in edge_log_rows:
-                exists, conflict = _check_existing(
-                    tbl, ("src", "dst", "type"), raw_json,
-                )
-                if conflict is not None:
-                    conflicts.append(conflict)
-                elif exists:
-                    payload = json.loads(raw_json)
-                    by_col = dict(
-                        zip(
-                            (str(c) for c in payload["cols"]),
-                            payload["vals"],
-                            strict=True,
-                        )
-                    )
-                    identical_edge_log_keys.add((
-                        str(self._decode_sqlite_val(by_col["src"])),
-                        str(self._decode_sqlite_val(by_col["dst"])),
-                        str(self._decode_sqlite_val(by_col["type"])),
-                    ))
-            if conflicts:
-                joined = ", ".join(conflicts)
-                raise CommitTripleRestoreConflictError(
-                    "restore aborted because live store rows collide with saved "
-                    f"snapshot rows ({joined}); undo snapshot preserved"
-                )
-
-            def _insert_saved(tbl: str, payload_str: str) -> int:
-                payload = json.loads(payload_str)
-                cols = [str(c) for c in payload["cols"]]
-                self._validate_restorable_cols(tbl, cols)
-                vals = [self._decode_sqlite_val(v) for v in payload["vals"]]
-                cols_sql = ", ".join(cols)
-                marks = ", ".join("?" * len(cols))
-                cur = self._conn.execute(
-                    f"INSERT OR IGNORE INTO {tbl} ({cols_sql}) VALUES ({marks})",  # noqa: S608 -- tbl in _RESTORABLE_TABLES; cols validated via PRAGMA table_info; marks are '?' repeats
-                    vals,
-                )
-                return int(cur.rowcount > 0)
-
-            restored_beliefs = 0
-            restored_belief_ids: set[str] = set()
-            for tbl, raw_json in belief_rows:
-                payload = json.loads(raw_json)
-                by_col = dict(
-                    zip(
-                        (str(c) for c in payload["cols"]),
-                        payload["vals"],
-                        strict=True,
-                    )
-                )
-                bid = str(self._decode_sqlite_val(by_col["id"]))
-                if bid in identical_belief_ids:
-                    continue
-                if _insert_saved(tbl, raw_json) > 0:
-                    restored_beliefs += 1
-                    restored_belief_ids.add(bid)
-            for _tbl, raw_json in fts_rows:
-                payload = json.loads(raw_json)
-                cols = [str(c) for c in payload["cols"]]
-                vals = [self._decode_sqlite_val(v) for v in payload["vals"]]
-                by_col = dict(zip(cols, vals, strict=True))
-                if str(by_col["id"]) not in restored_belief_ids:
-                    continue
-                self._conn.execute(
-                    "DELETE FROM beliefs_fts WHERE id = ?", (by_col["id"],)
-                )
-                self._conn.execute(
-                    "INSERT INTO beliefs_fts (id, content) VALUES (?, ?)",
-                    (by_col["id"], by_col["content"]),
-                )
-            restored_edges = 0
-            for tbl, raw_json in edge_rows:
-                payload = json.loads(raw_json)
-                by_col = dict(
-                    zip(
-                        (str(c) for c in payload["cols"]),
-                        payload["vals"],
-                        strict=True,
-                    )
-                )
-                ekey = (
-                    str(self._decode_sqlite_val(by_col["src"])),
-                    str(self._decode_sqlite_val(by_col["dst"])),
-                    str(self._decode_sqlite_val(by_col["type"])),
-                )
-                if ekey in identical_edge_keys:
-                    continue
-                restored_edges += _insert_saved(tbl, raw_json)
-            restored_edge_log = 0
-            for tbl, raw_json in edge_log_rows:
-                payload = json.loads(raw_json)
-                by_col = dict(
-                    zip(
-                        (str(c) for c in payload["cols"]),
-                        payload["vals"],
-                        strict=True,
-                    )
-                )
-                ekey = (
-                    str(self._decode_sqlite_val(by_col["src"])),
-                    str(self._decode_sqlite_val(by_col["dst"])),
-                    str(self._decode_sqlite_val(by_col["type"])),
-                )
-                if ekey in identical_edge_log_keys:
-                    continue
-                restored_edge_log += _insert_saved(tbl, raw_json)
-            for tbl, raw_json in child_rows:
-                payload = json.loads(raw_json)
-                by_col = dict(
-                    zip(
-                        (str(c) for c in payload["cols"]),
-                        payload["vals"],
-                        strict=True,
-                    )
-                )
-                if (
-                    "belief_id" in by_col
-                    and str(self._decode_sqlite_val(by_col["belief_id"]))
-                    in identical_belief_ids
-                ):
-                    continue
-                _insert_saved(tbl, raw_json)
-            for raw_json in reversed(log_restores):
-                rec = json.loads(raw_json)
-                self._conn.execute(
-                    "UPDATE ingest_log SET raw_text = ?, raw_meta = ? "
-                    "WHERE id = ?",
-                    (rec["raw_text"], rec["raw_meta"], rec["id"]),
-                )
-
+            identical = self._collect_restore_conflicts(buckets)
+            restored_edges, restored_beliefs, restored_edge_log = (
+                self._apply_commit_triple_restores(buckets, identical)
+            )
             self._conn.execute(
                 f"DROP TABLE IF EXISTS {self._COMMIT_TRIPLE_UNDO_TABLE}"
             )
             self._commit_mutation(
                 structural=(
-                    restored_beliefs > 0 or restored_edges > 0 or restored_edge_log > 0
+                    restored_beliefs > 0
+                    or restored_edges > 0
+                    or restored_edge_log > 0
                 )
             )
         return (restored_edges, restored_beliefs)

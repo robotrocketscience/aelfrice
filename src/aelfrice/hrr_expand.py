@@ -231,7 +231,7 @@ def neighbor_rows(
     return rows
 
 
-def expand_seeds(
+def expand_seeds(  # noqa: PLR0913 -- public HRR expansion API; callers pass keyword arguments
     store: "MemoryStore",
     index: "HRRStructIndex",
     seed_ids: list[str],

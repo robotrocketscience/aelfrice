@@ -634,6 +634,283 @@ def _build_stream(
     return tf, np.asarray(dl_list, dtype=np.float32), per_doc_terms
 
 
+def _collect_store_corpus(
+    store: MemoryStore,
+    anchor_weight: int,
+) -> tuple[list[str], dict[str, str], dict[str, list[str]]]:
+    """Fetch ordered belief ids, content map, and incoming anchor texts."""
+    rows = store.list_beliefs_for_indexing()
+    belief_ids: list[str] = [bid for bid, _ in rows]
+    contents: dict[str, str] = dict(rows)
+    incoming: dict[str, list[str]] = {bid: [] for bid in belief_ids}
+    if anchor_weight > 0:
+        for dst, anchor in store.iter_incoming_anchor_text():
+            if dst in incoming:
+                incoming[dst].append(anchor)
+    return belief_ids, contents, incoming
+
+
+def _tokenize_build_corpus(
+    belief_ids: list[str],
+    contents: dict[str, str],
+    incoming: dict[str, list[str]],
+    anchor_weight: int,
+    per_field: bool,
+) -> tuple[
+    list[list[str]],
+    list[list[str]],
+    dict[str, int],
+    list[int],
+    list[int],
+]:
+    """Tokenise corpus documents, collect sorted vocabulary, and fingerprint rows."""
+    vocab: dict[str, int] = {}
+    tokens_per_doc: list[list[str]] = []
+    anchor_tokens_per_doc: list[list[str]] = []
+    # #1199: fingerprint each document's source as it is tokenised,
+    # so a later `update_from` can identify the unchanged rows
+    # without re-tokenising them.
+    content_fp_list: list[int] = []
+    anchor_fp_list: list[int] = []
+    for bid in belief_ids:
+        content = contents.get(bid, "")
+        doc_tokens = tokenize_stemmed(content)
+        doc_anchors = incoming.get(bid, ())
+        content_fp_list.append(_source_fingerprint(content))
+        anchor_fp_list.append(_anchor_fingerprint(doc_anchors))
+        anchor_token_lists = [
+            tokenize_stemmed(anchor) for anchor in doc_anchors
+        ]
+        if per_field:
+            # Two streams. Anchor counts stay unreplicated —
+            # `anchor_weight` is applied as a field weight at score
+            # time, after each stream has paid its own length
+            # normalisation.
+            flat_anchor = [t for lst in anchor_token_lists for t in lst]
+            anchor_tokens_per_doc.append(flat_anchor)
+            tokens_per_doc.append(doc_tokens)
+            for t in doc_tokens:
+                if t not in vocab:
+                    vocab[t] = len(vocab)
+            for t in flat_anchor:
+                if t not in vocab:
+                    vocab[t] = len(vocab)
+        else:
+            for anchor_tokens in anchor_token_lists:
+                for _ in range(anchor_weight):
+                    doc_tokens.extend(anchor_tokens)
+            tokens_per_doc.append(doc_tokens)
+            for t in doc_tokens:
+                if t not in vocab:
+                    vocab[t] = len(vocab)
+
+    sorted_terms: list[str] = sorted(vocab)
+    vocab = {t: i for i, t in enumerate(sorted_terms)}
+    return (
+        tokens_per_doc,
+        anchor_tokens_per_doc,
+        vocab,
+        content_fp_list,
+        anchor_fp_list,
+    )
+
+
+def _compute_build_idf(
+    content_terms: list[set[int]],
+    anchor_terms: list[set[int]] | None,
+    n_docs: int,
+    n_terms: int,
+) -> np.ndarray:
+    """Compute Robertson 2004 smoothed idf from per-document term sets."""
+    import numpy as np  # noqa: PLC0415
+
+    df_counts = np.zeros(n_terms, dtype=np.int64)
+    if anchor_terms is not None:
+        # df over the union of the two streams (see `_build_stream`).
+        for c_terms, a_terms in zip(content_terms, anchor_terms, strict=True):
+            for j in c_terms | a_terms:
+                df_counts[j] += 1
+    else:
+        for c_terms in content_terms:
+            for j in c_terms:
+                df_counts[j] += 1
+
+    if n_docs > 0:
+        return np.log(
+            1.0 + (n_docs - df_counts + 0.5) / (df_counts + 0.5)
+        ).astype(np.float32)
+    return np.zeros(0, dtype=np.float32)
+
+
+@dataclass(frozen=True)
+class _UpdatedStreamContext:
+    reuse_new_arr: np.ndarray
+    reuse_old_arr: np.ndarray
+    col_remap: np.ndarray
+    vocab: dict[str, int]
+    n_docs: int
+    n_terms: int
+
+
+def _partition_reused_rows(
+    base: BM25Index,
+    belief_ids: list[str],
+    contents: dict[str, str],
+    incoming: dict[str, list[str]],
+    max_change_ratio: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, list[int]] | None:
+    """Compare source fingerprints against `base` and partition reused vs changed rows."""
+    import numpy as np  # noqa: PLC0415
+
+    n_docs = len(belief_ids)
+    new_content_fp = np.empty(n_docs, dtype=np.uint64)
+    new_anchor_fp = np.empty(n_docs, dtype=np.uint64)
+    for i, bid in enumerate(belief_ids):
+        new_content_fp[i] = _source_fingerprint(contents.get(bid, ""))
+        new_anchor_fp[i] = _anchor_fingerprint(incoming.get(bid, ()))
+
+    assert base.content_fp is not None
+    assert base.anchor_fp is not None
+    old_row_of: dict[str, int] = {
+        bid: i for i, bid in enumerate(base.belief_ids)
+    }
+    reuse_new: list[int] = []
+    reuse_old: list[int] = []
+    changed: list[int] = []
+    for i, bid in enumerate(belief_ids):
+        j = old_row_of.get(bid)
+        if (
+            j is not None
+            and base.content_fp[j] == new_content_fp[i]
+            and base.anchor_fp[j] == new_anchor_fp[i]
+        ):
+            reuse_new.append(i)
+            reuse_old.append(j)
+        else:
+            changed.append(i)
+    if len(changed) > max_change_ratio * n_docs:
+        return None
+    return (
+        new_content_fp,
+        new_anchor_fp,
+        np.asarray(reuse_new, dtype=np.int64),
+        np.asarray(reuse_old, dtype=np.int64),
+        changed,
+    )
+
+
+def _tokenize_changed_docs(
+    changed: list[int],
+    belief_ids: list[str],
+    contents: dict[str, str],
+    incoming: dict[str, list[str]],
+    anchor_weight: int,
+    per_field: bool,
+) -> tuple[dict[int, list[str]], dict[int, list[str]]]:
+    """Tokenise only the changed rows for `BM25Index.update_from`."""
+    changed_tokens: dict[int, list[str]] = {}
+    changed_anchor_tokens: dict[int, list[str]] = {}
+    for i in changed:
+        bid = belief_ids[i]
+        doc_tokens = tokenize_stemmed(contents.get(bid, ""))
+        anchor_token_lists = [
+            tokenize_stemmed(a) for a in incoming.get(bid, ())
+        ]
+        if per_field:
+            changed_anchor_tokens[i] = [
+                t for lst in anchor_token_lists for t in lst
+            ]
+        else:
+            for anchor_tokens in anchor_token_lists:
+                for _ in range(anchor_weight):
+                    doc_tokens.extend(anchor_tokens)
+        changed_tokens[i] = doc_tokens
+    return changed_tokens, changed_anchor_tokens
+
+
+def _build_updated_vocab(
+    base_vocabulary: dict[str, int],
+    c_cols_old: np.ndarray,
+    a_cols_old: np.ndarray | None,
+    changed_tokens: dict[int, list[str]],
+    changed_anchor_tokens: dict[int, list[str]],
+) -> tuple[dict[str, int], np.ndarray] | None:
+    """Build the sorted updated vocabulary and column remap array."""
+    import numpy as np  # noqa: PLC0415
+
+    base_terms: list[str] = [""] * len(base_vocabulary)
+    for term, col in base_vocabulary.items():
+        base_terms[col] = term
+    used_old = (
+        c_cols_old if a_cols_old is None
+        else np.concatenate((c_cols_old, a_cols_old))
+    )
+    used_old_cols = np.unique(used_old) if used_old.size else used_old
+    terms: set[str] = {base_terms[c] for c in used_old_cols.tolist()}
+    for toks in changed_tokens.values():
+        terms.update(toks)
+    for toks in changed_anchor_tokens.values():
+        terms.update(toks)
+    sorted_terms: list[str] = sorted(terms)
+    vocab: dict[str, int] = {t: i for i, t in enumerate(sorted_terms)}
+    if not vocab:
+        return None
+    col_remap = np.full(len(base_terms), -1, dtype=np.int64)
+    for c in used_old_cols.tolist():
+        col_remap[c] = vocab[base_terms[c]]
+    return vocab, col_remap
+
+
+def _assemble_updated_stream(
+    ctx: _UpdatedStreamContext,
+    cols_old: np.ndarray,
+    vals: np.ndarray,
+    lens: np.ndarray,
+    token_map: dict[int, list[str]],
+    base_dl: np.ndarray,
+) -> tuple[sp.csr_matrix, np.ndarray]:
+    """Assemble one stream's CSR plus its `dl` from reused and changed rows."""
+    import numpy as np  # noqa: PLC0415
+    import scipy.sparse as sp  # noqa: PLC0415
+
+    rows_r = np.repeat(ctx.reuse_new_arr, lens) if lens.size else (
+        np.zeros(0, dtype=np.int64)
+    )
+    cols_r = ctx.col_remap[cols_old]
+    rows_parts = [rows_r]
+    cols_parts = [cols_r]
+    data_parts = [vals.astype(np.float32, copy=False)]
+    dl = np.zeros(ctx.n_docs, dtype=np.float32)
+    if ctx.reuse_new_arr.size:
+        # Copied, not recomputed: a reused row's length is
+        # already the float32 `build` produced for it.
+        dl[ctx.reuse_new_arr] = base_dl[ctx.reuse_old_arr]
+    n_rows: list[int] = []
+    n_cols: list[int] = []
+    n_vals: list[int] = []
+    for i, toks in token_map.items():
+        counts: dict[int, int] = {}
+        for t in toks:
+            j = ctx.vocab[t]
+            counts[j] = counts.get(j, 0) + 1
+        dl[i] = len(toks)
+        for j, c in counts.items():
+            n_rows.append(i)
+            n_cols.append(j)
+            n_vals.append(c)
+    rows_parts.append(np.asarray(n_rows, dtype=np.int64))
+    cols_parts.append(np.asarray(n_cols, dtype=np.int64))
+    data_parts.append(np.asarray(n_vals, dtype=np.float32))
+    mat = sp.csr_matrix(
+        (
+            np.concatenate(data_parts),
+            (np.concatenate(rows_parts), np.concatenate(cols_parts)),
+        ),
+        shape=(ctx.n_docs, ctx.n_terms),
+    )
+    return mat, dl
+
+
 @dataclass
 class BM25Index:
     """Precomputed BM25F sparse term-frequency index.
@@ -765,68 +1042,24 @@ class BM25Index:
 
         import numpy as np  # noqa: PLC0415
 
-        rows = store.list_beliefs_for_indexing()
-        belief_ids: list[str] = [bid for bid, _ in rows]
-        contents: dict[str, str] = {bid: c for bid, c in rows}
+        belief_ids, contents, incoming = _collect_store_corpus(
+            store, anchor_weight,
+        )
         n_docs: int = len(belief_ids)
-
-        # Group anchor text by destination belief for the W replicas.
-        incoming: dict[str, list[str]] = {bid: [] for bid in belief_ids}
-        if anchor_weight > 0:
-            for dst, anchor in store.iter_incoming_anchor_text():
-                if dst in incoming:
-                    incoming[dst].append(anchor)
 
         # First pass: tokenise every augmented document, build the
         # vocabulary in deterministic insertion order (sorted ASC at
         # the end, then re-mapped). The tf entries accumulate in a
         # COO-style triple list; we materialise the CSR at the end.
-        vocab: dict[str, int] = {}
-        tokens_per_doc: list[list[str]] = []
-        anchor_tokens_per_doc: list[list[str]] = []
-        # #1199: fingerprint each document's source as it is tokenised,
-        # so a later `update_from` can identify the unchanged rows
-        # without re-tokenising them.
-        content_fp_list: list[int] = []
-        anchor_fp_list: list[int] = []
-        for bid in belief_ids:
-            content = contents.get(bid, "")
-            doc_tokens = tokenize_stemmed(content)
-            doc_anchors = incoming.get(bid, ())
-            content_fp_list.append(_source_fingerprint(content))
-            anchor_fp_list.append(_anchor_fingerprint(doc_anchors))
-            anchor_token_lists = [
-                tokenize_stemmed(anchor) for anchor in doc_anchors
-            ]
-            if per_field:
-                # Two streams. Anchor counts stay unreplicated —
-                # `anchor_weight` is applied as a field weight at score
-                # time, after each stream has paid its own length
-                # normalisation.
-                flat_anchor = [t for lst in anchor_token_lists for t in lst]
-                anchor_tokens_per_doc.append(flat_anchor)
-                tokens_per_doc.append(doc_tokens)
-                for t in doc_tokens:
-                    if t not in vocab:
-                        vocab[t] = len(vocab)
-                for t in flat_anchor:
-                    if t not in vocab:
-                        vocab[t] = len(vocab)
-            else:
-                for anchor_tokens in anchor_token_lists:
-                    for _ in range(anchor_weight):
-                        doc_tokens.extend(anchor_tokens)
-                tokens_per_doc.append(doc_tokens)
-                for t in doc_tokens:
-                    if t not in vocab:
-                        vocab[t] = len(vocab)
-
-        # Stable column ordering: sort the vocabulary alphabetically
-        # so two builds against the same corpus produce identical
-        # column indices regardless of insertion order. The remap
-        # rewrites `vocab` to reflect the sorted order.
-        sorted_terms: list[str] = sorted(vocab)
-        vocab = {t: i for i, t in enumerate(sorted_terms)}
+        (
+            tokens_per_doc,
+            anchor_tokens_per_doc,
+            vocab,
+            content_fp_list,
+            anchor_fp_list,
+        ) = _tokenize_build_corpus(
+            belief_ids, contents, incoming, anchor_weight, per_field,
+        )
         n_terms: int = len(vocab)
 
         # Second pass: construct CSR via aggregated COO triples. We
@@ -838,30 +1071,17 @@ class BM25Index:
         tf_anchor: sp.csr_matrix | None = None
         dl_anchor: np.ndarray | None = None
         avgdl_anchor: float = 0.0
-        df_counts = np.zeros(n_terms, dtype=np.int64)
+        anchor_terms: list[set[int]] | None = None
         if per_field:
             tf_anchor, dl_anchor, anchor_terms = _build_stream(
                 anchor_tokens_per_doc, vocab, n_docs, n_terms,
             )
             avgdl_anchor = float(dl_anchor.mean()) if n_docs > 0 else 0.0
-            # df over the union of the two streams (see `_build_stream`).
-            for c_terms, a_terms in zip(content_terms, anchor_terms):
-                for j in c_terms | a_terms:
-                    df_counts[j] += 1
-        else:
-            for c_terms in content_terms:
-                for j in c_terms:
-                    df_counts[j] += 1
 
         avgdl: float = float(dl.mean()) if n_docs > 0 else 0.0
         # Robertson 2004 smoothed idf. Always non-negative on
         # df <= n_docs, so no clamping needed.
-        if n_docs > 0:
-            idf = np.log(
-                1.0 + (n_docs - df_counts + 0.5) / (df_counts + 0.5)
-            ).astype(np.float32)
-        else:
-            idf = np.zeros(0, dtype=np.float32)
+        idf = _compute_build_idf(content_terms, anchor_terms, n_docs, n_terms)
 
         return cls(
             belief_ids=belief_ids,
@@ -884,7 +1104,7 @@ class BM25Index:
         )
 
     @classmethod
-    def update_from(
+    def update_from(  # noqa: PLR0913 -- public BM25 incremental-build API; callers pass keyword arguments
         cls,
         base: BM25Index,
         store: MemoryStore,
@@ -939,70 +1159,29 @@ class BM25Index:
         if len(base.belief_ids) != len(base.content_fp):
             return None
 
-        rows = store.list_beliefs_for_indexing()
-        belief_ids: list[str] = [bid for bid, _ in rows]
-        contents: dict[str, str] = {bid: c for bid, c in rows}
+        belief_ids, contents, incoming = _collect_store_corpus(
+            store, anchor_weight,
+        )
         n_docs: int = len(belief_ids)
         if n_docs == 0 or len(base.belief_ids) == 0:
             return None
 
         import numpy as np  # noqa: PLC0415
-        import scipy.sparse as sp  # noqa: PLC0415
 
-        incoming: dict[str, list[str]] = {bid: [] for bid in belief_ids}
-        if anchor_weight > 0:
-            for dst, anchor in store.iter_incoming_anchor_text():
-                if dst in incoming:
-                    incoming[dst].append(anchor)
-
-        new_content_fp = np.empty(n_docs, dtype=np.uint64)
-        new_anchor_fp = np.empty(n_docs, dtype=np.uint64)
-        for i, bid in enumerate(belief_ids):
-            new_content_fp[i] = _source_fingerprint(contents.get(bid, ""))
-            new_anchor_fp[i] = _anchor_fingerprint(incoming.get(bid, ()))
-
-        old_row_of: dict[str, int] = {
-            bid: i for i, bid in enumerate(base.belief_ids)
-        }
-        reuse_new: list[int] = []
-        reuse_old: list[int] = []
-        changed: list[int] = []
-        for i, bid in enumerate(belief_ids):
-            j = old_row_of.get(bid)
-            if (
-                j is not None
-                and base.content_fp[j] == new_content_fp[i]
-                and base.anchor_fp[j] == new_anchor_fp[i]
-            ):
-                reuse_new.append(i)
-                reuse_old.append(j)
-            else:
-                changed.append(i)
-        if len(changed) > max_change_ratio * n_docs:
+        partition = _partition_reused_rows(
+            base, belief_ids, contents, incoming, max_change_ratio,
+        )
+        if partition is None:
             return None
-
-        reuse_new_arr = np.asarray(reuse_new, dtype=np.int64)
-        reuse_old_arr = np.asarray(reuse_old, dtype=np.int64)
+        new_content_fp, new_anchor_fp, reuse_new_arr, reuse_old_arr, changed = (
+            partition
+        )
 
         # Tokenise the changed documents only — this is the whole point
         # of the exercise, and the 96% of `build()` being avoided.
-        changed_tokens: dict[int, list[str]] = {}
-        changed_anchor_tokens: dict[int, list[str]] = {}
-        for i in changed:
-            bid = belief_ids[i]
-            doc_tokens = tokenize_stemmed(contents.get(bid, ""))
-            anchor_token_lists = [
-                tokenize_stemmed(a) for a in incoming.get(bid, ())
-            ]
-            if per_field:
-                changed_anchor_tokens[i] = [
-                    t for lst in anchor_token_lists for t in lst
-                ]
-            else:
-                for anchor_tokens in anchor_token_lists:
-                    for _ in range(anchor_weight):
-                        doc_tokens.extend(anchor_tokens)
-            changed_tokens[i] = doc_tokens
+        changed_tokens, changed_anchor_tokens = _tokenize_changed_docs(
+            changed, belief_ids, contents, incoming, anchor_weight, per_field,
+        )
 
         # Gather the reused rows out of the base CSRs.
         c_pos, c_lens = _gather_csr_rows(base.tf, reuse_old_arr)
@@ -1021,85 +1200,35 @@ class BM25Index:
         # survived through a document that has since been deleted must
         # drop out, or `n_terms` (and every column index after them)
         # would diverge from a fresh build.
-        base_terms: list[str] = [""] * len(base.vocabulary)
-        for term, col in base.vocabulary.items():
-            base_terms[col] = term
-        used_old = (
-            c_cols_old if a_cols_old is None
-            else np.concatenate((c_cols_old, a_cols_old))
+        vocab_built = _build_updated_vocab(
+            base.vocabulary, c_cols_old, a_cols_old,
+            changed_tokens, changed_anchor_tokens,
         )
-        used_old_cols = np.unique(used_old) if used_old.size else used_old
-        terms: set[str] = {base_terms[c] for c in used_old_cols.tolist()}
-        for toks in changed_tokens.values():
-            terms.update(toks)
-        for toks in changed_anchor_tokens.values():
-            terms.update(toks)
-        sorted_terms: list[str] = sorted(terms)
-        vocab: dict[str, int] = {t: i for i, t in enumerate(sorted_terms)}
-        n_terms: int = len(vocab)
-        if n_terms == 0:
+        if vocab_built is None:
             return None
+        vocab, col_remap = vocab_built
+        n_terms: int = len(vocab)
 
-        col_remap = np.full(len(base_terms), -1, dtype=np.int64)
-        for c in used_old_cols.tolist():
-            col_remap[c] = vocab[base_terms[c]]
-
-        def _assemble(
-            cols_old: np.ndarray,
-            vals: np.ndarray,
-            lens: np.ndarray,
-            token_map: dict[int, list[str]],
-            base_dl: np.ndarray,
-        ) -> tuple[sp.csr_matrix, np.ndarray]:
-            """One stream's CSR plus its `dl`, from reused rows and
-            freshly tokenised ones."""
-            rows_r = np.repeat(reuse_new_arr, lens) if lens.size else (
-                np.zeros(0, dtype=np.int64)
-            )
-            cols_r = col_remap[cols_old]
-            rows_parts = [rows_r]
-            cols_parts = [cols_r]
-            data_parts = [vals.astype(np.float32, copy=False)]
-            dl = np.zeros(n_docs, dtype=np.float32)
-            if reuse_new_arr.size:
-                # Copied, not recomputed: a reused row's length is
-                # already the float32 `build` produced for it.
-                dl[reuse_new_arr] = base_dl[reuse_old_arr]
-            n_rows: list[int] = []
-            n_cols: list[int] = []
-            n_vals: list[int] = []
-            for i, toks in token_map.items():
-                counts: dict[int, int] = {}
-                for t in toks:
-                    j = vocab[t]
-                    counts[j] = counts.get(j, 0) + 1
-                dl[i] = len(toks)
-                for j, c in counts.items():
-                    n_rows.append(i)
-                    n_cols.append(j)
-                    n_vals.append(c)
-            rows_parts.append(np.asarray(n_rows, dtype=np.int64))
-            cols_parts.append(np.asarray(n_cols, dtype=np.int64))
-            data_parts.append(np.asarray(n_vals, dtype=np.float32))
-            mat = sp.csr_matrix(
-                (
-                    np.concatenate(data_parts),
-                    (np.concatenate(rows_parts), np.concatenate(cols_parts)),
-                ),
-                shape=(n_docs, n_terms),
-            )
-            return mat, dl
-
-        tf, dl = _assemble(
-            c_cols_old, c_vals, c_lens, changed_tokens, base.dl,
+        ctx = _UpdatedStreamContext(
+            reuse_new_arr=reuse_new_arr,
+            reuse_old_arr=reuse_old_arr,
+            col_remap=col_remap,
+            vocab=vocab,
+            n_docs=n_docs,
+            n_terms=n_terms,
+        )
+        tf, dl = _assemble_updated_stream(
+            ctx, c_cols_old, c_vals, c_lens, changed_tokens, base.dl,
         )
         tf_anchor: sp.csr_matrix | None = None
         dl_anchor: np.ndarray | None = None
         avgdl_anchor: float = 0.0
         if per_field:
-            tf_anchor, dl_anchor = _assemble(
-                a_cols_old, a_vals, a_lens, changed_anchor_tokens,
-                base.dl_anchor,
+            assert a_cols_old is not None and a_vals is not None and a_lens is not None
+            assert base.dl_anchor is not None
+            tf_anchor, dl_anchor = _assemble_updated_stream(
+                ctx, a_cols_old, a_vals, a_lens,
+                changed_anchor_tokens, base.dl_anchor,
             )
             avgdl_anchor = float(dl_anchor.mean())
 
@@ -1649,6 +1778,37 @@ def sidecar_path_for(
     return Path(db_path + _SIDECAR_SUFFIX)
 
 
+def _read_outer_sidecar_header(
+    fh: Any,
+    store: MemoryStore,
+    outer_len: int,
+) -> bool:
+    """Validate outer sidecar header magic, version, scope, and generation."""
+    head = fh.read(outer_len)
+    if len(head) < outer_len or head[: len(_SIDECAR_MAGIC)] != _SIDECAR_MAGIC:
+        return False
+    off = len(_SIDECAR_MAGIC)
+    version, generation, scope_len = struct.unpack_from("=IQI", head, off)
+    if version != _SIDECAR_VERSION or generation != store.store_generation():
+        return False
+    scope = fh.read(scope_len)
+    if len(scope) < scope_len:
+        return False
+    return bool(scope.decode("utf-8") == store.local_scope_id)
+
+
+def _read_inner_anchor_weight(fh: Any, inner_len: int) -> int | None:
+    """Read and validate the inner BM25 header to extract `anchor_weight`."""
+    inner = fh.read(inner_len)
+    if len(inner) < inner_len or inner[: len(_SERIALIZE_MAGIC)] != _SERIALIZE_MAGIC:
+        return None
+    ioff = len(_SERIALIZE_MAGIC)
+    serialize_version, anchor_weight = struct.unpack_from("=Ii", inner, ioff)
+    if serialize_version != _SERIALIZE_VERSION:
+        return None
+    return int(anchor_weight)
+
+
 def sidecar_anchor_weight(store: MemoryStore) -> int | None:
     """The `anchor_weight` a *fresh* sidecar for `store` was built under.
 
@@ -1673,32 +1833,9 @@ def sidecar_anchor_weight(store: MemoryStore) -> int | None:
     inner_len = len(_SERIALIZE_MAGIC) + 4 + 4
     try:
         with path.open("rb") as fh:
-            head = fh.read(outer_len)
-            if len(head) < outer_len:
+            if not _read_outer_sidecar_header(fh, store, outer_len):
                 return None
-            if head[: len(_SIDECAR_MAGIC)] != _SIDECAR_MAGIC:
-                return None
-            off = len(_SIDECAR_MAGIC)
-            version, generation, scope_len = struct.unpack_from("=IQI", head, off)
-            if version != _SIDECAR_VERSION:
-                return None
-            scope = fh.read(scope_len)
-            if len(scope) < scope_len:
-                return None
-            if scope.decode("utf-8") != store.local_scope_id:
-                return None
-            if generation != store.store_generation():
-                return None
-            inner = fh.read(inner_len)
-            if len(inner) < inner_len:
-                return None
-            if inner[: len(_SERIALIZE_MAGIC)] != _SERIALIZE_MAGIC:
-                return None
-            ioff = len(_SERIALIZE_MAGIC)
-            serialize_version, anchor_weight = struct.unpack_from("=Ii", inner, ioff)
-            if serialize_version != _SERIALIZE_VERSION:
-                return None
-            return int(anchor_weight)
+            return _read_inner_anchor_weight(fh, inner_len)
     except Exception:  # noqa: BLE001 — an unreadable sidecar just means "resolve normally"
         return None
 
@@ -1825,6 +1962,29 @@ class BM25IndexCache:
 
     # --- Sidecar persistence (#1135) ----------------------------------
 
+    def _matches_sidecar_config(self, index: BM25Index) -> bool:
+        """Return True iff `index` matches every scoring/tokenisation parameter."""
+        # v2 stores k1/b as float64, so the round-trip is exact;
+        # compare at full precision so a nearly-equal config never
+        # reuses another config's sidecar.
+        # v3 (#1166) stores k3 as float64 for the same exactness
+        # reason; a blob written with qf saturation off must not be
+        # served to a cache configured with it on.
+        # v4 (#1180): the field split changes the scoring functional
+        # form, not just a constant, so a legacy blob must never be
+        # served to a per-field cache or vice versa. `b_anchor` only
+        # participates in scoring under per_field, so it is compared
+        # only there — otherwise flipping an inert knob would force a
+        # pointless rebuild.
+        return (
+            index.anchor_weight == self.anchor_weight
+            and index.k1 == self.k1
+            and index.b == self.b
+            and index.k3 == self.k3
+            and index.per_field == self.per_field
+            and (not self.per_field or index.b_anchor == self.b_anchor)
+        )
+
     def _load_sidecar(self, *, require_fresh: bool = True) -> BM25Index | None:
         """Deserialise a valid sidecar, or None on any miss/mismatch.
 
@@ -1842,9 +2002,10 @@ class BM25IndexCache:
         try:
             blob = path.read_bytes()
             header_len = len(_SIDECAR_MAGIC) + 4 + 8 + 4
-            if len(blob) < header_len:
-                return None
-            if blob[: len(_SIDECAR_MAGIC)] != _SIDECAR_MAGIC:
+            if (
+                len(blob) < header_len
+                or blob[: len(_SIDECAR_MAGIC)] != _SIDECAR_MAGIC
+            ):
                 return None
             off = len(_SIDECAR_MAGIC)
             version, generation, scope_len = struct.unpack_from("=IQI", blob, off)
@@ -1861,29 +2022,7 @@ class BM25IndexCache:
             if require_fresh and generation != self.store.store_generation():
                 return None
             index = BM25Index.deserialize(blob[off:])
-            if index.anchor_weight != self.anchor_weight:
-                return None
-            # v2 stores k1/b as float64, so the round-trip is exact;
-            # compare at full precision so a nearly-equal config never
-            # reuses another config's sidecar.
-            if index.k1 != self.k1:
-                return None
-            if index.b != self.b:
-                return None
-            # v3 (#1166) stores k3 as float64 for the same exactness
-            # reason; a blob written with qf saturation off must not be
-            # served to a cache configured with it on.
-            if index.k3 != self.k3:
-                return None
-            # v4 (#1180): the field split changes the scoring functional
-            # form, not just a constant, so a legacy blob must never be
-            # served to a per-field cache or vice versa. `b_anchor` only
-            # participates in scoring under per_field, so it is compared
-            # only there — otherwise flipping an inert knob would force a
-            # pointless rebuild.
-            if index.per_field != self.per_field:
-                return None
-            if self.per_field and index.b_anchor != self.b_anchor:
+            if not self._matches_sidecar_config(index):
                 return None
             if require_fresh:
                 self._generation = generation

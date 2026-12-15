@@ -68,7 +68,7 @@ import os
 import time
 from collections.abc import Generator, Mapping
 from contextlib import contextmanager
-from typing import TYPE_CHECKING, Any, Final, cast
+from typing import TYPE_CHECKING, Any, Final, NamedTuple, cast
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -449,6 +449,19 @@ def parse_ts(value: object) -> float | None:
 # ---------------------------------------------------------------------------
 
 
+class _RunSpec(NamedTuple):
+    """Initialisation parameters for `CounterRun`."""
+
+    kind: str
+    stage: str
+    name: str
+    rows: frozenset[str]
+    store_path: StrPath | None
+    start: StrPath | None
+    fast: bool
+    started: float | None
+
+
 class CounterRun:
     """One process's counter state: a hook run, a helper run, or a command run.
 
@@ -470,25 +483,14 @@ class CounterRun:
     store_path: str | None
     """The store path this run's lines go beside, as a string, or None."""
 
-    def __init__(
-        self,
-        *,
-        kind: str,
-        stage: str,
-        name: str,
-        rows: frozenset[str],
-        store_path: StrPath | None,
-        start: StrPath | None,
-        fast: bool,
-        started: float | None,
-    ) -> None:
-        self.stage = stage
-        self.name = name
+    def __init__(self, spec: _RunSpec) -> None:
+        self.stage = spec.stage
+        self.name = spec.name
         self.store_path: str | None = None
-        self._kind = kind
-        self._rows = rows
-        self._fast = fast
-        self._settings = _SettingsReader(start, None)
+        self._kind = spec.kind
+        self._rows = spec.rows
+        self._fast = spec.fast
+        self._settings = _SettingsReader(spec.start, None)
         self._setting_cache: dict[str, bool] = {}
         self._once: set[tuple[str, str]] = set()
         self._buffer: list[bytes] = []
@@ -499,7 +501,7 @@ class CounterRun:
         self._trim_ms: float | None = None
         self._joined = True
         self._done = False
-        self._started = started
+        self._started = spec.started
         # The previous run's last flush spends its own budget and time, not
         # this run's: it finishes before this run's budget is set, and the
         # time it takes is left out of this run's `counter_ms`.
@@ -507,7 +509,7 @@ class CounterRun:
         if self._started is not None:
             self._started += spent
         _reset_lock_budget()
-        self._open(store_path, start)
+        self._open(spec.store_path, spec.start)
 
     # -- timing ---------------------------------------------------------
 
@@ -1052,7 +1054,7 @@ def begin_hook_run(
     Returns:
         The run, also set as `current_run()`.
     """
-    run = CounterRun(
+    run = CounterRun(_RunSpec(
         kind=_KIND_HOOK,
         stage=stage,
         name=HOOK_NAMES.get(stage, stage),
@@ -1061,7 +1063,7 @@ def begin_hook_run(
         start=start,
         fast=stage in FAST_PATH_STAGES,
         started=started,
-    )
+    ))
     return _begin(run)
 
 
@@ -1082,7 +1084,7 @@ def begin_helper_run(
             resolve with `db_paths.db_path(start)`.
         start: As for `begin_hook_run`.
     """
-    run = CounterRun(
+    run = CounterRun(_RunSpec(
         kind=_KIND_HELPER,
         stage="K11",
         name=helper,
@@ -1091,7 +1093,7 @@ def begin_helper_run(
         start=start,
         fast=False,
         started=started,
-    )
+    ))
     return _begin(run)
 
 
@@ -1109,7 +1111,7 @@ def begin_command_run(
             `db_paths.db_path(start)`.
         start: As for `begin_hook_run`.
     """
-    run = CounterRun(
+    run = CounterRun(_RunSpec(
         kind=_KIND_COMMAND,
         stage=_KIND_COMMAND,
         name=command,
@@ -1118,7 +1120,7 @@ def begin_command_run(
         start=start,
         fast=False,
         started=None,
-    )
+    ))
     return _begin(run)
 
 

@@ -231,7 +231,7 @@ def _emit_records(
         out.flush()
 
 
-def tail_audit(
+def tail_audit(  # noqa: PLR0913 -- public entry point called with keyword options by CLI and tests
     *,
     audit_path: Path | None = None,
     filters: list[tuple[str, str]] | None = None,

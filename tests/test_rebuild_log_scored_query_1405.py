@@ -188,15 +188,20 @@ def test_hook_passes_the_retrieval_query_and_none_on_the_gate_skip_branch() -> N
     source = (
         Path(__file__).resolve().parents[1] / "src" / "aelfrice" / "hook.py"
     ).read_text()
-    assert "scored_query=retrieval_query," in source
-    assert "scored_query=None," in source
+    hits_start = source.index("def _prepare_ups_hits_block(")
+    hits_end = source.index("def _finalize_ups_hits_emit(")
+    hits_call = _call_block(
+        source[hits_start:hits_end], "_emit_user_prompt_submit_rebuild_log("
+    )
+    assert "scored_query=ret.retrieval_query," in hits_call
 
-    skip_branch = source[source.index("        elif gate_skip:"):]
+    skip_start = source.index("def _prepare_gate_skip_block(")
+    skip_end = source.index("def _finalize_gate_skip_emit(")
     skip_call = _call_block(
-        skip_branch, "_emit_user_prompt_submit_rebuild_log("
+        source[skip_start:skip_end], "_emit_user_prompt_submit_rebuild_log("
     )
     assert "scored_query=None," in skip_call
-    assert "scored_query=retrieval_query," not in skip_call
+    assert "scored_query=ret.retrieval_query," not in skip_call
 
 
 @pytest.mark.source_scan
@@ -339,7 +344,7 @@ def test_the_gate_skip_branch_cannot_reach_the_retrieval_query_emit() -> None:
     ).read_text()
     fn = next(
         n for n in ast.walk(ast.parse(source))
-        if isinstance(n, ast.FunctionDef) and n.name == "user_prompt_submit"
+        if isinstance(n, ast.FunctionDef) and n.name == "_run_ups_pipeline"
     )
     branch = next(
         n for n in ast.walk(fn)
@@ -350,13 +355,19 @@ def test_the_gate_skip_branch_cannot_reach_the_retrieval_query_emit() -> None:
     )
 
     assert len(branch.body) == 1, (
-        "the gate-skip branch grew a statement; if it can now leave `hits` "
-        "non-empty, hook.py:1164 reads an unbound `retrieval_query`"
+        "the gate-skip branch grew a statement; if it can now leave `ret.hits` "
+        "non-empty, the hits emit reads an unbound `retrieval_query`"
     )
     stmt = branch.body[0]
     assert isinstance(stmt, ast.Assign)
-    assert [t.id for t in stmt.targets if isinstance(t, ast.Name)] == ["hits"]
-    assert isinstance(stmt.value, ast.List) and not stmt.value.elts, (
+    assert [t.id for t in stmt.targets if isinstance(t, ast.Name)] == ["ret"]
+    assert isinstance(stmt.value, ast.Call)
+    assert isinstance(stmt.value.func, ast.Name)
+    assert stmt.value.func.id == "_UpsRetrievalState"
+    hits_kw = next(kw for kw in stmt.value.keywords if kw.arg == "hits")
+    assert isinstance(hits_kw.value, ast.List) and not hits_kw.value.elts, (
         "gate-skip must assign an EMPTY hits list -- that emptiness is the "
-        "only thing keeping the `if hits:` emit unreachable from this path"
+        "only thing keeping the hits emit unreachable from this path"
     )
+    rq_kw = next(kw for kw in stmt.value.keywords if kw.arg == "retrieval_query")
+    assert isinstance(rq_kw.value, ast.Constant) and rq_kw.value.value is None

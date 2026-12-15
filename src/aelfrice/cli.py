@@ -596,6 +596,104 @@ def _parse_onboard_edge_labels(raw: list[Any]) -> tuple[list[HostEdgeLabel], int
     return labels, malformed
 
 
+def _parse_one_onboard_classification(
+    entry_raw: object,
+    seen_indices: set[int],
+    default_model: str | None,
+    default_prompt: str | None,
+) -> HostClassification | None:
+    """Validate and parse a single classification dict, returning None on error."""
+    prefix = "aelf onboard --accept-classifications"
+    if not isinstance(entry_raw, dict):
+        print(
+            f"{prefix}: array entries must be objects with index/belief_type/persist keys.",
+            file=sys.stderr,
+        )
+        return None
+    entry = cast(dict[str, Any], entry_raw)
+    try:
+        raw_index = entry["index"]
+        raw_type = entry["belief_type"]
+        raw_persist = entry["persist"]
+    except KeyError as exc:
+        print(f"{prefix}: bad entry {entry_raw}: {exc}", file=sys.stderr)
+        return None
+    raw_model = entry.get("model", default_model)
+    raw_prompt = entry.get("prompt", default_prompt)
+    err: str | None = None
+    if isinstance(raw_index, bool) or not isinstance(raw_index, int) or raw_index < 0:
+        err = f"index must be a non-negative integer, got {raw_index!r}"
+    elif not isinstance(raw_type, str):
+        err = f"belief_type must be a string, got {raw_type!r}"
+    elif not isinstance(raw_persist, bool):
+        err = f"persist must be a boolean, got {raw_persist!r}"
+    elif raw_index in seen_indices:
+        err = f"duplicate index {raw_index}"
+    elif raw_model is not None and not isinstance(raw_model, str):
+        err = f"model must be a string or null, got {raw_model!r}"
+    elif raw_prompt is not None and not isinstance(raw_prompt, str):
+        err = f"prompt must be a string or null, got {raw_prompt!r}"
+    if err is not None:
+        print(f"{prefix}: bad entry {entry_raw}: {err}", file=sys.stderr)
+        return None
+    seen_indices.add(raw_index)
+    return HostClassification(
+        index=raw_index,
+        belief_type=cast(str, raw_type),
+        persist=cast(bool, raw_persist),
+        model=cast("str | None", raw_model),
+        prompt=cast("str | None", raw_prompt),
+    )
+
+
+def _parse_onboard_classifications_payload(
+    data: object,
+) -> tuple[list[HostClassification], list[Any]] | None:
+    """Validate the top-level JSON payload for --accept-classifications."""
+    prefix = "aelf onboard --accept-classifications"
+    raw_edges: Any = []
+    default_model: str | None = None
+    default_prompt: str | None = None
+    if isinstance(data, dict):
+        data_obj = cast(dict[str, Any], data)
+        raw_edges = data_obj.get("edges", [])
+        raw_default_model = data_obj.get("model")
+        raw_default_prompt = data_obj.get("prompt")
+        if raw_default_model is not None and not isinstance(raw_default_model, str):
+            print(
+                f"{prefix}: 'model' must be a string or null, got {raw_default_model!r}",
+                file=sys.stderr,
+            )
+            return None
+        if raw_default_prompt is not None and not isinstance(raw_default_prompt, str):
+            print(
+                f"{prefix}: 'prompt' must be a string or null, got {raw_default_prompt!r}",
+                file=sys.stderr,
+            )
+            return None
+        default_model = raw_default_model
+        default_prompt = raw_default_prompt
+        data = data_obj.get("classifications")
+    if not isinstance(data, list) or not isinstance(raw_edges, list):
+        print(
+            f"{prefix}: expected a JSON object "
+            '{"classifications": [...], "edges": [...]} or a JSON array '
+            "of {index, belief_type, persist} objects.",
+            file=sys.stderr,
+        )
+        return None
+    classifications: list[HostClassification] = []
+    seen_indices: set[int] = set()
+    for item in cast(list[Any], data):
+        parsed = _parse_one_onboard_classification(
+            item, seen_indices, default_model, default_prompt,
+        )
+        if parsed is None:
+            return None
+        classifications.append(parsed)
+    return classifications, cast(list[Any], raw_edges)
+
+
 def _cmd_onboard_accept_classifications(
     args: argparse.Namespace, out: object
 ) -> int:
@@ -650,114 +748,12 @@ def _cmd_onboard_accept_classifications(
             file=sys.stderr,
         )
         return 1
-    raw_edges: Any = []
-    default_model: Any = None
-    default_prompt: Any = None
-    if isinstance(data, dict):
-        data_obj = cast(dict[str, Any], data)
-        raw_edges = data_obj.get("edges", [])
-        default_model = data_obj.get("model")
-        default_prompt = data_obj.get("prompt")
-        if default_model is not None and not isinstance(default_model, str):
-            print(
-                "aelf onboard --accept-classifications: 'model' must be a "
-                f"string or null, got {default_model!r}",
-                file=sys.stderr,
-            )
-            return 1
-        if default_prompt is not None and not isinstance(default_prompt, str):
-            print(
-                "aelf onboard --accept-classifications: 'prompt' must be a "
-                f"string or null, got {default_prompt!r}",
-                file=sys.stderr,
-            )
-            return 1
-        data = data_obj.get("classifications")
-    if not isinstance(data, list) or not isinstance(raw_edges, list):
-        print(
-            "aelf onboard --accept-classifications: expected a JSON object "
-            '{"classifications": [...], "edges": [...]} or a JSON array '
-            "of {index, belief_type, persist} objects.",
-            file=sys.stderr,
-        )
+    parsed = _parse_onboard_classifications_payload(data)
+    if parsed is None:
         return 1
-    classifications: list[HostClassification] = []
-    seen_indices: set[int] = set()
-    for d in cast(list[Any], data):
-        if not isinstance(d, dict):
-            print(
-                "aelf onboard --accept-classifications: array entries must "
-                "be objects with index/belief_type/persist keys.",
-                file=sys.stderr,
-            )
-            return 1
-        entry = cast(dict[str, Any], d)
-        try:
-            raw_index = entry["index"]
-            raw_type = entry["belief_type"]
-            raw_persist = entry["persist"]
-        except KeyError as exc:
-            print(
-                f"aelf onboard --accept-classifications: bad entry {d}: {exc}",
-                file=sys.stderr,
-            )
-            return 1
-        if isinstance(raw_index, bool) or not isinstance(raw_index, int) or raw_index < 0:
-            print(
-                f"aelf onboard --accept-classifications: bad entry {d}: "
-                f"index must be a non-negative integer, got {raw_index!r}",
-                file=sys.stderr,
-            )
-            return 1
-        if not isinstance(raw_type, str):
-            print(
-                f"aelf onboard --accept-classifications: bad entry {d}: "
-                f"belief_type must be a string, got {raw_type!r}",
-                file=sys.stderr,
-            )
-            return 1
-        if not isinstance(raw_persist, bool):
-            print(
-                f"aelf onboard --accept-classifications: bad entry {d}: "
-                f"persist must be a boolean, got {raw_persist!r}",
-                file=sys.stderr,
-            )
-            return 1
-        if raw_index in seen_indices:
-            print(
-                f"aelf onboard --accept-classifications: bad entry {d}: "
-                f"duplicate index {raw_index}",
-                file=sys.stderr,
-            )
-            return 1
-        raw_model = entry["model"] if "model" in entry else default_model
-        raw_prompt = entry["prompt"] if "prompt" in entry else default_prompt
-        if raw_model is not None and not isinstance(raw_model, str):
-            print(
-                f"aelf onboard --accept-classifications: bad entry {d}: "
-                f"model must be a string or null, got {raw_model!r}",
-                file=sys.stderr,
-            )
-            return 1
-        if raw_prompt is not None and not isinstance(raw_prompt, str):
-            print(
-                f"aelf onboard --accept-classifications: bad entry {d}: "
-                f"prompt must be a string or null, got {raw_prompt!r}",
-                file=sys.stderr,
-            )
-            return 1
-        seen_indices.add(raw_index)
-        classifications.append(
-            HostClassification(
-                index=raw_index,
-                belief_type=raw_type,
-                persist=raw_persist,
-                model=raw_model,
-                prompt=raw_prompt,
-            )
-        )
+    classifications, raw_edges = parsed
     # After the classifications check, so no edge warning precedes an exit 1.
-    edges, malformed_edges = _parse_onboard_edge_labels(cast(list[Any], raw_edges))
+    edges, malformed_edges = _parse_onboard_edge_labels(raw_edges)
     store = _open_store()
     try:
         try:
@@ -926,6 +922,119 @@ def _parse_backfill_label_entries(raw: object, flag: str) -> list[Any]:
     return labels
 
 
+@dataclasses.dataclass(frozen=True)
+class _BackfillOptions:
+    batch: int
+    emit_candidates: bool
+    emit_disagreements: bool
+    accept_labels: bool
+    labels_file: str | None
+    second_labels_file: str | None
+    seed: int | None
+    as_json: bool
+
+
+def _validate_backfill_options(opts: _BackfillOptions) -> int | None:
+    """Validate CLI flag combinations for `aelf backfill`, returning exit code or None."""
+    if opts.batch < 1:
+        print("aelf backfill: --batch must be at least 1.", file=sys.stderr)
+        return 2
+    if sum((opts.emit_candidates, opts.emit_disagreements, opts.accept_labels)) > 1:
+        print(
+            "aelf backfill: --emit-candidates, --emit-disagreements, and "
+            "--accept-labels are mutually exclusive.",
+            file=sys.stderr,
+        )
+        return 2
+    if opts.emit_candidates and (
+        opts.labels_file is not None or opts.second_labels_file is not None
+    ):
+        print(
+            "aelf backfill: --emit-candidates cannot be combined with "
+            "--labels-file or --second-labels-file.",
+            file=sys.stderr,
+        )
+        return 2
+    if opts.labels_file == "-" and opts.second_labels_file == "-":
+        print(
+            "aelf backfill: cannot read both --labels-file and "
+            "--second-labels-file from stdin.",
+            file=sys.stderr,
+        )
+        return 2
+    if opts.accept_labels and opts.labels_file is None:
+        print("aelf backfill: --accept-labels requires --labels-file.", file=sys.stderr)
+        return 2
+    if opts.second_labels_file is not None and opts.labels_file is None:
+        print(
+            "aelf backfill: --second-labels-file requires --labels-file.",
+            file=sys.stderr,
+        )
+        return 2
+    return None
+
+
+def _load_backfill_labels(
+    labels_file: str, second_labels_file: str | None,
+) -> tuple[list[Any], list[Any] | None]:
+    """Read and parse first-pass and optional second-pass backfill label files."""
+    first_labels: list[Any]
+    second_labels: list[Any] | None = None
+    payload = _read_backfill_json(labels_file, "--labels-file")
+    if isinstance(payload, dict):
+        obj = cast(dict[str, Any], payload)
+        raw_first = obj.get("labels")
+        if raw_first is None:
+            raise ValueError("--labels-file: object payload must include 'labels'")
+        first_labels = _parse_backfill_label_entries(raw_first, "--labels-file")
+        if "second_labels" in obj and obj["second_labels"] is not None:
+            second_labels = _parse_backfill_label_entries(
+                obj["second_labels"], "--labels-file",
+            )
+    else:
+        first_labels = _parse_backfill_label_entries(payload, "--labels-file")
+    if second_labels_file is not None:
+        sec_payload = _read_backfill_json(
+            second_labels_file, "--second-labels-file",
+        )
+        if isinstance(sec_payload, dict):
+            sec_obj = cast(dict[str, Any], sec_payload)
+            sec_raw = sec_obj.get("second_labels", sec_obj.get("labels"))
+            second_labels = _parse_backfill_label_entries(
+                sec_raw, "--second-labels-file",
+            )
+        else:
+            second_labels = _parse_backfill_label_entries(
+                sec_payload, "--second-labels-file",
+            )
+    return first_labels, second_labels
+
+
+def _emit_backfill_result(
+    result: Any, *, as_json: bool, accept_labels: bool, out: Any,
+) -> None:
+    """Print the backfill result as JSON or a human-readable summary."""
+    if as_json or accept_labels:
+        print(json.dumps(dataclasses.asdict(result)), file=out)
+        return
+    print(
+        f"backfill: checked {result.batch_size} belief(s) "
+        f"({result.agreed} agreed, {result.relabeled} relabeled, "
+        f"{result.pending_second_label} pending second label, "
+        f"{result.escalated} escalated to user, "
+        f"{result.skipped_locked} locked skipped)",
+        file=out,
+    )
+    for d in result.disagreements:
+        print(f"  disagreement {d.id}: {d.old_type} -> {d.new_type}", file=out)
+    for esc in result.escalations:
+        print(
+            f"  escalated {esc.id}: stored={esc.old_type}, "
+            f"first={esc.first_type}, second={esc.second_type}",
+            file=out,
+        )
+
+
 def _cmd_backfill(args: argparse.Namespace, out: object) -> int:
     """`aelf backfill` -- relabel random batches of unlocked beliefs (#2031)."""
     from aelfrice.backfill import (
@@ -937,55 +1046,30 @@ def _cmd_backfill(args: argparse.Namespace, out: object) -> int:
     )
 
     w = cast("Any", out)
-    batch = int(getattr(args, "batch", BACKFILL_DEFAULT_BATCH))
-    if batch < 1:
-        print("aelf backfill: --batch must be at least 1.", file=sys.stderr)
-        return 2
-    emit_candidates = bool(getattr(args, "emit_candidates", False))
-    emit_disagreements = bool(getattr(args, "emit_disagreements", False))
-    accept_labels = bool(getattr(args, "accept_labels", False))
-    labels_file = cast("str | None", getattr(args, "labels_file", None))
-    second_labels_file = cast("str | None", getattr(args, "second_labels_file", None))
-    seed = cast("int | None", getattr(args, "seed", None))
-    as_json = bool(getattr(args, "json", False))
+    opts = _BackfillOptions(
+        batch=int(getattr(args, "batch", BACKFILL_DEFAULT_BATCH)),
+        emit_candidates=bool(getattr(args, "emit_candidates", False)),
+        emit_disagreements=bool(getattr(args, "emit_disagreements", False)),
+        accept_labels=bool(getattr(args, "accept_labels", False)),
+        labels_file=cast("str | None", getattr(args, "labels_file", None)),
+        second_labels_file=cast(
+            "str | None", getattr(args, "second_labels_file", None),
+        ),
+        seed=cast("int | None", getattr(args, "seed", None)),
+        as_json=bool(getattr(args, "json", False)),
+    )
+    bad = _validate_backfill_options(opts)
+    if bad is not None:
+        return bad
 
-    if sum((emit_candidates, emit_disagreements, accept_labels)) > 1:
-        print(
-            "aelf backfill: --emit-candidates, --emit-disagreements, and "
-            "--accept-labels are mutually exclusive.",
-            file=sys.stderr,
-        )
-        return 2
-    if emit_candidates and (labels_file is not None or second_labels_file is not None):
-        print(
-            "aelf backfill: --emit-candidates cannot be combined with "
-            "--labels-file or --second-labels-file.",
-            file=sys.stderr,
-        )
-        return 2
-    if labels_file == "-" and second_labels_file == "-":
-        print(
-            "aelf backfill: cannot read both --labels-file and "
-            "--second-labels-file from stdin.",
-            file=sys.stderr,
-        )
-        return 2
-    if accept_labels and labels_file is None:
-        print("aelf backfill: --accept-labels requires --labels-file.", file=sys.stderr)
-        return 2
-    if second_labels_file is not None and labels_file is None:
-        print(
-            "aelf backfill: --second-labels-file requires --labels-file.",
-            file=sys.stderr,
-        )
-        return 2
+    rng = random.Random(opts.seed) if opts.seed is not None else None  # noqa: S311 -- deterministic seeded PRNG for backfill sampling, non-cryptographic
 
-    rng = random.Random(seed) if seed is not None else None  # noqa: S311 -- deterministic seeded PRNG for backfill sampling, non-cryptographic
-
-    if emit_candidates:
+    if opts.emit_candidates:
         store = _open_store_for_report("backfill")
         try:
-            candidates = select_backfill_batch(store, batch_size=batch, rng=rng)
+            candidates = select_backfill_batch(
+                store, batch_size=opts.batch, rng=rng,
+            )
         finally:
             store.close()
         print(json.dumps([dataclasses.asdict(c) for c in candidates]), file=w)
@@ -993,42 +1077,16 @@ def _cmd_backfill(args: argparse.Namespace, out: object) -> int:
 
     first_labels: list[Any] | None = None
     second_labels: list[Any] | None = None
-    if labels_file is not None:
+    if opts.labels_file is not None:
         try:
-            payload = _read_backfill_json(labels_file, "--labels-file")
-            if isinstance(payload, dict):
-                obj = cast(dict[str, Any], payload)
-                raw_first = obj.get("labels")
-                if raw_first is None:
-                    raise ValueError(
-                        "--labels-file: object payload must include 'labels'"
-                    )
-                first_labels = _parse_backfill_label_entries(raw_first, "--labels-file")
-                if "second_labels" in obj and obj["second_labels"] is not None:
-                    second_labels = _parse_backfill_label_entries(
-                        obj["second_labels"], "--labels-file"
-                    )
-            else:
-                first_labels = _parse_backfill_label_entries(payload, "--labels-file")
-            if second_labels_file is not None:
-                sec_payload = _read_backfill_json(
-                    second_labels_file, "--second-labels-file"
-                )
-                if isinstance(sec_payload, dict):
-                    sec_obj = cast(dict[str, Any], sec_payload)
-                    sec_raw = sec_obj.get("second_labels", sec_obj.get("labels"))
-                    second_labels = _parse_backfill_label_entries(
-                        sec_raw, "--second-labels-file"
-                    )
-                else:
-                    second_labels = _parse_backfill_label_entries(
-                        sec_payload, "--second-labels-file"
-                    )
+            first_labels, second_labels = _load_backfill_labels(
+                opts.labels_file, opts.second_labels_file,
+            )
         except ValueError as exc:
             print(f"aelf backfill: {exc}", file=sys.stderr)
             return 1
 
-    if emit_disagreements:
+    if opts.emit_disagreements:
         store = _open_store_for_report("backfill")
         try:
             if first_labels is not None:
@@ -1036,7 +1094,7 @@ def _cmd_backfill(args: argparse.Namespace, out: object) -> int:
             else:
                 disagreements = list(
                     run_backfill(
-                        store, batch_size=batch, rng=rng, dry_run=True
+                        store, batch_size=opts.batch, rng=rng, dry_run=True,
                     ).disagreements
                 )
         except ValueError as exc:
@@ -1047,17 +1105,17 @@ def _cmd_backfill(args: argparse.Namespace, out: object) -> int:
         print(json.dumps([dataclasses.asdict(d) for d in disagreements]), file=w)
         return 0
 
-    will_write = accept_labels
+    will_write = opts.accept_labels
     store = _open_store() if will_write else _open_store_for_report("backfill")
     try:
         try:
             if first_labels is not None:
                 result = apply_backfill_labels(
-                    store, first_labels, second_labels, dry_run=not will_write
+                    store, first_labels, second_labels, dry_run=not will_write,
                 )
             else:
                 result = run_backfill(
-                    store, batch_size=batch, rng=rng, dry_run=not will_write
+                    store, batch_size=opts.batch, rng=rng, dry_run=not will_write,
                 )
         except ValueError as exc:
             print(f"aelf backfill: {exc}", file=sys.stderr)
@@ -1078,28 +1136,9 @@ def _cmd_backfill(args: argparse.Namespace, out: object) -> int:
                     new_type=d.new_type,
                 )
 
-    if as_json or accept_labels:
-        print(json.dumps(dataclasses.asdict(result)), file=w)
-    else:
-        print(
-            f"backfill: checked {result.batch_size} belief(s) "
-            f"({result.agreed} agreed, {result.relabeled} relabeled, "
-            f"{result.pending_second_label} pending second label, "
-            f"{result.escalated} escalated to user, "
-            f"{result.skipped_locked} locked skipped)",
-            file=w,
-        )
-        for d in result.disagreements:
-            print(
-                f"  disagreement {d.id}: {d.old_type} -> {d.new_type}",
-                file=w,
-            )
-        for esc in result.escalations:
-            print(
-                f"  escalated {esc.id}: stored={esc.old_type}, "
-                f"first={esc.first_type}, second={esc.second_type}",
-                file=w,
-            )
+    _emit_backfill_result(
+        result, as_json=opts.as_json, accept_labels=opts.accept_labels, out=w,
+    )
     return 0
 
 
@@ -1210,10 +1249,122 @@ class _PeerReadLines:
             return
 
 
+def _load_search_conflict_context(
+    store: MemoryStore,
+) -> tuple[list[Any], set[str]]:
+    """Pre-extract locked-set slots and user-lock ids for conflict annotations."""
+    from aelfrice.derivation import decision_text
+    from aelfrice.user_locks import FALLBACK_LIST, is_user_scope_lock, l0_lock_set
+    from aelfrice.value_compare import extract_values
+
+    # #1681: the lock set the hits are injected beside, so the user locks too,
+    # read-only, minus any a repository lock near-duplicates.
+    locked_beliefs = l0_lock_set(store, fallback=FALLBACK_LIST)
+    locked_pairs = [
+        (b, extract_values(decision_text(b.id, b.content)))
+        for b in locked_beliefs
+    ]
+    user_lock_ids = {b.id for b in locked_beliefs if is_user_scope_lock(b)}
+    return locked_pairs, user_lock_ids
+
+
+def _build_search_json_rows(
+    hits: Sequence[Any],
+    peer_hits: Sequence[tuple[Any, str, float]],
+    locked_pairs: list[Any],
+    user_lock_ids: set[str],
+    show_conflicts: bool,
+) -> list[dict[str, Any]]:
+    """Format local and peer search hits as JSON-serializable dicts."""
+    from aelfrice.user_locks import is_user_scope_lock
+
+    rows: list[dict[str, Any]] = []
+    if show_conflicts:
+        from aelfrice.contradiction import _slot_conflict_preextracted
+    for h in hits:
+        row: dict[str, Any] = {
+            "id": h.id, "content": h.content, "locked": h.lock_level == LOCK_USER,
+        }
+        # #1681: a lock read from the user store says so, as the
+        # `aelf locked --json` rows do. Repository rows are unchanged.
+        if is_user_scope_lock(h):
+            row["scope"] = "user"
+        if show_conflicts:
+            conflict_id = _slot_conflict_preextracted(h, locked_pairs)
+            if conflict_id is not None:
+                row["slot_conflict_with"] = conflict_id
+                # #1681: the conflicting lock is in the user store.
+                if conflict_id in user_lock_ids:
+                    row["slot_conflict_scope"] = "user"
+        rows.append(row)
+    for belief, peer_name, _score in peer_hits:
+        row = {"id": belief.id, "content": belief.content, "scope": peer_name}
+        if show_conflicts:
+            conflict_id = _slot_conflict_preextracted(belief, locked_pairs)
+            if conflict_id is not None:
+                row["slot_conflict_with"] = conflict_id
+                if conflict_id in user_lock_ids:
+                    row["slot_conflict_scope"] = "user"
+        rows.append(row)
+    return rows
+
+
+def _print_search_text(
+    hits: Sequence[Any],
+    peer_hits: Sequence[tuple[Any, str, float]],
+    n_beliefs: int,
+    locked_pairs: list[Any],
+    show_conflicts: bool,
+    out: object,
+) -> None:
+    """Print local and peer search hits in human-readable text format."""
+    if not hits and not peer_hits:
+        if n_beliefs == 0:
+            print(
+                "no results — store is empty. Run `aelf onboard <path>` "
+                "to populate the belief graph.",
+                file=out,  # type: ignore[arg-type]
+            )
+        else:
+            print(
+                f"no results (store has {n_beliefs} belief(s); your query "
+                f"is not in the indexed graph)",
+                file=out,  # type: ignore[arg-type]
+            )
+        return
+    from aelfrice.user_locks import is_user_scope_lock
+
+    if show_conflicts:
+        from aelfrice.contradiction import _slot_conflict_preextracted
+    for h in hits:
+        prefix = "[locked]" if h.lock_level == LOCK_USER else "        "
+        conflict_marker = (
+            "[!] "
+            if show_conflicts and _slot_conflict_preextracted(h, locked_pairs) is not None
+            else ""
+        )
+        # #1681: tag a user-store lock after its id, as `aelf locked` does.
+        tag = " [user]" if is_user_scope_lock(h) else ""
+        print(f"{prefix} {conflict_marker}{h.id}{tag}: {h.content}", file=out)  # type: ignore[arg-type]
+    for belief, peer_name, _score in peer_hits:
+        conflict_marker = (
+            "[!] "
+            if show_conflicts
+            and _slot_conflict_preextracted(belief, locked_pairs) is not None
+            else ""
+        )
+        print(
+            f"[scope:{peer_name}] {conflict_marker}{belief.id}: {belief.content}",
+            file=out,  # type: ignore[arg-type]
+        )
+
+
 def _cmd_search(args: argparse.Namespace, out: object) -> int:
     show_conflicts = os.environ.get("AELF_SHOW_CONFLICTS", "0") == "1"
     peer_lines = _PeerReadLines("search")
     store = _open_store_for_report("search")
+    locked_pairs: list[Any] = []
+    user_lock_ids: set[str] = set()
     try:
         hits = retrieve(store, args.query, token_budget=args.budget)
         # #655 read-only federation overlay: surface peer FTS5 hits
@@ -1229,100 +1380,27 @@ def _cmd_search(args: argparse.Namespace, out: object) -> int:
             n_beliefs = store.count_beliefs()
         else:
             n_beliefs = -1  # not consulted on the success path
-        # #938: pre-extract locked-set slots once per invocation (hot path).
-        # Zero cost when feature is off — name only bound under the gate;
-        # all reads of locked_pairs below are inside `if show_conflicts:`.
-        user_lock_ids: set[str] = set()
         if show_conflicts:
-            from aelfrice.contradiction import _slot_conflict_preextracted
-            from aelfrice.derivation import decision_text
-            from aelfrice.user_locks import (
-                FALLBACK_LIST,
-                is_user_scope_lock,
-                l0_lock_set,
-            )
-            from aelfrice.value_compare import extract_values
-            # #1681: the lock set the hits are injected beside, so the
-            # user locks too, read-only, minus any a repository lock
-            # near-duplicates. The merge drops a user lock that shares a
-            # repository lock's id, so an id names one lock here.
-            locked_beliefs = l0_lock_set(store, fallback=FALLBACK_LIST)
-            locked_pairs = [
-                (b, extract_values(decision_text(b.id, b.content)))
-                for b in locked_beliefs
-            ]
-            user_lock_ids = {
-                b.id for b in locked_beliefs if is_user_scope_lock(b)
-            }
+            locked_pairs, user_lock_ids = _load_search_conflict_context(store)
     finally:
         store.close()
         peer_lines.write()
     if getattr(args, "json", False):
         import json as _json
         rows = []
-        from aelfrice.user_locks import is_user_scope_lock
-
-        for h in hits:
-            row: dict = {"id": h.id, "content": h.content, "locked": h.lock_level == LOCK_USER}
-            # #1681: a lock read from the user store says so, as the
-            # `aelf locked --json` rows do. Repository rows are unchanged.
-            if is_user_scope_lock(h):
-                row["scope"] = "user"
-            if show_conflicts:
-                conflict_id = _slot_conflict_preextracted(h, locked_pairs)
-                if conflict_id is not None:
-                    row["slot_conflict_with"] = conflict_id
-                    # #1681: the conflicting lock is in the user store.
-                    if conflict_id in user_lock_ids:
-                        row["slot_conflict_scope"] = "user"
-            rows.append(row)
-        for belief, peer_name, _score in peer_hits:
-            row = {"id": belief.id, "content": belief.content, "scope": peer_name}
-            if show_conflicts:
-                conflict_id = _slot_conflict_preextracted(belief, locked_pairs)
-                if conflict_id is not None:
-                    row["slot_conflict_with"] = conflict_id
-                    if conflict_id in user_lock_ids:
-                        row["slot_conflict_scope"] = "user"
-            rows.append(row)
+        rows.extend(
+            _build_search_json_rows(
+                hits, peer_hits, locked_pairs, user_lock_ids, show_conflicts,
+            )
+        )
         print(_json.dumps(rows, indent=2), file=out)  # type: ignore[arg-type]
         peer_lines.write_delivered(out)
         return 0
-    if not hits and not peer_hits:
-        if n_beliefs == 0:
-            print(
-                "no results — store is empty. Run `aelf onboard <path>` "
-                "to populate the belief graph.",
-                file=out,  # type: ignore[arg-type]
-            )
-        else:
-            print(
-                f"no results (store has {n_beliefs} belief(s); your query "
-                f"is not in the indexed graph)",
-                file=out,  # type: ignore[arg-type]
-            )
-        return 0
-    from aelfrice.user_locks import is_user_scope_lock
-
-    for h in hits:
-        prefix = "[locked]" if h.lock_level == LOCK_USER else "        "
-        conflict_marker = ""
-        if show_conflicts:
-            if _slot_conflict_preextracted(h, locked_pairs) is not None:
-                conflict_marker = "[!] "
-        # #1681: tag a user-store lock after its id, as `aelf locked` does.
-        tag = " [user]" if is_user_scope_lock(h) else ""
-        print(f"{prefix} {conflict_marker}{h.id}{tag}: {h.content}", file=out)  # type: ignore[arg-type]
-    for belief, peer_name, _score in peer_hits:
-        conflict_marker = ""
-        if show_conflicts:
-            if _slot_conflict_preextracted(belief, locked_pairs) is not None:
-                conflict_marker = "[!] "
-        print(
-            f"[scope:{peer_name}] {conflict_marker}{belief.id}: {belief.content}",
-            file=out,  # type: ignore[arg-type]
-        )
-    peer_lines.write_delivered(out)
+    _print_search_text(
+        hits, peer_hits, n_beliefs, locked_pairs, show_conflicts, out,
+    )
+    if hits or peer_hits:
+        peer_lines.write_delivered(out)
     return 0
 
 
@@ -1746,6 +1824,100 @@ def _cmd_export_canvas(args: argparse.Namespace, out: object) -> int:
     return 0
 
 
+def _resolve_graph_seeds(
+    store: MemoryStore,
+    args: argparse.Namespace,
+    peer_lines: _PeerReadLines,
+    out: object,
+) -> tuple[list[Any], dict[str, str | None]] | None:
+    """Resolve explicit `--seed-id` or positional anchor into `(seeds, seed_scopes)`."""
+    seeds: list[Any] = []
+    seed_scopes: dict[str, str | None] = {}
+    if args.seed_id:
+        for sid in args.seed_id:
+            b = store.get_belief(sid)
+            if b is None:
+                owner = store.find_foreign_owner(sid)
+                peer_lines.note_query(store)
+                if owner is not None:
+                    b = store.get_belief_in_scope(sid, owner)
+                if b is None:
+                    print(
+                        f"aelf graph: seed-id not found: {sid}",
+                        file=out,  # type: ignore[arg-type]
+                    )
+                    return None
+                seed_scopes[sid] = owner
+            seeds.append(b)
+        return seeds, seed_scopes
+    if args.anchor:
+        # Try literal id first; fall back to BM25 top-1.
+        b = store.get_belief(args.anchor)
+        if b is not None:
+            seeds.append(b)
+            seed_scopes[b.id] = None
+            return seeds, seed_scopes
+        owner = store.find_foreign_owner(args.anchor)
+        peer_lines.note_query(store)
+        if owner is not None:
+            b = store.get_belief_in_scope(args.anchor, owner)
+            if b is not None:
+                seeds.append(b)
+                seed_scopes[b.id] = owner
+                return seeds, seed_scopes
+        seeds, seed_scopes = _seeds_with_scopes(store, args.anchor, k=1)
+        peer_lines.note_query(store)
+    return seeds, seed_scopes
+
+
+def _parse_graph_edge_types(
+    raw: str | None, out: object,
+) -> tuple[bool, frozenset[str] | None]:
+    """Validate comma-separated edge types against canonical EDGE_TYPES."""
+    from aelfrice.models import EDGE_TYPES
+
+    if not raw:
+        return True, None
+    requested = [t.strip() for t in raw.split(",") if t.strip()]
+    unknown = [t for t in requested if t not in EDGE_TYPES]
+    if unknown:
+        print(
+            "aelf graph: unknown edge type(s): "
+            f"{', '.join(unknown)}. Allowed: "
+            f"{', '.join(sorted(EDGE_TYPES))}.",
+            file=out,  # type: ignore[arg-type]
+        )
+        return False, None
+    return True, frozenset(requested)
+
+
+def _emit_graph_output(
+    text: str, args: argparse.Namespace, out: object,
+) -> None:
+    """Write graph output to `--out` path (with node/edge count) or stdout."""
+    import json as _json
+    from pathlib import Path as _Path
+
+    if not args.out or args.out == "-":
+        print(text, end="", file=out)  # type: ignore[arg-type]
+        return
+    _Path(args.out).write_text(text, encoding="utf-8")
+    if args.format == "dot":
+        node_lines = sum(
+            1 for ln in text.splitlines() if " [label=" in ln and "->" not in ln
+        )
+        edge_lines = sum(1 for ln in text.splitlines() if " -> " in ln)
+    else:
+        payload = _json.loads(text)
+        node_lines = len(payload.get("nodes", []))
+        edge_lines = len(payload.get("edges", []))
+    print(
+        f"aelf graph: wrote {args.out} "
+        f"({node_lines} nodes, {edge_lines} edges)",
+        file=out,  # type: ignore[arg-type]
+    )
+
+
 def _cmd_graph(args: argparse.Namespace, out: object) -> int:
     """Emit a query-anchored DOT or JSON view of the belief graph (#629).
 
@@ -1761,54 +1933,16 @@ def _cmd_graph(args: argparse.Namespace, out: object) -> int:
     On that fallback no migration and no expired-lock sweep have run, so
     the walk sees the `edges` rows as they stand.
     """
-    from aelfrice.graph_export import (
-        DEFAULT_PREVIEW_CHARS,
-        export_dot,
-        export_graph_json,
-    )
-    from aelfrice.models import EDGE_TYPES
+    from aelfrice.graph_export import export_dot, export_graph_json
     import json as _json
 
     peer_lines = _PeerReadLines("graph")
     store = _open_store_for_report("graph")
     try:
-        seeds: list = []
-        seed_scopes: dict[str, str | None] = {}
-        if args.seed_id:
-            for sid in args.seed_id:
-                b = store.get_belief(sid)
-                if b is None:
-                    owner = store.find_foreign_owner(sid)
-                    peer_lines.note_query(store)
-                    if owner is not None:
-                        b = store.get_belief_in_scope(sid, owner)
-                    if b is None:
-                        print(
-                            f"aelf graph: seed-id not found: {sid}",
-                            file=out,  # type: ignore[arg-type]
-                        )
-                        return 2
-                    seed_scopes[sid] = owner
-                seeds.append(b)
-        elif args.anchor:
-            # Try literal id first; fall back to BM25 top-1.
-            b = store.get_belief(args.anchor)
-            if b is not None:
-                seeds.append(b)
-                seed_scopes[b.id] = None
-            else:
-                owner = store.find_foreign_owner(args.anchor)
-                peer_lines.note_query(store)
-                if owner is not None:
-                    b = store.get_belief_in_scope(args.anchor, owner)
-                    if b is not None:
-                        seeds.append(b)
-                        seed_scopes[b.id] = owner
-                if not seeds:
-                    seeds, seed_scopes = _seeds_with_scopes(
-                        store, args.anchor, k=1,
-                    )
-                    peer_lines.note_query(store)
+        resolved = _resolve_graph_seeds(store, args, peer_lines, out)
+        if resolved is None:
+            return 2
+        seeds, seed_scopes = resolved
         if not seeds:
             print(
                 "aelf graph: no anchor (belief id not found, "
@@ -1818,22 +1952,9 @@ def _cmd_graph(args: argparse.Namespace, out: object) -> int:
             )
             return 2
 
-        # Edge-type filter is comma-separated; validate against the
-        # canonical set so a typo doesn't silently produce an empty
-        # graph.
-        edge_types_filter: frozenset[str] | None = None
-        if args.edge_types:
-            requested = [t.strip() for t in args.edge_types.split(",") if t.strip()]
-            unknown = [t for t in requested if t not in EDGE_TYPES]
-            if unknown:
-                print(
-                    "aelf graph: unknown edge type(s): "
-                    f"{', '.join(unknown)}. Allowed: "
-                    f"{', '.join(sorted(EDGE_TYPES))}.",
-                    file=out,  # type: ignore[arg-type]
-                )
-                return 2
-            edge_types_filter = frozenset(requested)
+        ok_edges, edge_types_filter = _parse_graph_edge_types(args.edge_types, out)
+        if not ok_edges:
+            return 2
 
         scopes_arg: dict[str, str | None] | None = (
             seed_scopes if any(v is not None for v in seed_scopes.values()) else None
@@ -1867,26 +1988,7 @@ def _cmd_graph(args: argparse.Namespace, out: object) -> int:
         store.close()
         peer_lines.write()
 
-    if args.out and args.out != "-":
-        from pathlib import Path as _Path
-        _Path(args.out).write_text(text, encoding="utf-8")
-        # Stat reporting: count nodes/edges from the rendered text where
-        # possible so the message reflects what landed in the file.
-        if args.format == "dot":
-            node_lines = sum(1 for ln in text.splitlines()
-                              if " [label=" in ln and "->" not in ln)
-            edge_lines = sum(1 for ln in text.splitlines() if " -> " in ln)
-        else:
-            payload = _json.loads(text)
-            node_lines = len(payload.get("nodes", []))
-            edge_lines = len(payload.get("edges", []))
-        print(
-            f"aelf graph: wrote {args.out} "
-            f"({node_lines} nodes, {edge_lines} edges)",
-            file=out,  # type: ignore[arg-type]
-        )
-    else:
-        print(text, end="", file=out)  # type: ignore[arg-type]
+    _emit_graph_output(text, args, out)
     peer_lines.write_delivered(out)
     return 0
 
@@ -2135,6 +2237,102 @@ def _cmd_wonder_persist_docs(args: argparse.Namespace, out: object) -> int:
     return 0
 
 
+def _validate_wonder_flags(
+    args: argparse.Namespace, persist: bool, persist_docs: object, out: object,
+) -> int | None:
+    """Validate mutually exclusive `aelf wonder` flag combinations."""
+    if persist_docs and (
+        persist
+        or getattr(args, "axes", None)
+        or getattr(args, "emit_phantoms", False)
+    ):
+        print(
+            "aelf wonder: --persist-docs cannot be combined with "
+            "--persist / --axes / --emit-phantoms",
+            file=out,  # type: ignore[arg-type]
+        )
+        return 2
+    if persist and getattr(args, "axes", None):
+        print(
+            "aelf wonder: --persist cannot be combined with --axes / QUERY",
+            file=out,  # type: ignore[arg-type]
+        )
+        return 2
+    if persist and getattr(args, "emit_phantoms", False):
+        print(
+            "aelf wonder: --persist cannot be combined with --emit-phantoms",
+            file=out,  # type: ignore[arg-type]
+        )
+        return 2
+    return None
+
+
+def _emit_wonder_output(
+    args: argparse.Namespace,
+    seed_b: object,
+    candidates: list[tuple[Any, ...]],
+    phantoms: list[Phantom],
+    out: object,
+) -> int:
+    """Print `aelf wonder` graph-walk candidates in phantom, JSON, or text mode."""
+    from aelfrice.wonder.result import WonderResult
+
+    if args.emit_phantoms:
+        import json as _json
+        payload = [
+            {
+                "constituent_belief_ids": list(p.constituent_belief_ids),
+                "generator": p.generator,
+                "content": p.content,
+                "score": p.score,
+            }
+            for p in phantoms
+        ]
+        print(_json.dumps(payload, indent=2), file=out)  # type: ignore[arg-type]
+        return 0
+
+    candidate_rows = [
+        {
+            "candidate_id": h.belief.id,
+            "score": combined,
+            "relatedness": relatedness,
+            "suggested_action": action,
+            "path": list(h.path),
+        }
+        for combined, h, action, relatedness in candidates
+    ]
+    result = WonderResult(
+        mode="graph_walk",
+        coverage=0.0,
+        known_beliefs=[seed_b.id],  # type: ignore[union-attr]
+        gaps=[],
+        research_axes=[],
+        anchor_speculative_ids=[],
+        phantoms_created=0,
+        candidates=candidate_rows,
+    )
+    if args.json:
+        import dataclasses as _dataclasses
+        import json as _json
+        print(
+            _json.dumps(_dataclasses.asdict(result), indent=2),
+            file=out,  # type: ignore[arg-type]
+        )
+        return 0
+
+    print(f"seed: {result.known_beliefs[0]}: {seed_b.content}", file=out)  # type: ignore[arg-type,union-attr]
+    if not candidates:
+        print("(no candidates — seed has no outbound edges)", file=out)  # type: ignore[arg-type]
+        return 0
+    print(f"top {len(candidates)} related belief(s):", file=out)  # type: ignore[arg-type]
+    for combined, h, action, _relatedness in candidates:
+        print(
+            f"  [{combined:.3f}] ({action}) {h.belief.id}: {h.belief.content}",
+            file=out,  # type: ignore[arg-type]
+        )
+    return 0
+
+
 def _cmd_wonder(args: argparse.Namespace, out: object) -> int:
     """List beliefs related to a seed and (optionally) emit phantoms.
 
@@ -2173,40 +2371,15 @@ def _cmd_wonder(args: argparse.Namespace, out: object) -> int:
 
     persist = getattr(args, "persist", False)
     persist_docs = getattr(args, "persist_docs", None)
-
-    if persist_docs and (
-        persist
-        or getattr(args, "axes", None)
-        or getattr(args, "emit_phantoms", False)
-    ):
-        print(
-            "aelf wonder: --persist-docs cannot be combined with "
-            "--persist / --axes / --emit-phantoms",
-            file=out,  # type: ignore[arg-type]
-        )
-        return 2
+    bad = _validate_wonder_flags(args, persist, persist_docs, out)
+    if bad is not None:
+        return bad
 
     if persist_docs:
         return _cmd_wonder_persist_docs(args, out)
 
-    if persist and getattr(args, "axes", None):
-        print(
-            "aelf wonder: --persist cannot be combined with --axes / QUERY",
-            file=out,  # type: ignore[arg-type]
-        )
-        return 2
-
-    if persist and getattr(args, "emit_phantoms", False):
-        print(
-            "aelf wonder: --persist cannot be combined with --emit-phantoms",
-            file=out,  # type: ignore[arg-type]
-        )
-        return 2
-
     if getattr(args, "axes", None):
         return _cmd_wonder_axes(args, out)
-
-    from aelfrice.wonder.result import WonderResult
 
     store = _open_store() if persist else _open_store_for_report("wonder")
     try:
@@ -2232,7 +2405,7 @@ def _cmd_wonder(args: argparse.Namespace, out: object) -> int:
     finally:
         store.close()
 
-    candidates: list[tuple] = []
+    candidates: list[tuple[Any, ...]] = []
     for h in hops:
         relatedness = wonder_consolidation.score(seed_b, h.belief)
         # Combine BFS path-score with token-overlap relatedness.
@@ -2269,62 +2442,7 @@ def _cmd_wonder(args: argparse.Namespace, out: object) -> int:
         )
         return 0
 
-    # Pack all computed values into the structured WonderResult (#656).
-    candidate_rows = [
-        {
-            "candidate_id": h.belief.id,
-            "score": combined,
-            "relatedness": relatedness,
-            "suggested_action": action,
-            "path": list(h.path),
-        }
-        for combined, h, action, relatedness in candidates
-    ]
-    result = WonderResult(
-        mode="graph_walk",
-        coverage=0.0,
-        known_beliefs=[seed_b.id],  # type: ignore[union-attr]
-        gaps=[],
-        research_axes=[],
-        anchor_speculative_ids=[],
-        phantoms_created=0,
-        candidates=candidate_rows,
-    )
-
-    if args.emit_phantoms:
-        import json as _json
-        payload = [
-            {
-                "constituent_belief_ids": list(p.constituent_belief_ids),
-                "generator": p.generator,
-                "content": p.content,
-                "score": p.score,
-            }
-            for p in phantoms
-        ]
-        print(_json.dumps(payload, indent=2), file=out)  # type: ignore[arg-type]
-        return 0
-
-    if args.json:
-        import dataclasses as _dataclasses
-        import json as _json
-        print(
-            _json.dumps(_dataclasses.asdict(result), indent=2),
-            file=out,  # type: ignore[arg-type]
-        )
-        return 0
-
-    print(f"seed: {result.known_beliefs[0]}: {seed_b.content}", file=out)  # type: ignore[arg-type,union-attr]
-    if not candidates:
-        print("(no candidates — seed has no outbound edges)", file=out)  # type: ignore[arg-type]
-        return 0
-    print(f"top {len(candidates)} related belief(s):", file=out)  # type: ignore[arg-type]
-    for combined, h, action, relatedness in candidates:
-        print(
-            f"  [{combined:.3f}] ({action}) {h.belief.id}: {h.belief.content}",
-            file=out,  # type: ignore[arg-type]
-        )
-    return 0
+    return _emit_wonder_output(args, seed_b, candidates, phantoms, out)
 
 
 def _cmd_rebuild(args: argparse.Namespace, out: object) -> int:
@@ -3162,30 +3280,424 @@ _PROPOSAL_NON_LOCK_REJECTED_FLAGS: Final[tuple[tuple[str, str], ...]] = (
 )
 
 
-def _cmd_lock(args: argparse.Namespace, out: object) -> int:
+@dataclasses.dataclass(frozen=True)
+class _LockRequest:
+    user_scope: bool
+    raw_statement: str
+    parsed_project_json: str | None
+    clear_project: bool
+    parsed_trigger_json: str | None
+    clear_trigger: bool
+    proposed_trigger_json: str | None
+    approve_trigger: bool
+    reject_trigger: bool
+    now_dt: datetime
+    window_given: bool
+    expires_at: str | None
+
+
+def _parse_lock_triggers_or_error(raw: object) -> tuple[bool, str | None]:
+    """Parse `--trigger` / `--propose-trigger` list, printing errors to stderr."""
+    from aelfrice.lock_triggers import LockTriggerError, parse_trigger_specs
+
+    if not isinstance(raw, list):
+        return True, None
+    specs = [str(s) for s in cast("list[object]", raw)]
+    try:
+        return True, parse_trigger_specs(specs).to_json()
+    except LockTriggerError as exc:
+        print(f"aelf lock: {exc}", file=sys.stderr)
+        return False, None
+
+
+def _validate_lock_scope_flags(
+    args: argparse.Namespace,
+    user_scope: bool,
+    lock_projects_raw: object,
+    clear_project: bool,
+) -> bool:
+    """Validate `--user`, `--project`, and `--clear-project` combinations."""
+    if not user_scope:
+        if lock_projects_raw is not None:
+            print("aelf lock: --project requires --user (#1959).", file=sys.stderr)
+            return False
+        if clear_project:
+            print(
+                "aelf lock: --clear-project requires --user (#1959).",
+                file=sys.stderr,
+            )
+            return False
+        return True
+    for attr, flag, why in _USER_SCOPE_REJECTED_LOCK_FLAGS:
+        if getattr(args, attr, None):
+            print(
+                f"aelf lock: {flag} cannot be used with --user: {why}.",
+                file=sys.stderr,
+            )
+            return False
+    if _user_store_is_repo_store():
+        print(_user_scope_conflict_message("lock"), file=sys.stderr)
+        return False
+    return True
+
+
+def _parse_lock_request(
+    args: argparse.Namespace, raw_statement: str,
+) -> _LockRequest | int:
+    """Validate flags, specs, and expiry window for `aelf lock` before opening the store."""
     from aelfrice.lock_expiry import LockExpiryError, parse_for, parse_until
-    from aelfrice.lock_project import (
-        LockProjectFilterError,
-        format_project_filter,
-        parse_project_filters,
-    )
-    from aelfrice.lock_triggers import (
-        LockTriggerError,
-        format_trigger,
-        parse_trigger_specs,
-    )
-    from aelfrice.models import (
-        TRIGGER_PROPOSAL_APPROVED,
-        TRIGGER_PROPOSAL_REJECTED,
-        LockTriggerProposal,
-    )
+    from aelfrice.lock_project import LockProjectFilterError, parse_project_filters
 
     user_scope = bool(getattr(args, "user_scope", False))
-    list_proposals = bool(getattr(args, "list_proposals", False))
     propose_specs_raw: object = getattr(args, "propose_triggers", None)
     reject_trigger = bool(getattr(args, "reject_trigger", False))
+    if propose_specs_raw is not None or reject_trigger:
+        verb = "--propose-trigger" if propose_specs_raw is not None else "--reject-trigger"
+        for attr, flag in _PROPOSAL_NON_LOCK_REJECTED_FLAGS:
+            if getattr(args, attr, None):
+                print(
+                    f"aelf lock: {flag} cannot be used with {verb}.",
+                    file=sys.stderr,
+                )
+                return 1
 
-    if list_proposals:
+    # #1681: refuse a flag the user scope cannot honour BEFORE anything is
+    # resolved or opened, so a rejected command writes nothing.
+    lock_projects_raw: object = getattr(args, "lock_projects", None)
+    clear_project = bool(getattr(args, "clear_project", False))
+    if not _validate_lock_scope_flags(
+        args, user_scope, lock_projects_raw, clear_project,
+    ):
+        return 1
+
+    parsed_project_json: str | None = None
+    if isinstance(lock_projects_raw, list):
+        proj_specs = [str(s) for s in cast("list[object]", lock_projects_raw)]
+        try:
+            parsed_project_json = parse_project_filters(proj_specs).to_json()
+        except LockProjectFilterError as exc:
+            print(f"aelf lock: {exc}", file=sys.stderr)
+            return 1
+
+    # #2043 (IB-29): parse and validate trigger specs BEFORE opening the store.
+    ok_trig, parsed_trigger_json = _parse_lock_triggers_or_error(
+        getattr(args, "triggers", None),
+    )
+    if not ok_trig:
+        return 1
+    ok_prop, proposed_trigger_json = _parse_lock_triggers_or_error(propose_specs_raw)
+    if not ok_prop:
+        return 1
+
+    # #1443: ONE read of the clock, shared by the window resolution here
+    # and by the `locked_at` stamped below, so that
+    # `lock_expires_at == parse_for(spec, now=locked_at)` holds exactly.
+    lock_for_obj: object = getattr(args, "lock_for", None)
+    lock_until_obj: object = getattr(args, "lock_until", None)
+    lock_for = lock_for_obj if isinstance(lock_for_obj, str) else None
+    lock_until = lock_until_obj if isinstance(lock_until_obj, str) else None
+    window_given = lock_for is not None or lock_until is not None
+    read_at = datetime.now(timezone.utc)
+    now_dt = read_at.replace(microsecond=0)
+    expires_at: str | None = None
+    if window_given:
+        try:
+            expires_at = (
+                parse_for(lock_for, now=now_dt)
+                if lock_for is not None
+                else parse_until(lock_until, now=read_at)
+            )
+        except LockExpiryError as exc:
+            print(f"aelf lock: {exc}", file=sys.stderr)
+            return 1
+
+    return _LockRequest(
+        user_scope=user_scope,
+        raw_statement=raw_statement,
+        parsed_project_json=parsed_project_json,
+        clear_project=clear_project,
+        parsed_trigger_json=parsed_trigger_json,
+        clear_trigger=bool(getattr(args, "clear_trigger", False)),
+        proposed_trigger_json=proposed_trigger_json,
+        approve_trigger=bool(getattr(args, "approve_trigger", False)),
+        reject_trigger=reject_trigger,
+        now_dt=now_dt,
+        window_given=window_given,
+        expires_at=expires_at,
+    )
+
+
+def _handle_lock_proposal_only_action(
+    store: MemoryStore,
+    req: _LockRequest,
+    sid: str | None,
+    now: str,
+    out: object,
+) -> int | None:
+    """Handle `--propose-trigger` or `--reject-trigger` without creating a lock."""
+    from aelfrice.lock_triggers import format_trigger
+    from aelfrice.models import TRIGGER_PROPOSAL_REJECTED
+
+    if req.proposed_trigger_json is not None:
+        existing = store.get_belief(req.raw_statement)
+        if existing is None:
+            import hashlib as _hashlib
+
+            existing = store.get_belief_by_content_hash(
+                _hashlib.sha256(req.raw_statement.encode("utf-8")).hexdigest()
+            )
+        prop_statement = existing.content if existing is not None else req.raw_statement
+        prop_belief_id = existing.id if existing is not None else None
+        prop = store.create_trigger_proposal(
+            statement=prop_statement,
+            trigger_json=req.proposed_trigger_json,
+            belief_id=prop_belief_id,
+            proposed_by="agent",
+            session_id=sid,
+            created_at=now,
+        )
+        print(f"proposed trigger: {prop.id}", file=out)  # type: ignore[arg-type]
+        if prop.belief_id is not None:
+            print(f"  belief: {prop.belief_id}", file=out)  # type: ignore[arg-type]
+        print(f"  statement: {prop.statement}", file=out)  # type: ignore[arg-type]
+        print(f"  trigger: {format_trigger(prop.trigger_json)}", file=out)  # type: ignore[arg-type]
+        print(
+            f"  status: pending user approval (run `aelf lock --approve-trigger {prop.id}`)",
+            file=out,  # type: ignore[arg-type]
+        )
+        return 0
+    if req.reject_trigger:
+        prop, rc = _resolve_proposal_target(store, req.raw_statement, "reject-trigger")
+        if prop is None:
+            return rc
+        store.resolve_trigger_proposal(
+            prop.id, status=TRIGGER_PROPOSAL_REJECTED, resolved_at=now,
+        )
+        print(f"rejected trigger proposal: {prop.id}", file=out)  # type: ignore[arg-type]
+        return 0
+    return None
+
+
+def _promote_and_lock_resolved(
+    store: MemoryStore,
+    actual_id: str,
+    statement_to_lock: str,
+    now: str,
+    user_scope: bool,
+) -> tuple[Belief | None, list[str]]:
+    """Promote phantom lock matches, upgrade `actual_id` to user lock, and verify."""
+    from aelfrice.promotion import (
+        SOURCE_PROMOTE_PHANTOM_LOCK_MATCH,
+        find_phantom_lock_matches,
+        promote,
+    )
+
+    messages: list[str] = []
+    promoted_ids: list[str] = []
+    for phantom_id in find_phantom_lock_matches(store, statement_to_lock):
+        promote(
+            store, phantom_id,
+            source_label=SOURCE_PROMOTE_PHANTOM_LOCK_MATCH,
+            now=now,
+        )
+        promoted_ids.append(str(phantom_id))
+        messages.append(f"promoted phantom: {phantom_id}")
+
+    resolved = store.get_belief(actual_id, include_retired=True)
+    if resolved is not None and (
+        resolved.lock_level != LOCK_USER
+        or (user_scope and resolved.scope != BELIEF_SCOPE_USER)
+    ):
+        if resolved.lock_level != LOCK_USER:
+            resolved.lock_level = LOCK_USER
+            resolved.locked_at = now
+            # Do not overwrite a promotion (ORIGIN_USER_VALIDATED > ORIGIN_USER_STATED).
+            if resolved.origin != ORIGIN_USER_VALIDATED:
+                resolved.origin = ORIGIN_USER_STATED
+        if user_scope:
+            resolved.scope = BELIEF_SCOPE_USER
+        store.update_belief(resolved)
+
+    # #1620: never report a lock that did not happen, checked against
+    # the same predicate `aelf locked` uses (`valid_to IS NULL`).
+    verified = store.get_belief(actual_id)
+    if verified is None or verified.lock_level != LOCK_USER:
+        print(f"aelf lock: FAILED — {actual_id} is not locked.", file=sys.stderr)
+        if promoted_ids:
+            print(
+                f"  {len(promoted_ids)} phantom(s) were promoted: "
+                f"{', '.join(promoted_ids)}",
+                file=sys.stderr,
+            )
+        print(
+            "  Nothing was added to the locked set. Confirm with "
+            "`aelf locked` — this statement is NOT in it.",
+            file=sys.stderr,
+        )
+        return None, messages
+    return verified, messages
+
+
+def _apply_lock_metadata_in_txn(
+    store: MemoryStore,
+    actual_id: str,
+    req: _LockRequest,
+    parsed_trigger_json: str | None,
+    desired_tier: str | None,
+) -> tuple[list[str], str | None]:
+    """Update lock tier, expiry window, trigger, and project filter inside the txn."""
+    from aelfrice.lock_project import format_project_filter
+    from aelfrice.lock_triggers import format_trigger
+
+    messages: list[str] = []
+    meta_belief = store.get_belief(actual_id, include_retired=True)
+    effective_lock_project: str | None = (
+        getattr(meta_belief, "lock_project", None)
+        if meta_belief is not None
+        else None
+    )
+    if meta_belief is None:
+        return messages, effective_lock_project
+
+    meta_dirty = False
+    if desired_tier is not None and meta_belief.lock_tier != desired_tier:
+        meta_belief.lock_tier = desired_tier
+        meta_dirty = True
+        messages.append(f"  tier: {desired_tier}")
+    if req.window_given:
+        if meta_belief.lock_expires_at != req.expires_at:
+            meta_belief.lock_expires_at = req.expires_at
+            meta_dirty = True
+        messages.append(
+            "  window: permanent (no expiry)"
+            if req.expires_at is None
+            else f"  window: expires {req.expires_at}"
+        )
+    elif meta_belief.lock_expires_at is not None:
+        meta_belief.lock_expires_at = None
+        meta_dirty = True
+        messages.append(
+            "  window: expiry cleared — this lock is now permanent "
+            "(re-lock with --for to time-box it again)"
+        )
+    if parsed_trigger_json is not None or req.clear_trigger:
+        new_trigger = None if req.clear_trigger else parsed_trigger_json
+        if meta_belief.lock_trigger != new_trigger:
+            meta_belief.lock_trigger = new_trigger
+            meta_dirty = True
+        messages.append(
+            "  trigger: cleared (always active)"
+            if new_trigger is None
+            else f"  trigger: {format_trigger(new_trigger)}"
+        )
+    if req.parsed_project_json is not None or req.clear_project:
+        new_project = None if req.clear_project else req.parsed_project_json
+        if meta_belief.lock_project != new_project:
+            meta_belief.lock_project = new_project
+            meta_dirty = True
+        effective_lock_project = new_project
+        messages.append(
+            "  project: cleared (global)"
+            if new_project is None
+            else f"  project: {format_project_filter(new_project)}"
+        )
+    elif req.user_scope and effective_lock_project:
+        messages.append(
+            f"  project: {format_project_filter(effective_lock_project)}"
+        )
+    if meta_dirty:
+        store.update_belief(meta_belief)
+    if req.user_scope:
+        where_note = (
+            "matching repositories" if effective_lock_project
+            else "every repository"
+        )
+        messages.append(
+            f"  note: user locks are injected in {where_note}; where "
+            "a repository lock says nearly the same thing, the "
+            "repository copy is injected instead (#1681)."
+        )
+    return messages, effective_lock_project
+
+
+@dataclasses.dataclass(frozen=True)
+class _PostLockOutcome:
+    actual_id: str
+    statement_to_lock: str
+    verified_content: str
+    user_scope: bool
+    feed_kind: str
+    effective_lock_project: str | None
+
+
+def _emit_post_lock_actions(
+    store: MemoryStore,
+    args: argparse.Namespace,
+    outcome: _PostLockOutcome,
+    out: object,
+) -> None:
+    """Log feed event, warn on near-duplicate/cross-scope locks, link doc & categories."""
+    feed_scope: dict[str, object] = {"scope": "user"} if outcome.user_scope else {}
+    feed_db_dir: Path | None = None
+    if outcome.user_scope:
+        from aelfrice import feed_log
+
+        if not feed_log.feed_path().parent.is_dir():
+            feed_db_dir = user_db_path().parent
+    _feed_log_event(
+        "belief.locked",
+        outcome.actual_id,
+        args,
+        db_dir=feed_db_dir,
+        kind=outcome.feed_kind,
+        **feed_scope,
+    )
+
+    from aelfrice.dedup import find_near_duplicate_locks
+    near_dups = find_near_duplicate_locks(
+        store, outcome.statement_to_lock, exclude_id=outcome.actual_id,
+    )
+    if near_dups:
+        shown = ", ".join(p.belief_a_id for p in near_dups[:3])
+        more = f" (+{len(near_dups) - 3} more)" if len(near_dups) > 3 else ""
+        fix = (
+            "`aelf unlock --user`" if outcome.user_scope
+            else "`aelf unlock`/`aelf delete`"
+        )
+        print(  # type: ignore[arg-type]
+            f"  warning: near-duplicate of {len(near_dups)} existing "
+            f"lock(s): {shown}{more} — consider {fix} "
+            f"the redundant one(s) to bound lock injection "
+            f"(#1016).",
+            file=out,
+        )
+    _warn_other_scope_copies(
+        outcome.actual_id,
+        outcome.verified_content,
+        user_scope=outcome.user_scope,
+        out=out,
+        lock_project=outcome.effective_lock_project,
+    )
+
+    doc_uri = getattr(args, "doc_uri", None)
+    if doc_uri:
+        link_belief_to_document(
+            store, outcome.actual_id, doc_uri, anchor_type=ANCHOR_MANUAL,
+        )
+
+    cat_names: list[str] = getattr(args, "category", None) or []
+    for cat_name in cat_names:
+        try:
+            store.assign_belief_to_category(outcome.actual_id, cat_name)
+            print(f"  category: {cat_name}", file=out)  # type: ignore[arg-type]
+        except ValueError as exc:
+            print(f"  category: skipped {cat_name!r} ({exc})", file=out)  # type: ignore[arg-type]
+
+
+def _lock_entry_dispatch(args: argparse.Namespace, out: object) -> str | int:
+    """Handle early lock sub-modes (--proposals, missing statement, --promote-user)."""
+    user_scope = bool(getattr(args, "user_scope", False))
+    if bool(getattr(args, "list_proposals", False)):
         for attr, flag in _PROPOSAL_NON_LOCK_REJECTED_FLAGS:
             if getattr(args, attr, None):
                 print(
@@ -3206,226 +3718,89 @@ def _cmd_lock(args: argparse.Namespace, out: object) -> int:
 
     if getattr(args, "promote_user", False):
         return _cmd_lock_promote_user(args, out)
+    return raw_statement
 
-    if propose_specs_raw is not None or reject_trigger:
-        verb = "--propose-trigger" if propose_specs_raw is not None else "--reject-trigger"
-        for attr, flag in _PROPOSAL_NON_LOCK_REJECTED_FLAGS:
-            if getattr(args, attr, None):
-                print(
-                    f"aelf lock: {flag} cannot be used with {verb}.",
-                    file=sys.stderr,
-                )
-                return 1
 
-    # #1681: refuse a flag the user scope cannot honour BEFORE anything is
-    # resolved or opened, so a rejected command writes nothing.
-    lock_projects_raw: object = getattr(args, "lock_projects", None)
-    clear_project = bool(getattr(args, "clear_project", False))
-    if not user_scope:
-        if lock_projects_raw is not None:
-            print(
-                "aelf lock: --project requires --user (#1959).",
-                file=sys.stderr,
-            )
-            return 1
-        if clear_project:
-            print(
-                "aelf lock: --clear-project requires --user (#1959).",
-                file=sys.stderr,
-            )
-            return 1
+def _lock_outcome_messages(
+    actual_id: str,
+    lock_bid: str,
+    pre_existing_at_lock_id: bool,
+    ids_before: set[str],
+    user_scope: bool,
+) -> tuple[list[str], str]:
+    """Format the primary lock status lines and feed kind."""
+    messages: list[str] = []
+    if pre_existing_at_lock_id and actual_id == lock_bid:
+        messages.append(f"upgraded existing belief to lock: {actual_id}")
+        feed_kind = "upgrade"
+    elif actual_id in ids_before:
+        messages.append(f"locked: {actual_id} (corroborated existing)")
+        feed_kind = "corroborated"
+    else:
+        messages.append(f"locked: {actual_id}")
+        feed_kind = "new"
     if user_scope:
-        for attr, flag, why in _USER_SCOPE_REJECTED_LOCK_FLAGS:
-            if getattr(args, attr, None):
-                print(
-                    f"aelf lock: {flag} cannot be used with --user: {why}.",
-                    file=sys.stderr,
-                )
-                return 1
-        if _user_store_is_repo_store():
-            print(_user_scope_conflict_message("lock"), file=sys.stderr)
-            return 1
+        messages.append(f"  scope: user ({user_db_path()})")
+    return messages, feed_kind
 
-    parsed_project_json: str | None = None
-    if isinstance(lock_projects_raw, list):
-        proj_specs = [str(s) for s in cast("list[object]", lock_projects_raw)]
-        try:
-            parsed_project_json = parse_project_filters(proj_specs).to_json()
-        except LockProjectFilterError as exc:
-            print(f"aelf lock: {exc}", file=sys.stderr)
-            return 1
 
-    # #2043 (IB-29): parse and validate trigger specs BEFORE opening the store.
-    trigger_specs_raw: object = getattr(args, "triggers", None)
-    clear_trigger = bool(getattr(args, "clear_trigger", False))
-    approve_trigger = bool(getattr(args, "approve_trigger", False))
+def _cmd_lock(args: argparse.Namespace, out: object) -> int:
+    from aelfrice.models import TRIGGER_PROPOSAL_APPROVED
 
-    parsed_trigger_json: str | None = None
-    if isinstance(trigger_specs_raw, list):
-        trigger_specs = [str(s) for s in cast("list[object]", trigger_specs_raw)]
-        try:
-            parsed_trigger_json = parse_trigger_specs(trigger_specs).to_json()
-        except LockTriggerError as exc:
-            print(f"aelf lock: {exc}", file=sys.stderr)
-            return 1
+    entry_res = _lock_entry_dispatch(args, out)
+    if isinstance(entry_res, int):
+        return entry_res
+    parsed_req = _parse_lock_request(args, entry_res)
+    if isinstance(parsed_req, int):
+        return parsed_req
+    req = parsed_req
 
-    proposed_trigger_json: str | None = None
-    if isinstance(propose_specs_raw, list):
-        propose_specs = [str(s) for s in cast("list[object]", propose_specs_raw)]
-        try:
-            proposed_trigger_json = parse_trigger_specs(propose_specs).to_json()
-        except LockTriggerError as exc:
-            print(f"aelf lock: {exc}", file=sys.stderr)
-            return 1
-
-    # #1314: resolve the window to an absolute instant BEFORE opening the
-    # store, so a malformed `--for` fails without having written a
-    # permanent lock the user then has to notice and undo.
-    lock_for_obj: object = getattr(args, "lock_for", None)
-    lock_until_obj: object = getattr(args, "lock_until", None)
-    lock_for = lock_for_obj if isinstance(lock_for_obj, str) else None
-    lock_until = lock_until_obj if isinstance(lock_until_obj, str) else None
-    window_given = lock_for is not None or lock_until is not None
-    # #1443: ONE read of the clock, shared by the window resolution here
-    # and by the `locked_at` stamped below, so that
-    # `lock_expires_at == parse_for(spec, now=locked_at)` holds exactly.
-    # Two reads made the persisted anchor the resolved anchor plus
-    # however long `_open_store()` took — DDL, pending migrations and the
-    # #1314 open-time sweep, so not a constant — and nothing said which
-    # of the two a later expiry audit was looking at.
-    #
-    # Truncated to whole seconds for the two consumers that need the
-    # anchor, not at the stamp: the stored form has second resolution, so
-    # an anchor resolved from a microsecond-bearing instant is not the
-    # anchor the row records and the identity fails by the microseconds
-    # the stamp drops.
-    #
-    # `parse_until` gets the UNtruncated read. It does not anchor
-    # anything — it resolves the typed instant and consults `now` only to
-    # refuse a value that is not in the future — so truncating its `now`
-    # would move the refusal boundary back by up to a second and accept
-    # an already-past `--until` that the next open-time sweep would
-    # silently discard, which is exactly what its docstring forbids.
-    read_at = datetime.now(timezone.utc)
-    now_dt = read_at.replace(microsecond=0)
-    expires_at: str | None = None
-    if window_given:
-        try:
-            expires_at = (
-                parse_for(lock_for, now=now_dt)
-                if lock_for is not None
-                else parse_until(lock_until, now=read_at)
-            )
-        except LockExpiryError as exc:
-            print(f"aelf lock: {exc}", file=sys.stderr)
-            return 1
-
-    # Still resolved-and-validated BEFORE this line (#1314): a malformed
-    # window must fail without having written a permanent lock the user
-    # then has to notice and undo.
-    #
-    # #1681: the store choice is the only thing `--user` changes. Every
-    # step below — derive, record_ingest, the worker, the tier, the
-    # window, the near-duplicate check — runs against whichever store
-    # this returns.
-    store = _open_lock_store(user_scope)
+    store = _open_lock_store(req.user_scope)
     if store is None:
         return 1
-    if user_scope and _user_store_is_repo_store():
-        # The user store did not exist at the first check, so only the
-        # paths were compared. Now that it exists, the check compares
-        # files, and nothing has been written to it yet.
+    if req.user_scope and _user_store_is_repo_store():
         store.close()
         print(_user_scope_conflict_message("lock"), file=sys.stderr)
         return 1
-    feed_scope: dict[str, object] = {"scope": "user"} if user_scope else {}
     try:
-        now = _utc_now_iso(now_dt)
+        now = _utc_now_iso(req.now_dt)
         sid = resolve_session_id(
             getattr(args, "session_id", None),
             surface_name="aelf lock",
         )
-        # #2043 (IB-29): agent trigger proposal writes ONLY to
-        # `lock_trigger_proposals` and never creates or modifies a lock.
-        if proposed_trigger_json is not None:
-            existing = store.get_belief(raw_statement)
-            if existing is None:
-                import hashlib as _hashlib
+        prop_rc = _handle_lock_proposal_only_action(store, req, sid, now, out)
+        if prop_rc is not None:
+            return prop_rc
 
-                existing = store.get_belief_by_content_hash(
-                    _hashlib.sha256(raw_statement.encode("utf-8")).hexdigest()
-                )
-            prop_statement = existing.content if existing is not None else raw_statement
-            prop_belief_id = existing.id if existing is not None else None
-            prop = store.create_trigger_proposal(
-                statement=prop_statement,
-                trigger_json=proposed_trigger_json,
-                belief_id=prop_belief_id,
-                proposed_by="agent",
-                session_id=sid,
-                created_at=now,
-            )
-            print(f"proposed trigger: {prop.id}", file=out)  # type: ignore[arg-type]
-            if prop.belief_id is not None:
-                print(f"  belief: {prop.belief_id}", file=out)  # type: ignore[arg-type]
-            print(f"  statement: {prop.statement}", file=out)  # type: ignore[arg-type]
-            trig_line = f"  trigger: {format_trigger(prop.trigger_json)}"
-            print(trig_line, file=out)  # type: ignore[arg-type]
-            status_line = (
-                f"  status: pending user approval (run "
-                f"`aelf lock --approve-trigger {prop.id}`)"
-            )
-            print(status_line, file=out)  # type: ignore[arg-type]
-            return 0
-
-        if reject_trigger:
-            prop, rc = _resolve_proposal_target(
-                store, raw_statement, "reject-trigger",
-            )
-            if prop is None:
-                return rc
-            store.resolve_trigger_proposal(
-                prop.id,
-                status=TRIGGER_PROPOSAL_REJECTED,
-                resolved_at=now,
-            )
-            print(f"rejected trigger proposal: {prop.id}", file=out)  # type: ignore[arg-type]
-            return 0
-
-        approved_proposal: LockTriggerProposal | None = None
-        statement_to_lock: str = raw_statement
-        if approve_trigger:
+        approved_proposal: Any = None
+        statement_to_lock: str = req.raw_statement
+        parsed_trigger_json = req.parsed_trigger_json
+        if req.approve_trigger:
             approved_proposal, rc = _resolve_proposal_target(
-                store, raw_statement, "approve-trigger",
+                store, req.raw_statement, "approve-trigger",
             )
             if approved_proposal is None:
                 return rc
             statement_to_lock = approved_proposal.statement
             parsed_trigger_json = approved_proposal.trigger_json
 
-        # #264 slice 2: route through the derivation worker. The worker
-        # owns record_ingest -> derive -> insert_or_corroborate; the
-        # entry point applies the re-lock semantic on an existing
-        # lock-id belief (worker would otherwise just record a
-        # corroboration without touching lock_level / locked_at).
         derived = derive(DerivationInput(
             raw_text=statement_to_lock,
             source_kind=INGEST_SOURCE_CLI_REMEMBER,
             ts=now,
             session_id=sid,
         ))
-        # cli_remember always produces a belief.
         assert derived.belief is not None
         lock_bid = derived.belief.id
-        # include_retired (#1210): a re-lock must still address a retired
-        # belief. Under the default a tombstone reads as absent, so the
-        # lock-upgrade branch below is skipped and `aelf lock` on a retired
-        # statement reports success without ever setting lock_level.
+
         class _LockTxnAbort(Exception):
             pass
 
         messages_out: list[str] = []
         actual_id: str = lock_bid
+        verified: Belief | None = None
+        feed_kind = "new"
+        effective_lock_project: str | None = None
         try:
             with store.transaction(immediate=True):
                 pre_existing_at_lock_id = (
@@ -3439,156 +3814,30 @@ def _cmd_lock(args: argparse.Namespace, out: object) -> int:
                     entry.get("derived_belief_ids") if entry is not None else None
                 )
                 if not isinstance(derived_ids, list) or not derived_ids:
-                    # cli_remember always derives a belief; an empty list
-                    # indicates a downstream bug. Surface and bail.
                     print("aelf lock: derivation produced no belief", file=out)  # type: ignore[arg-type]
                     raise _LockTxnAbort
                 actual_id = str(derived_ids[0])
-                # Apply the lock to the RESOLVED belief id, not the minted lock id.
-                # #550 Surface B promotes matching speculative phantoms first (#1620).
-                from aelfrice.promotion import (
-                    SOURCE_PROMOTE_PHANTOM_LOCK_MATCH,
-                    find_phantom_lock_matches,
-                    promote,
+                verified, promo_msgs = _promote_and_lock_resolved(
+                    store, actual_id, statement_to_lock, now, req.user_scope,
                 )
-                promoted_ids: list[str] = []
-                for phantom_id in find_phantom_lock_matches(store, statement_to_lock):
-                    promote(
-                        store,
-                        phantom_id,
-                        source_label=SOURCE_PROMOTE_PHANTOM_LOCK_MATCH,
-                        now=now,
-                    )
-                    promoted_ids.append(str(phantom_id))
-                    messages_out.append(f"promoted phantom: {phantom_id}")
-
-                resolved = store.get_belief(actual_id, include_retired=True)
-                if resolved is not None and (
-                    resolved.lock_level != LOCK_USER
-                    or (user_scope and resolved.scope != BELIEF_SCOPE_USER)
-                ):
-                    if resolved.lock_level != LOCK_USER:
-                        resolved.lock_level = LOCK_USER
-                        resolved.locked_at = now
-                        # Do not overwrite a promotion (ORIGIN_USER_VALIDATED > ORIGIN_USER_STATED).
-                        if resolved.origin != ORIGIN_USER_VALIDATED:
-                            resolved.origin = ORIGIN_USER_STATED
-                    if user_scope:
-                        resolved.scope = BELIEF_SCOPE_USER
-                    store.update_belief(resolved)
-
-                # #1620: never report a lock that did not happen, checked against
-                # the same predicate `aelf locked` uses (`valid_to IS NULL`).
-                verified = store.get_belief(actual_id)
-                if verified is None or verified.lock_level != LOCK_USER:
-                    print(
-                        f"aelf lock: FAILED — {actual_id} is not locked.",
-                        file=sys.stderr,
-                    )
-                    if promoted_ids:
-                        print(
-                            f"  {len(promoted_ids)} phantom(s) were promoted: "
-                            f"{', '.join(promoted_ids)}",
-                            file=sys.stderr,
-                        )
-                    print(
-                        "  Nothing was added to the locked set. Confirm with "
-                        "`aelf locked` — this statement is NOT in it.",
-                        file=sys.stderr,
-                    )
+                messages_out.extend(promo_msgs)
+                if verified is None:
                     raise _LockTxnAbort
 
-                feed_kind: str
-                if pre_existing_at_lock_id and actual_id == lock_bid:
-                    messages_out.append(
-                        f"upgraded existing belief to lock: {actual_id}"
-                    )
-                    feed_kind = "upgrade"
-                elif actual_id in ids_before:
-                    messages_out.append(
-                        f"locked: {actual_id} (corroborated existing)"
-                    )
-                    feed_kind = "corroborated"
-                else:
-                    messages_out.append(f"locked: {actual_id}")
-                    feed_kind = "new"
-
-                if user_scope:
-                    # #1681: said here so a user knows where the lock went and why
-                    # a repository might inject its own wording instead.
-                    messages_out.append(f"  scope: user ({user_db_path()})")
-
-                # #1016-B layered locks, #1314 window, #2043 trigger, #1959 project:
-                # all written inside the same immediate transaction as the lock
-                # itself so no reader can observe a lock without its metadata.
-                desired_tier = getattr(args, "lock_tier", None)
-                meta_belief = store.get_belief(actual_id, include_retired=True)
-                effective_lock_project = (
-                    getattr(meta_belief, "lock_project", None)
-                    if meta_belief is not None
-                    else None
+                outcome_msgs, feed_kind = _lock_outcome_messages(
+                    actual_id, lock_bid, pre_existing_at_lock_id,
+                    ids_before, req.user_scope,
                 )
-                if meta_belief is not None:
-                    meta_dirty = False
-                    if desired_tier is not None and meta_belief.lock_tier != desired_tier:
-                        meta_belief.lock_tier = desired_tier
-                        meta_dirty = True
-                        messages_out.append(f"  tier: {desired_tier}")
-                    if window_given:
-                        if meta_belief.lock_expires_at != expires_at:
-                            meta_belief.lock_expires_at = expires_at
-                            meta_dirty = True
-                        messages_out.append(
-                            "  window: permanent (no expiry)"
-                            if expires_at is None
-                            else f"  window: expires {expires_at}"
-                        )
-                    elif meta_belief.lock_expires_at is not None:
-                        meta_belief.lock_expires_at = None
-                        meta_dirty = True
-                        messages_out.append(
-                            "  window: expiry cleared — this lock is now permanent "
-                            "(re-lock with --for to time-box it again)"
-                        )
-                    if parsed_trigger_json is not None or clear_trigger:
-                        new_trigger = None if clear_trigger else parsed_trigger_json
-                        if meta_belief.lock_trigger != new_trigger:
-                            meta_belief.lock_trigger = new_trigger
-                            meta_dirty = True
-                        if new_trigger is None:
-                            messages_out.append("  trigger: cleared (always active)")
-                        else:
-                            messages_out.append(
-                                f"  trigger: {format_trigger(new_trigger)}"
-                            )
-                    if parsed_project_json is not None or clear_project:
-                        new_project = None if clear_project else parsed_project_json
-                        if meta_belief.lock_project != new_project:
-                            meta_belief.lock_project = new_project
-                            meta_dirty = True
-                        effective_lock_project = new_project
-                        if new_project is None:
-                            messages_out.append("  project: cleared (global)")
-                        else:
-                            messages_out.append(
-                                f"  project: {format_project_filter(new_project)}"
-                            )
-                    elif user_scope and effective_lock_project:
-                        messages_out.append(
-                            f"  project: {format_project_filter(effective_lock_project)}"
-                        )
-                    if meta_dirty:
-                        store.update_belief(meta_belief)
-                if user_scope:
-                    where_note = (
-                        "matching repositories" if effective_lock_project
-                        else "every repository"
-                    )
-                    messages_out.append(
-                        f"  note: user locks are injected in {where_note}; where "
-                        "a repository lock says nearly the same thing, the "
-                        "repository copy is injected instead (#1681)."
-                    )
+                messages_out.extend(outcome_msgs)
+
+                meta_msgs, effective_lock_project = _apply_lock_metadata_in_txn(
+                    store,
+                    actual_id,
+                    req,
+                    parsed_trigger_json,
+                    getattr(args, "lock_tier", None),
+                )
+                messages_out.extend(meta_msgs)
 
                 if approved_proposal is not None:
                     store.resolve_trigger_proposal(
@@ -3597,92 +3846,25 @@ def _cmd_lock(args: argparse.Namespace, out: object) -> int:
                         resolved_at=now,
                         belief_id=actual_id,
                     )
-                    messages_out.append(
-                        f"  approved proposal: {approved_proposal.id}"
-                    )
+                    messages_out.append(f"  approved proposal: {approved_proposal.id}")
         except _LockTxnAbort:
             return 1
 
         for msg in messages_out:
             print(msg, file=out)  # type: ignore[arg-type]
-        feed_db_dir: Path | None = None
-        if user_scope:
-            from aelfrice import feed_log
-
-            if not feed_log.feed_path().parent.is_dir():
-                feed_db_dir = user_db_path().parent
-        _feed_log_event(
-            "belief.locked",
-            actual_id,
+        _emit_post_lock_actions(
+            store,
             args,
-            db_dir=feed_db_dir,
-            kind=feed_kind,
-            **feed_scope,
+            _PostLockOutcome(
+                actual_id=actual_id,
+                statement_to_lock=statement_to_lock,
+                verified_content=verified.content,
+                user_scope=req.user_scope,
+                feed_kind=feed_kind,
+                effective_lock_project=effective_lock_project,
+            ),
+            out,
         )
-
-        # #1016-C lock-dedup hygiene: warn when this lock is a near-
-        # duplicate of an existing lock. Locks are injected unbounded and
-        # never trimmed (#379), so near-dups accumulate and inflate the
-        # injection budget (#1016). Warning only — the lock still writes
-        # (it is user-asserted ground truth); the user decides what to prune.
-        from aelfrice.dedup import find_near_duplicate_locks
-        near_dups = find_near_duplicate_locks(
-            store, statement_to_lock, exclude_id=actual_id
-        )
-        if near_dups:
-            shown = ", ".join(p.belief_a_id for p in near_dups[:3])
-            more = (
-                f" (+{len(near_dups) - 3} more)" if len(near_dups) > 3 else ""
-            )
-            # The check ran against the store this lock went to, so the
-            # duplicates it names are in that scope, and so is the fix.
-            fix = (
-                "`aelf unlock --user`" if user_scope
-                else "`aelf unlock`/`aelf delete`"
-            )
-            print(  # type: ignore[arg-type]
-                f"  warning: near-duplicate of {len(near_dups)} existing "
-                f"lock(s): {shown}{more} — consider {fix} "
-                f"the redundant one(s) to bound lock injection "
-                f"(#1016).",
-                file=out,
-            )
-        _warn_other_scope_copies(
-            actual_id,
-            verified.content,
-            user_scope=user_scope,
-            out=out,
-            lock_project=effective_lock_project,
-        )
-
-        # #435 doc-linker manual anchor. Idempotent on (belief_id,
-        # doc_uri); subsequent lock --doc with the same URI is a no-op
-        # write. The lock entry-point passes source_path=None to the
-        # worker (cli_remember has no canonical document), so the
-        # ingest-time hook does NOT fire — manual is the only path that
-        # writes anchors here.
-        doc_uri = getattr(args, "doc_uri", None)
-        if doc_uri:
-            link_belief_to_document(
-                store,
-                actual_id,
-                doc_uri,
-                anchor_type=ANCHOR_MANUAL,
-            )
-
-        # #1126: assign this locked belief to any --category NAME. The
-        # category must already exist (no implicit create — categories are
-        # definitional). A missing category is reported and skipped, not
-        # fatal: the lock itself already succeeded.
-        cat_names: list[str] = getattr(args, "category", None) or []
-        for cat_name in cat_names:
-            try:
-                store.assign_belief_to_category(actual_id, cat_name)
-                print(f"  category: {cat_name}", file=out)  # type: ignore[arg-type]
-            except ValueError as exc:
-                msg = f"  category: skipped {cat_name!r} ({exc})"
-                print(msg, file=out)  # type: ignore[arg-type]
-
     finally:
         store.close()
     return 0
@@ -3871,6 +4053,139 @@ def _trigger_from_args(args: argparse.Namespace) -> "Any":
     )
 
 
+def _category_init(store: MemoryStore, _args: argparse.Namespace, w: Any) -> int:
+    from aelfrice import category as catmod
+
+    for seed in catmod.SEED_CATEGORIES:
+        if store.get_category(seed.name) is not None:
+            print(f"category: {seed.name} (exists, skipped)", file=w)
+            continue
+        store.upsert_category(
+            name=seed.name,
+            always_on=seed.always_on,
+            trigger_json=seed.trigger.to_json(),
+            default_lock=seed.default_lock,
+        )
+        flag = "always-on" if seed.always_on else "keyword"
+        print(f"category: {seed.name} ({flag})", file=w)
+    print(
+        "seeded starter categories (existing ones left untouched). "
+        "Enable injection with AELFRICE_BELIEF_CATEGORIES=1 or "
+        "[belief_categories] enabled=true in .aelfrice.toml.",
+        file=w,
+    )
+    return 0
+
+
+def _category_list(store: MemoryStore, _args: argparse.Namespace, w: Any) -> int:
+    cats = store.list_categories()
+    if not cats:
+        print(
+            "(no categories — run `aelf category init` to seed the "
+            "starter set)",
+            file=w,
+        )
+        return 0
+    for cat in cats:
+        if cat.always_on:
+            trig_desc = "always-on"
+        else:
+            kw = ", ".join(cat.trigger.keywords) or "(no keywords)"
+            trig_desc = f"keywords: {kw}"
+        n = len(store.get_beliefs_for_category(cat.name))
+        print(
+            f"{cat.name}\t[{trig_desc}]\tlock={cat.default_lock}\t"
+            f"members={n}",
+            file=w,
+        )
+    return 0
+
+
+def _category_show(store: MemoryStore, args: argparse.Namespace, w: Any) -> int:
+    cat = store.get_category(cast("str", args.name))
+    if cat is None:
+        print(f"aelf category: no such category: {args.name}", file=w)
+        return 1
+    print(f"name: {cat.name}", file=w)
+    print(f"always_on: {cat.always_on}", file=w)
+    print(f"default_lock: {cat.default_lock}", file=w)
+    print(f"keywords: {', '.join(cat.trigger.keywords) or '(none)'}", file=w)
+    print(
+        f"tool_globs: {', '.join(cat.trigger.tool_globs) or '(none)'}",
+        file=w,
+    )
+    print(
+        f"file_globs: {', '.join(cat.trigger.file_globs) or '(none)'}",
+        file=w,
+    )
+    members = store.get_beliefs_for_category(cat.name)
+    print(f"members: {len(members)}", file=w)
+    for belief in members:
+        snippet = belief.content[:70].replace("\n", " ")
+        print(f"  {belief.id}  {snippet}", file=w)
+    return 0
+
+
+def _category_set_trigger(
+    store: MemoryStore, args: argparse.Namespace, w: Any,
+) -> int:
+    name = cast("str", args.name)
+    # Base the outcome on the UPDATE's row count, not a separate
+    # pre-check — that avoids a TOCTOU where the category is
+    # deleted between the existence check and the write.
+    if store.set_category_trigger(name, _trigger_from_args(args).to_json()):
+        print(f"category: {name} trigger updated", file=w)
+        return 0
+    print(f"aelf category: no such category: {name}", file=w)
+    return 1
+
+
+def _category_assign(store: MemoryStore, args: argparse.Namespace, w: Any) -> int:
+    bid = cast("str", args.belief_id)
+    name = cast("str", args.name)
+    try:
+        store.assign_belief_to_category(bid, name)
+    except ValueError as exc:
+        print(f"aelf category: {exc}", file=w)
+        return 1
+    print(f"assigned {bid} -> {name}", file=w)
+    return 0
+
+
+def _category_unassign(
+    store: MemoryStore, args: argparse.Namespace, w: Any,
+) -> int:
+    bid = cast("str", args.belief_id)
+    name = cast("str", args.name)
+    if store.unassign_belief_from_category(bid, name):
+        print(f"unassigned {bid} -> {name}", file=w)
+        return 0
+    print(f"aelf category: not a member: {bid} -> {name}", file=w)
+    return 1
+
+
+def _category_delete(store: MemoryStore, args: argparse.Namespace, w: Any) -> int:
+    name = cast("str", args.name)
+    if store.delete_category(name):
+        print(f"deleted category: {name}", file=w)
+        return 0
+    print(f"aelf category: no such category: {name}", file=w)
+    return 1
+
+
+_CATEGORY_HANDLERS: Final[
+    Mapping[str, Callable[[MemoryStore, argparse.Namespace, Any], int]]
+] = {
+    "init": _category_init,
+    "list": _category_list,
+    "show": _category_show,
+    "set-trigger": _category_set_trigger,
+    "assign": _category_assign,
+    "unassign": _category_unassign,
+    "delete": _category_delete,
+}
+
+
 def _cmd_category(args: argparse.Namespace, out: object) -> int:
     """`aelf category <action>` — manage keyword-triggered belief
     categories (#1126). Dispatches on `args.action`.
@@ -3892,30 +4207,6 @@ def _cmd_category(args: argparse.Namespace, out: object) -> int:
         else _open_store()
     )
     try:
-        if action == "init":
-            # Skip categories that already exist so a re-run (e.g. after an
-            # upgrade adds a seed) never clobbers a user's customized
-            # trigger/lock. init is additive, not a reset.
-            for seed in catmod.SEED_CATEGORIES:
-                if store.get_category(seed.name) is not None:
-                    print(f"category: {seed.name} (exists, skipped)", file=w)
-                    continue
-                store.upsert_category(
-                    name=seed.name,
-                    always_on=seed.always_on,
-                    trigger_json=seed.trigger.to_json(),
-                    default_lock=seed.default_lock,
-                )
-                flag = "always-on" if seed.always_on else "keyword"
-                print(f"category: {seed.name} ({flag})", file=w)
-            print(
-                "seeded starter categories (existing ones left untouched). "
-                "Enable injection with AELFRICE_BELIEF_CATEGORIES=1 or "
-                "[belief_categories] enabled=true in .aelfrice.toml.",
-                file=w,
-            )
-            return 0
-
         if action == "add":
             try:
                 name = catmod.normalize_name(cast("str", args.name))
@@ -3935,96 +4226,110 @@ def _cmd_category(args: argparse.Namespace, out: object) -> int:
             print(f"category: {cat.name}", file=w)
             return 0
 
-        if action == "list":
-            cats = store.list_categories()
-            if not cats:
-                print(
-                    "(no categories — run `aelf category init` to seed the "
-                    "starter set)",
-                    file=w,
-                )
-                return 0
-            for cat in cats:
-                if cat.always_on:
-                    trig_desc = "always-on"
-                else:
-                    kw = ", ".join(cat.trigger.keywords) or "(no keywords)"
-                    trig_desc = f"keywords: {kw}"
-                n = len(store.get_beliefs_for_category(cat.name))
-                print(
-                    f"{cat.name}\t[{trig_desc}]\tlock={cat.default_lock}\t"
-                    f"members={n}",
-                    file=w,
-                )
-            return 0
-
-        if action == "show":
-            cat = store.get_category(cast("str", args.name))
-            if cat is None:
-                print(f"aelf category: no such category: {args.name}", file=w)
-                return 1
-            print(f"name: {cat.name}", file=w)
-            print(f"always_on: {cat.always_on}", file=w)
-            print(f"default_lock: {cat.default_lock}", file=w)
-            print(f"keywords: {', '.join(cat.trigger.keywords) or '(none)'}", file=w)
-            print(
-                f"tool_globs: {', '.join(cat.trigger.tool_globs) or '(none)'}",
-                file=w,
-            )
-            print(
-                f"file_globs: {', '.join(cat.trigger.file_globs) or '(none)'}",
-                file=w,
-            )
-            members = store.get_beliefs_for_category(cat.name)
-            print(f"members: {len(members)}", file=w)
-            for belief in members:
-                snippet = belief.content[:70].replace("\n", " ")
-                print(f"  {belief.id}  {snippet}", file=w)
-            return 0
-
-        if action == "set-trigger":
-            name = cast("str", args.name)
-            # Base the outcome on the UPDATE's row count, not a separate
-            # pre-check — that avoids a TOCTOU where the category is
-            # deleted between the existence check and the write.
-            if store.set_category_trigger(name, _trigger_from_args(args).to_json()):
-                print(f"category: {name} trigger updated", file=w)
-                return 0
-            print(f"aelf category: no such category: {name}", file=w)
-            return 1
-
-        if action == "assign":
-            bid = cast("str", args.belief_id)
-            name = cast("str", args.name)
-            try:
-                store.assign_belief_to_category(bid, name)
-            except ValueError as exc:
-                print(f"aelf category: {exc}", file=w)
-                return 1
-            print(f"assigned {bid} -> {name}", file=w)
-            return 0
-
-        if action == "unassign":
-            bid = cast("str", args.belief_id)
-            name = cast("str", args.name)
-            if store.unassign_belief_from_category(bid, name):
-                print(f"unassigned {bid} -> {name}", file=w)
-                return 0
-            print(f"aelf category: not a member: {bid} -> {name}", file=w)
-            return 1
-
-        if action == "delete":
-            name = cast("str", args.name)
-            if store.delete_category(name):
-                print(f"deleted category: {name}", file=w)
-                return 0
-            print(f"aelf category: no such category: {name}", file=w)
-            return 1
+        handler = _CATEGORY_HANDLERS.get(action)
+        if handler is not None:
+            return handler(store, args, w)
 
         print(f"aelf category: unknown action {action!r}", file=w)
         return 2
     finally:
         store.close()
+
+
+def _accept_core_gate_in_store(
+    store: MemoryStore,
+    batch_id: str,
+    reply: str,
+    classifier_version: str,
+    prefix: str,
+) -> tuple[Any, dict[int, str], dict[str, tuple[int, int]], set[str]] | None:
+    """Validate batch state, parse reply labels, accept batch, and collect run counts."""
+    from aelfrice import core_gate
+    from aelfrice.store import CoreGateAcceptRefused
+
+    batch = store.get_core_gate_batch(batch_id)
+    if batch is None:
+        print(f"{prefix}: no core-gate batch {batch_id}.", file=sys.stderr)
+        return None
+    if batch.accepted_at is not None:
+        print(
+            f"{prefix}: batch {batch_id} was already accepted at "
+            f"{batch.accepted_at}.",
+            file=sys.stderr,
+        )
+        return None
+    if batch.classifier_version != classifier_version:
+        print(
+            f"{prefix}: batch {batch_id} was emitted under "
+            f"{batch.classifier_version}, not the current "
+            f"{classifier_version}; emit a new batch.",
+            file=sys.stderr,
+        )
+        return None
+    try:
+        labels = core_gate.parse_labels(
+            reply, {item.index for item in batch.items},
+        )
+    except ValueError as exc:
+        print(f"{prefix}: reply refused, nothing written: {exc}", file=sys.stderr)
+        return None
+    try:
+        store.accept_core_gate_batch(
+            batch_id,
+            labels,
+            classifier_version=classifier_version,
+            accepted_at=datetime.now(timezone.utc).isoformat(),
+        )
+    except CoreGateAcceptRefused as exc:
+        print(f"{prefix}: {exc}.", file=sys.stderr)
+        return None
+    run_counts = store.core_gate_run_label_counts(batch_id)
+    subset_reruns = store.core_gate_subset_reruns(batch_id)
+    return batch, labels, run_counts, subset_reruns
+
+
+def _report_core_gate_self_check(
+    batch_id: str,
+    batch_origin: str,
+    run_counts: dict[str, tuple[int, int]],
+    subset_reruns: set[str],
+) -> None:
+    """Emit the doctor-run C-share outlier self-check notices on stderr."""
+    from aelfrice import core_gate
+
+    if batch_origin != CORE_GATE_ORIGIN_DOCTOR:
+        return
+    if batch_id in subset_reruns:
+        print(
+            f"core-gate: self-check skipped: batch {batch_id} re-ran part of "
+            "a batch, and a partial re-run is neither checked nor compared.",
+            file=sys.stderr,
+        )
+        return
+    shares = {
+        bid: c / n for bid, (c, n) in run_counts.items()
+        if n > 0 and bid not in subset_reruns
+    }
+    if len(shares) < core_gate.SELF_CHECK_MIN_BATCHES:
+        print(
+            f"core-gate: self-check skipped: the emit run of batch "
+            f"{batch_id} has {len(shares)} accepted "
+            f"{'batch' if len(shares) == 1 else 'batches'}, and the check "
+            f"needs at least {core_gate.SELF_CHECK_MIN_BATCHES}. With fewer, "
+            "one failed batch can flag the healthy ones too.",
+            file=sys.stderr,
+        )
+        return
+    for flagged, share, median in core_gate.c_share_outliers(shares):
+        print(
+            f"core-gate: self-check: batch {flagged} labeled {share:.2f} "
+            f"of its snippets C, against a median of {median:.2f} over "
+            f"the other {len(shares) - 1} accepted batches of its emit "
+            f"run. A gap over {core_gate.SELF_CHECK_MAX_C_SHARE_GAP} can "
+            f"mean the classifier run failed; to re-run it, run "
+            f"`aelf doctor core-gate --rerun {flagged}`.",
+            file=sys.stderr,
+        )
 
 
 def _cmd_core_gate(args: argparse.Namespace, out: object) -> int:
@@ -4044,7 +4349,6 @@ def _cmd_core_gate(args: argparse.Namespace, out: object) -> int:
     never changes the exit code.
     """
     from aelfrice import core_gate
-    from aelfrice.store import CoreGateAcceptRefused
 
     w = cast("Any", out)
     batch_id: str = cast("str", args.batch_id)
@@ -4065,51 +4369,12 @@ def _cmd_core_gate(args: argparse.Namespace, out: object) -> int:
         return 1
     store = _open_store()
     try:
-        batch = store.get_core_gate_batch(batch_id)
-        if batch is None:
-            print(f"{prefix}: no core-gate batch {batch_id}.", file=sys.stderr)
+        accepted = _accept_core_gate_in_store(
+            store, batch_id, reply, classifier_version, prefix,
+        )
+        if accepted is None:
             return 1
-        # Checked before the reply is parsed, so a stale or spent batch is
-        # reported as such rather than as whatever is wrong with the reply.
-        if batch.accepted_at is not None:
-            print(
-                f"{prefix}: batch {batch_id} was already accepted at "
-                f"{batch.accepted_at}.",
-                file=sys.stderr,
-            )
-            return 1
-        if batch.classifier_version != classifier_version:
-            print(
-                f"{prefix}: batch {batch_id} was emitted under "
-                f"{batch.classifier_version}, not the current "
-                f"{classifier_version}; emit a new batch.",
-                file=sys.stderr,
-            )
-            return 1
-        try:
-            labels = core_gate.parse_labels(
-                reply, {item.index for item in batch.items},
-            )
-        except ValueError as exc:
-            print(f"{prefix}: reply refused, nothing written: {exc}", file=sys.stderr)
-            return 1
-        try:
-            store.accept_core_gate_batch(
-                batch_id,
-                labels,
-                classifier_version=classifier_version,
-                accepted_at=datetime.now(timezone.utc).isoformat(),
-            )
-        except CoreGateAcceptRefused as exc:
-            print(f"{prefix}: {exc}.", file=sys.stderr)
-            return 1
-        # The spec's self-check, over the accepted batches of this batch's
-        # `aelf doctor` emit run. It reports and never refuses: the labels
-        # are already cached and the exit code stays 0.
-        run_counts = store.core_gate_run_label_counts(batch_id)
-        # Ruling on #1638, 2026-10-05: a subset re-run is neither checked
-        # nor a sibling: it isn't comparable with full-size siblings.
-        subset_reruns = store.core_gate_subset_reruns(batch_id)
+        batch, labels, run_counts, subset_reruns = accepted
     finally:
         store.close()
     counts = {name: 0 for name in ("A", "B", "C")}
@@ -4120,39 +4385,7 @@ def _cmd_core_gate(args: argparse.Namespace, out: object) -> int:
         f"(A {counts['A']}, B {counts['B']}, C {counts['C']})",
         file=w,
     )
-    if batch.origin != CORE_GATE_ORIGIN_DOCTOR:
-        return 0
-    if batch_id in subset_reruns:
-        print(
-            f"core-gate: self-check skipped: batch {batch_id} re-ran part of "
-            "a batch, and a partial re-run is neither checked nor compared.",
-            file=sys.stderr,
-        )
-        return 0
-    shares = {
-        bid: c / n for bid, (c, n) in run_counts.items()
-        if n > 0 and bid not in subset_reruns
-    }
-    if len(shares) < core_gate.SELF_CHECK_MIN_BATCHES:
-        print(
-            f"core-gate: self-check skipped: the emit run of batch "
-            f"{batch_id} has {len(shares)} accepted "
-            f"{'batch' if len(shares) == 1 else 'batches'}, and the check "
-            f"needs at least {core_gate.SELF_CHECK_MIN_BATCHES}. With fewer, "
-            "one failed batch can flag the healthy ones too.",
-            file=sys.stderr,
-        )
-        return 0
-    for flagged, share, median in core_gate.c_share_outliers(shares):
-        print(
-            f"core-gate: self-check: batch {flagged} labeled {share:.2f} "
-            f"of its snippets C, against a median of {median:.2f} over "
-            f"the other {len(shares) - 1} accepted batches of its emit "
-            f"run. A gap over {core_gate.SELF_CHECK_MAX_C_SHARE_GAP} can "
-            f"mean the classifier run failed; to re-run it, run "
-            f"`aelf doctor core-gate --rerun {flagged}`.",
-            file=sys.stderr,
-        )
+    _report_core_gate_self_check(batch_id, batch.origin, run_counts, subset_reruns)
     return 0
 
 
@@ -4525,6 +4758,95 @@ def _cmd_stale(args: argparse.Namespace, out: object) -> int:
     return 0
 
 
+def _filter_feed_rows_since(
+    rows: list[dict[str, object]], since: str, out: object,
+) -> list[dict[str, object]] | None:
+    """Filter feed rows to those at or after `now - parse_since(since)`."""
+    from datetime import datetime, timezone as _tz
+
+    from aelfrice.hook_tail import parse_since
+
+    try:
+        delta = parse_since(since)
+    except ValueError as e:
+        print(str(e), file=out)  # type: ignore[arg-type]
+        return None
+    cutoff = datetime.now(_tz.utc) - delta
+    kept: list[dict[str, object]] = []
+    for row in rows:
+        ts = str(row.get("ts", "")).rstrip()
+        if ts.endswith("Z"):
+            ts = ts[:-1] + "+00:00"
+        try:
+            dt = datetime.fromisoformat(ts)
+        except ValueError:
+            continue
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=_tz.utc)
+        if dt >= cutoff:
+            kept.append(row)
+    return kept
+
+
+def _format_feed_row_line(
+    row: dict[str, object], *, indent: str = "",
+) -> str:
+    """Format one feed row into a human-readable line."""
+    ts = str(row.get("ts", ""))[:19]  # YYYY-MM-DDTHH:MM:SS
+    event = str(row.get("event", "?"))
+    bid = row.get("id") or row.get("belief_id") or ""
+    snippet = (str(row.get("snippet") or ""))[:60].replace("\n", " ")
+    extras = [
+        f"{k}={v}"
+        for k, v in row.items()
+        if k not in {"ts", "event", "id", "belief_id", "snippet"}
+    ]
+    extra = (" " + " ".join(extras)) if extras else ""
+    return f"{indent}{ts}  {event:24}  {str(bid)[:12]:12}  {snippet}{extra}"
+
+
+def _emit_grouped_feed(
+    rows: list[dict[str, object]],
+    group_by: str,
+    as_json: bool,
+    out: object,
+) -> int:
+    """Group feed rows by agent or session and print JSON or text output."""
+    field_key = "agent_type" if group_by == "agent" else "session_id"
+    empty_label = "(no agent)" if group_by == "agent" else "(no session)"
+    buckets: dict[str, list[dict[str, object]]] = {}
+    for row in rows:
+        raw_key = str(row.get(field_key) or "")
+        buckets.setdefault(raw_key, []).append(row)
+    ordered_keys = sorted(buckets, key=lambda k: (k == "", k))
+    if as_json:
+        import json as _json
+        payload = {
+            "group_by": group_by,
+            "groups": [
+                {
+                    "key": raw_key,
+                    "label": raw_key or empty_label,
+                    "count": len(buckets[raw_key]),
+                    "rows": buckets[raw_key],
+                }
+                for raw_key in ordered_keys
+            ],
+        }
+        print(_json.dumps(payload, ensure_ascii=False), file=out)  # type: ignore[arg-type]
+        return 0
+    if not rows:
+        print("no feed entries", file=out)  # type: ignore[arg-type]
+        return 0
+    for raw_key in ordered_keys:
+        label = raw_key or empty_label
+        group_rows = buckets[raw_key]
+        print(f"[{label}] ({len(group_rows)})", file=out)  # type: ignore[arg-type]
+        for row in group_rows:
+            print(_format_feed_row_line(row, indent="  "), file=out)  # type: ignore[arg-type]
+    return 0
+
+
 def _cmd_feed(args: argparse.Namespace, out: object) -> int:
     """Read the belief-write event log (#931).
 
@@ -4532,36 +4854,16 @@ def _cmd_feed(args: argparse.Namespace, out: object) -> int:
     `--since 1d` for relative-duration filtering, `--limit N` for the
     last N rows, `--json` for passthrough.
     """
-    from datetime import datetime, timezone as _tz
-
     from aelfrice import feed_log
-    from aelfrice.hook_tail import parse_since
 
     p = feed_log.feed_path()
     rows = feed_log.read_rows(p)
 
     if args.since:
-        try:
-            delta = parse_since(args.since)
-        except ValueError as e:
-            print(str(e), file=out)  # type: ignore[arg-type]
+        filtered = _filter_feed_rows_since(rows, args.since, out)
+        if filtered is None:
             return 2
-        cutoff = datetime.now(_tz.utc) - delta
-        kept: list[dict[str, object]] = []
-        for row in rows:
-            ts = str(row.get("ts", ""))
-            normalised = ts.rstrip()
-            if normalised.endswith("Z"):
-                normalised = normalised[:-1] + "+00:00"
-            try:
-                dt = datetime.fromisoformat(normalised)
-            except ValueError:
-                continue
-            if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=_tz.utc)
-            if dt >= cutoff:
-                kept.append(row)
-        rows = kept
+        rows = filtered
 
     agent_filter = getattr(args, "agent_type", None)
     if agent_filter:
@@ -4575,51 +4877,7 @@ def _cmd_feed(args: argparse.Namespace, out: object) -> int:
 
     group_by = getattr(args, "by", None)
     if group_by in ("agent", "session"):
-        field_key = "agent_type" if group_by == "agent" else "session_id"
-        empty_label = "(no agent)" if group_by == "agent" else "(no session)"
-        buckets: dict[str, list[dict[str, object]]] = {}
-        for row in rows:
-            raw_key = str(row.get(field_key) or "")
-            buckets.setdefault(raw_key, []).append(row)
-        if args.json:
-            import json as _json
-            payload = {
-                "group_by": group_by,
-                "groups": [
-                    {
-                        "key": raw_key,
-                        "label": raw_key or empty_label,
-                        "count": len(buckets[raw_key]),
-                        "rows": buckets[raw_key],
-                    }
-                    for raw_key in sorted(buckets, key=lambda k: (k == "", k))
-                ],
-            }
-            print(_json.dumps(payload, ensure_ascii=False), file=out)  # type: ignore[arg-type]
-            return 0
-        if not rows:
-            print("no feed entries", file=out)  # type: ignore[arg-type]
-            return 0
-        for raw_key in sorted(buckets, key=lambda k: (k == "", k)):
-            label = raw_key or empty_label
-            group_rows = buckets[raw_key]
-            print(f"[{label}] ({len(group_rows)})", file=out)  # type: ignore[arg-type]
-            for row in group_rows:
-                ts = str(row.get("ts", ""))[:19]
-                event = str(row.get("event", "?"))
-                bid = row.get("id") or row.get("belief_id") or ""
-                snippet = (str(row.get("snippet") or ""))[:60].replace("\n", " ")
-                extras: list[str] = []
-                for k, v in row.items():
-                    if k in {"ts", "event", "id", "belief_id", "snippet"}:
-                        continue
-                    extras.append(f"{k}={v}")
-                extra = (" " + " ".join(extras)) if extras else ""
-                print(  # type: ignore[arg-type]
-                    f"  {ts}  {event:24}  {str(bid)[:12]:12}  {snippet}{extra}",
-                    file=out,
-                )
-        return 0
+        return _emit_grouped_feed(rows, group_by, bool(args.json), out)
 
     if args.json:
         import json as _json
@@ -4631,20 +4889,7 @@ def _cmd_feed(args: argparse.Namespace, out: object) -> int:
         print("no feed entries", file=out)  # type: ignore[arg-type]
         return 0
     for row in rows:
-        ts = str(row.get("ts", ""))[:19]  # YYYY-MM-DDTHH:MM:SS
-        event = str(row.get("event", "?"))
-        bid = row.get("id") or row.get("belief_id") or ""
-        snippet = (str(row.get("snippet") or ""))[:60].replace("\n", " ")
-        extras: list[str] = []
-        for k, v in row.items():
-            if k in {"ts", "event", "id", "belief_id", "snippet"}:
-                continue
-            extras.append(f"{k}={v}")
-        extra = (" " + " ".join(extras)) if extras else ""
-        print(  # type: ignore[arg-type]
-            f"{ts}  {event:24}  {str(bid)[:12]:12}  {snippet}{extra}",
-            file=out,
-        )
+        print(_format_feed_row_line(row), file=out)  # type: ignore[arg-type]
     return 0
 
 
@@ -6829,23 +7074,10 @@ def _claude_settings_would_change(
     return txn.dirty
 
 
-def _settings_programs_by_basename(path: Path) -> dict[str, str]:
-    """Map each `aelf-*` hook basename in `path` to the command program
-    string currently stored there (#1957)."""
-    from aelfrice import launcher
-    from aelfrice.setup import read_settings
-
-    if not path.is_file():
-        return {}
-    try:
-        data = read_settings(path)
-    except (OSError, ValueError):
-        return {}
-    hooks = data.get("hooks")
-    if not isinstance(hooks, dict):
-        return {}
-    programs: dict[str, str] = {}
-    for entries in cast(dict[str, object], hooks).values():
+def _iter_settings_command_strings(hooks: dict[object, object]) -> list[str]:
+    """Extract non-empty command strings from Claude settings.json `hooks`."""
+    commands: list[str] = []
+    for entries in hooks.values():
         if not isinstance(entries, list):
             continue
         for entry in cast(list[object], entries):
@@ -6861,29 +7093,53 @@ def _settings_programs_by_basename(path: Path) -> dict[str, str]:
                 if hook_dict.get("type") != "command":
                     continue
                 cmd = hook_dict.get("command")
-                if not isinstance(cmd, str):
-                    continue
-                stripped = cmd.strip()
-                if not stripped:
-                    continue
-                keys = launcher.command_program_keys(stripped)
-                if not keys:
-                    continue
-                base = keys[-1]
-                if base in programs:
-                    continue
-                try:
-                    tokens = launcher.command_tokens(stripped)
-                except ValueError:
-                    continue
-                if not tokens:
-                    continue
-                if launcher.is_unquoted_spaced_command(stripped):
-                    resolved = launcher.existing_program_path(stripped)
-                    prog = str(resolved) if resolved is not None else tokens[0]
-                else:
-                    prog = launcher.quote_command_path(tokens[0])
-                programs[base] = prog
+                if isinstance(cmd, str) and cmd.strip():
+                    commands.append(cmd.strip())
+    return commands
+
+
+def _hook_basename_and_program(stripped: str) -> tuple[str, str] | None:
+    """Resolve `(basename, formatted_program)` for an `aelf-*` hook command."""
+    from aelfrice import launcher
+
+    keys = launcher.command_program_keys(stripped)
+    if not keys:
+        return None
+    try:
+        tokens = launcher.command_tokens(stripped)
+    except ValueError:
+        return None
+    if not tokens:
+        return None
+    if launcher.is_unquoted_spaced_command(stripped):
+        resolved = launcher.existing_program_path(stripped)
+        prog = str(resolved) if resolved is not None else tokens[0]
+    else:
+        prog = launcher.quote_command_path(tokens[0])
+    return keys[-1], prog
+
+
+def _settings_programs_by_basename(path: Path) -> dict[str, str]:
+    """Map each `aelf-*` hook basename in `path` to the command program
+    string currently stored there (#1957)."""
+    from aelfrice.setup import read_settings
+
+    if not path.is_file():
+        return {}
+    try:
+        data = read_settings(path)
+    except (OSError, ValueError):
+        return {}
+    hooks = data.get("hooks")
+    if not isinstance(hooks, dict):
+        return {}
+    programs: dict[str, str] = {}
+    for stripped in _iter_settings_command_strings(cast(dict[object, object], hooks)):
+        parsed = _hook_basename_and_program(stripped)
+        if parsed is None:
+            continue
+        base, prog = parsed
+        programs.setdefault(base, prog)
     return programs
 
 
@@ -7241,20 +7497,8 @@ def _setup_timeouts(args: argparse.Namespace) -> Callable[[str], int | None]:
     return timeout_for
 
 
-def _reconcile_claude_settings(
-    args: argparse.Namespace,
-    path: Path,
-    scope: SettingsScope,
-    command: str,
-    timeout_for: Callable[[str], int | None],
-    out: object,
-    commit_ingest_step: Callable[[], object],
-) -> None:
-    """Every settings edit `aelf setup` for the claude host makes, in the
-    open settings transaction for `path`, with a line on `out` for each.
-    `commit_ingest_step` runs where commit ingest is set up."""
-    status_message = getattr(args, "status_message", None)
-    prune = prune_broken_aelf_hooks(path)
+def _print_claude_prune_summary(prune: Any, out: object) -> None:
+    """Print removed stale and collapsed duplicate hook summaries."""
     if prune.total_removed:
         events = ", ".join(
             f"{event}={count}"
@@ -7281,24 +7525,17 @@ def _reconcile_claude_settings(
             f"({dupe_events}) from {prune.settings_path}",
             file=out,  # type: ignore[arg-type]
         )
-    result = install_user_prompt_submit_hook(
-        path,
-        command=command,
-        timeout=timeout_for("user_prompt_submit"),
-        status_message=status_message,
-    )
-    if result.already_present:
-        print(
-            f"hook already installed in {result.path} "
-            f"(command={command!r})",
-            file=out,  # type: ignore[arg-type]
-        )
-    else:
-        print(
-            f"installed UserPromptSubmit hook in {result.path} "
-            f"(command={command!r})",
-            file=out,  # type: ignore[arg-type]
-        )
+
+
+def _reconcile_claude_core_hooks(
+    args: argparse.Namespace,
+    path: Path,
+    scope: SettingsScope,
+    timeout_for: Callable[[str], int | None],
+    out: object,
+) -> None:
+    """Install transcript-ingest, SessionStart, Stop, statusline, and PreCompact hooks."""
+    status_message = getattr(args, "status_message", None)
     if getattr(args, "transcript_ingest", True):
         ti_command = resolve_transcript_logger_command(scope)
         ti_result = install_transcript_ingest_hooks(
@@ -7323,42 +7560,21 @@ def _reconcile_claude_settings(
             path, command=ss_command, timeout=timeout_for("session_start"),
             status_message=status_message,
         )
-        if ss_result.already_present:
-            print(
-                f"SessionStart hook already installed in {ss_result.path} "
-                f"(command={ss_command!r})",
-                file=out,  # type: ignore[arg-type]
-            )
-        else:
-            print(
-                f"installed SessionStart hook in {ss_result.path} "
-                f"(command={ss_command!r})",
-                file=out,  # type: ignore[arg-type]
-            )
+        verb = "SessionStart hook already installed in" if ss_result.already_present else "installed SessionStart hook in"
+        print(f"{verb} {ss_result.path} (command={ss_command!r})", file=out)  # type: ignore[arg-type]
     if getattr(args, "stop_hook", True):
         st_command = resolve_stop_hook_command(scope)
         st_result = install_stop_hook(
             path, command=st_command, timeout=timeout_for("stop"),
             status_message=status_message,
         )
-        if st_result.already_present:
-            print(
-                f"Stop hook already installed in {st_result.path} "
-                f"(command={st_command!r})",
-                file=out,  # type: ignore[arg-type]
-            )
-        else:
-            print(
-                f"installed Stop hook in {st_result.path} "
-                f"(command={st_command!r})",
-                file=out,  # type: ignore[arg-type]
-            )
+        verb = "Stop hook already installed in" if st_result.already_present else "installed Stop hook in"
+        print(f"{verb} {st_result.path} (command={st_command!r})", file=out)  # type: ignore[arg-type]
     if not bool(getattr(args, "no_statusline", False)):
         sl = install_statusline(path)
         if sl.mode == "installed":
             print(
-                f"installed statusline in {sl.path} "
-                f"(command='aelf statusline')",
+                f"installed statusline in {sl.path} (command='aelf statusline')",
                 file=out,  # type: ignore[arg-type]
             )
         elif sl.mode == "composed":
@@ -7366,8 +7582,6 @@ def _reconcile_claude_settings(
                 f"composed statusline into existing command in {sl.path}",
                 file=out,  # type: ignore[arg-type]
             )
-        elif sl.mode == "already":
-            pass  # silent: already wired
         elif sl.mode == "skipped":
             print(
                 f"statusline NOT installed in {sl.path}: existing "
@@ -7379,154 +7593,237 @@ def _reconcile_claude_settings(
             )
     if getattr(args, "rebuilder", False):
         pc_command = resolve_pre_compact_hook_command(scope)
-        # No manifest budget for this one: `--rebuilder` is opt-in, and
-        # the bundled manifest ships default-on hooks plus commit_ingest,
-        # which is default-off since #1698. It therefore keeps
-        # the pre-#1161 behaviour — a bare `--timeout` or no timeout key at
-        # all. Adding a row here would silently widen the auto-install
-        # surface to a hook the operator opted into explicitly.
         pc_result = install_pre_compact_hook(
             path,
             command=pc_command,
             timeout=getattr(args, "timeout", None),
             status_message=status_message,
         )
-        if pc_result.already_present:
+        verb = "PreCompact hook already installed in" if pc_result.already_present else "installed PreCompact hook in"
+        print(f"{verb} {pc_result.path} (command={pc_command!r})", file=out)  # type: ignore[arg-type]
+
+
+def _reconcile_claude_guard_and_capture_hooks(
+    args: argparse.Namespace,
+    path: Path,
+    scope: SettingsScope,
+    timeout_for: Callable[[str], int | None],
+    out: object,
+) -> None:
+    """Install PreToolUse, PostToolUse, and SubagentStop hooks enabled on `args`."""
+    specs: tuple[
+        tuple[str, str, Callable[[SettingsScope], str], Callable[..., Any], str, str, str],
+        ...,
+    ] = (
+        (
+            "search_tool",
+            "search_tool",
+            lambda s: resolve_search_tool_command(s),
+            lambda p, **kw: install_search_tool_hook(p, **kw),
+            "search-tool hook",
+            "search-tool PreToolUse hook",
+            "",
+        ),
+        (
+            "search_tool_bash",
+            "search_tool_bash",
+            lambda s: resolve_search_tool_bash_command(s),
+            lambda p, **kw: install_search_tool_bash_hook(p, **kw),
+            "search-tool-bash hook",
+            "search-tool-bash PreToolUse:Bash hook",
+            "",
+        ),
+        (
+            "lock_guard_edit",
+            "lock_guard_edit",
+            lambda s: resolve_lock_guard_edit_command(s),
+            lambda p, **kw: install_lock_guard_edit_hook(p, **kw),
+            "lock-guard-edit hook",
+            "lock-guard-edit PreToolUse:Write|Edit|MultiEdit|NotebookEdit hook",
+            "",
+        ),
+        (
+            "pre_issue_guard",
+            "pre_issue_guard",
+            lambda s: resolve_pre_issue_guard_command(s),
+            lambda p, **kw: install_pre_issue_guard_hook(p, **kw),
+            "pre-issue-guard hook",
+            "pre-issue-guard PreToolUse:Bash hook",
+            "",
+        ),
+        (
+            "claude_memory_mirror",
+            "claude_memory_mirror",
+            lambda s: resolve_claude_memory_mirror_command(s),
+            lambda p, **kw: install_claude_memory_mirror_hook(p, **kw),
+            "claude-memory-mirror hook",
+            "claude-memory-mirror PostToolUse hook",
+            "; inert until AELFRICE_MIRROR_CLAUDE_MEMORY or [memory] mirror_claude_memory is set",
+        ),
+        (
+            "agent_context",
+            "agent_context",
+            lambda s: resolve_agent_context_command(s),
+            lambda p, **kw: install_agent_context_hook(p, **kw),
+            "agent-context hook",
+            "agent-context PreToolUse:Agent hook",
+            "",
+        ),
+        (
+            "subagent_stop",
+            "subagent_stop",
+            lambda s: resolve_subagent_stop_hook_command(s),
+            lambda p, **kw: install_subagent_stop_hook(p, **kw),
+            "subagent-stop hook",
+            "subagent-stop SubagentStop hook",
+            "",
+        ),
+    )
+    for attr, tkey, resolve_fn, install_fn, already_lbl, install_lbl, suffix in specs:
+        if not getattr(args, attr, True):
+            continue
+        cmd = resolve_fn(scope)
+        res = install_fn(path, command=cmd, timeout=timeout_for(tkey))
+        if res.already_present:
             print(
-                f"PreCompact hook already installed in {pc_result.path} "
-                f"(command={pc_command!r})",
+                f"{already_lbl} already installed in {res.path} (command={cmd!r})",
                 file=out,  # type: ignore[arg-type]
             )
         else:
             print(
-                f"installed PreCompact hook in {pc_result.path} "
-                f"(command={pc_command!r})",
+                f"installed {install_lbl} in {res.path} (command={cmd!r}){suffix}",
                 file=out,  # type: ignore[arg-type]
             )
+
+
+def _reconcile_claude_settings(
+    args: argparse.Namespace,
+    path: Path,
+    scope: SettingsScope,
+    command: str,
+    timeout_for: Callable[[str], int | None],
+    out: object,
+    commit_ingest_step: Callable[[], object],
+) -> None:
+    """Every settings edit `aelf setup` for the claude host makes, in the
+    open settings transaction for `path`, with a line on `out` for each.
+    `commit_ingest_step` runs where commit ingest is set up."""
+    status_message = getattr(args, "status_message", None)
+    prune = prune_broken_aelf_hooks(path)
+    _print_claude_prune_summary(prune, out)
+    result = install_user_prompt_submit_hook(
+        path,
+        command=command,
+        timeout=timeout_for("user_prompt_submit"),
+        status_message=status_message,
+    )
+    if result.already_present:
+        print(
+            f"hook already installed in {result.path} "
+            f"(command={command!r})",
+            file=out,  # type: ignore[arg-type]
+        )
+    else:
+        print(
+            f"installed UserPromptSubmit hook in {result.path} "
+            f"(command={command!r})",
+            file=out,  # type: ignore[arg-type]
+        )
+    _reconcile_claude_core_hooks(args, path, scope, timeout_for, out)
     if getattr(args, "commit_ingest", True):
         commit_ingest_step()
-    if getattr(args, "search_tool", True):
-        st_command = resolve_search_tool_command(scope)
-        st_result = install_search_tool_hook(
-            path, command=st_command, timeout=timeout_for("search_tool"),
+    _reconcile_claude_guard_and_capture_hooks(args, path, scope, timeout_for, out)
+
+
+def _format_uv_migration_notice(migration: MigrationResult | None) -> str | None:
+    """Return a status notice string for a uv migration, or None when silent."""
+    if migration is None:
+        return None
+    if (
+        not migration.attempted
+        and migration.reason == "already migrated (sentinel exists)"
+    ):
+        return None
+    if migration.reason == "already on uv tool":
+        return None
+    verb = (
+        "migrated"
+        if migration.succeeded
+        else "migration failed"
+        if migration.attempted
+        else "migration skipped"
+    )
+    return f"aelfrice: {verb}: {migration.reason}"
+
+
+def _run_setup_best_effort_housekeeping() -> None:
+    """Run non-fatal MCP cleanup and temporal-spine auto-backfill during setup."""
+    try:
+        from aelfrice.mcp_cleanup import maybe_clean_up_mcp
+
+        mcp_cleanup = maybe_clean_up_mcp()
+        if mcp_cleanup.ran:
+            for note in mcp_cleanup.notes:
+                print(f"aelfrice: mcp cleanup — {note}", file=sys.stderr)
+    except Exception as exc:  # noqa: BLE001 — cleanup must never break setup
+        print(f"aelfrice: mcp cleanup skipped — {exc}", file=sys.stderr)
+    try:
+        from aelfrice.temporal_spine import maybe_backfill_temporal_spine
+
+        _spine_store = _open_store()
+        try:
+            cached_bf = getattr(_spine_store, "_spine_backfill_result", None)
+            if cached_bf is not None and getattr(cached_bf, "ran", False):
+                spine_reason = str(getattr(cached_bf, "reason", ""))
+                spine_ran = True
+            else:
+                spine_bf = maybe_backfill_temporal_spine(_spine_store)
+                spine_ran = spine_bf.ran
+                spine_reason = spine_bf.reason
+        finally:
+            _spine_store.close()
+        if spine_ran:
+            print(f"aelfrice: temporal spine — {spine_reason}", file=sys.stderr)
+    except Exception as exc:  # noqa: BLE001 — auto-backfill must never break setup
+        print(f"aelfrice: temporal spine backfill skipped — {exc}", file=sys.stderr)
+
+
+def _finish_claude_setup(args: argparse.Namespace, out: object) -> None:
+    """Install slash commands, sync opt-outs/stamp, and print next-step guidance."""
+    slash_dest = getattr(args, "slash_commands_dir", None)
+    slash_dest_path = Path(slash_dest) if slash_dest else None
+    sc_result = install_slash_commands(slash_dest_path)
+    if sc_result.written:
+        print(
+            f"installed {len(sc_result.written)} slash command(s) in "
+            f"{sc_result.dest_dir}: {', '.join(sc_result.written)}",
+            file=out,  # type: ignore[arg-type]
         )
-        if st_result.already_present:
-            print(
-                f"search-tool hook already installed in {st_result.path} "
-                f"(command={st_command!r})",
-                file=out,  # type: ignore[arg-type]
-            )
-        else:
-            print(
-                f"installed search-tool PreToolUse hook in {st_result.path} "
-                f"(command={st_command!r})",
-                file=out,  # type: ignore[arg-type]
-            )
-    if getattr(args, "search_tool_bash", True):
-        stb_command = resolve_search_tool_bash_command(scope)
-        stb_result = install_search_tool_bash_hook(
-            path, command=stb_command, timeout=timeout_for("search_tool_bash"),
+    if sc_result.pruned:
+        print(
+            f"removed {len(sc_result.pruned)} stale slash command(s) from "
+            f"{sc_result.dest_dir}: {', '.join(sc_result.pruned)}",
+            file=out,  # type: ignore[arg-type]
         )
-        if stb_result.already_present:
-            print(
-                f"search-tool-bash hook already installed in {stb_result.path} "
-                f"(command={stb_command!r})",
-                file=out,  # type: ignore[arg-type]
-            )
-        else:
-            print(
-                f"installed search-tool-bash PreToolUse:Bash hook in "
-                f"{stb_result.path} (command={stb_command!r})",
-                file=out,  # type: ignore[arg-type]
-            )
-    if getattr(args, "lock_guard_edit", True):
-        lge_command = resolve_lock_guard_edit_command(scope)
-        lge_result = install_lock_guard_edit_hook(
-            path, command=lge_command, timeout=timeout_for("lock_guard_edit"),
+    if not sc_result.written and not sc_result.pruned:
+        print(
+            f"slash commands already up to date in {sc_result.dest_dir}",
+            file=out,  # type: ignore[arg-type]
         )
-        if lge_result.already_present:
-            print(
-                f"lock-guard-edit hook already installed in {lge_result.path} "
-                f"(command={lge_command!r})",
-                file=out,  # type: ignore[arg-type]
-            )
-        else:
-            print(
-                f"installed lock-guard-edit "
-                f"PreToolUse:Write|Edit|MultiEdit|NotebookEdit hook in "
-                f"{lge_result.path} (command={lge_command!r})",
-                file=out,  # type: ignore[arg-type]
-            )
-    if getattr(args, "pre_issue_guard", True):
-        pig_command = resolve_pre_issue_guard_command(scope)
-        pig_result = install_pre_issue_guard_hook(
-            path, command=pig_command, timeout=timeout_for("pre_issue_guard"),
+    if not getattr(args, "sessionstart_recap", True):
+        print(
+            f"SessionStart recap disabled (saved in {_auto_install.OPT_OUT_PATH}; "
+            "re-run `aelf setup` or `aelf setup --sessionstart-recap` to re-enable).",
+            file=out,  # type: ignore[arg-type]
         )
-        if pig_result.already_present:
-            print(
-                f"pre-issue-guard hook already installed in {pig_result.path} "
-                f"(command={pig_command!r})",
-                file=out,  # type: ignore[arg-type]
-            )
-        else:
-            print(
-                f"installed pre-issue-guard PreToolUse:Bash hook in "
-                f"{pig_result.path} (command={pig_command!r})",
-                file=out,  # type: ignore[arg-type]
-            )
-    if getattr(args, "claude_memory_mirror", True):
-        cmm_command = resolve_claude_memory_mirror_command(scope)
-        cmm_result = install_claude_memory_mirror_hook(
-            path, command=cmm_command, timeout=timeout_for("claude_memory_mirror"),
-        )
-        if cmm_result.already_present:
-            print(
-                f"claude-memory-mirror hook already installed in "
-                f"{cmm_result.path} (command={cmm_command!r})",
-                file=out,  # type: ignore[arg-type]
-            )
-        else:
-            print(
-                f"installed claude-memory-mirror PostToolUse hook in "
-                f"{cmm_result.path} (command={cmm_command!r}); inert until "
-                f"AELFRICE_MIRROR_CLAUDE_MEMORY or [memory] "
-                f"mirror_claude_memory is set",
-                file=out,  # type: ignore[arg-type]
-            )
-    if getattr(args, "agent_context", True):
-        ac_command = resolve_agent_context_command(scope)
-        ac_result = install_agent_context_hook(
-            path, command=ac_command, timeout=timeout_for("agent_context"),
-        )
-        if ac_result.already_present:
-            print(
-                f"agent-context hook already installed in {ac_result.path} "
-                f"(command={ac_command!r})",
-                file=out,  # type: ignore[arg-type]
-            )
-        else:
-            print(
-                f"installed agent-context PreToolUse:Agent hook in "
-                f"{ac_result.path} (command={ac_command!r})",
-                file=out,  # type: ignore[arg-type]
-            )
-    if getattr(args, "subagent_stop", True):
-        ss_stop_command = resolve_subagent_stop_hook_command(scope)
-        ss_stop_result = install_subagent_stop_hook(
-            path, command=ss_stop_command, timeout=timeout_for("subagent_stop"),
-        )
-        if ss_stop_result.already_present:
-            print(
-                f"subagent-stop hook already installed in {ss_stop_result.path} "
-                f"(command={ss_stop_command!r})",
-                file=out,  # type: ignore[arg-type]
-            )
-        else:
-            print(
-                f"installed subagent-stop SubagentStop hook in "
-                f"{ss_stop_result.path} (command={ss_stop_command!r})",
-                file=out,  # type: ignore[arg-type]
-            )
+    _sync_setup_opt_outs_and_stamp(args)
+    project_root = getattr(args, "project_root", None)
+    _print_setup_next_step(
+        out,
+        _ONBOARD_IN_AGENT,
+        start=Path(project_root) if project_root else None,
+    )
+    _print_setup_jsonl_history_hint(out)
 
 
 def _cmd_setup_claude(args: argparse.Namespace, out: object) -> int:
@@ -7567,28 +7864,10 @@ def _cmd_setup_claude(args: argparse.Namespace, out: object) -> int:
             if git_err is not None:
                 raise OSError(git_err)
 
-    # #733 / #1910: opt-in migration of non-uv aelfrice installs to uv tool
-    # when the user passes `--migrate-to-uv`. Off by default so plain `aelf
-    # setup` never invokes `uv tool install --force aelfrice` unasked.
-    # Runs BEFORE hook reconciliation so `resolve_hook_command` resolves
-    # the `aelf-hook` shim through the freshly-installed uv-tool path.
     migration: MigrationResult | None = None
-    migration_notice: str | None = None
     if bool(getattr(args, "migrate_to_uv", False)):
         migration = maybe_migrate_to_uv()
-        if (
-            migration.attempted
-            or migration.reason != "already migrated (sentinel exists)"
-        ):
-            if migration.reason != "already on uv tool":
-                verb = (
-                    "migrated"
-                    if migration.succeeded
-                    else "migration failed"
-                    if migration.attempted
-                    else "migration skipped"
-                )
-                migration_notice = f"aelfrice: {verb}: {migration.reason}"
+    migration_notice = _format_uv_migration_notice(migration)
     # #1812: the preflight read the hook programs before the migration.
     refusal = _settings_change_after_migration(args, migration)
     if refusal is not None:
@@ -7596,9 +7875,6 @@ def _cmd_setup_claude(args: argparse.Namespace, out: object) -> int:
             print(migration_notice, file=sys.stderr)
         print(_doctor_text(refusal), file=sys.stderr)
         return 1
-    # #1053: an explicit claude-host setup is explicit re-consent —
-    # clear any persistent claude auto-install opt-out. #1812: after the
-    # check above, so a setup it refuses leaves the opt-out as it was.
     from aelfrice.auto_install import remove_host_opt_out
 
     if remove_host_opt_out(CLAUDE_HOST):
@@ -7608,50 +7884,7 @@ def _cmd_setup_claude(args: argparse.Namespace, out: object) -> int:
         )
     if migration_notice is not None:
         print(migration_notice, file=sys.stderr)
-    # #1422: one-shot report of what the removed MCP surface left behind —
-    # a `[mcp]` extra in the uv environment, a host registration pointing at
-    # the deleted `aelf mcp`. Report-only by design: aelfrice never wrote
-    # that registration, so it is named rather than edited (the opt-in verb
-    # is `aelf migrate --remove-mcp-config`). Wrapped so a cleanup failure
-    # can never break setup.
-    try:
-        from aelfrice.mcp_cleanup import maybe_clean_up_mcp
-
-        mcp_cleanup = maybe_clean_up_mcp()
-        if mcp_cleanup.ran:
-            for note in mcp_cleanup.notes:
-                print(f"aelfrice: mcp cleanup — {note}", file=sys.stderr)
-    except Exception as exc:  # noqa: BLE001 — cleanup must never break setup
-        print(f"aelfrice: mcp cleanup skipped — {exc}", file=sys.stderr)
-    # #1064 G4 / #2003: one-shot per-store auto-backfill of the temporal spine
-    # over an existing store. Gated per store in `schema_meta` inside
-    # `MemoryStore` open / `maybe_backfill_temporal_spine` — inert while the
-    # writer is disabled, re-arms once enabled. Opening the store is
-    # best-effort so a store-less/fresh host never breaks setup.
-    try:
-        from aelfrice.temporal_spine import maybe_backfill_temporal_spine
-
-        _spine_store = _open_store()
-        try:
-            cached_bf = getattr(_spine_store, "_spine_backfill_result", None)
-            if cached_bf is not None and getattr(cached_bf, "ran", False):
-                spine_reason = str(getattr(cached_bf, "reason", ""))
-                spine_ran = True
-            else:
-                spine_bf = maybe_backfill_temporal_spine(_spine_store)
-                spine_ran = spine_bf.ran
-                spine_reason = spine_bf.reason
-        finally:
-            _spine_store.close()
-        if spine_ran:
-            print(f"aelfrice: temporal spine — {spine_reason}", file=sys.stderr)
-    except Exception as exc:  # noqa: BLE001 — auto-backfill must never break setup
-        print(f"aelfrice: temporal spine backfill skipped — {exc}", file=sys.stderr)
-    # #1089: one-shot full-set reconcile of the claude-memory fact files
-    # into the belief graph. Extracted to a module-level helper so it is
-    # mockable in _cmd_setup unit tests (the spine step above self-
-    # neutralises by being inert pre-flip; this one is default-on, so tests
-    # that drive _cmd_setup without sandboxing HOME neutralise it here).
+    _run_setup_best_effort_housekeeping()
     _maybe_reconcile_claude_memory_at_setup()
     scope = _effective_scope(args)
     path = _resolve_settings_path(args)
@@ -7662,56 +7895,12 @@ def _cmd_setup_claude(args: argparse.Namespace, out: object) -> int:
             f"cleaned dangling shim: {removed_path}",
             file=out,  # type: ignore[arg-type]
         )
-    # #781: prune any `aelf-*` hook entries pointing at vanished venv
-    # paths before reconciling installs. The dedupe-on-install path
-    # (Layer A) only catches collisions on the basename we are about
-    # to write; old stale entries for events we are NOT installing
-    # this run still need to be swept out.
-    # #1161: one lock, one write for every settings mutation below.
-    # Pre-#1161 this sequence performed ~10 independent
-    # read-modify-write cycles with no lock, racing the auto-install
-    # merge, `aelf doctor --fix`, and any concurrent session. The
-    # prune joins the same transaction (via `setup.write_settings`),
-    # so it no longer writes around the installs that follow it.
     with settings_transaction(path):
         _reconcile_claude_settings(
             args, path, scope, command, _setup_timeouts(args), out,
             lambda: _setup_commit_ingest_git_hook(scope, path, out),
         )
-    slash_dest = getattr(args, "slash_commands_dir", None)
-    slash_dest_path = Path(slash_dest) if slash_dest else None
-    sc_result = install_slash_commands(slash_dest_path)
-    if sc_result.written:
-        print(
-            f"installed {len(sc_result.written)} slash command(s) in "
-            f"{sc_result.dest_dir}: {', '.join(sc_result.written)}",
-            file=out,  # type: ignore[arg-type]
-        )
-    if sc_result.pruned:
-        print(
-            f"removed {len(sc_result.pruned)} stale slash command(s) from "
-            f"{sc_result.dest_dir}: {', '.join(sc_result.pruned)}",
-            file=out,  # type: ignore[arg-type]
-        )
-    if not sc_result.written and not sc_result.pruned:
-        print(
-            f"slash commands already up to date in {sc_result.dest_dir}",
-            file=out,  # type: ignore[arg-type]
-        )
-    if not getattr(args, "sessionstart_recap", True):
-        print(
-            f"SessionStart recap disabled (saved in {_auto_install.OPT_OUT_PATH}; "
-            "re-run `aelf setup` or `aelf setup --sessionstart-recap` to re-enable).",
-            file=out,  # type: ignore[arg-type]
-        )
-    _sync_setup_opt_outs_and_stamp(args)
-    project_root = getattr(args, "project_root", None)
-    _print_setup_next_step(
-        out,
-        _ONBOARD_IN_AGENT,
-        start=Path(project_root) if project_root else None,
-    )
-    _print_setup_jsonl_history_hint(out)
+    _finish_claude_setup(args, out)
     return 0
 
 
@@ -8734,6 +8923,193 @@ def _cmd_unsetup_locked(args: argparse.Namespace, out: object) -> int:
     return _host_command(_UNSETUP_BY_HOST, "unsetup", args)(args, out)
 
 
+def _unsetup_claude_commit_ingest(
+    path: Path, codex_wired: bool, out: object,
+) -> None:
+    """Remove Claude commit-ingest settings hook and git hook block when not shared."""
+    ci_result = uninstall_commit_ingest_hook(
+        path, command_basename=COMMIT_INGEST_SCRIPT_NAME,
+    )
+    if ci_result.removed:
+        print(
+            f"removed {ci_result.removed} commit-ingest entr"
+            f"{'y' if ci_result.removed == 1 else 'ies'} from {ci_result.path}",
+            file=out,  # type: ignore[arg-type]
+        )
+    if codex_wired:
+        kept_path = (
+            commit_ingest_git_hook_path(Path.cwd())
+            if os.environ.get("AELF_NO_GIT_HOOK_INSTALL") != "1"
+            else None
+        )
+        if kept_path is not None:
+            print(
+                f"kept the commit-ingest block in {kept_path} "
+                "(Codex host still has aelfrice hooks installed)",
+                file=out,  # type: ignore[arg-type]
+            )
+        elif not ci_result.removed:
+            print("no commit-ingest hook to remove", file=out)  # type: ignore[arg-type]
+    else:
+        removed_block = _unsetup_commit_ingest_git_hook(out)
+        if not removed_block and not ci_result.removed:
+            print("no commit-ingest hook to remove", file=out)  # type: ignore[arg-type]
+
+
+def _run_unsetup_hook_specs(
+    args: argparse.Namespace,
+    specs: tuple[tuple[str, bool, Callable[[], Any], str], ...],
+    out: object,
+) -> None:
+    """Remove enabled named Claude hooks in exact output order."""
+    for attr, default, uninstall_fn, label in specs:
+        if not getattr(args, attr, default):
+            continue
+        res = uninstall_fn()
+        if res.removed == 0:
+            print(f"no {label} hook in {res.path}", file=out)  # type: ignore[arg-type]
+        else:
+            print(
+                f"removed {res.removed} {label} entr"
+                f"{'y' if res.removed == 1 else 'ies'} from {res.path}",
+                file=out,  # type: ignore[arg-type]
+            )
+
+
+def _unsetup_claude_core_phase(
+    args: argparse.Namespace, path: Path, out: object,
+) -> None:
+    """Remove SessionStart, Stop, transcript-ingest, rebuilder, and statusline hooks."""
+    _run_unsetup_hook_specs(
+        args,
+        (
+            (
+                "session_start",
+                True,
+                lambda: uninstall_session_start_hook(
+                    path, command_basename=SESSION_START_HOOK_SCRIPT_NAME,
+                ),
+                "SessionStart",
+            ),
+            (
+                "stop_hook",
+                True,
+                lambda: uninstall_stop_hook(
+                    path, command_basename=STOP_HOOK_SCRIPT_NAME,
+                ),
+                "Stop",
+            ),
+        ),
+        out,
+    )
+    if getattr(args, "transcript_ingest", True):
+        ti_result = uninstall_transcript_ingest_hooks(
+            path, command_basename=TRANSCRIPT_LOGGER_SCRIPT_NAME,
+        )
+        if not ti_result.removed:
+            print(
+                f"no transcript-ingest hooks in {ti_result.path}",
+                file=out,  # type: ignore[arg-type]
+            )
+        else:
+            for event, n in ti_result.removed.items():
+                print(
+                    f"removed {n} {event} entr"
+                    f"{'y' if n == 1 else 'ies'} from {ti_result.path}",
+                    file=out,  # type: ignore[arg-type]
+                )
+    _run_unsetup_hook_specs(
+        args,
+        (
+            (
+                "rebuilder",
+                False,
+                lambda: uninstall_pre_compact_hook(
+                    path, command_basename="aelf-pre-compact-hook",
+                ),
+                "rebuilder PreCompact",
+            ),
+        ),
+        out,
+    )
+    sl = uninstall_statusline(path)
+    if sl.mode == "removed":
+        print(f"removed statusline from {sl.path}", file=out)  # type: ignore[arg-type]
+    elif sl.mode == "unwrapped":
+        print(
+            f"restored prior statusline command in {sl.path}",
+            file=out,  # type: ignore[arg-type]
+        )
+
+
+def _unsetup_claude_tail_hooks(
+    args: argparse.Namespace, path: Path, out: object,
+) -> None:
+    """Remove post-commit-ingest named Claude hooks in the active settings transaction."""
+    specs: tuple[
+        tuple[str, bool, Callable[[], Any], str],
+        ...,
+    ] = (
+        (
+            "claude_memory_mirror",
+            True,
+            lambda: uninstall_claude_memory_mirror_hook(
+                path, command_basename=CLAUDE_MEMORY_MIRROR_SCRIPT_NAME,
+            ),
+            "claude-memory-mirror",
+        ),
+        (
+            "search_tool",
+            True,
+            lambda: uninstall_search_tool_hook(
+                path, command_basename=SEARCH_TOOL_SCRIPT_NAME,
+            ),
+            "search-tool",
+        ),
+        (
+            "search_tool_bash",
+            True,
+            lambda: uninstall_search_tool_bash_hook(
+                path, command_basename=SEARCH_TOOL_BASH_SCRIPT_NAME,
+            ),
+            "search-tool-bash",
+        ),
+        (
+            "lock_guard_edit",
+            True,
+            lambda: uninstall_lock_guard_edit_hook(
+                path, command_basename=LOCK_GUARD_EDIT_SCRIPT_NAME,
+            ),
+            "lock-guard-edit",
+        ),
+        (
+            "pre_issue_guard",
+            True,
+            lambda: uninstall_pre_issue_guard_hook(
+                path, command_basename=PRE_ISSUE_GUARD_SCRIPT_NAME,
+            ),
+            "pre-issue-guard",
+        ),
+        (
+            "agent_context",
+            True,
+            lambda: uninstall_agent_context_hook(
+                path, command_basename=AGENT_CONTEXT_SCRIPT_NAME,
+            ),
+            "agent-context",
+        ),
+        (
+            "subagent_stop",
+            True,
+            lambda: uninstall_subagent_stop_hook(
+                path, command_basename=SUBAGENT_STOP_SCRIPT_NAME,
+            ),
+            "subagent-stop",
+        ),
+    )
+    _run_unsetup_hook_specs(args, specs, out)
+
+
 def _cmd_unsetup_claude(args: argparse.Namespace, out: object) -> int:
     """`aelf unsetup` for the claude host: settings.json and slash commands."""
     from aelfrice.host_codex import codex_host_has_aelfrice_hooks
@@ -8751,10 +9127,6 @@ def _cmd_unsetup_claude(args: argparse.Namespace, out: object) -> int:
         git_err = preflight_commit_ingest_git_hook_uninstall(Path.cwd())
         if git_err is not None:
             raise OSError(git_err)
-    # #1161: same single-lock, single-write transaction as setup.
-    # Removal is a read-modify-write too, so an unsetup interleaved
-    # with a concurrent install could resurrect an entry it had just
-    # removed (or drop one the install had just added).
     with settings_transaction(path):
         if args.command is None:
             result = uninstall_user_prompt_submit_hook(
@@ -8776,211 +9148,10 @@ def _cmd_unsetup_claude(args: argparse.Namespace, out: object) -> int:
                 f"({match_label})",
                 file=out,  # type: ignore[arg-type]
             )
-        if getattr(args, "session_start", True):
-            ss_result = uninstall_session_start_hook(
-                path, command_basename=SESSION_START_HOOK_SCRIPT_NAME,
-            )
-            if ss_result.removed == 0:
-                print(
-                    f"no SessionStart hook in {ss_result.path}",
-                    file=out,  # type: ignore[arg-type]
-                )
-            else:
-                print(
-                    f"removed {ss_result.removed} SessionStart entr"
-                    f"{'y' if ss_result.removed == 1 else 'ies'} from {ss_result.path}",
-                    file=out,  # type: ignore[arg-type]
-                )
-        if getattr(args, "stop_hook", True):
-            st_result = uninstall_stop_hook(
-                path, command_basename=STOP_HOOK_SCRIPT_NAME,
-            )
-            if st_result.removed == 0:
-                print(
-                    f"no Stop hook in {st_result.path}",
-                    file=out,  # type: ignore[arg-type]
-                )
-            else:
-                print(
-                    f"removed {st_result.removed} Stop entr"
-                    f"{'y' if st_result.removed == 1 else 'ies'} from {st_result.path}",
-                    file=out,  # type: ignore[arg-type]
-                )
-        if getattr(args, "transcript_ingest", True):
-            ti_result = uninstall_transcript_ingest_hooks(
-                path, command_basename=TRANSCRIPT_LOGGER_SCRIPT_NAME,
-            )
-            if not ti_result.removed:
-                print(
-                    f"no transcript-ingest hooks in {ti_result.path}",
-                    file=out,  # type: ignore[arg-type]
-                )
-            else:
-                for event, n in ti_result.removed.items():
-                    print(
-                        f"removed {n} {event} entr"
-                        f"{'y' if n == 1 else 'ies'} from {ti_result.path}",
-                        file=out,  # type: ignore[arg-type]
-                    )
-        if getattr(args, "rebuilder", False):
-            pc_result = uninstall_pre_compact_hook(
-                path, command_basename="aelf-pre-compact-hook",
-            )
-            if pc_result.removed == 0:
-                print(
-                    f"no rebuilder PreCompact hook in {pc_result.path}",
-                    file=out,  # type: ignore[arg-type]
-                )
-            else:
-                print(
-                    f"removed {pc_result.removed} rebuilder PreCompact entr"
-                    f"{'y' if pc_result.removed == 1 else 'ies'} from {pc_result.path}",
-                    file=out,  # type: ignore[arg-type]
-                )
-        sl = uninstall_statusline(path)
-        if sl.mode == "removed":
-            print(
-                f"removed statusline from {sl.path}",
-                file=out,  # type: ignore[arg-type]
-            )
-        elif sl.mode == "unwrapped":
-            print(
-                f"restored prior statusline command in {sl.path}",
-                file=out,  # type: ignore[arg-type]
-            )
+        _unsetup_claude_core_phase(args, path, out)
         if getattr(args, "commit_ingest", True):
-            ci_result = uninstall_commit_ingest_hook(
-                path, command_basename=COMMIT_INGEST_SCRIPT_NAME,
-            )
-            if ci_result.removed:
-                print(
-                    f"removed {ci_result.removed} commit-ingest entr"
-                    f"{'y' if ci_result.removed == 1 else 'ies'} from {ci_result.path}",
-                    file=out,  # type: ignore[arg-type]
-                )
-            if codex_wired:
-                kept_path = (
-                    commit_ingest_git_hook_path(Path.cwd())
-                    if os.environ.get("AELF_NO_GIT_HOOK_INSTALL") != "1"
-                    else None
-                )
-                if kept_path is not None:
-                    print(
-                        f"kept the commit-ingest block in {kept_path} "
-                        "(Codex host still has aelfrice hooks installed)",
-                        file=out,  # type: ignore[arg-type]
-                    )
-                elif not ci_result.removed:
-                    print("no commit-ingest hook to remove", file=out)  # type: ignore[arg-type]
-            else:
-                removed_block = _unsetup_commit_ingest_git_hook(out)
-                if not removed_block and not ci_result.removed:
-                    print("no commit-ingest hook to remove", file=out)  # type: ignore[arg-type]
-        if getattr(args, "claude_memory_mirror", True):
-            cmm_result = uninstall_claude_memory_mirror_hook(
-                path, command_basename=CLAUDE_MEMORY_MIRROR_SCRIPT_NAME,
-            )
-            if cmm_result.removed == 0:
-                print(
-                    f"no claude-memory-mirror hook in {cmm_result.path}",
-                    file=out,  # type: ignore[arg-type]
-                )
-            else:
-                print(
-                    f"removed {cmm_result.removed} claude-memory-mirror entr"
-                    f"{'y' if cmm_result.removed == 1 else 'ies'} from {cmm_result.path}",
-                    file=out,  # type: ignore[arg-type]
-                )
-        if getattr(args, "search_tool", True):
-            st_result = uninstall_search_tool_hook(
-                path, command_basename=SEARCH_TOOL_SCRIPT_NAME,
-            )
-            if st_result.removed == 0:
-                print(
-                    f"no search-tool hook in {st_result.path}",
-                    file=out,  # type: ignore[arg-type]
-                )
-            else:
-                print(
-                    f"removed {st_result.removed} search-tool entr"
-                    f"{'y' if st_result.removed == 1 else 'ies'} from {st_result.path}",
-                    file=out,  # type: ignore[arg-type]
-                )
-        if getattr(args, "search_tool_bash", True):
-            stb_result = uninstall_search_tool_bash_hook(
-                path, command_basename=SEARCH_TOOL_BASH_SCRIPT_NAME,
-            )
-            if stb_result.removed == 0:
-                print(
-                    f"no search-tool-bash hook in {stb_result.path}",
-                    file=out,  # type: ignore[arg-type]
-                )
-            else:
-                print(
-                    f"removed {stb_result.removed} search-tool-bash entr"
-                    f"{'y' if stb_result.removed == 1 else 'ies'} from {stb_result.path}",
-                    file=out,  # type: ignore[arg-type]
-                )
-        if getattr(args, "lock_guard_edit", True):
-            lge_result = uninstall_lock_guard_edit_hook(
-                path, command_basename=LOCK_GUARD_EDIT_SCRIPT_NAME,
-            )
-            if lge_result.removed == 0:
-                print(
-                    f"no lock-guard-edit hook in {lge_result.path}",
-                    file=out,  # type: ignore[arg-type]
-                )
-            else:
-                print(
-                    f"removed {lge_result.removed} lock-guard-edit entr"
-                    f"{'y' if lge_result.removed == 1 else 'ies'} from {lge_result.path}",
-                    file=out,  # type: ignore[arg-type]
-                )
-        if getattr(args, "pre_issue_guard", True):
-            pig_result = uninstall_pre_issue_guard_hook(
-                path, command_basename=PRE_ISSUE_GUARD_SCRIPT_NAME,
-            )
-            if pig_result.removed == 0:
-                print(
-                    f"no pre-issue-guard hook in {pig_result.path}",
-                    file=out,  # type: ignore[arg-type]
-                )
-            else:
-                print(
-                    f"removed {pig_result.removed} pre-issue-guard entr"
-                    f"{'y' if pig_result.removed == 1 else 'ies'} from {pig_result.path}",
-                    file=out,  # type: ignore[arg-type]
-                )
-        if getattr(args, "agent_context", True):
-            ac_result = uninstall_agent_context_hook(
-                path, command_basename=AGENT_CONTEXT_SCRIPT_NAME,
-            )
-            if ac_result.removed == 0:
-                print(
-                    f"no agent-context hook in {ac_result.path}",
-                    file=out,  # type: ignore[arg-type]
-                )
-            else:
-                print(
-                    f"removed {ac_result.removed} agent-context entr"
-                    f"{'y' if ac_result.removed == 1 else 'ies'} from {ac_result.path}",
-                    file=out,  # type: ignore[arg-type]
-                )
-        if getattr(args, "subagent_stop", True):
-            ss_stop_result = uninstall_subagent_stop_hook(
-                path, command_basename=SUBAGENT_STOP_SCRIPT_NAME,
-            )
-            if ss_stop_result.removed == 0:
-                print(
-                    f"no subagent-stop hook in {ss_stop_result.path}",
-                    file=out,  # type: ignore[arg-type]
-                )
-            else:
-                print(
-                    f"removed {ss_stop_result.removed} subagent-stop entr"
-                    f"{'y' if ss_stop_result.removed == 1 else 'ies'} from {ss_stop_result.path}",
-                    file=out,  # type: ignore[arg-type]
-                )
+            _unsetup_claude_commit_ingest(path, codex_wired, out)
+        _unsetup_claude_tail_hooks(args, path, out)
     slash_dest = getattr(args, "slash_commands_dir", None)
     slash_dest_path = Path(slash_dest) if slash_dest else None
     usc_result = uninstall_slash_commands(slash_dest_path)
@@ -9244,6 +9415,156 @@ def _dispose_dotdir(
         _print_artifact_manifest(result.unrecognised, out)
 
 
+def _confirm_uninstall_purge(
+    args: argparse.Namespace,
+    target_db: Path,
+    store_artifacts: list[Path],
+    out: object,
+) -> int | None:
+    """Disclose purge manifest and collect redundant interactive confirmations."""
+    planned, orphaned = _lifecycle_artifact_paths(target_db)
+    if planned:
+        print(
+            f"--purge will permanently delete {len(planned)} "
+            f"artifact{'' if len(planned) == 1 else 's'} "
+            f"({_format_size(_artifact_total_bytes(planned))}):",
+            file=out,  # type: ignore[arg-type]
+        )
+        _print_artifact_manifest(planned, out)
+    else:
+        print(
+            f"--purge target {target_db} does not exist; nothing to delete.",
+            file=out,  # type: ignore[arg-type]
+        )
+    _warn_orphaned_artifacts(orphaned, target_db, out)
+    _disclose_dotdir_removals(include_data=True, skip=store_artifacts, out=out)
+    if not args.yes:
+        try:
+            ack = input("type 'PURGE' to confirm: ")
+        except EOFError:
+            ack = ""
+        if ack != "PURGE":
+            print("aborted (no 'PURGE' confirmation).", file=out)  # type: ignore[arg-type]
+            return 1
+        try:
+            final = input("Last chance. Cannot be undone. Continue? [y/N]: ")
+        except EOFError:
+            final = ""
+        if final.strip().lower() not in {"y", "yes"}:
+            print("aborted.", file=out)  # type: ignore[arg-type]
+            return 1
+    return None
+
+
+def _prepare_uninstall_archive(
+    args: argparse.Namespace,
+    target_db: Path,
+    store_artifacts: list[Path],
+    out: object,
+) -> tuple[Path, str] | int:
+    """Disclose archive deletions and collect the encryption password."""
+    archive_path = Path(args.archive)
+    planned, orphaned = _lifecycle_artifact_paths(
+        target_db, exclude=archive_path.resolve(),
+    )
+    extras = [p for p in planned if p != target_db]
+    if extras:
+        print(
+            f"{target_db.name} will be encrypted to {archive_path}.\n"
+            f"{len(extras)} further artifact"
+            f"{'' if len(extras) == 1 else 's'} "
+            f"({_format_size(_artifact_total_bytes(extras))}) hold "
+            "content derived from it and will be DELETED, not "
+            "encrypted:",
+            file=out,  # type: ignore[arg-type]
+        )
+        _print_artifact_manifest(extras, out)
+    dotdir_planned, _dp, _du = _dotdir_plan(
+        _auto_install.AELFRICE_DOTDIR,
+        include_data=True,
+        skip=store_artifacts,
+    )
+    _disclose_dotdir_removals(include_data=True, skip=store_artifacts, out=out)
+    if (extras or dotdir_planned) and not args.yes:
+        try:
+            ack = input("continue? [y/N]: ")
+        except EOFError:
+            ack = ""
+        if ack.strip().lower() not in {"y", "yes"}:
+            print("aborted.", file=out)  # type: ignore[arg-type]
+            return 1
+    _warn_orphaned_artifacts(orphaned, target_db, out)
+    password = _read_password(args)
+    if not password:
+        print("aborted: empty or non-matching password.", file=sys.stderr)
+        return 1
+    return archive_path, password
+
+
+def _print_uninstall_disposition_result(
+    result: Any, target_db: Path, out: object,
+) -> None:
+    """Print the data-disposition summary after `_lifecycle_uninstall`."""
+    if result.mode == "kept":
+        print(f"DB preserved at {target_db}.", file=out)  # type: ignore[arg-type]
+    elif result.mode == "purged":
+        print(
+            f"deleted {len(result.removed)} artifact"
+            f"{'' if len(result.removed) == 1 else 's'} under "
+            f"{target_db.parent}.",
+            file=out,  # type: ignore[arg-type]
+        )
+    elif result.mode == "archived":
+        print(
+            f"DB encrypted to {result.archive_path}, original deleted.",
+            file=out,  # type: ignore[arg-type]
+        )
+        extras = len(result.removed) - 1 if result.removed else 0
+        if extras > 0:
+            print(
+                f"deleted {extras} further artifact"
+                f"{'' if extras == 1 else 's'} (not included in the archive).",
+                file=out,  # type: ignore[arg-type]
+            )
+        print(
+            "(decrypt later via aelfrice.lifecycle.decrypt_archive(path, pw))",
+            file=out,  # type: ignore[arg-type]
+        )
+    _report_unremoved_artifacts(result, out)
+
+
+def _unsetup_claude_uninstall_targets(
+    args: argparse.Namespace, out: object,
+) -> tuple[list[Path], list[Path], int]:
+    """Run `_cmd_unsetup` across every Claude settings scope discovered."""
+    cleaned: list[Path] = []
+    failed_targets: list[Path] = []
+    unsetup_code = 0
+    for target in _uninstall_settings_targets(args):
+        unsetup_args = argparse.Namespace(
+            scope=None,
+            project_root=None,
+            settings_path=str(target),
+            command=None,
+            cmd="unsetup",
+            func=_cmd_unsetup,
+            host=host_of(args),
+            rebuilder=True,
+        )
+        rc = _cmd_unsetup(unsetup_args, out)
+        if rc == 0:
+            cleaned.append(target)
+            try:
+                target.with_name(target.name + ".lock").unlink(missing_ok=True)
+            except OSError:
+                pass
+        else:
+            failed_targets.append(target)
+            if unsetup_code == 0:
+                unsetup_code = rc
+    return cleaned, failed_targets, unsetup_code
+
+
 def _cmd_uninstall(args: argparse.Namespace, out: object) -> int:
     """Tear down aelfrice's local footprint with redundant data gates.
 
@@ -9276,103 +9597,22 @@ def _cmd_uninstall(args: argparse.Namespace, out: object) -> int:
         return 2
 
     target_db = db_path()
-    # Paths the store disposition owns. Passed as `skip` to the
-    # `~/.aelfrice/` pass so the two cannot double-report or double-delete
-    # when the store lives in `~/.aelfrice/` itself (the non-git fallback),
-    # where `transcripts/` and the reconcile sentinel are in both sets.
-    # Computed before anything is destroyed, so it stays complete.
     _store_owned, _store_orphaned = _lifecycle_artifact_paths(target_db)
     store_artifacts = _store_owned + _store_orphaned
 
-    # --- Gate 1+2+3: redundant prompts before destroying data ---------
     if args.purge:
-        planned, orphaned = _lifecycle_artifact_paths(target_db)
-        if planned:
-            print(
-                f"--purge will permanently delete {len(planned)} "
-                f"artifact{'' if len(planned) == 1 else 's'} "
-                f"({_format_size(_artifact_total_bytes(planned))}):",
-                file=out,  # type: ignore[arg-type]
-            )
-            _print_artifact_manifest(planned, out)
-        else:
-            print(
-                f"--purge target {target_db} does not exist; nothing to delete.",
-                file=out,  # type: ignore[arg-type]
-            )
-        _warn_orphaned_artifacts(orphaned, target_db, out)
-        _disclose_dotdir_removals(
-            include_data=True, skip=store_artifacts, out=out,
-        )
-        if not args.yes:
-            try:
-                ack = input("type 'PURGE' to confirm: ")
-            except EOFError:
-                ack = ""
-            if ack != "PURGE":
-                print("aborted (no 'PURGE' confirmation).", file=out)  # type: ignore[arg-type]
-                return 1
-            try:
-                final = input("Last chance. Cannot be undone. Continue? [y/N]: ")
-            except EOFError:
-                final = ""
-            if final.strip().lower() not in {"y", "yes"}:
-                print("aborted.", file=out)  # type: ignore[arg-type]
-                return 1
+        purge_abort = _confirm_uninstall_purge(args, target_db, store_artifacts, out)
+        if purge_abort is not None:
+            return purge_abort
 
-    # --- Archive path: collect password BEFORE touching the DB --------
     password: str | None = None
     archive_path: Path | None = None
     if args.archive is not None:
-        archive_path = Path(args.archive)
-        # #1173: --archive encrypts the belief DB and deletes the rest of
-        # the artifact set. Say so before taking a password, so nobody
-        # learns after the fact that their audit log and transcripts are
-        # gone rather than encrypted.
-        planned, orphaned = _lifecycle_artifact_paths(
-            target_db, exclude=archive_path.resolve(),
-        )
-        extras = [p for p in planned if p != target_db]
-        if extras:
-            print(
-                f"{target_db.name} will be encrypted to {archive_path}.\n"
-                f"{len(extras)} further artifact"
-                f"{'' if len(extras) == 1 else 's'} "
-                f"({_format_size(_artifact_total_bytes(extras))}) hold "
-                "content derived from it and will be DELETED, not "
-                "encrypted:",
-                file=out,  # type: ignore[arg-type]
-            )
-            _print_artifact_manifest(extras, out)
-        # #1186: the `~/.aelfrice/` paths are deleted rather than
-        # encrypted too, so they belong in the same disclosure. Disclosed
-        # (and consented to) even when the store itself has no extras.
-        dotdir_planned, _dp, _du = _dotdir_plan(
-            _auto_install.AELFRICE_DOTDIR,
-            include_data=True,
-            skip=store_artifacts,
-        )
-        _disclose_dotdir_removals(
-            include_data=True, skip=store_artifacts, out=out,
-        )
-        if (extras or dotdir_planned) and not args.yes:
-            try:
-                ack = input("continue? [y/N]: ")
-            except EOFError:
-                ack = ""
-            if ack.strip().lower() not in {"y", "yes"}:
-                print("aborted.", file=out)  # type: ignore[arg-type]
-                return 1
-        _warn_orphaned_artifacts(orphaned, target_db, out)
-        password = _read_password(args)
-        if not password:
-            print(
-                "aborted: empty or non-matching password.",
-                file=sys.stderr,
-            )
-            return 1
+        prep = _prepare_uninstall_archive(args, target_db, store_artifacts, out)
+        if isinstance(prep, int):
+            return prep
+        archive_path, password = prep
 
-    # --- Apply data disposition --------------------------------------
     try:
         result = _lifecycle_uninstall(
             target_db,
@@ -9382,68 +9622,21 @@ def _cmd_uninstall(args: argparse.Namespace, out: object) -> int:
             archive_password=password,
         )
     except RuntimeError as exc:
-        # cryptography missing -- surface the install hint, exit non-zero.
         print(f"error: {exc}", file=sys.stderr)
         return 1
 
-    if result.mode == "kept":
-        print(
-            f"DB preserved at {target_db}.",
-            file=out,  # type: ignore[arg-type]
-        )
-    elif result.mode == "purged":
-        print(
-            f"deleted {len(result.removed)} artifact"
-            f"{'' if len(result.removed) == 1 else 's'} under "
-            f"{target_db.parent}.",
-            file=out,  # type: ignore[arg-type]
-        )
-    elif result.mode == "archived":
-        print(
-            f"DB encrypted to {result.archive_path}, original deleted.",
-            file=out,  # type: ignore[arg-type]
-        )
-        extras = len(result.removed) - 1 if result.removed else 0
-        if extras > 0:
-            print(
-                f"deleted {extras} further artifact"
-                f"{'' if extras == 1 else 's'} (not included in the archive).",
-                file=out,  # type: ignore[arg-type]
-            )
-        print(
-            "(decrypt later via aelfrice.lifecycle.decrypt_archive(path, pw))",
-            file=out,  # type: ignore[arg-type]
-        )
-    _report_unremoved_artifacts(result, out)
-
-    # --- Clear update-check cache (no point keeping it post-uninstall)
+    _print_uninstall_disposition_result(result, target_db, out)
     _clear_update_cache()
-    # #1173/#1186: install state in `~/.aelfrice/` outlives the store. The
-    # auto-install stamp short-circuits maybe_install_manifest on an
-    # unchanged version, so leaving it means a same-version reinstall
-    # silently restores none of the hooks removed below -- the product
-    # looks installed but is inert. The LLM consent sentinel is worse: it
-    # makes a reinstall read a stale grant as current. Data (telemetry, the
-    # legacy transcripts) goes only when the user asked for data to go.
     _dispose_dotdir(
         include_data=not args.keep_db, skip=store_artifacts, out=out,
     )
 
-    # --- Hook + statusline removal (default on, --keep-hook opts out)-
     cleaned: list[Path] = []
     failed_targets: list[Path] = []
     unsetup_code = 0
     host = host_of(args)
     if not args.keep_hook:
         if host != CLAUDE_HOST:
-            # The sibling branch sweeps *Claude* settings files.
-            # `_cmd_unsetup` routes a non-claude host to its own
-            # teardown (`_cmd_unsetup_codex` for codex), which discards
-            # `settings_path` entirely and works on `~/.codex/hooks.json`
-            # plus the skills dir -- so running it once per discovered
-            # Claude scope repeats an identical teardown and then names
-            # Claude files that were never opened. One call, and
-            # `cleaned` stays empty because no settings.json was touched.
             rc = _cmd_unsetup(
                 argparse.Namespace(
                     scope=None,
@@ -9460,74 +9653,10 @@ def _cmd_uninstall(args: argparse.Namespace, out: object) -> int:
             if rc != 0:
                 unsetup_code = rc
         else:
-            # #1332: every scope that has hooks, not just user. `setup`
-            # auto-detects scope (project when cwd's .venv is the running
-            # interpreter, else user), so hardcoding `user` here left
-            # project-scope hooks firing on every prompt after a teardown the
-            # tool reported as successful.
-            for target in _uninstall_settings_targets(args):
-                # Delegate by re-using the existing _cmd_unsetup path.
-                # `settings_path` is passed explicitly rather than a scope so
-                # the resolution cannot drift from the discovery above;
-                # command=None triggers basename-match cleanup, which catches
-                # both bare and absolute-path installs.
-                unsetup_args = argparse.Namespace(
-                    scope=None,
-                    project_root=None,
-                    settings_path=str(target),
-                    command=None,
-                    cmd="unsetup",
-                    func=_cmd_unsetup,
-                    # #1136: `aelf uninstall --host codex` routes the unsetup
-                    # half to the codex host (hooks.json + $aelf-* skills).
-                    host=host_of(args),
-                    # #1173: `aelf unsetup --rebuilder` is opt-in because
-                    # unsetup is a surgical command, but uninstall means
-                    # "remove all of it". Omitting this left the PreCompact
-                    # entry wired to a binary the user is about to remove, so
-                    # every subsequent compaction spawned a missing command
-                    # forever.
-                    rebuilder=True,
-                )
-                rc = _cmd_unsetup(unsetup_args, out)
-                if rc == 0:
-                    cleaned.append(target)
-                    # #1915: remove the sibling lock file left by
-                    # `settings_transaction(target)` during full teardown.
-                    try:
-                        target.with_name(target.name + ".lock").unlink(missing_ok=True)
-                    except OSError:
-                        # Best-effort lock cleanup during teardown; never fail uninstall.
-                        pass
-                else:
-                    failed_targets.append(target)
-                    if unsetup_code == 0:
-                        unsetup_code = rc
+            cleaned, failed_targets, unsetup_code = _unsetup_claude_uninstall_targets(
+                args, out,
+            )
 
-        # #1332: the teardown is not durable without this. `cli.main()`
-        # calls `auto_install_at_cli_entry` on *every* invocation, and it
-        # returns early only on the env opt-out, this host opt-out, or a
-        # non-`uv tool` install — so the next `aelf` command of any kind
-        # silently reinstalled the whole manifest, announced on stderr
-        # that nobody reads. Uninstall was not idempotent against its own
-        # entry point.
-        #
-        # Written *after* the removals, not before: `_dispose_dotdir`
-        # runs earlier in this function, and while `opt-out-hooks.json`
-        # is in `_DOTDIR_PRESERVED` today, ordering the write last means
-        # the marker cannot be silently erased if that set is ever
-        # edited. `aelf setup` clears it again (cli.py `_cmd_setup`), so
-        # this does not trade a reinstall bug for a product the user
-        # cannot turn back on.
-        #
-        # Claude host only, and guarded here rather than left implicit
-        # in the branch above: the ledger entry
-        # `auto_install_at_cli_entry` reads is literally `"claude"` --
-        # the only host auto-install ever rewrites -- so writing it
-        # during a codex teardown disables a host the user did not name
-        # while leaving its hooks installed and unrepairable.
-        # `_cmd_setup_codex` states the same rule from the other side
-        # (#1053): a dual-host user keeps Claude auto-install.
         if host == CLAUDE_HOST:
             _write_uninstall_opt_out(out)
 
@@ -9857,86 +9986,54 @@ def _cmd_upgrade(args: argparse.Namespace, out: object) -> int:
     return 0
 
 
-def _cmd_health(args: argparse.Namespace, out: object) -> int:
-    """Run the v1.1.0 structural auditor and print findings + metrics.
-
-    Exits 1 if any audit check fails (orphan threads, FTS5 sync, locked
-    contradictions). Informational metrics never affect exit status.
-    The v1.0 regime classifier moved to `aelf regime`.
-
-    The corpus-volume check (added in #116) warns when an established
-    project has too few beliefs but is informational — it does not
-    affect the exit code.
-
-    --json: emit a single JSON object with keys "audit" and "features".
-    "features.edges_by_type" carries the per-edge-type count dict.
-    Exit code unchanged: 1 on auditor failure, 0 otherwise.
-
-    Both forms report the core admission gate's label coverage (#1638):
-    the "core admission gate" block, and the "core_gate" key. It's
-    informational and never changes the exit code.
-    """
-    use_json = getattr(args, "json", False)
-    corpus_min = _resolve_corpus_min()
-    project_age = _git_first_commit_age_days()
-    latest_turn_ts = _latest_turn_ts()
-    # #655 surface knowledge_deps.json parse failures as a finding-style
-    # warning rather than letting them crash health. Done outside the
-    # store-open block so a malformed peer config doesn't block the
-    # rest of the audit.
-    peer_config_error: str | None = None
-    try:
-        from aelfrice.federation import load_peer_deps as _load_peer_deps
-        _load_peer_deps()
-    except ValueError as e:
-        peer_config_error = str(e)
-    store = _open_store_for_report(getattr(args, "cmd", None) or "health")
-    try:
-        report = audit(
-            store,
-            corpus_min=corpus_min,
-            project_age_days=project_age,
-            latest_turn_ts=latest_turn_ts,
-        )
-        features = compute_features(store)
-        peer_snapshot = store.peer_health()
-        scope_counts = store.count_beliefs_by_scope()
-        # #1638: informational; never moves the exit code.
-        core_gate = _core_gate_coverage(store, default_core_rule)
-    finally:
-        store.close()
-
-    if use_json:
-        # Serialise auditor findings + metrics as plain dicts; features via
-        # edges_by_type only (regime fields are not part of this contract).
-        findings_list = [
-            {
-                "check": f.check,
-                "severity": f.severity,
-                "count": f.count,
-                "detail": f.detail,
-            }
-            for f in report.findings
-        ]
-        payload = {
-            "audit": {
-                "findings": findings_list,
-                "metrics": dict(report.metrics),
-                "failed": report.failed,
-            },
-            "features": {
-                "edges_by_type": features.edges_by_type,
-            },
-            "federation": {
-                "peers": peer_snapshot,
-                "config_error": peer_config_error,
-                "beliefs_by_scope": scope_counts,
-            },
-            "core_gate": core_gate.as_dict(),
+def _emit_health_json(
+    report: Any,
+    features: Any,
+    peer_snapshot: list[dict[str, Any]],
+    peer_config_error: str | None,
+    scope_counts: dict[str, int],
+    core_gate: Any,
+    out: object,
+) -> int:
+    """Serialize `aelf health --json` report payload."""
+    findings_list = [
+        {
+            "check": f.check,
+            "severity": f.severity,
+            "count": f.count,
+            "detail": f.detail,
         }
-        print(json.dumps(payload), file=out)  # type: ignore[arg-type]
-        return 1 if report.failed else 0
+        for f in report.findings
+    ]
+    payload = {
+        "audit": {
+            "findings": findings_list,
+            "metrics": dict(report.metrics),
+            "failed": report.failed,
+        },
+        "features": {
+            "edges_by_type": features.edges_by_type,
+        },
+        "federation": {
+            "peers": peer_snapshot,
+            "config_error": peer_config_error,
+            "beliefs_by_scope": scope_counts,
+        },
+        "core_gate": core_gate.as_dict(),
+    }
+    print(json.dumps(payload), file=out)  # type: ignore[arg-type]
+    return 1 if report.failed else 0
 
+
+def _print_health_text(
+    report: Any,
+    features: Any,
+    peer_snapshot: list[dict[str, Any]],
+    peer_config_error: str | None,
+    core_gate: Any,
+    out: object,
+) -> int:
+    """Render human-readable `aelf health` / `aelf doctor graph` output."""
     print("audit:", file=out)  # type: ignore[arg-type]
     for f in report.findings:
         if f.severity == AUDIT_SEVERITY_FAIL:
@@ -9945,34 +10042,22 @@ def _cmd_health(args: argparse.Namespace, out: object) -> int:
             marker = "warn"
         else:
             marker = "ok"
-        print(
-            f"  [{marker:4s}] {f.check:24s} {f.detail}",
-            file=out,  # type: ignore[arg-type]
-        )
+        print(f"  [{marker:4s}] {f.check:24s} {f.detail}", file=out)  # type: ignore[arg-type]
     print("", file=out)  # type: ignore[arg-type]
     print("metrics:", file=out)  # type: ignore[arg-type]
     for key, value in report.metrics.items():
-        if isinstance(value, float):
-            display = f"{value:.3f}"
-        else:
-            display = str(value)
+        display = f"{value:.3f}" if isinstance(value, float) else str(value)
         print(f"  {key:24s} {display}", file=out)  # type: ignore[arg-type]
     print("", file=out)  # type: ignore[arg-type]
-    # Per-edge-type breakdown (sorted by count desc, then alphabetically).
     print("edges by type:", file=out)  # type: ignore[arg-type]
     if not any(features.edges_by_type.values()):
         print("  no edges yet", file=out)  # type: ignore[arg-type]
     else:
-        sorted_entries = sorted(
-            features.edges_by_type.items(),
-            key=lambda kv: (-kv[1], kv[0]),
-        )
-        for edge_type, count in sorted_entries:
+        for edge_type, count in sorted(
+            features.edges_by_type.items(), key=lambda kv: (-kv[1], kv[0]),
+        ):
             print(f"  {edge_type:24s} {count}", file=out)  # type: ignore[arg-type]
     print("", file=out)  # type: ignore[arg-type]
-    # #1064 spine row: present/absent + edge count, so operators can see
-    # whether this store has a temporal spine to traverse (and whether
-    # `aelf spine backfill` is needed) without decoding edges-by-type.
     n_spine = features.edges_by_type.get("TEMPORAL_NEXT", 0)
     if n_spine:
         print(
@@ -9985,15 +10070,8 @@ def _cmd_health(args: argparse.Namespace, out: object) -> int:
             file=out,  # type: ignore[arg-type]
         )
     print("", file=out)  # type: ignore[arg-type]
-    print(
-        "\n".join(_format_core_gate_coverage(core_gate)),
-        file=out,  # type: ignore[arg-type]
-    )
+    print("\n".join(_format_core_gate_coverage(core_gate)), file=out)  # type: ignore[arg-type]
     print("", file=out)  # type: ignore[arg-type]
-    # #1089 claude-memory mirror row: whether the write-through mirror is
-    # on for this store (post-consent / flag) and whether the one-shot
-    # reconcile has run, so operators can see the sync posture without
-    # decoding the sentinel.
     from aelfrice.claude_memory import (  # noqa: PLC0415
         is_mirror_enabled,
         reconcile_sentinel_path,
@@ -10018,10 +10096,7 @@ def _cmd_health(args: argparse.Namespace, out: object) -> int:
             file=out,  # type: ignore[arg-type]
         )
     else:
-        print(
-            "sentiment-from-prose feedback: disabled",
-            file=out,  # type: ignore[arg-type]
-        )
+        print("sentiment-from-prose feedback: disabled", file=out)  # type: ignore[arg-type]
     print("", file=out)  # type: ignore[arg-type]
     print("federation peers:", file=out)  # type: ignore[arg-type]
     if peer_config_error is not None:
@@ -10044,9 +10119,62 @@ def _cmd_health(args: argparse.Namespace, out: object) -> int:
                 file=out,  # type: ignore[arg-type]
             )
     print("", file=out)  # type: ignore[arg-type]
-    print("run `aelf regime` for the v1.0 regime classifier.",
-          file=out)  # type: ignore[arg-type]
+    print("run `aelf regime` for the v1.0 regime classifier.", file=out)  # type: ignore[arg-type]
     return 1 if report.failed else 0
+
+
+def _cmd_health(args: argparse.Namespace, out: object) -> int:
+    """Run the v1.1.0 structural auditor and print findings + metrics.
+
+    Exits 1 if any audit check fails (orphan threads, FTS5 sync, locked
+    contradictions). Informational metrics never affect exit status.
+    The v1.0 regime classifier moved to `aelf regime`.
+
+    The corpus-volume check (added in #116) warns when an established
+    project has too few beliefs but is informational — it does not
+    affect the exit code.
+
+    --json: emit a single JSON object with keys "audit" and "features".
+    "features.edges_by_type" carries the per-edge-type count dict.
+    Exit code unchanged: 1 on auditor failure, 0 otherwise.
+
+    Both forms report the core admission gate's label coverage (#1638):
+    the "core admission gate" block, and the "core_gate" key. It's
+    informational and never changes the exit code.
+    """
+    use_json = getattr(args, "json", False)
+    corpus_min = _resolve_corpus_min()
+    project_age = _git_first_commit_age_days()
+    latest_turn_ts = _latest_turn_ts()
+    peer_config_error: str | None = None
+    try:
+        from aelfrice.federation import load_peer_deps as _load_peer_deps
+        _load_peer_deps()
+    except ValueError as e:
+        peer_config_error = str(e)
+    store = _open_store_for_report(getattr(args, "cmd", None) or "health")
+    try:
+        report = audit(
+            store,
+            corpus_min=corpus_min,
+            project_age_days=project_age,
+            latest_turn_ts=latest_turn_ts,
+        )
+        features = compute_features(store)
+        peer_snapshot = store.peer_health()
+        scope_counts = store.count_beliefs_by_scope()
+        core_gate = _core_gate_coverage(store, default_core_rule)
+    finally:
+        store.close()
+
+    if use_json:
+        return _emit_health_json(
+            report, features, peer_snapshot, peer_config_error,
+            scope_counts, core_gate, out,
+        )
+    return _print_health_text(
+        report, features, peer_snapshot, peer_config_error, core_gate, out,
+    )
 
 
 def _sentiment_from_prose_state() -> tuple[str, int]:
@@ -10797,6 +10925,38 @@ def _print_replay_report(
                 print(f"    {ex}", file=out)  # type: ignore[arg-type]
 
 
+def _dispatch_doctor_pass(args: argparse.Namespace, out: object) -> int | None:
+    """Dispatch single-pass `aelf doctor` flags, returning exit code or None."""
+    pass_dispatch: tuple[tuple[str, Callable[[argparse.Namespace, object], int]], ...] = (
+        ("repair_utc_created_at", lambda a, o: _cmd_doctor_repair_utc_created_at(a, o)),
+        ("retire_scheduled_prompts", lambda a, o: _cmd_doctor_retire_scheduled_prompts(a, o)),
+        ("retire_relay_rows", lambda a, o: _cmd_doctor_relay_rows(a, o, restore=False)),
+        ("restore_relay_rows", lambda a, o: _cmd_doctor_relay_rows(a, o, restore=True)),
+        ("retire_mirror_versions", lambda a, o: _cmd_doctor_retire_mirror_versions(a, o)),
+        ("clean_commit_triples", lambda a, o: _cmd_doctor_clean_commit_triples(a, o)),
+        ("restore_commit_triples", lambda a, o: _cmd_doctor_restore_commit_triples(a, o)),
+        ("purge_commit_triples", lambda a, o: _cmd_doctor_purge_commit_triples(a, o)),
+        ("gc_orphan_feedback", lambda a, o: _cmd_doctor_gc_orphan_feedback(a, o)),
+        ("gc_filesystem_corroboration", lambda a, o: _cmd_doctor_gc_filesystem_corroboration(a, o)),
+        ("promote_retention", lambda a, o: _cmd_doctor_promote_retention(a, o)),
+        ("replay", lambda a, o: _cmd_doctor_replay(a, o)),
+        ("dedup", lambda a, o: _cmd_doctor_dedup(a, o)),
+        ("consolidate", lambda a, o: _cmd_doctor_consolidate(a, o)),
+        ("relationships", lambda a, o: _cmd_doctor_relationships(a, o)),
+        ("detect_stale", lambda a, o: _cmd_doctor_detect_stale(a, o)),
+        ("derive_pending", lambda a, o: _cmd_doctor_derive_pending(a, o)),
+        ("prune_dormant", lambda a, o: _cmd_doctor_prune_dormant(a, o)),
+        ("prune_noise", lambda a, o: _cmd_doctor_prune_noise(a, o)),
+        ("backfill_ingest", lambda a, o: _cmd_doctor_backfill_ingest(a, o)),
+        ("meta_beliefs", lambda a, o: _cmd_doctor_meta_beliefs(a, o)),
+        ("hot_path", lambda a, o: _cmd_doctor_hot_path(a, o)),
+    )
+    for attr, handler in pass_dispatch:
+        if getattr(args, attr, False):
+            return handler(args, out)
+    return None
+
+
 def _cmd_doctor(args: argparse.Namespace, out: object) -> int:
     """Diagnose hooks + brain-graph health.
 
@@ -10860,50 +11020,9 @@ def _cmd_doctor(args: argparse.Namespace, out: object) -> int:
             file=sys.stderr,
         )
         return 2
-    if getattr(args, "repair_utc_created_at", False):
-        return _cmd_doctor_repair_utc_created_at(args, out)
-    if getattr(args, "retire_scheduled_prompts", None):
-        return _cmd_doctor_retire_scheduled_prompts(args, out)
-    if getattr(args, "retire_relay_rows", False):
-        return _cmd_doctor_relay_rows(args, out, restore=False)
-    if getattr(args, "restore_relay_rows", False):
-        return _cmd_doctor_relay_rows(args, out, restore=True)
-    if getattr(args, "retire_mirror_versions", False):
-        return _cmd_doctor_retire_mirror_versions(args, out)
-    if getattr(args, "clean_commit_triples", False):
-        return _cmd_doctor_clean_commit_triples(args, out)
-    if getattr(args, "restore_commit_triples", False):
-        return _cmd_doctor_restore_commit_triples(args, out)
-    if getattr(args, "purge_commit_triples", False):
-        return _cmd_doctor_purge_commit_triples(args, out)
-    if getattr(args, "gc_orphan_feedback", False):
-        return _cmd_doctor_gc_orphan_feedback(args, out)
-    if getattr(args, "gc_filesystem_corroboration", False):
-        return _cmd_doctor_gc_filesystem_corroboration(args, out)
-    if getattr(args, "promote_retention", False):
-        return _cmd_doctor_promote_retention(args, out)
-    if getattr(args, "replay", False):
-        return _cmd_doctor_replay(args, out)
-    if getattr(args, "dedup", False):
-        return _cmd_doctor_dedup(args, out)
-    if getattr(args, "consolidate", False):
-        return _cmd_doctor_consolidate(args, out)
-    if getattr(args, "relationships", False):
-        return _cmd_doctor_relationships(args, out)
-    if getattr(args, "detect_stale", False):
-        return _cmd_doctor_detect_stale(args, out)
-    if getattr(args, "derive_pending", False):
-        return _cmd_doctor_derive_pending(args, out)
-    if getattr(args, "prune_dormant", False):
-        return _cmd_doctor_prune_dormant(args, out)
-    if getattr(args, "prune_noise", False):
-        return _cmd_doctor_prune_noise(args, out)
-    if getattr(args, "backfill_ingest", False):
-        return _cmd_doctor_backfill_ingest(args, out)
-    if getattr(args, "meta_beliefs", False):
-        return _cmd_doctor_meta_beliefs(args, out)
-    if getattr(args, "hot_path", False):
-        return _cmd_doctor_hot_path(args, out)
+    pass_rc = _dispatch_doctor_pass(args, out)
+    if pass_rc is not None:
+        return pass_rc
     scope = getattr(args, "scope", None)
     exit_code = 0
     if scope in (None, "hooks"):
@@ -11726,64 +11845,10 @@ def _cmd_doctor_retire_mirror_versions(
     return 0
 
 
-def _cmd_doctor_core_gate(args: argparse.Namespace, out: object) -> int:
-    """`aelf doctor core-gate [--emit [--limit N] [--out DIR]] [--json]` (#1638).
-
-    Without `--emit`, prints how many unlocked core candidates have a core
-    admission gate label under the current classifier version. It writes
-    no batch or label. It opens the store as the other doctor passes do,
-    not through `open_store_for_read()`, which is reserved for the
-    commands the #1416 ruling names.
-
-    With `--emit`, batches the backlog (`doctor.emit_core_gate_batches`)
-    and prints, for each batch, its id, the full classifier prompt (or the
-    file under `--out` that holds it), and the `aelf core-gate accept`
-    command that takes the model's reply. The batch rows are the only
-    writes. A batch from an earlier emit that isn't accepted yet is
-    printed again instead of batching its beliefs twice.
-
-    With `--rerun <batch-id>`, re-runs one accepted doctor or session-end
-    batch (`doctor.rerun_core_gate_batch`) and prints the fresh batch the
-    same way. Exits 1 when the re-run is refused, and 2 when `--rerun` is
-    combined with `--emit` or `--limit`.
-    """
-    w = cast("Any", out)
-    emit = bool(getattr(args, "emit", False))
-    limit: int | None = getattr(args, "core_gate_limit", None)
-    out_dir_arg: str | None = getattr(args, "core_gate_out", None)
-    use_json = bool(getattr(args, "json_output", False))
-    rerun: str | None = getattr(args, "core_gate_rerun", None)
-    if rerun is not None:
-        if emit or limit is not None:
-            print(
-                "doctor core-gate: --rerun can't be combined with --emit "
-                "or --limit.",
-                file=sys.stderr,
-            )
-            return 2
-        return _cmd_doctor_core_gate_rerun(rerun, out_dir_arg, use_json, w)
-    if not emit:
-        if limit is not None or out_dir_arg is not None:
-            print(
-                "doctor core-gate: --limit applies only with --emit, and "
-                "--out only with --emit or --rerun.",
-                file=sys.stderr,
-            )
-            return 2
-        store = _open_store()
-        try:
-            coverage = _core_gate_coverage(store, default_core_rule)
-            spend = _core_gate_spend_status(store) if not use_json else None
-        finally:
-            store.close()
-        if use_json:
-            print(json.dumps(coverage.as_dict()), file=w)
-        else:
-            lines = _format_core_gate_coverage(coverage)
-            if spend is not None:
-                lines.extend(_format_core_gate_spend(spend))
-            print("\n".join(lines), file=w)
-        return 0
+def _cmd_doctor_core_gate_emit(
+    limit: int | None, out_dir_arg: str | None, use_json: bool, w: Any,
+) -> int:
+    """Emit core-gate classifier batches for unlabeled core candidates."""
     if limit is not None and limit < 1:
         print("doctor core-gate: --limit must be at least 1.", file=sys.stderr)
         return 2
@@ -11847,6 +11912,67 @@ def _cmd_doctor_core_gate(args: argparse.Namespace, out: object) -> int:
         )
     _print_core_gate_batches(report.batches, paths, w)
     return 0
+
+
+def _cmd_doctor_core_gate(args: argparse.Namespace, out: object) -> int:
+    """`aelf doctor core-gate [--emit [--limit N] [--out DIR]] [--json]` (#1638).
+
+    Without `--emit`, prints how many unlocked core candidates have a core
+    admission gate label under the current classifier version. It writes
+    no batch or label. It opens the store as the other doctor passes do,
+    not through `open_store_for_read()`, which is reserved for the
+    commands the #1416 ruling names.
+
+    With `--emit`, batches the backlog (`doctor.emit_core_gate_batches`)
+    and prints, for each batch, its id, the full classifier prompt (or the
+    file under `--out` that holds it), and the `aelf core-gate accept`
+    command that takes the model's reply. The batch rows are the only
+    writes. A batch from an earlier emit that isn't accepted yet is
+    printed again instead of batching its beliefs twice.
+
+    With `--rerun <batch-id>`, re-runs one accepted doctor or session-end
+    batch (`doctor.rerun_core_gate_batch`) and prints the fresh batch the
+    same way. Exits 1 when the re-run is refused, and 2 when `--rerun` is
+    combined with `--emit` or `--limit`.
+    """
+    w = cast("Any", out)
+    emit = bool(getattr(args, "emit", False))
+    limit: int | None = getattr(args, "core_gate_limit", None)
+    out_dir_arg: str | None = getattr(args, "core_gate_out", None)
+    use_json = bool(getattr(args, "json_output", False))
+    rerun: str | None = getattr(args, "core_gate_rerun", None)
+    if rerun is not None:
+        if emit or limit is not None:
+            print(
+                "doctor core-gate: --rerun can't be combined with --emit "
+                "or --limit.",
+                file=sys.stderr,
+            )
+            return 2
+        return _cmd_doctor_core_gate_rerun(rerun, out_dir_arg, use_json, w)
+    if not emit:
+        if limit is not None or out_dir_arg is not None:
+            print(
+                "doctor core-gate: --limit applies only with --emit, and "
+                "--out only with --emit or --rerun.",
+                file=sys.stderr,
+            )
+            return 2
+        store = _open_store()
+        try:
+            coverage = _core_gate_coverage(store, default_core_rule)
+            spend = _core_gate_spend_status(store) if not use_json else None
+        finally:
+            store.close()
+        if use_json:
+            print(json.dumps(coverage.as_dict()), file=w)
+        else:
+            lines = _format_core_gate_coverage(coverage)
+            if spend is not None:
+                lines.extend(_format_core_gate_spend(spend))
+            print("\n".join(lines), file=w)
+        return 0
+    return _cmd_doctor_core_gate_emit(limit, out_dir_arg, use_json, w)
 
 
 def _make_core_gate_out_dir(out_dir_arg: str | None) -> tuple[bool, Path | None]:
@@ -12884,7 +13010,25 @@ def build_parser(*, show_advanced: bool = False) -> argparse.ArgumentParser:
         required=True,
         metavar="<command>",
     )
+    _register_onboard_and_backfill_parsers(sub)
+    _register_retrieval_parsers(sub)
+    _register_wonder_and_rebuild_parsers(sub)
+    _register_lock_parsers(sub)
+    _register_category_and_core_gate_parsers(sub)
+    _register_feed_and_curation_parsers(sub)
+    _register_core_and_inspection_parsers(sub)
+    _register_mutation_parsers(sub)
+    _register_store_maintenance_parsers(sub)
+    _register_doctor_parser(sub)
+    _register_feedback_maintenance_parsers(sub)
+    _register_setup_parser(sub)
+    _register_teardown_and_upgrade_parsers(sub)
+    _register_eval_parsers(sub)
+    _register_export_and_telemetry_parsers(sub)
+    return parser
 
+
+def _register_onboard_and_backfill_parsers(sub: Any) -> None:
     p_onboard = sub.add_parser(
         "onboard",
         help="scan a project and ingest beliefs",
@@ -13062,6 +13206,8 @@ def build_parser(*, show_advanced: bool = False) -> argparse.ArgumentParser:
     )
     p_backfill.set_defaults(func=_cmd_backfill)
 
+
+def _register_retrieval_parsers(sub: Any) -> None:
     p_search = sub.add_parser("search", help="L0 locked + L2.5 entity-index + L1 FTS5 retrieval")
     p_search.add_argument("query", help="keyword query")
     p_search.add_argument(
@@ -13193,6 +13339,8 @@ def build_parser(*, show_advanced: bool = False) -> argparse.ArgumentParser:
     )
     p_graph.set_defaults(func=_cmd_graph)
 
+
+def _register_wonder_and_rebuild_parsers(sub: Any) -> None:
     p_wonder = sub.add_parser(
         "wonder",
         help="list related beliefs / phantom beliefs (#389)",
@@ -13339,6 +13487,8 @@ def build_parser(*, show_advanced: bool = False) -> argparse.ArgumentParser:
     )
     p_rebuild.set_defaults(func=_cmd_rebuild)
 
+
+def _register_lock_parsers(sub: Any) -> None:
     p_lock = sub.add_parser("lock", help="insert (or upgrade) a user-locked belief")
     p_lock.add_argument(
         "statement",
@@ -13520,6 +13670,8 @@ def build_parser(*, show_advanced: bool = False) -> argparse.ArgumentParser:
     )
     p_locked.set_defaults(func=_cmd_locked)
 
+
+def _register_category_and_core_gate_parsers(sub: Any) -> None:
     # #1126 belief categories: keyword-triggered rule grouping. Visible
     # top-level verb with nested actions. The injection lane that consumes
     # these is default-off (AELFRICE_BELIEF_CATEGORIES / TOML).
@@ -13617,6 +13769,8 @@ def build_parser(*, show_advanced: bool = False) -> argparse.ArgumentParser:
     )
     p_core_gate.set_defaults(func=_cmd_core_gate)
 
+
+def _register_feed_and_curation_parsers(sub: Any) -> None:
     # v3.5 (#933) — surface beliefs by age + retrieval recency.
     # Pure threshold-based listing over existing created_at +
     # last_retrieved_at; no decay model, no relevance score.
@@ -13750,16 +13904,6 @@ def build_parser(*, show_advanced: bool = False) -> argparse.ArgumentParser:
             "(e.g. 'agent_inferred', 'speculative', 'unknown')"
         ),
     )
-    def _positive_int(s: str) -> int:
-        n = int(s)
-        if n <= 0:
-            raise argparse.ArgumentTypeError(
-                f"--limit must be a positive integer (got {n!r}); SQLite "
-                "treats negative LIMIT as uncapped, which would surface "
-                "the entire L1 tier."
-            )
-        return n
-
     p_speculative.add_argument(
         "--limit",
         type=_positive_int,
@@ -13866,6 +14010,8 @@ def build_parser(*, show_advanced: bool = False) -> argparse.ArgumentParser:
     )
     p_reconcile_cm.set_defaults(func=_cmd_reconcile_claude_memory)
 
+
+def _register_core_and_inspection_parsers(sub: Any) -> None:
     # Read-only lens: load-bearing beliefs (locked ∪ corroborated ∪ high-posterior).
     p_core = sub.add_parser(
         "core",
@@ -14037,6 +14183,8 @@ def build_parser(*, show_advanced: bool = False) -> argparse.ArgumentParser:
     )
     p_unlock.set_defaults(func=_cmd_unlock)
 
+
+def _register_mutation_parsers(sub: Any) -> None:
     # Hard-delete: remove a belief and all its edges. Confirmation prompt by
     # default; --yes to bypass. --force allows deletion of locked beliefs.
     p_delete = sub.add_parser(
@@ -14224,6 +14372,8 @@ def build_parser(*, show_advanced: bool = False) -> argparse.ArgumentParser:
                              help="audit source label (default 'user')")
     p_feedback.set_defaults(func=_cmd_feedback)
 
+
+def _register_store_maintenance_parsers(sub: Any) -> None:
     # `aelf status` — one-screen "what's in this store" snapshot.
     # Renamed from `aelf stats` at v1.3 per CLI_SURFACE_AUDIT.md;
     # `stats` stays as a hidden alias for one minor.
@@ -14391,6 +14541,8 @@ def build_parser(*, show_advanced: bool = False) -> argparse.ArgumentParser:
     )
     p_ingest_transcript.set_defaults(func=_cmd_ingest_transcript)
 
+
+def _register_doctor_parser(sub: Any) -> None:
     p_doctor = sub.add_parser(
         "doctor",
         help=(
@@ -15027,6 +15179,8 @@ def build_parser(*, show_advanced: bool = False) -> argparse.ArgumentParser:
     )
     p_doctor.set_defaults(func=_cmd_doctor)
 
+
+def _register_feedback_maintenance_parsers(sub: Any) -> None:
     p_sweep_feedback = sub.add_parser(
         "sweep-feedback",
         help=(
@@ -15103,6 +15257,8 @@ def build_parser(*, show_advanced: bool = False) -> argparse.ArgumentParser:
     )
     p_clamp_ghosts.set_defaults(func=_cmd_clamp_ghosts)
 
+
+def _register_setup_parser(sub: Any) -> None:
     p_setup = sub.add_parser(
         "setup",
         help="install the UserPromptSubmit hook in the upstream auto-memory tool settings.json",
@@ -15323,6 +15479,8 @@ def build_parser(*, show_advanced: bool = False) -> argparse.ArgumentParser:
     )
     p_setup.set_defaults(func=_cmd_setup)
 
+
+def _register_teardown_and_upgrade_parsers(sub: Any) -> None:
     # Hidden: install lifecycle, surfaced by docs not by --help.
     p_uninstall = sub.add_parser(
         "uninstall",
@@ -15538,6 +15696,8 @@ def build_parser(*, show_advanced: bool = False) -> argparse.ArgumentParser:
     )
     p_unsetup.set_defaults(func=_cmd_unsetup)
 
+
+def _register_eval_parsers(sub: Any) -> None:
     # Hidden: CI regression target. Humans run via `python -m aelfrice.benchmark`
     # if needed.
     p_gate = sub.add_parser("gate", help=argparse.SUPPRESS)
@@ -15684,6 +15844,8 @@ def build_parser(*, show_advanced: bool = False) -> argparse.ArgumentParser:
     )
     p_label.set_defaults(func=_cmd_label)
 
+
+def _register_export_and_telemetry_parsers(sub: Any) -> None:
     # Hidden: invoked by the CwdChanged hook (HOME repo). Pre-loads the
     # active project's SQLite + OS page caches so the next aelf call
     # pays only the second-hit cost. Silent no-op for unknown / denied
@@ -15901,8 +16063,6 @@ def build_parser(*, show_advanced: bool = False) -> argparse.ArgumentParser:
         help="emit a single JSON object instead of the human-readable report",
     )
     p_cadence_score.set_defaults(func=_cmd_cadence_score)
-
-    return parser
 
 
 def _add_hook_scope_args(parser: argparse.ArgumentParser) -> None:

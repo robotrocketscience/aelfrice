@@ -292,6 +292,79 @@ def _runs(
     return out
 
 
+def _index_opening_rows(rows: _Rows) -> dict[str, list[int]]:
+    starts_by_text: dict[str, list[int]] = {}
+    for i, text in enumerate(rows.texts):
+        if rows.opens[i]:
+            starts_by_text.setdefault(text, []).append(i)
+    return starts_by_text
+
+
+def _collect_anchor_runs(
+    rows: _Rows,
+    starts_by_text: dict[str, list[int]],
+    turns: _Turns,
+    edge_anchor: tuple[str, str, str],
+    report: RelayRowsReport,
+    vetoed: set[int],
+) -> list[tuple[int, int, bool, bool]]:
+    src, dst, anchor = edge_anchor
+    rest = cut_relay(anchor)
+    cut = anchor[: len(anchor) - len(rest)]
+    relay = rest != anchor and relay_cut_is_host_shaped(cut)
+    if rest != anchor:
+        report.anchors_read += 1
+    # At the cap the anchor may end inside a sentence.
+    capped = len(anchor) >= ANCHOR_TEXT_MAX_LEN
+    runs: list[tuple[int, int, bool, bool]] = []
+    seen: list[list[str]] = []
+    # Rows stored before #1874 dropped inline code and URLs.
+    for keep_spans in (True, False):
+        whole = partition_sentences(anchor, keep_spans=keep_spans)[0]
+        if not whole or whole in seen:
+            continue
+        seen.append(whole)
+        if not relay:
+            if relay_row_shape(whole[0]) is not None:
+                for i, n in _runs(rows, starts_by_text, whole, capped):
+                    vetoed.update(range(i, i + n))
+            continue
+        head = partition_sentences(cut, keep_spans=keep_spans)[0]
+        if not head or whole[: len(head)] != head:
+            continue
+        notice = relay_row_shape(whole[0]) == RELAY_ROW_NOTICE
+        for i, n in _runs(rows, starts_by_text, whole, capped):
+            pinned = turns.pinned(i, n, capped, src, dst)
+            runs.append((i, min(n, len(head)), notice, pinned))
+    return runs
+
+
+def _record_anchor_takes(
+    rows: _Rows,
+    turns: _Turns,
+    takes: list[tuple[int, int, bool, bool]],
+    report: RelayRowsReport,
+    found: dict[int, str],
+) -> None:
+    # A record is its session and timestamp. Rows keep no closer, so when
+    # runs in two records fit the edge, or the record's read stretches
+    # differ in label or rows, the anchor takes neither. Every pinned copy
+    # is taken; a copy that doesn't fit the edge isn't.
+    records = {rows.keys[i][:2] for i, _, _, _ in takes}
+    if len(records) > 1 or not turns.one_body(next(iter(records))):
+        report.anchors_ambiguous += 1
+        return
+    # A later ingest that saw this record stored its speech, and may have
+    # written the anchor from it.
+    if any((rows.keys[i][0], rows.texts[i]) in rows.late for i, _, _, _ in takes):
+        return
+    report.anchors_matched += 1
+    for i, n, notice, _ in takes:
+        for j in range(n):
+            first = j == 0 and notice
+            found.setdefault(i + j, RELAY_ROW_NOTICE if first else SHAPE_BLOCK)
+
+
 def _block_rows(
     rows: _Rows,
     anchors: list[tuple[str, str, str]],
@@ -311,60 +384,16 @@ def _block_rows(
     and one set of rows: rows keep no closer, so a second record with the same
     rows may have closed its relay sooner. Every pinned copy is taken.
     """
-    starts_by_text: dict[str, list[int]] = {}
-    for i, text in enumerate(rows.texts):
-        if rows.opens[i]:
-            starts_by_text.setdefault(text, []).append(i)
+    starts_by_text = _index_opening_rows(rows)
     found: dict[int, str] = {}
     vetoed: set[int] = set()
-    for src, dst, anchor in anchors:
-        rest = cut_relay(anchor)
-        cut = anchor[: len(anchor) - len(rest)]
-        relay = rest != anchor and relay_cut_is_host_shaped(cut)
-        if rest != anchor:
-            report.anchors_read += 1
-        # At the cap the anchor may end inside a sentence.
-        capped = len(anchor) >= ANCHOR_TEXT_MAX_LEN
-        runs: list[tuple[int, int, bool, bool]] = []
-        seen: list[list[str]] = []
-        # Rows stored before #1874 dropped inline code and URLs.
-        for keep_spans in (True, False):
-            whole = partition_sentences(anchor, keep_spans=keep_spans)[0]
-            if not whole or whole in seen:
-                continue
-            seen.append(whole)
-            if not relay:
-                if relay_row_shape(whole[0]) is not None:
-                    for i, n in _runs(rows, starts_by_text, whole, capped):
-                        vetoed.update(range(i, i + n))
-                continue
-            head = partition_sentences(cut, keep_spans=keep_spans)[0]
-            if not head or whole[: len(head)] != head:
-                continue
-            notice = relay_row_shape(whole[0]) == RELAY_ROW_NOTICE
-            for i, n in _runs(rows, starts_by_text, whole, capped):
-                pinned = turns.pinned(i, n, capped, src, dst)
-                runs.append((i, min(n, len(head)), notice, pinned))
+    for edge_anchor in anchors:
+        runs = _collect_anchor_runs(
+            rows, starts_by_text, turns, edge_anchor, report, vetoed,
+        )
         takes = [r for r in runs if r[3]]
-        if not takes:
-            continue
-        # A record is its session and timestamp. Rows keep no closer, so when
-        # runs in two records fit the edge, or the record's read stretches
-        # differ in label or rows, the anchor takes neither. Every pinned copy
-        # is taken; a copy that doesn't fit the edge isn't.
-        records = {rows.keys[i][:2] for i, _, _, _ in takes}
-        if len(records) > 1 or not turns.one_body(next(iter(records))):
-            report.anchors_ambiguous += 1
-            continue
-        # A later ingest that saw this record stored its speech, and may have
-        # written the anchor from it.
-        if any((rows.keys[i][0], rows.texts[i]) in rows.late for i, _, _, _ in takes):
-            continue
-        report.anchors_matched += 1
-        for i, n, notice, _ in takes:
-            for j in range(n):
-                first = j == 0 and notice
-                found.setdefault(i + j, RELAY_ROW_NOTICE if first else SHAPE_BLOCK)
+        if takes:
+            _record_anchor_takes(rows, turns, takes, report, found)
     return {i: shape for i, shape in found.items() if i not in vetoed}, vetoed
 
 

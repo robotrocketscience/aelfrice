@@ -161,11 +161,18 @@ MANIFEST: dict[str, tuple[str, str]] = {
         MOVES,
         "carries the snapshot's posterior back on a review decision",
     ),
-    "cli.py::_cmd_lock::update_belief": (
+    "cli.py::_promote_and_lock_resolved::update_belief": (
         MOVES,
-        "four call sites in one function (resolve, tier, two window "
-        "writes). The key is per-function, so a fifth added here does NOT "
-        "trip this gate — read the function, not just the manifest",
+        "split out of _cmd_lock inside the same BEGIN IMMEDIATE "
+        "transaction: promotes phantoms and updates lock_level, "
+        "locked_at, origin, and scope on resolved row, carrying alpha/beta "
+        "through",
+    ),
+    "cli.py::_apply_lock_metadata_in_txn::update_belief": (
+        MOVES,
+        "split out of _cmd_lock inside the same BEGIN IMMEDIATE "
+        "transaction: updates tier, expiry window, trigger, and project "
+        "filter on meta_belief, carrying alpha/beta through",
     ),
     "cli.py::_write_promoted_copy::update_belief": (
         IDENTITY,
@@ -182,12 +189,12 @@ MANIFEST: dict[str, tuple[str, str]] = {
     ),
 
     # --- creation and copy paths ---------------------------------------
-    "migrate.py::migrate::insert_belief": (
+    "migrate.py::_insert_migrated_belief_and_provenance::insert_belief": (
         IDENTITY,
-        "copies alpha/beta verbatim from a legacy store. UNBOUNDED: a "
-        "migrated store can carry a pair on no insertion-prior grid, which "
-        "is why the #1592 sweep reports unknown pairs rather than counting "
-        "them as evidence",
+        "split out of migrate(): copies alpha/beta verbatim from a "
+        "legacy store. UNBOUNDED: a migrated store can carry a pair on no "
+        "insertion-prior grid, which is why the #1592 sweep reports "
+        "unknown pairs rather than counting them as evidence",
     ),
     "migrate.py::copy_belief::insert_belief": (
         IDENTITY,

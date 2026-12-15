@@ -166,6 +166,137 @@ def _derive_scan_session_id(root: Path, timestamp: str) -> str:
     return hashlib.sha256(raw).hexdigest()[:16]
 
 
+def _prepare_scan_candidates(
+    store: MemoryStore,
+    candidates: list[SentenceCandidate],
+    cfg: NoiseConfig,
+    llm_router: LLMRouter | None,
+) -> tuple[list[SentenceCandidate], list[LLMRoute] | None, int, int]:
+    """Filter noise, dedup against existing keys if routing, and run `llm_router`."""
+    skipped_noise = 0
+    skipped_existing = 0
+    filtered: list[SentenceCandidate] = []
+    for candidate in candidates:
+        if is_noise(candidate.text, cfg):
+            skipped_noise += 1
+            continue
+        filtered.append(candidate)
+
+    to_classify: list[SentenceCandidate] = filtered
+    if llm_router is not None:
+        # #1883: drop candidates whose deterministic id or content_hash is
+        # already stored (including retired tombstones) before invoking the
+        # router so re-scans never re-classify already-stored content.
+        candidate_ids = [belief_id(c.text, c.source) for c in filtered]
+        candidate_hashes = [content_hash(c.text) for c in filtered]
+        existing_ids, existing_hashes = store.existing_belief_keys(
+            candidate_ids, candidate_hashes,
+        )
+        remaining: list[SentenceCandidate] = []
+        for candidate, cand_id, cand_hash in zip(
+            filtered, candidate_ids, candidate_hashes, strict=True,
+        ):
+            if cand_id in existing_ids or cand_hash in existing_hashes:
+                skipped_existing += 1
+                continue
+            remaining.append(candidate)
+        to_classify = remaining
+
+    routes: list[LLMRoute] | None = None
+    if llm_router is not None and to_classify:
+        routes = llm_router.classify(to_classify)
+        if len(routes) != len(to_classify):
+            # The router contract requires one-route-per-candidate
+            # in input order. A length mismatch is a programming
+            # error, not a user-visible state.
+            raise RuntimeError(
+                f"llm_router.classify returned {len(routes)} routes for "
+                f"{len(to_classify)} candidates"
+            )
+    return to_classify, routes, skipped_noise, skipped_existing
+
+
+def _record_scan_ingest_rows(
+    store: MemoryStore,
+    to_classify: list[SentenceCandidate],
+    routes: list[LLMRoute] | None,
+    sid: str,
+    timestamp: str,
+) -> tuple[list[str], int]:
+    """Record one ingest_log row per persistable candidate."""
+    log_ids: list[str] = []
+    skipped_non_persisting = 0
+    for idx, candidate in enumerate(to_classify):
+        created_at = candidate.commit_date or timestamp
+        raw_meta: dict[str, Any] = {
+            "call_site": CORROBORATION_SOURCE_FILESYSTEM_INGEST,
+        }
+        if routes is not None:
+            route = routes[idx]
+            if not route.persist:
+                # persist=False is consumed before any state change —
+                # no log row, no worker work. Counted for visibility.
+                skipped_non_persisting += 1
+                continue
+            overrides: dict[str, Any] = {
+                "belief_type": route.belief_type,
+                "origin": route.origin,
+                "alpha": route.alpha,
+                "beta": route.beta,
+            }
+            if route.audit_source is not None:
+                overrides["audit_source"] = route.audit_source
+            raw_meta["route_overrides"] = overrides
+        log_id = store.record_ingest(
+            source_kind=INGEST_SOURCE_FILESYSTEM,
+            source_path=candidate.source,
+            raw_text=candidate.text,
+            session_id=sid,
+            ts=created_at,
+            raw_meta=raw_meta,
+            classifier_version=INGEST_CLASSIFIER_VERSION,
+            rule_set_hash=rule_set_hash(),
+        )
+        log_ids.append(log_id)
+    return log_ids, skipped_non_persisting
+
+
+def _count_scan_worker_outcomes(
+    store: MemoryStore,
+    log_ids: list[str],
+    ids_before: set[str],
+) -> tuple[int, int, int]:
+    """Run the derivation worker and tally inserted/existing/non-persisting counts."""
+    inserted = 0
+    skipped_existing = 0
+    skipped_non_persisting = 0
+    if not log_ids:
+        return inserted, skipped_existing, skipped_non_persisting
+    run_worker(store)
+    seen_new: set[str] = set()
+    for log_id in log_ids:
+        entry = store.get_ingest_log_entry(log_id)
+        if entry is None:
+            continue
+        ids = entry.get("derived_belief_ids")
+        if not isinstance(ids, list) or not ids:
+            skipped_non_persisting += 1
+            continue
+        for bid in ids:
+            if not isinstance(bid, str):
+                continue
+            if bid in ids_before:
+                skipped_existing += 1
+            elif bid not in seen_new:
+                seen_new.add(bid)
+                inserted += 1
+            else:
+                # Same belief id already counted in this scan
+                # (two log rows hashed to the same id).
+                skipped_existing += 1
+    return inserted, skipped_existing, skipped_non_persisting
+
+
 def scan_repo(
     store: MemoryStore,
     root: Path,
@@ -256,77 +387,12 @@ def scan_repo(
     # noise-filtered candidates, then route them all through the
     # batched LLM call. Single-pass when no router (default OFF):
     # the regex path delegates to the derivation worker after the loop.
-    filtered: list[SentenceCandidate] = []
-    for candidate in candidates:
-        if is_noise(candidate.text, cfg):
-            skipped_noise += 1
-            continue
-        filtered.append(candidate)
-
-    to_classify: list[SentenceCandidate] = filtered
-    if llm_router is not None:
-        # #1883: drop candidates whose deterministic id or content_hash is
-        # already stored (including retired tombstones) before invoking the
-        # router so re-scans never re-classify already-stored content.
-        candidate_ids = [belief_id(c.text, c.source) for c in filtered]
-        candidate_hashes = [content_hash(c.text) for c in filtered]
-        existing_ids, existing_hashes = store.existing_belief_keys(
-            candidate_ids, candidate_hashes,
-        )
-        remaining: list[SentenceCandidate] = []
-        for candidate, cand_id, cand_hash in zip(
-            filtered, candidate_ids, candidate_hashes, strict=True,
-        ):
-            if cand_id in existing_ids or cand_hash in existing_hashes:
-                skipped_existing += 1
-                continue
-            remaining.append(candidate)
-        to_classify = remaining
-
-    routes: list[LLMRoute] | None = None
-    if llm_router is not None and to_classify:
-        routes = llm_router.classify(to_classify)
-        if len(routes) != len(to_classify):
-            # The router contract requires one-route-per-candidate
-            # in input order. A length mismatch is a programming
-            # error, not a user-visible state.
-            raise RuntimeError(
-                f"llm_router.classify returned {len(routes)} routes for "
-                f"{len(to_classify)} candidates"
-            )
-
-    for idx, candidate in enumerate(to_classify):
-        created_at = candidate.commit_date or timestamp
-        raw_meta: dict[str, Any] = {
-            "call_site": CORROBORATION_SOURCE_FILESYSTEM_INGEST,
-        }
-        if routes is not None:
-            route = routes[idx]
-            if not route.persist:
-                # persist=False is consumed before any state change —
-                # no log row, no worker work. Counted for visibility.
-                skipped_non_persisting += 1
-                continue
-            overrides: dict[str, Any] = {
-                "belief_type": route.belief_type,
-                "origin": route.origin,
-                "alpha": route.alpha,
-                "beta": route.beta,
-            }
-            if route.audit_source is not None:
-                overrides["audit_source"] = route.audit_source
-            raw_meta["route_overrides"] = overrides
-        log_id = store.record_ingest(
-            source_kind=INGEST_SOURCE_FILESYSTEM,
-            source_path=candidate.source,
-            raw_text=candidate.text,
-            session_id=sid,
-            ts=created_at,
-            raw_meta=raw_meta,
-            classifier_version=INGEST_CLASSIFIER_VERSION,
-            rule_set_hash=rule_set_hash(),
-        )
-        log_ids.append(log_id)
+    to_classify, routes, skipped_noise, skipped_existing = _prepare_scan_candidates(
+        store, candidates, cfg, llm_router,
+    )
+    log_ids, skipped_non_persisting = _record_scan_ingest_rows(
+        store, to_classify, routes, sid, timestamp,
+    )
 
     # End-of-batch worker invocation. Idempotent: scans every unstamped
     # row in the store, including any orphaned by a crashed prior scan.
@@ -334,39 +400,12 @@ def scan_repo(
     # and stamps each with `derived_belief_ids`. Calling once per scan
     # rather than per candidate keeps the cost O(unstamped) instead of
     # O(unstamped × candidates).
-    if log_ids:
-        run_worker(store)
-
-        # Back-fill scanner accounting from the stamped log rows. Three
-        # outcomes per log row, mirroring the pre-#264 inline branches:
-        #   - empty derived_belief_ids → derive() returned no belief
-        #     (persist=False) → skipped_non_persisting.
-        #   - derived id already in `ids_before` → known belief
-        #     corroborated → skipped_existing.
-        #   - derived id new since `ids_before` → inserted. Counted at
-        #     most once per id so two log rows that converge on the
-        #     same belief still report inserted=1.
-        seen_new: set[str] = set()
-        for log_id in log_ids:
-            entry = store.get_ingest_log_entry(log_id)
-            if entry is None:
-                continue
-            ids = entry.get("derived_belief_ids")
-            if not isinstance(ids, list) or not ids:
-                skipped_non_persisting += 1
-                continue
-            for bid in ids:
-                if not isinstance(bid, str):
-                    continue
-                if bid in ids_before:
-                    skipped_existing += 1
-                elif bid not in seen_new:
-                    seen_new.add(bid)
-                    inserted += 1
-                else:
-                    # Same belief id already counted in this scan
-                    # (two log rows hashed to the same id).
-                    skipped_existing += 1
+    w_inserted, w_existing, w_non_persisting = _count_scan_worker_outcomes(
+        store, log_ids, ids_before,
+    )
+    inserted += w_inserted
+    skipped_existing += w_existing
+    skipped_non_persisting += w_non_persisting
 
     total_candidates = len(candidates)
     for transcript_path in _iter_transcript_files(root):
@@ -580,6 +619,135 @@ def _git_diff_tree_paths(
     return {os.fsdecode(tok) for tok in stdout.split(b"\x00") if tok}
 
 
+def _git_tracked_paths(root: Path) -> set[str] | None:
+    """Return tracked HEAD paths via `git ls-tree`, or None if unavailable."""
+    if not root.exists() or not root.is_dir() or not (root / ".git").exists():
+        return None
+    ls_stdout = _run_git(root, ("ls-tree", "-r", "--name-only", "-z", "HEAD"))
+    if ls_stdout is None:
+        return None
+    tracked = {os.fsdecode(tok) for tok in ls_stdout.split(b"\x00") if tok}
+    return tracked or None
+
+
+def _parse_git_log_commits(
+    log_stdout: bytes,
+) -> list[tuple[str, list[str], str, set[str]]] | None:
+    """Parse null-delimited `git log` output into `(sha, parents, date_utc, changed)`."""
+    commits: list[tuple[str, list[str], str, set[str]]] = []
+    at_header = False
+    for token in log_stdout.split(b"\x00"):
+        if not token:
+            at_header = True
+            continue
+        if at_header:
+            at_header = False
+            header, _, first_path = token.partition(b"\n")
+            parts = header.decode("ascii", errors="replace").split("\x01")
+            if len(parts) != 3:
+                return None
+            sha, parents_str, raw_date = parts
+            changed: set[str] = set()
+            if first_path:
+                changed.add(os.fsdecode(first_path))
+            commits.append((sha, parents_str.split(), _git_date_to_utc(raw_date), changed))
+            continue
+        if commits:
+            commits[-1][3].add(os.fsdecode(token))
+    return commits or None
+
+
+def _route_path_to_parent(
+    root: Path,
+    sha: str,
+    parents: list[str],
+    p: str,
+    other_diffs: list[set[str] | None],
+    pending: set[str],
+    active: dict[str, set[str]],
+) -> tuple[bool, bool]:
+    """Route `p` to the first TREESAME non-first parent; returns `(routed, ok)`."""
+    for idx in range(1, len(parents)):
+        od = other_diffs[idx - 1]
+        if od is None:
+            od = _git_diff_tree_paths(root, parents[idx], sha)
+            if od is None:
+                return False, False
+            other_diffs[idx - 1] = od
+        if p not in od:
+            pending.discard(p)
+            active.setdefault(parents[idx], set()).add(p)
+            return True, True
+    return False, True
+
+
+def _apply_single_parent_commit(
+    parent_sha: str,
+    date_utc: str,
+    changed: set[str],
+    pending: set[str],
+    active: dict[str, set[str]],
+    out: dict[str, str],
+) -> None:
+    """Assign `date_utc` to paths modified in a single-parent commit and forward the rest."""
+    matched = pending & changed
+    for p in matched:
+        out[p] = date_utc
+    pending.difference_update(matched)
+    if pending:
+        if parent_sha in active:
+            active[parent_sha].update(pending)
+        else:
+            active[parent_sha] = pending
+
+
+def _walk_commits_for_recency(
+    root: Path,
+    tracked: set[str],
+    commits: list[tuple[str, list[str], str, set[str]]],
+) -> dict[str, str]:
+    """Walk topo-ordered commits with TREESAME merge routing."""
+    out: dict[str, str] = {}
+    active: dict[str, set[str]] = {commits[0][0]: set(tracked)}
+
+    for sha, parents, date_utc, changed in commits:
+        pending = active.pop(sha, None)
+        if not pending:
+            continue
+        if not parents:
+            for p in pending & changed:
+                out[p] = date_utc
+        elif len(parents) == 1:
+            _apply_single_parent_commit(
+                parents[0], date_utc, changed, pending, active, out,
+            )
+        else:
+            diff_0 = _git_diff_tree_paths(root, parents[0], sha)
+            if diff_0 is None:
+                return {}
+            changed_vs_p0 = pending & diff_0
+            if changed_vs_p0:
+                other_diffs: list[set[str] | None] = [None] * (len(parents) - 1)
+                for p in list(changed_vs_p0):
+                    routed, ok = _route_path_to_parent(
+                        root, sha, parents, p, other_diffs, pending, active,
+                    )
+                    if not ok:
+                        return {}
+                    if not routed:
+                        out[p] = date_utc
+                        pending.discard(p)
+            if pending:
+                p0 = parents[0]
+                if p0 in active:
+                    active[p0].update(pending)
+                else:
+                    active[p0] = pending
+        if len(out) == len(tracked):
+            break
+    return out
+
+
 def _build_file_recency_map(root: Path) -> dict[str, str]:
     """Return `{relative-path: most-recent-author-date-iso}` for every
     file in `HEAD`.
@@ -593,17 +761,9 @@ def _build_file_recency_map(root: Path) -> dict[str, str]:
     Pure stdlib subprocess. Fail-soft to `{}` when `root` is missing, not
     a git work-tree, has no commits, or git fails/times out.
     """
-    if not root.exists() or not root.is_dir():
+    tracked = _git_tracked_paths(root)
+    if tracked is None:
         return {}
-    if not (root / ".git").exists():
-        return {}
-    ls_stdout = _run_git(root, ("ls-tree", "-r", "--name-only", "-z", "HEAD"))
-    if ls_stdout is None:
-        return {}
-    tracked = {os.fsdecode(tok) for tok in ls_stdout.split(b"\x00") if tok}
-    if not tracked:
-        return {}
-
     log_stdout = _run_git(
         root,
         (
@@ -617,85 +777,10 @@ def _build_file_recency_map(root: Path) -> dict[str, str]:
     )
     if log_stdout is None:
         return {}
-
-    commits: list[tuple[str, list[str], str, set[str]]] = []
-    at_header = False
-    for token in log_stdout.split(b"\x00"):
-        if not token:
-            at_header = True
-            continue
-        if at_header:
-            at_header = False
-            header, _, first_path = token.partition(b"\n")
-            parts = header.decode("ascii", errors="replace").split("\x01")
-            if len(parts) != 3:
-                return {}
-            sha, parents_str, raw_date = parts
-            changed: set[str] = set()
-            if first_path:
-                changed.add(os.fsdecode(first_path))
-            commits.append((sha, parents_str.split(), _git_date_to_utc(raw_date), changed))
-            continue
-        if commits:
-            commits[-1][3].add(os.fsdecode(token))
-
-    if not commits:
+    commits = _parse_git_log_commits(log_stdout)
+    if commits is None:
         return {}
-
-    out: dict[str, str] = {}
-    active: dict[str, set[str]] = {commits[0][0]: set(tracked)}
-
-    for sha, parents, date_utc, changed in commits:
-        pending = active.pop(sha, None)
-        if not pending:
-            continue
-        if not parents:
-            for p in pending & changed:
-                out[p] = date_utc
-        elif len(parents) == 1:
-            matched = pending & changed
-            for p in matched:
-                out[p] = date_utc
-            pending.difference_update(matched)
-            if pending:
-                p0 = parents[0]
-                if p0 in active:
-                    active[p0].update(pending)
-                else:
-                    active[p0] = pending
-        else:
-            diff_0 = _git_diff_tree_paths(root, parents[0], sha)
-            if diff_0 is None:
-                return {}
-            changed_vs_p0 = pending & diff_0
-            if changed_vs_p0:
-                other_diffs: list[set[str] | None] = [None] * (len(parents) - 1)
-                for p in list(changed_vs_p0):
-                    routed = False
-                    for idx in range(1, len(parents)):
-                        od = other_diffs[idx - 1]
-                        if od is None:
-                            od = _git_diff_tree_paths(root, parents[idx], sha)
-                            if od is None:
-                                return {}
-                            other_diffs[idx - 1] = od
-                        if p not in od:
-                            pending.discard(p)
-                            active.setdefault(parents[idx], set()).add(p)
-                            routed = True
-                            break
-                    if not routed:
-                        out[p] = date_utc
-                        pending.discard(p)
-            if pending:
-                p0 = parents[0]
-                if p0 in active:
-                    active[p0].update(pending)
-                else:
-                    active[p0] = pending
-        if len(out) == len(tracked):
-            break
-    return out
+    return _walk_commits_for_recency(root, tracked, commits)
 
 
 def extract_git_log(

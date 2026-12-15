@@ -104,7 +104,7 @@ introduce source-weighted decay or per-source valence calibration; this
 is the simplest defensible value."""
 
 
-def search_for_prompt(
+def search_for_prompt(  # noqa: PLR0913 -- public entry point called with keyword options by hook and tests
     store: MemoryStore,
     prompt: str,
     token_budget: int = DEFAULT_TOKEN_BUDGET,

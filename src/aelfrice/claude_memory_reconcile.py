@@ -54,7 +54,7 @@ from aelfrice.derivation import (
     derive,
     is_claude_memory_id,
 )
-from aelfrice.doc_linker_types import ANCHOR_INGEST
+from aelfrice.doc_linker_types import ANCHOR_INGEST, DocAnchor
 from aelfrice.models import (
     BELIEF_FACTUAL,
     CORROBORATION_SOURCE_CLAUDE_MEMORY,
@@ -454,19 +454,22 @@ def _current_action(
     return CURRENT_KEEP
 
 
-def _plan_mirror_versions(
+@dataclass
+class _MirrorFileScan:
+    """Intermediate index of current mirror fact files."""
+
+    name_by_uri: dict[str, str]
+    derived: list[tuple[str, Belief]]
+    current_ids: set[str]
+    anchored_ids: set[str]
+    by_first_line: dict[str, list[str]]
+
+
+def _scan_mirror_fact_files(
     store: "MemoryStore",
-    memory_dir: Path,
-    *,
-    dry_run: bool,
-    other_ids: set[str] | None = None,
-) -> tuple[MirrorVersionReport, list[tuple[str, Belief]]]:
-    """The report :func:`retire_mirror_versions` prints, and each fact
-    file's source URI with its current version's belief. Writes nothing.
-    """
-    report = MirrorVersionReport(dry_run=dry_run)
-    files = _fact_files(memory_dir) if memory_dir.is_dir() else []
-    report.files_read = len(files)
+    files: list[tuple[Path, str]],
+    report: MirrorVersionReport,
+) -> _MirrorFileScan:
     name_by_uri = {mirror_source_uri(path): path.name for path, _ in files}
     current_ids: set[str] = set()
     anchored_ids: set[str] = set()
@@ -491,33 +494,98 @@ def _plan_mirror_versions(
         by_first_line.setdefault(_first_line(belief.content), []).append(
             path.name,
         )
+    return _MirrorFileScan(
+        name_by_uri=name_by_uri,
+        derived=derived,
+        current_ids=current_ids,
+        anchored_ids=anchored_ids,
+        by_first_line=by_first_line,
+    )
+
+
+def _resolve_pool_owners(
+    bid: str,
+    doc_anchors: list[DocAnchor],
+    mirrored: dict[str, str],
+    scan: _MirrorFileScan,
+) -> tuple[list[str], bool]:
+    """Return ``(owners, is_ambiguous)`` for one pooled mirror belief."""
+    mirror_uris = [
+        a.doc_uri for a in doc_anchors
+        if a.doc_uri.startswith(MIRROR_SOURCE_URI_PREFIX)
+    ]
+    if mirror_uris:
+        return (
+            sorted(
+                scan.name_by_uri[uri]
+                for uri in mirror_uris
+                if uri in scan.name_by_uri
+            ),
+            False,
+        )
+    # Stored before #2023: attribute by the first line, and only to one file.
+    owners = scan.by_first_line.get(_first_line(mirrored[bid]), [])
+    return owners, len(owners) > 1
+
+
+def _prune_stays_retired_candidates(
+    report: MirrorVersionReport,
+    candidate_order: dict[str, tuple[str, str]],
+    candidate_owners: dict[str, list[str]],
+) -> None:
+    stays_retired_files = {
+        name for name, _, action in report.current
+        if action == CURRENT_STAYS_RETIRED
+    }
+    if not (stays_retired_files and report.candidates):
+        return
+    keep_ids: set[str] = set()
+    for fname in stays_retired_files:
+        file_cands = [
+            bid for _, bid in report.candidates
+            if fname in candidate_owners[bid]
+        ]
+        if file_cands:
+            keep_ids.add(max(file_cands, key=lambda bid: candidate_order[bid]))
+    if keep_ids:
+        report.candidates = [
+            entry for entry in report.candidates
+            if entry[1] not in keep_ids
+        ]
+
+
+def _plan_mirror_versions(
+    store: "MemoryStore",
+    memory_dir: Path,
+    *,
+    dry_run: bool,
+    other_ids: set[str] | None = None,
+) -> tuple[MirrorVersionReport, list[tuple[str, Belief]]]:
+    """The report :func:`retire_mirror_versions` prints, and each fact
+    file's source URI with its current version's belief. Writes nothing.
+    """
+    report = MirrorVersionReport(dry_run=dry_run)
+    files = _fact_files(memory_dir) if memory_dir.is_dir() else []
+    report.files_read = len(files)
+    scan = _scan_mirror_fact_files(store, files, report)
 
     mirrored = {
         bid: content for bid, content in store.list_beliefs_for_indexing()
         if is_claude_memory_id(bid, content)
     }
-    pool = sorted((set(mirrored) | anchored_ids) - current_ids)
+    pool = sorted((set(mirrored) | scan.anchored_ids) - scan.current_ids)
     if other_ids is None:
         other_ids = _other_projects_current_ids(memory_dir)
     anchors = store.get_doc_anchors_batch(pool)
     candidate_order: dict[str, tuple[str, str]] = {}
     candidate_owners: dict[str, list[str]] = {}
     for bid in pool:
-        mirror_uris = [
-            a.doc_uri for a in anchors.get(bid, [])
-            if a.doc_uri.startswith(MIRROR_SOURCE_URI_PREFIX)
-        ]
-        if mirror_uris:
-            owners = sorted(
-                name_by_uri[uri] for uri in mirror_uris if uri in name_by_uri
-            )
-        else:
-            # Stored before #2023: attribute by the first line, and only
-            # to one file.
-            owners = by_first_line.get(_first_line(mirrored[bid]), [])
-            if len(owners) > 1:
-                report.ambiguous.append(bid)
-                continue
+        owners, is_ambiguous = _resolve_pool_owners(
+            bid, anchors.get(bid, []), mirrored, scan,
+        )
+        if is_ambiguous:
+            report.ambiguous.append(bid)
+            continue
         belief = store.get_belief(bid)
         if not owners or belief is None:
             report.unattributed.append(bid)
@@ -532,25 +600,8 @@ def _plan_mirror_versions(
             candidate_order[bid] = (belief.created_at, bid)
             candidate_owners[bid] = owners
             report.candidates.append(entry)
-    stays_retired_files = {
-        name for name, _, action in report.current
-        if action == CURRENT_STAYS_RETIRED
-    }
-    if stays_retired_files and report.candidates:
-        keep_ids: set[str] = set()
-        for fname in stays_retired_files:
-            file_cands = [
-                bid for _, bid in report.candidates
-                if fname in candidate_owners[bid]
-            ]
-            if file_cands:
-                keep_ids.add(max(file_cands, key=lambda bid: candidate_order[bid]))
-        if keep_ids:
-            report.candidates = [
-                entry for entry in report.candidates
-                if entry[1] not in keep_ids
-            ]
-    return report, derived
+    _prune_stays_retired_candidates(report, candidate_order, candidate_owners)
+    return report, scan.derived
 
 
 _CURRENT_WRITES: Final[frozenset[str]] = frozenset(

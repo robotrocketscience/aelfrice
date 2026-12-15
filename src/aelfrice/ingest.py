@@ -34,7 +34,7 @@ from aelfrice.derivation import (
     META_TURN_SHA,
     TURN_SHA_LEN,
 )
-from aelfrice.derivation_worker import run_worker
+from aelfrice.derivation_worker import WorkerResult, run_worker
 from aelfrice.noise_filter import (
     PASTE_TAG_RE,
     cut_relay,
@@ -204,7 +204,7 @@ def _ingest_turn_ids(
     ).inserted
 
 
-def ingest_turn_result(
+def ingest_turn_result(  # noqa: PLR0913 -- public turn-ingest API signature preserved for callers
     store: MemoryStore,
     text: str,
     source: str,
@@ -228,7 +228,218 @@ def ingest_turn_result(
     )
 
 
-def _ingest_turn(
+@dataclass(frozen=True)
+class _TurnLogBatch:
+    """Per-turn sentence partitions and shared metadata for log-row recording."""
+
+    full_sentences: list[str]
+    subfloor_between: list[list[str]]
+    holed_sentences: list[str]
+    pasted_only: set[str]
+    raw_meta: dict[str, object]
+
+
+def _build_turn_raw_meta(
+    text: str,
+    session_id: str | None,
+    created_at: str | None,
+    *,
+    role: str | None,
+    agent_type: str | None,
+    keep_spans: bool,
+) -> dict[str, object]:
+    # #888: when the caller supplies a `role` (typically 'user' from
+    # ingest_jsonl after the #785 assistant-row gate), stamp it on the
+    # ingest_log row so `derive()` can read it from raw_meta and route
+    # user-typed transcript text to the undeflated, user_transcript-
+    # origin branch. Without the role tag every transcript row falls
+    # into the scanner-origin agent_inferred path.
+    raw_meta: dict[str, object] = {
+        "call_site": CORROBORATION_SOURCE_TRANSCRIPT_INGEST,
+    }
+    if role is not None:
+        raw_meta["role"] = role
+    if isinstance(agent_type, str) and agent_type.strip() and not keep_spans:
+        raw_meta[META_AGENT_TYPE] = agent_type.strip()
+    # #1602: fingerprint the whole turn so the worker can anchor each
+    # sentence to the turn it came from rather than to the source label.
+    # Only when the caller supplied both halves of the turn's identity: a
+    # `ts` minted from the clock above would give a re-ingest of the same
+    # turn a different anchor, which AC4/AC5 rule out.
+    if session_id and created_at:
+        raw_meta[META_TURN_SHA] = turn_sha(text)
+    return raw_meta
+
+
+def _execute_turn_transaction(
+    store: MemoryStore,
+    batch: _TurnLogBatch,
+    *,
+    source: str,
+    session_id: str | None,
+    ts: str,
+) -> TurnIngest:
+    full_sentences = batch.full_sentences
+    subfloor_between = batch.subfloor_between
+    holed_sentences = batch.holed_sentences
+    pasted_only = batch.pasted_only
+    raw_meta = batch.raw_meta
+    rule_hash = rule_set_hash()
+
+    # #1135: one write group per turn so crashes leave no unstamped orphans.
+    with store.transaction():
+        log_ids: list[str] = []
+        for idx, sentence in enumerate(full_sentences):
+            # #1354: carry the intra-turn DERIVED_FROM anchor on the log row itself,
+            # under the same condition the edge loop below uses. Per-sentence copy:
+            # `raw_meta` above is shared across the turn, and mutating it in place
+            # would leak sentence i's predecessor onto every other row.
+            row_meta = raw_meta
+            between = subfloor_between[idx]
+            if idx > 0 and between:
+                row_meta = dict(raw_meta)
+                row_meta[META_DERIVED_FROM] = {
+                    "prior_text": full_sentences[idx - 1],
+                    "anchor_text": " | ".join(between)[:ANCHOR_TEXT_MAX_LEN],
+                }
+            if holed_sentences[idx] != sentence:
+                row_meta = {**row_meta, META_HOLED: holed_sentences[idx]}
+            if sentence in pasted_only:
+                row_meta = {**row_meta, META_PASTED: True}
+            log_id = store.record_ingest(
+                source_kind=INGEST_SOURCE_TRANSCRIPT,
+                source_path=source,
+                raw_text=sentence,
+                session_id=session_id,
+                ts=ts,
+                raw_meta=row_meta,
+                classifier_version=INGEST_CLASSIFIER_VERSION,
+                rule_set_hash=rule_hash,
+            )
+            log_ids.append(log_id)
+
+        worker_result = run_worker(store)
+        log_belief_ids, inserted, sources = _resolve_turn_outcomes(
+            store, log_ids, worker_result,
+        )
+        _wire_intra_turn_edges(store, log_belief_ids, subfloor_between)
+        if inserted:
+            _run_post_insert_passes(store, inserted)
+
+    return TurnIngest(
+        inserted=inserted, resolved=log_belief_ids, sources=tuple(sources),
+    )
+
+
+def _fallback_log_belief_id(store: MemoryStore, log_id: str) -> str | None:
+    """Read the resolved belief id from an externally stamped log row."""
+    entry = store.get_ingest_log_entry(log_id)
+    if entry is None:
+        return None
+    ids = entry.get("derived_belief_ids") or []
+    if isinstance(ids, list) and ids and isinstance(ids[0], str):
+        return ids[0]
+    return None
+
+
+def _resolve_turn_outcomes(
+    store: MemoryStore,
+    log_ids: list[str],
+    worker_result: WorkerResult,
+) -> tuple[list[str | None], list[str], list[tuple[str, str]]]:
+    log_belief_ids: list[str | None] = []
+    inserted: list[str] = []
+    sources: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for log_id in log_ids:
+        outcome = worker_result.outcomes.get(log_id)
+        if outcome is not None:
+            bid, was_inserted = outcome
+        else:
+            # A sibling process stamped this row in the window between
+            # record_ingest and our run_worker pass.
+            was_inserted = False
+            bid = _fallback_log_belief_id(store, log_id)
+        log_belief_ids.append(bid)
+        if bid is not None and was_inserted and bid not in seen:
+            seen.add(bid)
+            inserted.append(bid)
+            sources.append((bid, log_id))
+    return log_belief_ids, inserted, sources
+
+
+def _wire_intra_turn_edges(
+    store: MemoryStore,
+    log_belief_ids: list[str | None],
+    subfloor_between: list[list[str]],
+) -> None:
+    # #809: wire intra-turn DERIVED_FROM edges between consecutive
+    # full-length beliefs separated by sub-floor clauses.
+    for i in range(1, len(log_belief_ids)):
+        between = subfloor_between[i]
+        if not between:
+            continue
+        prior_bid = log_belief_ids[i - 1]
+        curr_bid = log_belief_ids[i]
+        if prior_bid is None or curr_bid is None or prior_bid == curr_bid:
+            continue
+        anchor = " | ".join(between)[:ANCHOR_TEXT_MAX_LEN]
+        if store.get_edge(curr_bid, prior_bid, EDGE_DERIVED_FROM) is not None:
+            continue
+        store.insert_edge(Edge(
+            src=curr_bid, dst=prior_bid,
+            type=EDGE_DERIVED_FROM, weight=1.0,
+            anchor_text=anchor,
+        ))
+
+
+def _run_post_insert_passes(store: MemoryStore, inserted: list[str]) -> None:
+    # #988/#1000: optionally build the semantic-edge substrate at ingest.
+    # Writes CONTRADICTS edges across the store for this turn's new beliefs
+    # so the graph lanes (HRR-expand #981, BFS) are no longer inert on
+    # benchmark corpora. Default-OFF (is_auto_relationship_detection_enabled):
+    # when off, this branch is never entered and ingest is byte-identical to
+    # today. Gated on `inserted` so corroboration-only turns skip the audit.
+    # The CONTRADICTS build is incremental (delta-scoped, #1000): only pairs
+    # touching at least one belief from `inserted` are evaluated, which is
+    # provably equivalent to a full-store audit for discovering new edges
+    # while avoiding the O(n²) re-scan of the whole store every turn.
+    # #1299: the thresholds come from the same `[relationship_detector]`
+    # section as the flag. Resolving both in one walk keeps the per-turn
+    # `.aelfrice.toml` probe count identical to the flag-only version
+    # (#1289/#1298 — this is a hot path; a second walk is not free).
+    from aelfrice.relationship_detector import (
+        resolve_ingest_relationship_config,
+        write_semantic_edges,
+    )
+
+    auto_relationships, rel_config = resolve_ingest_relationship_config()
+    if auto_relationships:
+        write_semantic_edges(
+            store,
+            jaccard_min=rel_config.jaccard_min,
+            residual_overlap_min=rel_config.residual_overlap_min,
+            confidence_min=rel_config.confidence_min,
+            max_candidate_pairs=rel_config.max_candidate_pairs,
+            new_belief_ids=inserted,
+        )
+
+    # #1064: optionally chain this turn's new beliefs into the
+    # per-session temporal spine (TEMPORAL_NEXT, src = successor,
+    # dst = predecessor). Default-ON
+    # (is_temporal_spine_write_enabled) since v4.0; when a user turns
+    # it off, this branch is never entered. Gated on `inserted` so
+    # corroboration-only turns skip the predecessor lookups.
+    from aelfrice.temporal_spine import (
+        is_temporal_spine_write_enabled,
+        write_temporal_spine,
+    )
+
+    if is_temporal_spine_write_enabled():
+        write_temporal_spine(store, new_belief_ids=inserted)
+
+
+def _ingest_turn(  # noqa: PLR0913 -- internal entry point called directly by existing test suites
     store: MemoryStore,
     text: str,
     source: str,
@@ -272,192 +483,24 @@ def _ingest_turn(
 
     ts = created_at or _now_utc_iso()
     pasted_only = _pasted_only_sentences(parts, keep_spans=keep_spans)
+    raw_meta = _build_turn_raw_meta(
+        text,
+        session_id,
+        created_at,
+        role=role,
+        agent_type=agent_type,
+        keep_spans=keep_spans,
+    )
+    batch = _TurnLogBatch(
+        full_sentences=full_sentences,
+        subfloor_between=subfloor_between,
+        holed_sentences=holed_sentences,
+        pasted_only=pasted_only,
+        raw_meta=raw_meta,
+    )
 
-    # #888: when the caller supplies a `role` (typically 'user' from
-    # ingest_jsonl after the #785 assistant-row gate), stamp it on the
-    # ingest_log row so `derive()` can read it from raw_meta and route
-    # user-typed transcript text to the undeflated, user_transcript-
-    # origin branch. Without the role tag every transcript row falls
-    # into the scanner-origin agent_inferred path.
-    raw_meta: dict[str, object] = {
-        "call_site": CORROBORATION_SOURCE_TRANSCRIPT_INGEST,
-    }
-    if role is not None:
-        raw_meta["role"] = role
-    if (
-        isinstance(agent_type, str)
-        and agent_type.strip()
-        and not keep_spans
-    ):
-        raw_meta[META_AGENT_TYPE] = agent_type.strip()
-    # #1602: fingerprint the whole turn so the worker can anchor each
-    # sentence to the turn it came from rather than to the source label.
-    # Only when the caller supplied both halves of the turn's identity: a
-    # `ts` minted from the clock above would give a re-ingest of the same
-    # turn a different anchor, which AC4/AC5 rule out.
-    if session_id and created_at:
-        raw_meta[META_TURN_SHA] = turn_sha(text)
-
-    # #1135: one write group per turn. Pre-batching this was ~8
-    # commits per 2-sentence turn (record_ingest per sentence, the
-    # worker's insert/corroborate + stamp per row, edge inserts).
-    # One transaction also makes the turn atomic: a crash mid-turn
-    # leaves no unstamped orphan rows.
-    with store.transaction():
-        log_ids: list[str] = []
-        for idx, sentence in enumerate(full_sentences):
-            # #1354: carry the intra-turn DERIVED_FROM anchor on the log
-            # row itself, under the same condition the edge loop below
-            # uses. This is the one input `derive()` cannot recover on
-            # its own — the predecessor's belief id is only resolved
-            # after `run_worker`, so without it the edge is derivable
-            # from the store but not from the log, and
-            # `derived_edge_ids` stays NULL forever.
-            #
-            # Per-sentence copy: `raw_meta` above is shared across the
-            # turn, and mutating it in place would leak sentence i's
-            # predecessor onto every other row.
-            row_meta = raw_meta
-            between = subfloor_between[idx]
-            if idx > 0 and between:
-                row_meta = dict(raw_meta)
-                row_meta[META_DERIVED_FROM] = {
-                    "prior_text": full_sentences[idx - 1],
-                    "anchor_text": " | ".join(between)[:ANCHOR_TEXT_MAX_LEN],
-                }
-            if holed_sentences[idx] != sentence:
-                row_meta = {**row_meta, META_HOLED: holed_sentences[idx]}
-            if sentence in pasted_only:
-                row_meta = {**row_meta, META_PASTED: True}
-            log_id = store.record_ingest(
-                source_kind=INGEST_SOURCE_TRANSCRIPT,
-                source_path=source,
-                raw_text=sentence,
-                session_id=session_id,
-                ts=ts,
-                raw_meta=row_meta,
-                classifier_version=INGEST_CLASSIFIER_VERSION,
-                rule_set_hash=rule_set_hash(),
-            )
-            log_ids.append(log_id)
-
-        # Worker is idempotent and scans all unstamped rows; calling it once
-        # at end-of-turn is the per-batch invocation pattern from the spec.
-        worker_result = run_worker(store)
-
-        # Resolve each log_id to its per-row fate, in input order. #1135:
-        # the worker reports `(belief_id, was_inserted)` per stamped row,
-        # replacing the pre/post `set(list_belief_ids())` diff (a full-table
-        # scan per turn) and the per-log-id re-read. `was_inserted` is True
-        # only for brand-new canonical rows, which preserves the pre-#264
-        # public contract that `ingest_turn` returns the count of
-        # newly-inserted beliefs. Used twice: (a) for the public return
-        # value (newly inserted beliefs, deduped), (b) for the #809
-        # intra-turn edge wiring below (per-sentence belief id,
-        # position-preserving).
-        log_belief_ids: list[str | None] = []
-        inserted: list[str] = []
-        sources: list[tuple[str, str]] = []
-        seen: set[str] = set()
-        for log_id in log_ids:
-            outcome = worker_result.outcomes.get(log_id)
-            bid: str | None
-            was_inserted: bool
-            if outcome is not None:
-                bid, was_inserted = outcome
-            else:
-                # A sibling process stamped this row in the window between
-                # record_ingest and our run_worker pass. Fall back to the
-                # log row; a row stamped elsewhere is by definition not a
-                # brand-new insert of ours.
-                was_inserted = False
-                bid = None
-                entry = store.get_ingest_log_entry(log_id)
-                if entry is not None:
-                    ids = entry.get("derived_belief_ids") or []
-                    if isinstance(ids, list) and ids:
-                        head = ids[0]
-                        if isinstance(head, str):
-                            bid = head
-            log_belief_ids.append(bid)
-            if bid is not None and was_inserted and bid not in seen:
-                seen.add(bid)
-                inserted.append(bid)
-                sources.append((bid, log_id))
-
-        # #809: wire intra-turn DERIVED_FROM edges between consecutive
-        # full-length beliefs whose original-prose ordering was separated
-        # by one or more sub-floor clauses. Edge direction matches the
-        # inter-turn DERIVED_FROM convention in `ingest_jsonl` (src is the
-        # later belief, dst is the earlier one — "this is derived from
-        # that earlier one"). Anchor_text is the joined sub-floor clauses,
-        # truncated to ANCHOR_TEXT_MAX_LEN.
-        for i in range(1, len(log_belief_ids)):
-            between = subfloor_between[i]
-            if not between:
-                continue
-            prior_bid = log_belief_ids[i - 1]
-            curr_bid = log_belief_ids[i]
-            if prior_bid is None or curr_bid is None or prior_bid == curr_bid:
-                continue
-            anchor = " | ".join(between)[:ANCHOR_TEXT_MAX_LEN]
-            if store.get_edge(curr_bid, prior_bid, EDGE_DERIVED_FROM) is not None:
-                continue
-            store.insert_edge(Edge(
-                src=curr_bid, dst=prior_bid,
-                type=EDGE_DERIVED_FROM, weight=1.0,
-                anchor_text=anchor,
-            ))
-
-        # #988/#1000: optionally build the semantic-edge substrate at ingest.
-        # Writes CONTRADICTS edges across the store for this turn's new beliefs
-        # so the graph lanes (HRR-expand #981, BFS) are no longer inert on
-        # benchmark corpora. Default-OFF (is_auto_relationship_detection_enabled):
-        # when off, this branch is never entered and ingest is byte-identical to
-        # today. Gated on `inserted` so corroboration-only turns skip the audit.
-        # The CONTRADICTS build is incremental (delta-scoped, #1000): only pairs
-        # touching at least one belief from `inserted` are evaluated, which is
-        # provably equivalent to a full-store audit for discovering new edges
-        # while avoiding the O(n²) re-scan of the whole store every turn.
-        # #1299: the thresholds come from the same `[relationship_detector]`
-        # section as the flag. Resolving both in one walk keeps the per-turn
-        # `.aelfrice.toml` probe count identical to the flag-only version
-        # (#1289/#1298 — this is a hot path; a second walk is not free).
-        if inserted:
-            from aelfrice.relationship_detector import (
-                resolve_ingest_relationship_config,
-                write_semantic_edges,
-            )
-
-            auto_relationships, rel_config = (
-                resolve_ingest_relationship_config()
-            )
-            if auto_relationships:
-                write_semantic_edges(
-                    store,
-                    jaccard_min=rel_config.jaccard_min,
-                    residual_overlap_min=rel_config.residual_overlap_min,
-                    confidence_min=rel_config.confidence_min,
-                    max_candidate_pairs=rel_config.max_candidate_pairs,
-                    new_belief_ids=inserted,
-                )
-
-            # #1064: optionally chain this turn's new beliefs into the
-            # per-session temporal spine (TEMPORAL_NEXT, src = successor,
-            # dst = predecessor). Default-ON
-            # (is_temporal_spine_write_enabled) since v4.0; when a user turns
-            # it off, this branch is never entered. Gated on `inserted` so
-            # corroboration-only turns skip the predecessor lookups.
-            from aelfrice.temporal_spine import (
-                is_temporal_spine_write_enabled,
-                write_temporal_spine,
-            )
-
-            if is_temporal_spine_write_enabled():
-                write_temporal_spine(store, new_belief_ids=inserted)
-
-    return TurnIngest(
-        inserted=inserted, resolved=log_belief_ids, sources=tuple(sources),
+    return _execute_turn_transaction(
+        store, batch, source=source, session_id=session_id, ts=ts,
     )
 
 
@@ -909,6 +952,19 @@ class JsonlUserTurn:
     parts: SpeechParts | None = None
 
 
+def _decode_jsonl_dict(raw: str) -> dict[str, object] | None:
+    line = raw.strip()
+    if not line:
+        return None
+    try:
+        obj = json.loads(line)  # pyright: ignore[reportAny]
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(obj, dict):
+        return None
+    return cast(dict[str, object], obj)
+
+
 def _parse_jsonl_user_turn(
     raw: str,
     *,
@@ -926,16 +982,9 @@ def _parse_jsonl_user_turn(
         is_print_mode_record,
     )
 
-    line = raw.strip()
-    if not line:
+    obj_typed = _decode_jsonl_dict(raw)
+    if obj_typed is None:
         return None, capture_print_mode
-    try:
-        obj = json.loads(line)  # pyright: ignore[reportAny]
-    except json.JSONDecodeError:
-        return None, capture_print_mode
-    if not isinstance(obj, dict):
-        return None, capture_print_mode
-    obj_typed = cast(dict[str, object], obj)
     # #1634: a record from a headless (print-mode) host session is
     # a scripted prompt, not a user's; skipped unless capture is
     # configured. Resolved once, on the first such record.

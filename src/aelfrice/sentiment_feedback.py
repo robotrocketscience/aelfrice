@@ -302,21 +302,15 @@ def detect_sentiment(prompt: str) -> SentimentSignal | None:
     if prompt.lstrip().startswith(_HARNESS_PROMPT_PREFIXES):
         return None
 
-    strong_neg = _first_match(_COMPILED_NEGATIVE, prompt, _STRONG_NEGATIVE)
-    if strong_neg is not None:
-        return _make_signal(NEGATIVE, strong_neg, strong=True)
-
-    strong_pos = _first_match(_COMPILED_POSITIVE, prompt, _STRONG_POSITIVE)
-    if strong_pos is not None:
-        return _make_signal(POSITIVE, strong_pos, strong=True)
-
-    base_neg = _first_match(_COMPILED_NEGATIVE, prompt, None)
-    if base_neg is not None:
-        return _make_signal(NEGATIVE, base_neg, strong=False)
-
-    base_pos = _first_match(_COMPILED_POSITIVE, prompt, None)
-    if base_pos is not None:
-        return _make_signal(POSITIVE, base_pos, strong=False)
+    for compiled, restrict_to, sentiment, strong in (
+        (_COMPILED_NEGATIVE, _STRONG_NEGATIVE, NEGATIVE, True),
+        (_COMPILED_POSITIVE, _STRONG_POSITIVE, POSITIVE, True),
+        (_COMPILED_NEGATIVE, None, NEGATIVE, False),
+        (_COMPILED_POSITIVE, None, POSITIVE, False),
+    ):
+        hit = _first_match(compiled, prompt, restrict_to)
+        if hit is not None:
+            return _make_signal(sentiment, hit, strong=strong)
 
     return None
 

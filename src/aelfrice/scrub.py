@@ -8,6 +8,7 @@ import re
 import sqlite3
 import tempfile
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -199,6 +200,51 @@ def _first_group_span(
     return None
 
 
+def _scan_group_patterns(
+    text: str,
+    patterns: tuple[re.Pattern[str], ...],
+    *,
+    strip_chars: str,
+    min_unquoted_len: int,
+    shape: str,
+    add: Callable[[int, int, str], None],
+) -> None:
+    for pattern in patterns:
+        for m in pattern.finditer(text):
+            span = _first_group_span(m, (1, 2, 3))
+            if span is None:
+                continue
+            s, e, val, is_unquoted = span
+            if is_unquoted:
+                trimmed = val.rstrip(strip_chars)
+                if len(trimmed) < min_unquoted_len:
+                    continue
+                e = s + len(trimmed)
+                val = trimmed
+            if not _is_placeholder(val):
+                add(s, e, shape)
+
+
+def _scan_known_and_url_shapes(
+    text: str, add: Callable[[int, int, str], None],
+) -> None:
+    for m in _PRIVATE_KEY_RE.finditer(text):
+        add(m.start(), m.end(), SHAPE_PRIVATE_KEY)
+    for m in _JWT_RE.finditer(text):
+        add(m.start(), m.end(), SHAPE_JWT)
+    for m in _WEBHOOK_URL_RE.finditer(text):
+        raw = m.group(0).rstrip(".,;:!?")
+        add(m.start(), m.start() + len(raw), SHAPE_KNOWN_PREFIX)
+    for m in extraction.KNOWN_CREDENTIAL_RE.finditer(text):
+        low = m.group(0).lower()
+        if low.startswith(("eyj", "begin ", "hooks.slack.com/")) or "webhooks/" in low:
+            continue
+        add(m.start(), m.end(), SHAPE_KNOWN_PREFIX)
+    for m in _URL_PASSWORD_RE.finditer(text):
+        if not _is_placeholder(m.group(2)):
+            add(m.start(2), m.end(2), SHAPE_URL_PASSWORD)
+
+
 def find_credential_matches(
     text: str, *, include_high_entropy: bool = False,
 ) -> list[CredentialMatch]:
@@ -214,65 +260,26 @@ def find_credential_matches(
         matches.append(CredentialMatch(start=start, end=end, shape=shape))
         taken.append((start, end))
 
-    for m in _PRIVATE_KEY_RE.finditer(text):
-        add(m.start(), m.end(), SHAPE_PRIVATE_KEY)
-
-    for m in _JWT_RE.finditer(text):
-        add(m.start(), m.end(), SHAPE_JWT)
-
-    for m in _WEBHOOK_URL_RE.finditer(text):
-        raw = m.group(0).rstrip(".,;:!?")
-        add(m.start(), m.start() + len(raw), SHAPE_KNOWN_PREFIX)
-
-    for m in extraction.KNOWN_CREDENTIAL_RE.finditer(text):
-        frag = m.group(0)
-        low = frag.lower()
-        if low.startswith(("eyj", "begin ", "hooks.slack.com/")) or "webhooks/" in low:
-            continue
-        add(m.start(), m.end(), SHAPE_KNOWN_PREFIX)
-
-    for m in _URL_PASSWORD_RE.finditer(text):
-        pw = m.group(2)
-        if _is_placeholder(pw):
-            continue
-        add(m.start(2), m.end(2), SHAPE_URL_PASSWORD)
-
-    for pattern in (_AUTH_HEADER_RE, _BEARER_RE):
-        for m in pattern.finditer(text):
-            span = _first_group_span(m, (1, 2, 3))
-            if span is None:
-                continue
-            s, e, val, is_unquoted = span
-            if is_unquoted:
-                trimmed = val.rstrip(".,;:!?")
-                if len(trimmed) < 8:
-                    continue
-                e = s + len(trimmed)
-                val = trimmed
-            if _is_placeholder(val):
-                continue
-            add(s, e, SHAPE_BEARER_AUTH)
-
-    for pattern in (_ASSIGNMENT_RE, _CLI_FLAG_ASSIGNMENT_RE):
-        for m in pattern.finditer(text):
-            span = _first_group_span(m, (1, 2, 3))
-            if span is None:
-                continue
-            s, e, val, is_unquoted = span
-            if is_unquoted:
-                trimmed = val.rstrip(".?!")
-                if len(trimmed) < 6:
-                    continue
-                e = s + len(trimmed)
-                val = trimmed
-            if _is_placeholder(val):
-                continue
-            add(s, e, SHAPE_CREDENTIAL_ASSIGNMENT)
-
+    _scan_known_and_url_shapes(text, add)
+    _scan_group_patterns(
+        text,
+        (_AUTH_HEADER_RE, _BEARER_RE),
+        strip_chars=".,;:!?",
+        min_unquoted_len=8,
+        shape=SHAPE_BEARER_AUTH,
+        add=add,
+    )
+    _scan_group_patterns(
+        text,
+        (_ASSIGNMENT_RE, _CLI_FLAG_ASSIGNMENT_RE),
+        strip_chars=".?!",
+        min_unquoted_len=6,
+        shape=SHAPE_CREDENTIAL_ASSIGNMENT,
+        add=add,
+    )
     if include_high_entropy:
         for m in extraction.LONG_TOKEN_RE.finditer(text):
-            tok = m.group(0)
-            if extraction.bits_per_char(tok) >= extraction.RANDOM_MIN_BITS:
+            if extraction.bits_per_char(m.group(0)) >= extraction.RANDOM_MIN_BITS:
                 add(m.start(), m.end(), SHAPE_HIGH_ENTROPY)
 
     matches.sort(key=lambda item: item.start)
@@ -495,6 +502,165 @@ def _atomic_rewrite_file(path: Path, lines: list[str]) -> None:
         raise
 
 
+def _record_scan_matches(
+    by_shape: Counter[str],
+    by_target: Counter[str],
+    target: str,
+    found: list[CredentialMatch],
+) -> None:
+    if not found:
+        return
+    by_target[target] += len(found)
+    for item in found:
+        by_shape[item.shape] += 1
+
+
+def _scan_beliefs_and_entities(
+    conn: sqlite3.Connection,
+    tables: set[str],
+    by_shape: Counter[str],
+    by_target: Counter[str],
+    *,
+    include_high_entropy: bool,
+) -> list[tuple[str, bool]]:
+    belief_hits: list[tuple[str, bool]] = []
+    if "beliefs" in tables:
+        for row in conn.execute("SELECT id, content, lock_level FROM beliefs"):
+            found = find_credential_matches(
+                str(row["content"]), include_high_entropy=include_high_entropy,
+            )
+            if found:
+                _record_scan_matches(by_shape, by_target, "beliefs.content", found)
+                belief_hits.append(
+                    (str(row["id"]), str(row["lock_level"]) == LOCK_USER)
+                )
+    if "belief_entities" in tables:
+        for row in conn.execute(
+            "SELECT entity_raw, entity_lower FROM belief_entities"
+        ):
+            found = find_credential_matches(
+                str(row["entity_raw"]), include_high_entropy=include_high_entropy,
+            )
+            if found:
+                _record_scan_matches(
+                    by_shape, by_target, "belief_entities.entity_raw", found,
+                )
+                continue
+            found_lower = find_credential_matches(
+                str(row["entity_lower"]),
+                include_high_entropy=include_high_entropy,
+            )
+            _record_scan_matches(
+                by_shape, by_target, "belief_entities.entity_lower", found_lower,
+            )
+    return belief_hits
+
+
+def _scan_edges_and_docs(
+    conn: sqlite3.Connection,
+    tables: set[str],
+    by_shape: Counter[str],
+    by_target: Counter[str],
+    *,
+    include_high_entropy: bool,
+) -> None:
+    if "edges" in tables:
+        for row in conn.execute(
+            "SELECT anchor_text FROM edges "
+            "WHERE anchor_text IS NOT NULL AND anchor_text != ''"
+        ):
+            _record_scan_matches(
+                by_shape,
+                by_target,
+                "edges.anchor_text",
+                find_credential_matches(
+                    str(row["anchor_text"]),
+                    include_high_entropy=include_high_entropy,
+                ),
+            )
+    if "belief_documents" in tables:
+        for row in conn.execute("SELECT doc_uri FROM belief_documents"):
+            _record_scan_matches(
+                by_shape,
+                by_target,
+                "belief_documents.doc_uri",
+                find_credential_matches(
+                    str(row["doc_uri"]),
+                    include_high_entropy=include_high_entropy,
+                ),
+            )
+
+
+def _scan_ingest_log_table(
+    conn: sqlite3.Connection,
+    by_shape: Counter[str],
+    by_target: Counter[str],
+    *,
+    include_high_entropy: bool,
+) -> None:
+    for row in conn.execute("SELECT raw_text, raw_meta FROM ingest_log"):
+        raw_text = row["raw_text"]
+        if isinstance(raw_text, str) and raw_text:
+            _record_scan_matches(
+                by_shape,
+                by_target,
+                "ingest_log.raw_text",
+                find_credential_matches(
+                    raw_text, include_high_entropy=include_high_entropy,
+                ),
+            )
+        raw_meta = row["raw_meta"]
+        if isinstance(raw_meta, str) and raw_meta:
+            _, found_meta = _redact_json_or_text(
+                raw_meta, include_high_entropy=include_high_entropy,
+            )
+            _record_scan_matches(
+                by_shape, by_target, "ingest_log.raw_meta", found_meta,
+            )
+
+
+def _scan_onboard_tables(
+    conn: sqlite3.Connection,
+    tables: set[str],
+    by_shape: Counter[str],
+    by_target: Counter[str],
+    *,
+    include_high_entropy: bool,
+) -> None:
+    if "onboard_rejections" in tables:
+        for row in conn.execute("SELECT text, source FROM onboard_rejections"):
+            _record_scan_matches(
+                by_shape,
+                by_target,
+                "onboard_rejections.text",
+                find_credential_matches(
+                    str(row["text"]), include_high_entropy=include_high_entropy,
+                ),
+            )
+            _record_scan_matches(
+                by_shape,
+                by_target,
+                "onboard_rejections.source",
+                find_credential_matches(
+                    str(row["source"]), include_high_entropy=include_high_entropy,
+                ),
+            )
+    if "onboard_sessions" in tables:
+        for row in conn.execute(
+            "SELECT candidates_json, pairs_json FROM onboard_sessions"
+        ):
+            for col, target in (
+                ("candidates_json", "onboard_sessions.candidates_json"),
+                ("pairs_json", "onboard_sessions.pairs_json"),
+            ):
+                val = row[col]
+                if isinstance(val, str) and val:
+                    _, found = _redact_json_or_text(
+                        val, include_high_entropy=include_high_entropy,
+                    )
+                    _record_scan_matches(by_shape, by_target, target, found)
+
+
 def _scan_store_and_files(
     conn: sqlite3.Connection | None,
     db_path: Path,
@@ -506,118 +672,270 @@ def _scan_store_and_files(
     by_target: Counter[str] = Counter()
     belief_hits: list[tuple[str, bool]] = []
 
-    def record(target: str, found: list[CredentialMatch]) -> None:
-        if not found:
-            return
-        by_target[target] += len(found)
-        for item in found:
-            by_shape[item.shape] += 1
-
     if conn is not None:
         tables = _existing_tables(conn)
-        if "beliefs" in tables:
-            for row in conn.execute(
-                "SELECT id, content, lock_level FROM beliefs"
-            ):
-                found = find_credential_matches(
-                    str(row["content"]), include_high_entropy=include_high_entropy,
-                )
-                if found:
-                    record("beliefs.content", found)
-                    belief_hits.append(
-                        (str(row["id"]), str(row["lock_level"]) == LOCK_USER)
-                    )
-        if "belief_entities" in tables:
-            for row in conn.execute(
-                "SELECT entity_raw, entity_lower FROM belief_entities"
-            ):
-                found = find_credential_matches(
-                    str(row["entity_raw"]), include_high_entropy=include_high_entropy,
-                )
-                if found:
-                    record("belief_entities.entity_raw", found)
-                    continue
-                found_lower = find_credential_matches(
-                    str(row["entity_lower"]),
-                    include_high_entropy=include_high_entropy,
-                )
-                record("belief_entities.entity_lower", found_lower)
-        if "edges" in tables:
-            for row in conn.execute(
-                "SELECT anchor_text FROM edges "
-                "WHERE anchor_text IS NOT NULL AND anchor_text != ''"
-            ):
-                found = find_credential_matches(
-                    str(row["anchor_text"]),
-                    include_high_entropy=include_high_entropy,
-                )
-                record("edges.anchor_text", found)
+        belief_hits = _scan_beliefs_and_entities(
+            conn, tables, by_shape, by_target,
+            include_high_entropy=include_high_entropy,
+        )
+        _scan_edges_and_docs(
+            conn, tables, by_shape, by_target,
+            include_high_entropy=include_high_entropy,
+        )
         if "ingest_log" in tables:
-            for row in conn.execute("SELECT raw_text, raw_meta FROM ingest_log"):
-                raw_text = row["raw_text"]
-                if isinstance(raw_text, str) and raw_text:
-                    record(
-                        "ingest_log.raw_text",
-                        find_credential_matches(
-                            raw_text, include_high_entropy=include_high_entropy,
-                        ),
-                    )
-                raw_meta = row["raw_meta"]
-                if isinstance(raw_meta, str) and raw_meta:
-                    _, found_meta = _redact_json_or_text(
-                        raw_meta, include_high_entropy=include_high_entropy,
-                    )
-                    record("ingest_log.raw_meta", found_meta)
-        if "belief_documents" in tables:
-            for row in conn.execute("SELECT doc_uri FROM belief_documents"):
-                record(
-                    "belief_documents.doc_uri",
-                    find_credential_matches(
-                        str(row["doc_uri"]),
-                        include_high_entropy=include_high_entropy,
-                    ),
-                )
-        if "onboard_rejections" in tables:
-            for row in conn.execute("SELECT text, source FROM onboard_rejections"):
-                record(
-                    "onboard_rejections.text",
-                    find_credential_matches(
-                        str(row["text"]),
-                        include_high_entropy=include_high_entropy,
-                    ),
-                )
-                record(
-                    "onboard_rejections.source",
-                    find_credential_matches(
-                        str(row["source"]),
-                        include_high_entropy=include_high_entropy,
-                    ),
-                )
-        if "onboard_sessions" in tables:
-            for row in conn.execute(
-                "SELECT candidates_json, pairs_json FROM onboard_sessions"
-            ):
-                cand = row["candidates_json"]
-                if isinstance(cand, str) and cand:
-                    _, found_cand = _redact_json_or_text(
-                        cand, include_high_entropy=include_high_entropy,
-                    )
-                    record("onboard_sessions.candidates_json", found_cand)
-                pairs = row["pairs_json"]
-                if isinstance(pairs, str) and pairs:
-                    _, found_pairs = _redact_json_or_text(
-                        pairs, include_high_entropy=include_high_entropy,
-                    )
-                    record("onboard_sessions.pairs_json", found_pairs)
+            _scan_ingest_log_table(
+                conn, by_shape, by_target,
+                include_high_entropy=include_high_entropy,
+            )
+        _scan_onboard_tables(
+            conn, tables, by_shape, by_target,
+            include_high_entropy=include_high_entropy,
+        )
 
     for label, path in _companion_jsonl_files(db_path):
         found_file, _ = _scan_jsonl_file(
             path, include_high_entropy=include_high_entropy,
         )
-        record(label, found_file)
+        _record_scan_matches(by_shape, by_target, label, found_file)
 
     locked_count = sum(1 for _, is_locked in belief_hits if is_locked)
     return by_shape, by_target, belief_hits, locked_count
+
+
+def _scrub_belief_entities_table(
+    conn: sqlite3.Connection, *, include_high_entropy: bool,
+) -> None:
+    del_entities = [
+        (
+            str(row["belief_id"]),
+            str(row["entity_lower"]),
+            int(row["span_start"]),
+        )
+        for row in conn.execute(
+            "SELECT belief_id, entity_lower, span_start, entity_raw "
+            "FROM belief_entities"
+        )
+        if find_credential_matches(
+            str(row["entity_raw"]), include_high_entropy=include_high_entropy,
+        ) or find_credential_matches(
+            str(row["entity_lower"]), include_high_entropy=include_high_entropy,
+        )
+    ]
+    if del_entities:
+        conn.executemany(
+            "DELETE FROM belief_entities "
+            "WHERE belief_id = ? AND entity_lower = ? AND span_start = ?",
+            del_entities,
+        )
+
+
+def _scrub_edges_table(
+    conn: sqlite3.Connection, *, include_high_entropy: bool,
+) -> None:
+    edge_updates: list[tuple[str, str, str, str]] = []
+    for row in conn.execute(
+        "SELECT src, dst, type, anchor_text FROM edges "
+        "WHERE anchor_text IS NOT NULL AND anchor_text != ''"
+    ):
+        cleaned, found = redact_text(
+            str(row["anchor_text"]), include_high_entropy=include_high_entropy,
+        )
+        if found:
+            edge_updates.append((
+                cleaned, str(row["src"]), str(row["dst"]), str(row["type"]),
+            ))
+    if edge_updates:
+        conn.executemany(
+            "UPDATE edges SET anchor_text = ? "
+            "WHERE src = ? AND dst = ? AND type = ?",
+            edge_updates,
+        )
+
+
+def _build_purged_ingest_meta(
+    raw_text: str, new_meta: str | None, *, now: str,
+) -> str:
+    meta_obj: dict[str, object] = {}
+    if new_meta:
+        try:
+            parsed_m = json.loads(new_meta)
+            if isinstance(parsed_m, dict):
+                meta_obj = cast(dict[str, object], parsed_m)
+        except (json.JSONDecodeError, TypeError, ValueError):
+            # Malformed or non-dict ingest metadata is replaced with purge keys.
+            pass
+    meta_obj.setdefault(INGEST_META_PURGED_AT, now)
+    meta_obj.setdefault(
+        INGEST_META_PURGED_SHA256,
+        hashlib.sha256(
+            raw_text.encode("utf-8", errors="surrogatepass")
+        ).hexdigest(),
+    )
+    return json.dumps(meta_obj)
+
+
+def _scrub_ingest_log_table(
+    conn: sqlite3.Connection, *, now: str, include_high_entropy: bool,
+) -> None:
+    log_updates: list[tuple[str, str | None, str]] = []
+    for row in conn.execute("SELECT id, raw_text, raw_meta FROM ingest_log"):
+        raw_text = str(row["raw_text"] or "")
+        raw_meta = str(row["raw_meta"]) if row["raw_meta"] is not None else None
+        new_text, found_text = redact_text(
+            raw_text, include_high_entropy=include_high_entropy,
+        )
+        new_meta = raw_meta
+        meta_changed = False
+        if raw_meta:
+            cleaned_meta, found_meta = _redact_json_or_text(
+                raw_meta, include_high_entropy=include_high_entropy,
+            )
+            if found_meta:
+                new_meta = cleaned_meta
+                meta_changed = True
+        if found_text:
+            new_meta = _build_purged_ingest_meta(raw_text, new_meta, now=now)
+            meta_changed = True
+        if found_text or meta_changed:
+            log_updates.append((new_text, new_meta, str(row["id"])))
+    if log_updates:
+        conn.executemany(
+            "UPDATE ingest_log SET raw_text = ?, raw_meta = ? WHERE id = ?",
+            log_updates,
+        )
+
+
+def _scrub_belief_documents_table(
+    conn: sqlite3.Connection, *, include_high_entropy: bool,
+) -> None:
+    doc_rows = conn.execute(
+        "SELECT belief_id, doc_uri FROM belief_documents"
+    ).fetchall()
+    for row in doc_rows:
+        bid = str(row["belief_id"])
+        uri = str(row["doc_uri"])
+        cleaned_uri, found_uri = redact_text(
+            uri, include_high_entropy=include_high_entropy,
+        )
+        if not found_uri or cleaned_uri == uri:
+            continue
+        clash = conn.execute(
+            "SELECT 1 FROM belief_documents "
+            "WHERE belief_id = ? AND doc_uri = ? LIMIT 1",
+            (bid, cleaned_uri),
+        ).fetchone()
+        if clash is not None:
+            conn.execute(
+                "DELETE FROM belief_documents "
+                "WHERE belief_id = ? AND doc_uri = ?",
+                (bid, uri),
+            )
+        else:
+            conn.execute(
+                "UPDATE belief_documents SET doc_uri = ? "
+                "WHERE belief_id = ? AND doc_uri = ?",
+                (cleaned_uri, bid, uri),
+            )
+
+
+def _scrub_onboard_rejections_table(
+    conn: sqlite3.Connection, *, include_high_entropy: bool,
+) -> None:
+    rej_updates: list[tuple[str, str, str]] = []
+    for row in conn.execute(
+        "SELECT belief_id, text, source FROM onboard_rejections"
+    ):
+        t_clean, t_found = redact_text(
+            str(row["text"]), include_high_entropy=include_high_entropy,
+        )
+        s_clean, s_found = redact_text(
+            str(row["source"]), include_high_entropy=include_high_entropy,
+        )
+        if t_found or s_found:
+            rej_updates.append((t_clean, s_clean, str(row["belief_id"])))
+    if rej_updates:
+        conn.executemany(
+            "UPDATE onboard_rejections SET text = ?, source = ? "
+            "WHERE belief_id = ?",
+            rej_updates,
+        )
+
+
+def _scrub_onboard_sessions_table(
+    conn: sqlite3.Connection, *, include_high_entropy: bool,
+) -> None:
+    sess_updates: list[tuple[str, str | None, str]] = []
+    for row in conn.execute(
+        "SELECT session_id, candidates_json, pairs_json FROM onboard_sessions"
+    ):
+        cand = str(row["candidates_json"] or "")
+        pairs = str(row["pairs_json"]) if row["pairs_json"] is not None else None
+        c_clean, c_found = _redact_json_or_text(
+            cand, include_high_entropy=include_high_entropy,
+        )
+        p_clean = pairs
+        p_found: list[CredentialMatch] = []
+        if pairs:
+            p_clean, p_found = _redact_json_or_text(
+                pairs, include_high_entropy=include_high_entropy,
+            )
+        if c_found or p_found:
+            sess_updates.append((c_clean, p_clean, str(row["session_id"])))
+    if sess_updates:
+        conn.executemany(
+            "UPDATE onboard_sessions "
+            "SET candidates_json = ?, pairs_json = ? "
+            "WHERE session_id = ?",
+            sess_updates,
+        )
+
+
+def _apply_scrub_inside_transaction(
+    store: MemoryStore,
+    belief_hits: list[tuple[str, bool]],
+    *,
+    now: str,
+    audit_source: str,
+    include_high_entropy: bool,
+) -> None:
+    conn = store._conn  # pyright: ignore[reportPrivateUsage]
+    for bid, _ in belief_hits:
+        store.insert_feedback_event(
+            belief_id=bid,
+            valence=-1.0,
+            source=audit_source,
+            created_at=now,
+        )
+        store.delete_belief(bid)
+
+    tables = _existing_tables(conn)
+    if "belief_entities" in tables:
+        _scrub_belief_entities_table(
+            conn, include_high_entropy=include_high_entropy,
+        )
+    if "edges" in tables:
+        _scrub_edges_table(conn, include_high_entropy=include_high_entropy)
+    if "ingest_log" in tables:
+        _scrub_ingest_log_table(
+            conn, now=now, include_high_entropy=include_high_entropy,
+        )
+    if "belief_documents" in tables:
+        _scrub_belief_documents_table(
+            conn, include_high_entropy=include_high_entropy,
+        )
+    if "onboard_rejections" in tables:
+        _scrub_onboard_rejections_table(
+            conn, include_high_entropy=include_high_entropy,
+        )
+    if "onboard_sessions" in tables:
+        _scrub_onboard_sessions_table(
+            conn, include_high_entropy=include_high_entropy,
+        )
+    if "beliefs_fts" in tables:
+        conn.execute("INSERT INTO beliefs_fts(beliefs_fts) VALUES('rebuild')")
+    store._commit_mutation(structural=True)  # pyright: ignore[reportPrivateUsage]
+    store._unlink_bm25f_sidecar()  # pyright: ignore[reportPrivateUsage]
+    store._pending_delete_scrub = True  # pyright: ignore[reportPrivateUsage]
 
 
 def _apply_sql_scrubs(
@@ -648,210 +966,13 @@ def _apply_sql_scrubs(
         with store.transaction():
             prior_sd = store._set_secure_delete(True)  # pyright: ignore[reportPrivateUsage]
             try:
-                for bid, _ in belief_hits:
-                    store.insert_feedback_event(
-                        belief_id=bid,
-                        valence=-1.0,
-                        source=audit_source,
-                        created_at=now,
-                    )
-                    store.delete_belief(bid)
-
-                tables = _existing_tables(conn)
-                if "belief_entities" in tables:
-                    del_entities: list[tuple[str, str, int]] = []
-                    for row in conn.execute(
-                        "SELECT belief_id, entity_lower, span_start, entity_raw "
-                        "FROM belief_entities"
-                    ):
-                        if find_credential_matches(
-                            str(row["entity_raw"]),
-                            include_high_entropy=include_high_entropy,
-                        ) or find_credential_matches(
-                            str(row["entity_lower"]),
-                            include_high_entropy=include_high_entropy,
-                        ):
-                            del_entities.append((
-                                str(row["belief_id"]),
-                                str(row["entity_lower"]),
-                                int(row["span_start"]),
-                            ))
-                    if del_entities:
-                        conn.executemany(
-                            "DELETE FROM belief_entities "
-                            "WHERE belief_id = ? AND entity_lower = ? AND span_start = ?",
-                            del_entities,
-                        )
-
-                if "edges" in tables:
-                    edge_updates: list[tuple[str, str, str, str]] = []
-                    for row in conn.execute(
-                        "SELECT src, dst, type, anchor_text FROM edges "
-                        "WHERE anchor_text IS NOT NULL AND anchor_text != ''"
-                    ):
-                        anchor = str(row["anchor_text"])
-                        cleaned, found = redact_text(
-                            anchor, include_high_entropy=include_high_entropy,
-                        )
-                        if found:
-                            edge_updates.append((
-                                cleaned,
-                                str(row["src"]),
-                                str(row["dst"]),
-                                str(row["type"]),
-                            ))
-                    if edge_updates:
-                        conn.executemany(
-                            "UPDATE edges SET anchor_text = ? "
-                            "WHERE src = ? AND dst = ? AND type = ?",
-                            edge_updates,
-                        )
-
-                if "ingest_log" in tables:
-                    log_updates: list[tuple[str, str | None, str]] = []
-                    for row in conn.execute(
-                        "SELECT id, raw_text, raw_meta FROM ingest_log"
-                    ):
-                        raw_text = str(row["raw_text"] or "")
-                        raw_meta = (
-                            str(row["raw_meta"])
-                            if row["raw_meta"] is not None
-                            else None
-                        )
-                        new_text, found_text = redact_text(
-                            raw_text, include_high_entropy=include_high_entropy,
-                        )
-                        new_meta = raw_meta
-                        meta_changed = False
-                        if raw_meta:
-                            cleaned_meta, found_meta = _redact_json_or_text(
-                                raw_meta, include_high_entropy=include_high_entropy,
-                            )
-                            if found_meta:
-                                new_meta = cleaned_meta
-                                meta_changed = True
-                        if found_text:
-                            meta_obj: dict[str, object] = {}
-                            if new_meta:
-                                try:
-                                    parsed_m = json.loads(new_meta)
-                                    if isinstance(parsed_m, dict):
-                                        meta_obj = cast(dict[str, object], parsed_m)
-                                except (json.JSONDecodeError, TypeError, ValueError):
-                                    # Malformed or non-dict ingest metadata is replaced with purge keys.
-                                    pass
-                            meta_obj.setdefault(INGEST_META_PURGED_AT, now)
-                            meta_obj.setdefault(
-                                INGEST_META_PURGED_SHA256,
-                                hashlib.sha256(
-                                    raw_text.encode("utf-8", errors="surrogatepass")
-                                ).hexdigest(),
-                            )
-                            new_meta = json.dumps(meta_obj)
-                            meta_changed = True
-                        if found_text or meta_changed:
-                            log_updates.append((new_text, new_meta, str(row["id"])))
-                    if log_updates:
-                        conn.executemany(
-                            "UPDATE ingest_log SET raw_text = ?, raw_meta = ? "
-                            "WHERE id = ?",
-                            log_updates,
-                        )
-
-                if "belief_documents" in tables:
-                    doc_rows = conn.execute(
-                        "SELECT belief_id, doc_uri FROM belief_documents"
-                    ).fetchall()
-                    for row in doc_rows:
-                        bid = str(row["belief_id"])
-                        uri = str(row["doc_uri"])
-                        cleaned_uri, found_uri = redact_text(
-                            uri, include_high_entropy=include_high_entropy,
-                        )
-                        if not found_uri or cleaned_uri == uri:
-                            continue
-                        clash = conn.execute(
-                            "SELECT 1 FROM belief_documents "
-                            "WHERE belief_id = ? AND doc_uri = ? LIMIT 1",
-                            (bid, cleaned_uri),
-                        ).fetchone()
-                        if clash is not None:
-                            conn.execute(
-                                "DELETE FROM belief_documents "
-                                "WHERE belief_id = ? AND doc_uri = ?",
-                                (bid, uri),
-                            )
-                        else:
-                            conn.execute(
-                                "UPDATE belief_documents SET doc_uri = ? "
-                                "WHERE belief_id = ? AND doc_uri = ?",
-                                (cleaned_uri, bid, uri),
-                            )
-
-                if "onboard_rejections" in tables:
-                    rej_updates: list[tuple[str, str, str]] = []
-                    for row in conn.execute(
-                        "SELECT belief_id, text, source FROM onboard_rejections"
-                    ):
-                        t_clean, t_found = redact_text(
-                            str(row["text"]),
-                            include_high_entropy=include_high_entropy,
-                        )
-                        s_clean, s_found = redact_text(
-                            str(row["source"]),
-                            include_high_entropy=include_high_entropy,
-                        )
-                        if t_found or s_found:
-                            rej_updates.append((
-                                t_clean, s_clean, str(row["belief_id"]),
-                            ))
-                    if rej_updates:
-                        conn.executemany(
-                            "UPDATE onboard_rejections SET text = ?, source = ? "
-                            "WHERE belief_id = ?",
-                            rej_updates,
-                        )
-
-                if "onboard_sessions" in tables:
-                    sess_updates: list[tuple[str, str | None, str]] = []
-                    for row in conn.execute(
-                        "SELECT session_id, candidates_json, pairs_json "
-                        "FROM onboard_sessions"
-                    ):
-                        cand = str(row["candidates_json"] or "")
-                        pairs = (
-                            str(row["pairs_json"])
-                            if row["pairs_json"] is not None
-                            else None
-                        )
-                        c_clean, c_found = _redact_json_or_text(
-                            cand, include_high_entropy=include_high_entropy,
-                        )
-                        p_clean = pairs
-                        p_found: list[CredentialMatch] = []
-                        if pairs:
-                            p_clean, p_found = _redact_json_or_text(
-                                pairs, include_high_entropy=include_high_entropy,
-                            )
-                        if c_found or p_found:
-                            sess_updates.append((
-                                c_clean, p_clean, str(row["session_id"]),
-                            ))
-                    if sess_updates:
-                        conn.executemany(
-                            "UPDATE onboard_sessions "
-                            "SET candidates_json = ?, pairs_json = ? "
-                            "WHERE session_id = ?",
-                            sess_updates,
-                        )
-
-                if "beliefs_fts" in tables:
-                    conn.execute(
-                        "INSERT INTO beliefs_fts(beliefs_fts) VALUES('rebuild')"
-                    )
-                store._commit_mutation(structural=True)  # pyright: ignore[reportPrivateUsage]
-                store._unlink_bm25f_sidecar()  # pyright: ignore[reportPrivateUsage]
-                store._pending_delete_scrub = True  # pyright: ignore[reportPrivateUsage]
+                _apply_scrub_inside_transaction(
+                    store,
+                    belief_hits,
+                    now=now,
+                    audit_source=audit_source,
+                    include_high_entropy=include_high_entropy,
+                )
             finally:
                 store._restore_secure_delete(prior_sd)  # pyright: ignore[reportPrivateUsage]
     finally:

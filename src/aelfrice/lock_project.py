@@ -166,6 +166,37 @@ def format_project_filter(raw_or_filter: str | LockProjectFilter | None) -> str:
     return parsed.format_human() if parsed is not None else ""
 
 
+def _add_worktree_main_root(
+    dot_git: Path, root: Path, paths: list[Path], names: set[str],
+) -> None:
+    """Resolve the main repository root from a worktree ``.git`` file."""
+    try:
+        text = dot_git.read_text(encoding="utf-8", errors="replace").strip()
+        if not text.startswith("gitdir:"):
+            return
+        gitdir = (root / text[len("gitdir:"):].strip()).resolve()
+        commondir_file = gitdir / "commondir"
+        if commondir_file.is_file():
+            common_rel = commondir_file.read_text(
+                encoding="utf-8", errors="replace",
+            ).strip()
+            common = (gitdir / common_rel).resolve()
+            if common.name == WORKTREE_MARKER:
+                main_root = common.parent.resolve()
+                paths.append(main_root)
+                names.add(main_root.name)
+        elif (
+            gitdir.parent.name == "worktrees"
+            and gitdir.parent.parent.name == WORKTREE_MARKER
+        ):
+            main_root = gitdir.parent.parent.parent.resolve()
+            paths.append(main_root)
+            names.add(main_root.name)
+    except OSError:
+        # Git worktree metadata unreadable; keep the path-derived root.
+        pass
+
+
 def _add_git_roots(
     start: Path, paths: list[Path], names: set[str],
 ) -> bool:
@@ -194,30 +225,7 @@ def _add_git_roots(
             found_git = True
             paths.append(root)
             names.add(root.name)
-            try:
-                text = dot_git.read_text(encoding="utf-8", errors="replace").strip()
-                if text.startswith("gitdir:"):
-                    gitdir = (root / text[len("gitdir:"):].strip()).resolve()
-                    commondir_file = gitdir / "commondir"
-                    if commondir_file.is_file():
-                        common_rel = commondir_file.read_text(
-                            encoding="utf-8", errors="replace",
-                        ).strip()
-                        common = (gitdir / common_rel).resolve()
-                        if common.name == WORKTREE_MARKER:
-                            main_root = common.parent.resolve()
-                            paths.append(main_root)
-                            names.add(main_root.name)
-                    elif (
-                        gitdir.parent.name == "worktrees"
-                        and gitdir.parent.parent.name == WORKTREE_MARKER
-                    ):
-                        main_root = gitdir.parent.parent.parent.resolve()
-                        paths.append(main_root)
-                        names.add(main_root.name)
-            except OSError:
-                # Git worktree metadata unreadable; keep the path-derived root.
-                pass
+            _add_worktree_main_root(dot_git, root, paths, names)
             break
     return found_git
 

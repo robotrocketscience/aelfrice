@@ -1385,20 +1385,8 @@ def _parse_string_list(
     return out
 
 
-def is_noise(text: str, config: NoiseConfig | None = None) -> bool:
-    """Return True if `text` should be dropped before classification.
-
-    Empty or whitespace-only text is noise unconditionally
-    (cannot be opted out via config). Otherwise: short-circuit on
-    the four categories under `config`; first match wins. User
-    `exclude_words` and `exclude_phrases` run last.
-    """
-    if not text or not text.strip():
-        return True
-    non_empty_lines = [ln for ln in text.splitlines() if ln.strip()]
-    if non_empty_lines and all(is_used_memory_marker_line(ln) for ln in non_empty_lines):
-        return True
-    cfg = _resolve(config)
+def _matches_configured_noise(text: str, cfg: NoiseConfig) -> bool:
+    """Check category and user-pattern noise rules under resolved `cfg`."""
     if cfg.drop_headings and is_heading_block(text, cfg):
         return True
     if cfg.drop_checklists and is_checklist_block(text, cfg):
@@ -1416,6 +1404,22 @@ def is_noise(text: str, config: NoiseConfig | None = None) -> bool:
         if any(phr in text_lower for phr in cfg._phrase_lowers):
             return True
     return False
+
+
+def is_noise(text: str, config: NoiseConfig | None = None) -> bool:
+    """Return True if `text` should be dropped before classification.
+
+    Empty or whitespace-only text is noise unconditionally
+    (cannot be opted out via config). Otherwise: short-circuit on
+    the four categories under `config`; first match wins. User
+    `exclude_words` and `exclude_phrases` run last.
+    """
+    if not text or not text.strip():
+        return True
+    non_empty_lines = [ln for ln in text.splitlines() if ln.strip()]
+    if non_empty_lines and all(is_used_memory_marker_line(ln) for ln in non_empty_lines):
+        return True
+    return _matches_configured_noise(text, _resolve(config))
 
 
 def is_three_word_fragment(

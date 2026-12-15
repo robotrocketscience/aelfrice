@@ -1142,27 +1142,29 @@ def _dir_writable_error(target: Path, container: Path, action: str) -> str | Non
     return None
 
 
+def _preflight_existing_git_hook(path: Path, hooks: Path, command: str) -> str | None:
+    text = _editable_hook_text(path)
+    if text is None:
+        return None
+    _, old_block = _split_git_hook_block(text)
+    created = old_block is not None and GIT_HOOK_CREATED in old_block
+    if old_block == _git_hook_block(command, created=created):
+        return None
+    if not os.access(hooks, os.X_OK) or not os.access(path, os.W_OK):
+        return f"cannot update git hook {path}: permission denied"
+    return None
+
+
 def preflight_commit_ingest_git_hook_install(repo: Path, *, command: str) -> str | None:
     """Return an error string if installing the git `post-commit` hook would fail."""
     if not command:
         return "commit-ingest hook command must be a non-empty string"
     hooks = _git_hooks_dir(repo)
-    if hooks is None:
-        return None
-    if _hooks_dir_problem(repo, hooks) is not None:
+    if hooks is None or _hooks_dir_problem(repo, hooks) is not None:
         return None
     path = hooks / GIT_HOOK_NAME
     if path.exists() or path.is_symlink():
-        text = _editable_hook_text(path)
-        if text is None:
-            return None
-        _, old_block = _split_git_hook_block(text)
-        created = old_block is not None and GIT_HOOK_CREATED in old_block
-        if old_block == _git_hook_block(command, created=created):
-            return None
-        if not os.access(hooks, os.X_OK) or not os.access(path, os.W_OK):
-            return f"cannot update git hook {path}: permission denied"
-        return None
+        return _preflight_existing_git_hook(path, hooks, command)
     ancestor = _nearest_existing_ancestor(hooks)
     if ancestor is None:
         return None

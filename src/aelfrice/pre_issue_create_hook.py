@@ -359,6 +359,65 @@ def _format_block_message(
 # ---------------------------------------------------------------------------
 
 
+def _extract_gh_issue_create_title(stdin_json: dict[str, object]) -> str | None:
+    """Return the non-empty issue title when *stdin_json* is a `gh issue create` Bash call."""
+    if stdin_json.get("tool_name") != "Bash":
+        return None
+    tool_input = stdin_json.get("tool_input")
+    if not isinstance(tool_input, dict):
+        return None
+    command = tool_input.get("command")
+    if not isinstance(command, str) or not _is_gh_issue_create(command):
+        return None
+    title = _extract_title(command)
+    if not title:
+        return None
+    # Optional body read (title-only scoring is fine without body).
+    _safe_read_body_file(_extract_body_file(command))
+    return title
+
+
+def _find_duplicate_issue_candidates(
+    title: str,
+    *,
+    gh_runner: Callable[[list[str]], str] | None = None,
+    git_runner: Callable[[list[str]], str] | None = None,
+) -> list[tuple[float, dict[str, object]]]:
+    """Fetch and rank duplicate issue candidates scoring at or above BLOCK_THRESHOLD."""
+    query_tokens = tokenize_title(title)
+    if not query_tokens:
+        return []
+    top_tokens = _top_query_tokens(query_tokens)
+
+    # subprocess.run on a list (no shell=True) is shell-injection-safe; the
+    # argv comes from constants + tokens we built ourselves.
+    def _default_gh_runner(argv: list[str]) -> str:
+        result = subprocess.run(  # noqa: S603 -- argv is a fixed gh list with tokenized title
+            argv, capture_output=True, text=True, timeout=10,
+            encoding="utf-8", errors="replace",
+        )
+        return result.stdout
+
+    def _default_git_runner(argv: list[str]) -> str:
+        result = subprocess.run(  # noqa: S603 -- argv is a fixed git list with escaped tokens
+            argv, capture_output=True, text=True, timeout=5,
+            encoding="utf-8", errors="replace",
+        )
+        return result.stdout
+
+    _gh = gh_runner if gh_runner is not None else _default_gh_runner
+    _git = git_runner if git_runner is not None else _default_git_runner
+
+    all_candidates = (
+        _build_gh_candidates(top_tokens, _gh)
+        + _build_git_candidates(top_tokens, _git)
+    )
+    if not all_candidates:
+        return []
+    ranked = _score_and_rank(query_tokens, all_candidates)
+    return [(sc, row) for sc, row in ranked if sc >= BLOCK_THRESHOLD]
+
+
 def run_guard(
     stdin_json: dict[str, object],
     *,
@@ -381,77 +440,20 @@ def run_guard(
     _stderr = stderr_out if stderr_out is not None else _sys.stderr
 
     # --- Env overrides -------------------------------------------------------
-    if os.environ.get("ALLOW_DUP_ISSUE") == "1":
-        return 0
-    if os.environ.get("AELFRICE_NO_PRE_ISSUE_GUARD") == "1":
+    if (
+        os.environ.get("ALLOW_DUP_ISSUE") == "1"
+        or os.environ.get("AELFRICE_NO_PRE_ISSUE_GUARD") == "1"
+    ):
         return 0
     feature_sites.ran("H08")
 
-    # --- Gate on tool_name ---------------------------------------------------
-    if stdin_json.get("tool_name") != "Bash":
-        return 0
-
-    tool_input = stdin_json.get("tool_input")
-    if not isinstance(tool_input, dict):
-        return 0
-
-    command = tool_input.get("command")
-    if not isinstance(command, str):
-        return 0
-
-    if not _is_gh_issue_create(command):
-        return 0
-
-    # --- Extract title -------------------------------------------------------
-    title = _extract_title(command)
+    title = _extract_gh_issue_create_title(stdin_json)
     if not title:
-        # No --title provided; cannot score.  PASS silently.
         return 0
 
-    # --- Optional body read (title-only scoring is fine without body) --------
-    body_file = _extract_body_file(command)
-    _safe_read_body_file(body_file)  # read but not currently used in scoring
-
-    # --- Tokenize and build query -------------------------------------------
-    query_tokens = tokenize_title(title)
-    if not query_tokens:
-        return 0
-
-    top_tokens = _top_query_tokens(query_tokens)
-
-    # --- Set up runners ------------------------------------------------------
-    # subprocess.run on a list (no shell=True) is shell-injection-safe; the
-    # argv comes from constants + tokens we built ourselves. nosec to silence
-    # the static-analysis flag without changing the call shape.
-    def _default_gh_runner(argv: list[str]) -> str:
-        result = subprocess.run(  # noqa: S603 -- argv is a fixed gh list with tokenized title
-            argv, capture_output=True, text=True, timeout=10,
-            encoding="utf-8", errors="replace",
-        )
-        return result.stdout
-
-    def _default_git_runner(argv: list[str]) -> str:
-        result = subprocess.run(  # noqa: S603 -- argv is a fixed git list with escaped tokens
-            argv, capture_output=True, text=True, timeout=5,
-            encoding="utf-8", errors="replace",
-        )
-        return result.stdout
-
-    _gh = gh_runner if gh_runner is not None else _default_gh_runner
-    _git = git_runner if git_runner is not None else _default_git_runner
-
-    # --- Fetch candidates in "parallel" (sequential, both always run) -------
-    gh_candidates = _build_gh_candidates(top_tokens, _gh)
-    git_candidates = _build_git_candidates(top_tokens, _git)
-    all_candidates = gh_candidates + git_candidates
-
-    if not all_candidates:
-        return 0
-
-    # --- Score and filter ---------------------------------------------------
-    ranked = _score_and_rank(query_tokens, all_candidates)
-    above_threshold = [(sc, row) for sc, row in ranked if sc >= BLOCK_THRESHOLD]
-
+    above_threshold = _find_duplicate_issue_candidates(
+        title, gh_runner=gh_runner, git_runner=git_runner,
+    )
     if not above_threshold:
         return 0
 

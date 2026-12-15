@@ -919,6 +919,118 @@ def _atomic_replace_hooks(path: Path, text: str, expected: str) -> bool:
     return True
 
 
+def _try_load_hooks_json(text: str, force: bool) -> tuple[object, str | None]:
+    try:
+        return load_setup_json(text), None
+    except json.JSONDecodeError as exc:
+        if not force:
+            return _UNPARSEABLE, (
+                f"existing hooks.json is invalid JSON ({exc}); "
+                "re-run with --force to replace it"
+            )
+    except (RecursionError, ValueError) as exc:
+        # #1812: JSON that setup doesn't read is refused, or replaced
+        # with `--force`, as a file that isn't JSON is.
+        if not force:
+            return _UNPARSEABLE, (
+                f"existing hooks.json {json_unreadable_cause(exc)}; "
+                "re-run with --force to replace it"
+            )
+    return _UNPARSEABLE, None
+
+
+def _validate_parsed_hooks_doc(
+    text: str, parsed: object, force: bool,
+) -> tuple[dict[str, object], str | None]:
+    if parsed is not _UNPARSEABLE:
+        scan = _scan_json_depth(text)
+        if scan.too_deep is not None:
+            if not force:
+                path_str = _render_path(scan.too_deep[:6])
+                ellipsis = "..." if len(scan.too_deep) > 6 else ""
+                return {}, (
+                    f"existing hooks.json nests arrays or objects "
+                    f"{_JSON_DEPTH_LIMIT} levels deep at "
+                    f"`{path_str}{ellipsis}`, which Codex rejects; "
+                    "re-run with --force to replace it"
+                )
+            parsed = _UNPARSEABLE
+    if isinstance(parsed, dict):
+        return cast(dict[str, object], parsed), None
+    if parsed is not _UNPARSEABLE and not force:
+        return {}, (
+            "existing hooks.json is not a JSON object; "
+            "re-run with --force to replace it"
+        )
+    return {}, None
+
+
+def _extract_hooks_map_or_refuse(
+    existing: dict[str, object], force: bool,
+) -> tuple[dict[str, object], str | None]:
+    # `_ABSENT`, not None, at both levels: `null` is a legal value for
+    # any JSON key, so `.get(k)` cannot tell "no such key" (ours to fill
+    # in) from "the user wrote null there" (foreign structure, and not
+    # ours to reshape).
+    hooks_obj = existing.get("hooks", _ABSENT)
+    if hooks_obj is _ABSENT or force:
+        return (
+            cast(dict[str, object], hooks_obj)
+            if isinstance(hooks_obj, dict) else {}
+        ), None
+    if isinstance(hooks_obj, dict):
+        return cast(dict[str, object], hooks_obj), None
+    return {}, (
+        "existing hooks.json has a non-object `hooks` value "
+        f"({_json_type_name(hooks_obj)}); it is not ours to reshape — "
+        "fix it, or re-run with --force to replace it"
+    )
+
+
+def _merge_desired_hooks(
+    hooks_map: dict[str, object],
+    desired: dict[str, list[dict[str, object]]],
+    force: bool,
+    *,
+    windows: bool | None = None,
+) -> str | None:
+    if not force:
+        for event in desired:
+            current = hooks_map.get(event, _ABSENT)
+            if current is not _ABSENT and not isinstance(current, list):
+                return (
+                    f"existing hooks.json has a non-list value for the "
+                    f"`{event}` event ({_json_type_name(current)}); it is "
+                    "not ours to reshape — fix it, or re-run with --force "
+                    "to replace it"
+                )
+    for event, groups in desired.items():
+        current = hooks_map.get(event)
+        current_list = (
+            cast(list[object], current) if isinstance(current, list) else []
+        )
+        kept = [
+            survivor
+            for g in current_list
+            if (survivor := _without_owned_handlers(g, windows=windows)) is not None
+        ]
+        hooks_map[event] = kept + cast(list[object], groups)
+    # #1907: commit ingest moved from PostToolUse:Bash to the git post-commit
+    # hook. Strip any leftover owned handlers (e.g. aelf-commit-ingest) from
+    # PostToolUse on existing hooks.json while preserving foreign handlers.
+    if "PostToolUse" not in desired and isinstance(hooks_map.get("PostToolUse"), list):
+        kept_post = [
+            survivor
+            for g in cast(list[object], hooks_map["PostToolUse"])
+            if (survivor := _without_owned_handlers(g, windows=windows)) is not None
+        ]
+        if kept_post:
+            hooks_map["PostToolUse"] = kept_post
+        else:
+            del hooks_map["PostToolUse"]
+    return None
+
+
 def _plan_install(
     text: _HooksText, scope: SettingsScope, force: bool, hooks_path: Path,
     *, windows: bool | None = None, status_message: str | None = None,
@@ -964,23 +1076,9 @@ def _plan_install(
         # holding `null` indistinguishable from a syntax error — and the
         # `parsed is not _UNPARSEABLE` guard below then skipped the
         # refusal and overwrote it with no error and no `--force`.
-        parsed: object = _UNPARSEABLE
-        try:
-            parsed = load_setup_json(text)
-        except json.JSONDecodeError as exc:
-            if not force:
-                return refuse(
-                    f"existing hooks.json is invalid JSON ({exc}); "
-                    "re-run with --force to replace it"
-                )
-        except (RecursionError, ValueError) as exc:
-            # #1812: JSON that setup doesn't read is refused, or replaced
-            # with `--force`, as a file that isn't JSON is.
-            if not force:
-                return refuse(
-                    f"existing hooks.json {json_unreadable_cause(exc)}; "
-                    "re-run with --force to replace it"
-                )
+        parsed, load_err = _try_load_hooks_json(text, force)
+        if load_err is not None:
+            return refuse(load_err)
         if parsed is not _UNPARSEABLE:
             surrogate = lone_surrogate_cause(parsed)
             if surrogate is not None:
@@ -990,89 +1088,19 @@ def _plan_install(
                         "re-run with --force to replace it"
                     )
                 parsed = _UNPARSEABLE
-        if parsed is not _UNPARSEABLE:
-            scan = _scan_json_depth(text)
-            if scan.too_deep is not None:
-                if not force:
-                    path_str = _render_path(scan.too_deep[:6])
-                    ellipsis = "..." if len(scan.too_deep) > 6 else ""
-                    return refuse(
-                        f"existing hooks.json nests arrays or objects "
-                        f"{_JSON_DEPTH_LIMIT} levels deep at "
-                        f"`{path_str}{ellipsis}`, which Codex rejects; "
-                        "re-run with --force to replace it"
-                    )
-                parsed = _UNPARSEABLE
-        if isinstance(parsed, dict):
-            existing = cast(dict[str, object], parsed)
-        elif parsed is not _UNPARSEABLE and not force:
-            return refuse(
-                "existing hooks.json is not a JSON object; "
-                "re-run with --force to replace it"
-            )
+        existing, doc_err = _validate_parsed_hooks_doc(text, parsed, force)
+        if doc_err is not None:
+            return refuse(doc_err)
 
-    # `_ABSENT`, not None, at both levels: `null` is a legal value for
-    # any JSON key, so `.get(k)` cannot tell "no such key" (ours to fill
-    # in) from "the user wrote null there" (foreign structure, and not
-    # ours to reshape).
-    hooks_obj = existing.get("hooks", _ABSENT)
-    if hooks_obj is _ABSENT or force:
-        hooks_map: dict[str, object] = (
-            cast(dict[str, object], hooks_obj)
-            if isinstance(hooks_obj, dict) else {}
-        )
-    elif isinstance(hooks_obj, dict):
-        hooks_map = cast(dict[str, object], hooks_obj)
-    else:
-        return refuse(
-            "existing hooks.json has a non-object `hooks` value "
-            f"({_json_type_name(hooks_obj)}); it is not ours to reshape — "
-            "fix it, or re-run with --force to replace it"
-        )
+    hooks_map, map_err = _extract_hooks_map_or_refuse(existing, force)
+    if map_err is not None:
+        return refuse(map_err)
 
     desired = desired_codex_hooks(scope, status_message=status_message)
-    if not force:
-        for event in desired:
-            current = hooks_map.get(event, _ABSENT)
-            if current is not _ABSENT and not isinstance(current, list):
-                return refuse(
-                    f"existing hooks.json has a non-list value for the "
-                    f"`{event}` event ({_json_type_name(current)}); it is "
-                    "not ours to reshape — fix it, or re-run with --force "
-                    "to replace it"
-                )
-
     before = json.dumps({"hooks": hooks_map}, sort_keys=True)
-    for event, groups in desired.items():
-        current = hooks_map.get(event)
-        current_list = (
-            cast(list[object], current) if isinstance(current, list) else []
-        )
-        kept = [
-            survivor
-            for survivor in (
-                _without_owned_handlers(g, windows=windows)
-                for g in current_list
-            )
-            if survivor is not None
-        ]
-        hooks_map[event] = kept + cast(list[object], groups)
-    # #1907: commit ingest moved from PostToolUse:Bash to the git post-commit
-    # hook. Strip any leftover owned handlers (e.g. aelf-commit-ingest) from
-    # PostToolUse on existing hooks.json while preserving foreign handlers.
-    if "PostToolUse" not in desired and isinstance(hooks_map.get("PostToolUse"), list):
-        kept_post = [
-            survivor
-            for survivor in (
-                _without_owned_handlers(g, windows=windows)
-                for g in cast(list[object], hooks_map["PostToolUse"])
-            )
-            if survivor is not None
-        ]
-        if kept_post:
-            hooks_map["PostToolUse"] = kept_post
-        else:
-            del hooks_map["PostToolUse"]
+    merge_err = _merge_desired_hooks(hooks_map, desired, force, windows=windows)
+    if merge_err is not None:
+        return refuse(merge_err)
     existing["hooks"] = hooks_map
     after = json.dumps({"hooks": hooks_map}, sort_keys=True)
 
@@ -2364,6 +2392,61 @@ def _toml_representable(value: object) -> bool:
     return True
 
 
+def _rejected_common_handler_fields(
+    hd: dict[str, object],
+    strings: tuple[type[object], ...],
+    optional_strings: tuple[str, ...],
+    *,
+    check_timeout: bool,
+) -> str | None:
+    if check_timeout and hd.get("timeout") is not None and not _is_u64(
+        hd["timeout"],
+    ):
+        return "has a `timeout` that isn't a count of seconds"
+    for name in optional_strings:
+        if hd.get(name) is not None and not isinstance(hd[name], strings):
+            return f"has a `{name}` that isn't a string"
+    return None
+
+
+def _rejected_command_handler(
+    hd: dict[str, object], strings: tuple[type[object], ...],
+) -> str | None:
+    if "command" not in hd:
+        return "has the type `command` and no `command`"
+    if all(name in hd for name in _WINDOWS_COMMAND_FIELDS):
+        return "has both `commandWindows` and `command_windows`"
+    if not isinstance(hd["command"], strings):
+        return "has a `command` that isn't a string"
+    if not isinstance(hd.get("async", False), bool):
+        return "has an `async` that isn't true or false"
+    if hd.get("additionalContextLimit") is not None and not _is_u64(
+        hd["additionalContextLimit"],
+    ):
+        return "has an `additionalContextLimit` that isn't a count"
+    return _rejected_common_handler_fields(
+        hd, strings, (*_WINDOWS_COMMAND_FIELDS, "statusMessage"),
+        check_timeout=True,
+    )
+
+
+def _rejected_mcp_tool_handler(
+    hd: dict[str, object], strings: tuple[type[object], ...],
+) -> str | None:
+    for name in ("server", "tool"):
+        if not isinstance(hd.get(name), strings):
+            return f"has the type `mcp_tool` and no `{name}` string"
+    tool_input = hd.get("input", {})
+    if not (
+        isinstance(tool_input, dict)
+        and _toml_representable(cast(dict[str, object], tool_input))
+    ):
+        return "has an `input` that Codex can't store as TOML"
+    return _rejected_common_handler_fields(
+        hd, strings, ("statusMessage",), check_timeout=True,
+    )
+
+
 def _rejected_handler(
     handler: object, strings: tuple[type[object], ...],
 ) -> str | None:
@@ -2389,39 +2472,35 @@ def _rejected_handler(
     if twice is not None:
         return f"has `{twice}` twice"
     if kind == "command":
-        if "command" not in hd:
-            return "has the type `command` and no `command`"
-        if all(name in hd for name in _WINDOWS_COMMAND_FIELDS):
-            return "has both `commandWindows` and `command_windows`"
-        if not isinstance(hd["command"], strings):
-            return "has a `command` that isn't a string"
-        if not isinstance(hd.get("async", False), bool):
-            return "has an `async` that isn't true or false"
-        if hd.get("additionalContextLimit") is not None and not _is_u64(
-            hd["additionalContextLimit"],
-        ):
-            return "has an `additionalContextLimit` that isn't a count"
-        optional_strings: tuple[str, ...] = (
-            *_WINDOWS_COMMAND_FIELDS, "statusMessage",
-        )
-    else:
-        if kind == "mcp_tool":
-            for name in ("server", "tool"):
-                if not isinstance(hd.get(name), strings):
-                    return f"has the type `mcp_tool` and no `{name}` string"
-            tool_input = hd.get("input", {})
-            if not (
-                isinstance(tool_input, dict)
-                and _toml_representable(cast(dict[str, object], tool_input))
-            ):
-                return "has an `input` that Codex can't store as TOML"
-        optional_strings = ("statusMessage",) if kind == "mcp_tool" else ()
-    if kind in ("command", "mcp_tool") and hd.get("timeout") is not None:
-        if not _is_u64(hd["timeout"]):
-            return "has a `timeout` that isn't a count of seconds"
-    for name in optional_strings:
-        if hd.get(name) is not None and not isinstance(hd[name], strings):
-            return f"has a `{name}` that isn't a string"
+        return _rejected_command_handler(hd, strings)
+    if kind == "mcp_tool":
+        return _rejected_mcp_tool_handler(hd, strings)
+    return None
+
+
+def _rejected_matcher_group(
+    event: str, g: int, group: object, strings: tuple[type[object], ...],
+) -> str | None:
+    if isinstance(group, list):
+        return None
+    if not isinstance(group, dict):
+        return f"{event} group {g} is not an object"
+    gd = cast(dict[str, object], group)
+    twice = _repeated(gd, _GROUP_FIELDS)
+    if twice is not None:
+        return f"{event} group {g} has `{twice}` twice"
+    matcher = gd.get("matcher")
+    if matcher is not None and not isinstance(matcher, strings):
+        return f"{event} group {g} has a `matcher` that isn't a string"
+    if "hooks" not in gd:
+        return None
+    handlers = gd["hooks"]
+    if not isinstance(handlers, list):
+        return f"{event} group {g} has `hooks` that isn't a list"
+    for h, handler in enumerate(cast(list[object], handlers), start=1):
+        reason = _rejected_handler(handler, strings)
+        if reason is not None:
+            return f"{event} group {g}, handler {h} {reason}"
     return None
 
 
@@ -2457,26 +2536,9 @@ def _rejected_events(
         if not isinstance(groups, list):
             return f"{event} is not a list of matcher groups"
         for g, group in enumerate(cast(list[object], groups), start=1):
-            if isinstance(group, list):
-                continue
-            if not isinstance(group, dict):
-                return f"{event} group {g} is not an object"
-            gd = cast(dict[str, object], group)
-            twice = _repeated(gd, _GROUP_FIELDS)
-            if twice is not None:
-                return f"{event} group {g} has `{twice}` twice"
-            matcher = gd.get("matcher")
-            if matcher is not None and not isinstance(matcher, strings):
-                return f"{event} group {g} has a `matcher` that isn't a string"
-            if "hooks" not in gd:
-                continue
-            handlers = gd["hooks"]
-            if not isinstance(handlers, list):
-                return f"{event} group {g} has `hooks` that isn't a list"
-            for h, handler in enumerate(cast(list[object], handlers), start=1):
-                reason = _rejected_handler(handler, strings)
-                if reason is not None:
-                    return f"{event} group {g}, handler {h} {reason}"
+            reason = _rejected_matcher_group(event, g, group, strings)
+            if reason is not None:
+                return reason
     return None
 
 
@@ -2639,6 +2701,24 @@ class _JsonScan(NamedTuple):
     constants: list[tuple[tuple[object, ...], str, bool]]
 
 
+def _record_json_object_key(frames: list[list[object]], tok: str) -> None:
+    if not (frames and frames[-1][0] == "{" and frames[-1][2]):
+        return
+    try:
+        decoded = json.loads(tok)
+    except ValueError:
+        decoded = None
+    frames[-1][1] = decoded if isinstance(decoded, str) else _UNREAD_KEY
+    frames[-1][2] = False
+
+
+def _advance_json_comma(frames: list[list[object]]) -> None:
+    if frames and frames[-1][0] == "[":
+        frames[-1][1] = cast(int, frames[-1][1]) + 1
+    elif frames:
+        frames[-1][2] = True
+
+
 def _scan_json_depth(text: str) -> _JsonScan:
     """Read hooks.json's nesting the way serde_json does, without recursion.
 
@@ -2667,16 +2747,7 @@ def _scan_json_depth(text: str) -> _JsonScan:
         pos = found.end()
         tok = found.group()
         if tok.startswith('"'):
-            if frames and frames[-1][0] == "{" and frames[-1][2]:
-                try:
-                    decoded = json.loads(tok)
-                except ValueError:
-                    decoded = None
-                key: object = (
-                    decoded if isinstance(decoded, str) else _UNREAD_KEY
-                )
-                frames[-1][1] = key
-                frames[-1][2] = False
+            _record_json_object_key(frames, tok)
         elif tok in ("[", "{"):
             if len(frames) + 1 >= _JSON_DEPTH_LIMIT:
                 path = tuple(f[1] for f in frames)
@@ -2695,10 +2766,7 @@ def _scan_json_depth(text: str) -> _JsonScan:
             if frames:
                 frames.pop()
         elif tok == ",":
-            if frames and frames[-1][0] == "[":
-                frames[-1][1] = cast(int, frames[-1][1]) + 1
-            elif frames:
-                frames[-1][2] = True
+            _advance_json_comma(frames)
         elif tok in _JSON_CONSTANTS:
             constants.append((tuple(f[1] for f in frames), tok, False))
             pieces += [text[copied:found.start()], "0"]
@@ -2783,28 +2851,32 @@ def _printable(text: str) -> str:
     return _SURROGATE.sub(lambda m: f"\\u{ord(m.group()):04x}", text)
 
 
+def _multiline_toml_string_end(text: str, start: int, quote: str) -> int:
+    pos = start + 3
+    for _ in range(len(text)):
+        if pos >= len(text):
+            return len(text)
+        if quote == '"""' and text[pos] == "\\":
+            pos += 2
+        elif text.startswith(quote, pos):
+            end = pos + 3
+            # A closing delimiter may follow one or two quotes of
+            # the string's own text.
+            for _ in range(2):
+                if text.startswith(quote[0], end):
+                    end += 1
+            return end
+        else:
+            pos += 1
+    return len(text)
+
+
 def _toml_string_end(text: str, start: int) -> int:
     """The index after the TOML string that starts at `start`, or the end
     of its line or of the text when nothing closes it."""
     for quote in ('"""', "'''"):
         if text.startswith(quote, start):
-            pos = start + 3
-            for _ in range(len(text)):
-                if pos >= len(text):
-                    return len(text)
-                if quote == '"""' and text[pos] == "\\":
-                    pos += 2
-                elif text.startswith(quote, pos):
-                    end = pos + 3
-                    # A closing delimiter may follow one or two quotes of
-                    # the string's own text.
-                    for _ in range(2):
-                        if text.startswith(quote[0], end):
-                            end += 1
-                    return end
-                else:
-                    pos += 1
-            return len(text)
+            return _multiline_toml_string_end(text, start, quote)
     pos = start + 1
     for _ in range(len(text)):
         if pos >= len(text) or text[pos] == "\n":
@@ -2816,6 +2888,34 @@ def _toml_string_end(text: str, start: int) -> int:
         else:
             pos += 1
     return len(text)
+
+
+def _advance_toml_nesting(
+    state: str, char: str, parts: int, stack: list[str],
+) -> tuple[str, int, str | None]:
+    if state in ("key", "header") and char == ".":
+        return state, parts + 1, None
+    if (state, char) in (("key", "="), ("header", "]")):
+        if parts > _TOML_DEPTH_LIMIT:
+            return state, parts, (
+                f"it has a key of more than {_TOML_DEPTH_LIMIT} dotted parts"
+            )
+        return ("value" if char == "=" else "trail"), 1, None
+    if state != "header" and char in "[{":
+        stack.append(char)
+        if len(stack) > _TOML_DEPTH_LIMIT:
+            return state, parts, (
+                "it nests arrays or inline tables more than "
+                f"{_TOML_DEPTH_LIMIT} levels deep"
+            )
+        return ("key" if char == "{" else "value"), parts, None
+    if state != "header" and char in "]}":
+        if stack:
+            stack.pop()
+        return "value", parts, None
+    if state == "value" and char == "," and stack and stack[-1] == "{":
+        return "key", parts, None
+    return state, parts, None
 
 
 def _toml_nesting_error(text: str) -> str | None:
@@ -2855,29 +2955,9 @@ def _toml_nesting_error(text: str) -> str | None:
             continue
         if state == "line":
             state = "key"
-        if state in ("key", "header") and char == ".":
-            parts += 1
-        elif (state, char) in (("key", "="), ("header", "]")):
-            if parts > _TOML_DEPTH_LIMIT:
-                return (
-                    f"it has a key of more than {_TOML_DEPTH_LIMIT} dotted "
-                    "parts"
-                )
-            state, parts = ("value" if char == "=" else "trail"), 1
-        elif state != "header" and char in "[{":
-            stack.append(char)
-            if len(stack) > _TOML_DEPTH_LIMIT:
-                return (
-                    "it nests arrays or inline tables more than "
-                    f"{_TOML_DEPTH_LIMIT} levels deep"
-                )
-            state = "key" if char == "{" else "value"
-        elif state != "header" and char in "]}":
-            if stack:
-                stack.pop()
-            state = "value"
-        elif state == "value" and char == "," and stack and stack[-1] == "{":
-            state = "key"
+        state, parts, err = _advance_toml_nesting(state, char, parts, stack)
+        if err is not None:
+            return err
     return None
 
 
@@ -3830,6 +3910,86 @@ def _launch_off_reason(cfg: dict[str, object], config_path: Path) -> str | None:
     return None
 
 
+def _profile_file_warnings(
+    cfg: dict[str, object],
+    base: tuple[str, bool] | None,
+    path: Path,
+    name: str,
+    loaded: _TomlFile,
+) -> list[str]:
+    warnings: list[str] = []
+    launch = f"`codex --profile {name}`"
+    why = loaded.rejected or loaded.unparsed
+    if why is not None:
+        warnings.append(
+            f"doctor can't read the profile file {path}, which {launch} "
+            f"reads: {why}. Doctor scores a plain `codex` launch, which "
+            "doesn't read it",
+        )
+        if loaded.unparsed is not None and loaded.text is not None:
+            warnings.extend(
+                f"Line {number} of the profile file {path} names {key}, "
+                "and doctor can't parse that file, which "
+                f"{launch} reads. Check what Codex runs from this line: "
+                f"{line}"
+                for number, key, line in _names_by_line(loaded.text)
+            )
+        return warnings
+    changes: list[str] = []
+    if "profile" in loaded.data:
+        changes.append(
+            f"its top-level `profile` key makes {launch} refuse to start",
+        )
+    prof_features = loaded.data.get("features")
+    if prof_features is not None:
+        # Codex merges the profile file's tables over config.toml's.
+        merged: object = prof_features
+        if isinstance(prof_features, dict) and isinstance(
+            cfg.get("features"), dict,
+        ):
+            merged = {
+                **cast(dict[str, object], cfg["features"]),
+                **cast(dict[str, object], prof_features),
+            }
+        value, error, _unchecked = _feature_value(
+            merged, f"[features] in {path}",
+        )
+        own = _feature_value(cast(object, prof_features), "")[2]
+        if error is not None:
+            changes.append(f"{error}, so {launch} refuses to start")
+        else:
+            if own is not None:
+                changes.append(
+                    f"doctor doesn't check the value of `{own}` in its "
+                    f"[features], so it can't tell whether {launch} starts",
+                )
+            if (value is None or value[1]) != (base is None or base[1]):
+                changes.append(
+                    "its [features] turns Codex's `hooks` feature "
+                    + ("on" if value is None or value[1] else "off"),
+                )
+    hooks = loaded.data.get("hooks")
+    if isinstance(hooks, dict):
+        hd = cast(dict[str, object], hooks)
+        if hd.get("state"):
+            changes.append(
+                "its [hooks.state] entries change which handlers Codex "
+                "skips or has approved",
+            )
+        if any(key != "state" for key in hd):
+            changes.append("its [hooks] table adds handlers")
+    elif hooks is not None:
+        changes.append("its `hooks` value changes which handlers Codex loads")
+    if changes:
+        warnings.append(
+            f"{launch} also reads the profile file {path}, and "
+            + "; ".join(changes)
+            + ". Doctor scores a plain `codex` launch, which doesn't "
+            "read that file, so this doesn't change what doctor counts",
+        )
+    return warnings
+
+
 def _profile_warnings(
     cfg: dict[str, object],
     config_path: Path,
@@ -3867,76 +4027,7 @@ def _profile_warnings(
             )
     base = _feature_value(cfg.get("features"), "")[0]
     for path, name, loaded in profiles:
-        launch = f"`codex --profile {name}`"
-        why = loaded.rejected or loaded.unparsed
-        if why is not None:
-            warnings.append(
-                f"doctor can't read the profile file {path}, which {launch} "
-                f"reads: {why}. Doctor scores a plain `codex` launch, which "
-                "doesn't read it",
-            )
-            if loaded.unparsed is not None and loaded.text is not None:
-                warnings.extend(
-                    f"Line {number} of the profile file {path} names {key}, "
-                    "and doctor can't parse that file, which "
-                    f"{launch} reads. Check what Codex runs from this line: "
-                    f"{line}"
-                    for number, key, line in _names_by_line(loaded.text)
-                )
-            continue
-        changes: list[str] = []
-        if "profile" in loaded.data:
-            changes.append(
-                f"its top-level `profile` key makes {launch} refuse to start",
-            )
-        prof_features = loaded.data.get("features")
-        if prof_features is not None:
-            # Codex merges the profile file's tables over config.toml's.
-            merged: object = prof_features
-            if isinstance(prof_features, dict) and isinstance(
-                cfg.get("features"), dict,
-            ):
-                merged = {
-                    **cast(dict[str, object], cfg["features"]),
-                    **cast(dict[str, object], prof_features),
-                }
-            value, error, _unchecked = _feature_value(
-                merged, f"[features] in {path}",
-            )
-            own = _feature_value(cast(object, prof_features), "")[2]
-            if error is not None:
-                changes.append(f"{error}, so {launch} refuses to start")
-            else:
-                if own is not None:
-                    changes.append(
-                        f"doctor doesn't check the value of `{own}` in its "
-                        f"[features], so it can't tell whether {launch} "
-                        "starts",
-                    )
-                if (value is None or value[1]) != (base is None or base[1]):
-                    changes.append(
-                        "its [features] turns Codex's `hooks` feature "
-                        + ("on" if value is None or value[1] else "off"),
-                    )
-        hooks = loaded.data.get("hooks")
-        if isinstance(hooks, dict):
-            hd = cast(dict[str, object], hooks)
-            if hd.get("state"):
-                changes.append(
-                    "its [hooks.state] entries change which handlers Codex "
-                    "skips or has approved",
-                )
-            if any(key != "state" for key in hd):
-                changes.append("its [hooks] table adds handlers")
-        elif hooks is not None:
-            changes.append("its `hooks` value changes which handlers Codex loads")
-        if changes:
-            warnings.append(
-                f"{launch} also reads the profile file {path}, and "
-                + "; ".join(changes)
-                + ". Doctor scores a plain `codex` launch, which doesn't "
-                "read that file, so this doesn't change what doctor counts",
-            )
+        warnings.extend(_profile_file_warnings(cfg, base, path, name, loaded))
     return warnings
 
 
@@ -4197,37 +4288,194 @@ def _state_key_home(
         return None
 
 
-def doctor_codex(
-    codex_dir: Path | None = None, *, windows: bool | None = None,
-) -> CodexDoctorReport:
-    """Scan the Codex host: hooks.json shape, coverage, flag, trust.
+@dataclass
+class _CodexDoctorContext:
+    cdir: Path
+    hooks_path: Path
+    config_path: Path
+    windows: bool | None
+    win: bool
+    cfg: dict[str, object]
+    cfg_error: str | None
+    config_text: str | None
+    toml_events: dict[str, object]
+    profiles: list[tuple[Path, str, _TomlFile]]
+    hooks_off: str | None
+    hooks_off_unsure: bool
+    disabled: dict[str, str]
+    trusted: dict[str, str]
+    key_files: dict[str, str | None]
+    expected_keys: dict[str, set[str]]
+    setup_runs: dict[str, str]
+    setup_groups: dict[str, list[tuple[object, frozenset[str]]]]
+    expected_events: set[str]
 
-    Read-only. Reports rather than raises; the CLI decides exit codes.
-    """
-    cdir = codex_dir if codex_dir is not None else resolve_codex_home()
-    win = os.name == "nt" if windows is None else windows
-    unknown_home = _stat_failure(cdir)
-    if unknown_home is not None:
-        # #1812: such as a `~/.codex` under a folder you can't search,
-        # where Codex can't read config.toml and refuses to start.
-        raise CodexHomeError(
-            f"doctor can't tell whether {cdir} exists ({unknown_home}); "
-            "Codex can't read it either. Fix the permissions of the "
-            "folders above it"
+    def unapproved(
+        self,
+        tag: str,
+        event: str,
+        pos: tuple[int, int],
+        group_item: tuple[object, object],
+        command: str,
+    ) -> str | None:
+        """None when Codex has approved the handler, or why it hasn't."""
+        g, h = pos
+        group, item = group_item
+        current, why = _trust_hash(event, group, item, command)
+        if current is None:
+            return (
+                "doctor can't compute the hash Codex approves it by, because "
+                + why
+            )
+        key_file = self.key_files[tag]
+        if key_file is None:
+            return "doctor can't resolve the path Codex keys its approval by"
+        key = _state_key(key_file, event, g, h)
+        found = self.trusted.get(key)
+        if found == current:
+            return None
+        if found is None:
+            return (
+                f"no [hooks.state] entry in {self.config_path} approves it "
+                f"under the key Codex reads, `{key}`"
+            )
+        return (
+            f"its [hooks.state] `trusted_hash` in {self.config_path} isn't "
+            "the hash of the handler as it is now, so Codex skips it as "
+            "modified"
         )
-    report = CodexDoctorReport(
-        codex_dir_present=os.path.isdir(cdir), codex_dir=cdir,
-    )
-    if not report.codex_dir_present:
-        report.warnings.append(f"{cdir} not found — Codex not installed?")
-        return report
 
-    hooks_path = codex_hooks_path(cdir)
-    # `os.path.isfile` reads a failed `stat`, such as in a Codex home you
-    # can list but not search, as False, where `Path.is_file` raises on
-    # Python 3.12 (#1812). A `stat` that fails for another reason than a
-    # missing path leaves doctor unable to tell whether the file exists,
-    # so the file counts as present and unreadable, and doctor exits 1.
+    def setup_writes(self, event: str, group: object, command: str) -> bool:
+        """True when `command` is setup's own in the group setup writes."""
+        matcher = (
+            cast(dict[str, object], group).get("matcher")
+            if isinstance(group, dict) else _ABSENT
+        )
+        return any(
+            command in commands and (
+                matcher == written or (
+                    event == "SessionStart"
+                    and matcher in _STALE_SESSION_START_MATCHERS
+                )
+            )
+            for written, commands in self.setup_groups.get(event, [])
+        )
+
+
+@dataclass
+class _CodexScanState:
+    covered: set[str] = field(default_factory=set[str])
+    found_keys: dict[str, set[str]] = field(
+        default_factory=dict[str, set[str]],
+    )
+    runs: dict[tuple[str, str], list[frozenset[str]]] = field(
+        default_factory=dict[tuple[str, str], list[frozenset[str]]],
+    )
+    run_fields: dict[
+        tuple[str, str], list[tuple[str, tuple[object, ...], str]],
+    ] = field(
+        default_factory=dict[
+            tuple[str, str], list[tuple[str, tuple[object, ...], str]],
+        ],
+    )
+    maybe: dict[
+        tuple[str, str],
+        list[tuple[frozenset[str], str, str, bool, tuple[object, ...]]],
+    ] = field(
+        default_factory=dict[
+            tuple[str, str],
+            list[tuple[frozenset[str], str, str, bool, tuple[object, ...]]],
+        ],
+    )
+    toml_runs: set[tuple[str, str]] = field(
+        default_factory=set[tuple[str, str]],
+    )
+    json_runs: set[tuple[str, str]] = field(
+        default_factory=set[tuple[str, str]],
+    )
+    toml_copies: bool = False
+    pending: dict[
+        tuple[str, str],
+        list[tuple[
+            frozenset[str], str, tuple[object, ...], str, str,
+            tuple[object, ...], str,
+        ]],
+    ] = field(
+        default_factory=dict[
+            tuple[str, str],
+            list[tuple[
+                frozenset[str], str, tuple[object, ...], str, str,
+                tuple[object, ...], str,
+            ]],
+        ],
+    )
+    unsure_copies: dict[
+        tuple[str, str], list[tuple[tuple[object, ...], str, str, str]],
+    ] = field(
+        default_factory=dict[
+            tuple[str, str], list[tuple[tuple[object, ...], str, str, str]],
+        ],
+    )
+    misplaced: dict[
+        tuple[str, str], list[tuple[str, str, tuple[object, ...]]],
+    ] = field(
+        default_factory=dict[
+            tuple[str, str], list[tuple[str, str, tuple[object, ...]]],
+        ],
+    )
+    accounted: set[tuple[str, tuple[object, ...], str]] = field(
+        default_factory=set[tuple[str, tuple[object, ...], str]],
+    )
+    positional: dict[str, tuple[object, ...] | None] = field(
+        default_factory=dict[str, tuple[object, ...] | None],
+    )
+
+
+class _SourceItem(NamedTuple):
+    tag: str
+    where: str
+    event: str
+    g: int
+    group: object
+    values: frozenset[str] | None
+    sub: tuple[object, ...]
+    item: object
+
+
+def _warn_unique(report: CodexDoctorReport, warning: str) -> None:
+    if warning not in report.warnings:
+        report.warnings.append(warning)
+
+
+def _apply_parsed_hooks_doc(
+    doc: dict[str, object], report: CodexDoctorReport,
+) -> tuple[dict[str, object], object]:
+    # #1812: a file Codex rejects whole loads no hook, so
+    # doctor counts nothing in it and exits 1, as it does for
+    # a file that isn't JSON.
+    report.hooks_file_rejected = _rejected_hooks_file(doc)
+    lone = (
+        _lone_surrogate_path(doc)
+        if report.hooks_file_rejected is None else None
+    )
+    if lone is not None:
+        report.hooks_file_rejected = (
+            f"the string at `{_render_path(lone)}` holds a lone "
+            "UTF-16 surrogate escape, which serde_json rejects "
+            "where Codex reads the value as text"
+        )
+    report.hooks_file_valid = report.hooks_file_rejected is None
+    hooks_doc: object = doc if report.hooks_file_valid else None
+    hooks_map: dict[str, object] = {}
+    obj = doc.get("hooks")
+    if report.hooks_file_valid and isinstance(obj, dict):
+        hooks_map = cast(dict[str, object], obj)
+    return hooks_map, hooks_doc
+
+
+def _read_codex_hooks_json(
+    hooks_path: Path, report: CodexDoctorReport,
+) -> tuple[dict[str, object], object, list[tuple[object, ...]]]:
     report.hooks_file_unknown = _stat_failure(hooks_path)
     # #1812: and a hooks.json that is a directory is present and unreadable.
     report.hooks_file_present = (
@@ -4235,10 +4483,7 @@ def doctor_codex(
         or _not_a_file(hooks_path) is not None
     )
     hooks_map: dict[str, object] = {}
-    # The whole hooks.json when Codex loads it, for the last check (#1812).
     hooks_doc: object = None
-    # #1812: values that nest past serde_json's limit where Codex skips
-    # them, which doctor cuts before `json.loads` reads the file.
     json_cuts: list[tuple[object, ...]] = []
     raw_json, unread = (
         (
@@ -4280,27 +4525,9 @@ def doctor_codex(
                     "rejects at any place in a file"
                 )
             elif isinstance(parsed, dict):
-                doc = cast(dict[str, object], parsed)
-                # #1812: a file Codex rejects whole loads no hook, so
-                # doctor counts nothing in it and exits 1, as it does for
-                # a file that isn't JSON.
-                report.hooks_file_rejected = _rejected_hooks_file(doc)
-                lone = (
-                    _lone_surrogate_path(doc)
-                    if report.hooks_file_rejected is None else None
+                hooks_map, hooks_doc = _apply_parsed_hooks_doc(
+                    cast(dict[str, object], parsed), report,
                 )
-                if lone is not None:
-                    report.hooks_file_rejected = (
-                        f"the string at `{_render_path(lone)}` holds a lone "
-                        "UTF-16 surrogate escape, which serde_json rejects "
-                        "where Codex reads the value as text"
-                    )
-                report.hooks_file_valid = report.hooks_file_rejected is None
-                if report.hooks_file_valid:
-                    hooks_doc = doc
-                obj = doc.get("hooks")
-                if report.hooks_file_valid and isinstance(obj, dict):
-                    hooks_map = cast(dict[str, object], obj)
             else:
                 report.parse_error = "top-level JSON is not an object"
         except ValueError as exc:
@@ -4316,31 +4543,32 @@ def doctor_codex(
                 f"{hooks_path} is unreadable as hooks config "
                 f"({report.parse_error}); Codex will ignore or reject it",
             )
+    return hooks_map, hooks_doc, json_cuts
 
-    # Coverage is compared per *handler*, not per event. An event counted as
-    # covered the moment one owned handler appeared in it, so deleting the
-    # transcript-logger handler out of `UserPromptSubmit` while `aelf-hook`
-    # remained left `missing_events` empty and doctor silent — a partial
-    # removal, which is exactly the state #1430 is about.
+
+def _collect_codex_setup_expectations(
+    *, windows: bool | None = None,
+) -> tuple[
+    dict[str, set[str]],
+    dict[str, str],
+    dict[str, list[tuple[object, frozenset[str]]]],
+]:
     expected_keys: dict[str, set[str]] = {}
-    # #1812: each command setup writes now, in every scope it supports,
-    # mapped to its program's key. A handler counts as a run of a program
-    # only when its command is one of these, byte for byte.
     setup_runs: dict[str, str] = {}
-    # The matcher and the commands of each group setup writes, per event.
     setup_groups: dict[str, list[tuple[object, frozenset[str]]]] = {}
     for scope in _SETUP_SCOPES:
         for event, groups in desired_codex_hooks(scope).items():
             keys = expected_keys.setdefault(event, set())
             for group in groups:
+                handlers = cast(list[object], group.get("hooks", []))
                 setup_groups.setdefault(event, []).append((
                     group.get("matcher"),
                     frozenset(
-                        c for h in cast(list[object], group.get("hooks", []))
+                        c for h in handlers
                         if (c := _handler_command(h)) is not None
                     ),
                 ))
-                for handler in cast(list[object], group.get("hooks", [])):
+                for handler in handlers:
                     cmd = _handler_command(handler)
                     if cmd is None:
                         continue
@@ -4350,21 +4578,24 @@ def doctor_codex(
                     )
                     keys.add(key)
                     setup_runs[cmd] = key
-    expected_events = set(expected_keys)
-    # #1812: Codex loads the `[hooks]` table of config.toml as well as
-    # hooks.json for the same config layer and runs the handlers of both
-    # (`discover_handlers` in codex-rs/hooks/src/engine/discovery.rs, lines
-    # 171-215, at openai/codex@69231e119bfca0b14453515e97d99688ce1c47c9),
-    # so the duplicate count and its warnings read both.
+    return expected_keys, setup_runs, setup_groups
+
+
+def _load_codex_config_context(
+    cdir: Path,
+    hooks_path: Path,
+    report: CodexDoctorReport,
+    *,
+    windows: bool | None = None,
+) -> _CodexDoctorContext:
+    win = os.name == "nt" if windows is None else windows
+    expected_keys, setup_runs, setup_groups = _collect_codex_setup_expectations(
+        windows=windows,
+    )
     config_path = codex_config_path(cdir)
     cfg: dict[str, object] = {}
     cfg_error: str | None = None
     config_text: str | None = None
-    # #1812: Codex refuses to start on a config.toml it fails to read for
-    # any reason but a missing file (`load_config_toml_for_required_layer_raw`
-    # in codex-rs/config/src/loader/mod.rs, lines 615-662, at the commit
-    # `_EVENT_KEY_LABELS` cites), such as one it can't `stat`.
-    # A config.toml that is a directory is one too (#1812).
     if (
         _stat_failure(config_path) is not None or os.path.isfile(config_path)
         or _not_a_file(config_path) is not None
@@ -4389,15 +4620,8 @@ def doctor_codex(
             )
         elif isinstance(cfg["hooks"], dict):
             toml_events = cast(dict[str, object], cfg["hooks"])
-    # #1812: doctor scores a plain `codex` launch, which reads no profile
-    # file, and counts no run while that launch starts no hook: Codex
-    # refuses to start, its `hooks` feature is off, or doctor can't read the
-    # approvals. It warns about each profile that changes the hooks
-    # `--profile` starts.
     profiles, unlisted = _profile_files(cdir)
     if unlisted is not None:
-        # #1812: a plain launch reads no profile file, so this changes no
-        # count, as for a profile file doctor can't read.
         report.warnings.append(
             f"doctor can't list the files in {cdir}, so it reads no profile "
             "file that `codex --profile NAME` reads: "
@@ -4409,16 +4633,12 @@ def doctor_codex(
             report.config_rejected is not None
             or report.config_hooks_rejected is not None
         )
-        # #1812: Codex may load a file `tomllib` rejects, such as one in
-        # TOML 1.1, and doctor can't read its approvals.
         else (
             f"doctor can't parse {config_path}, which holds the [hooks] "
             "table and the [hooks.state] approvals Codex reads"
         ) if cfg_error is not None
         else _launch_off_reason(cfg, config_path)
     )
-    # #1812: True when Codex may still start the hooks doctor counts no run
-    # for: it can't parse config.toml, or doesn't check a [features] value.
     hooks_off_unsure = hooks_off is not None and (
         cfg_error is not None or hooks_off.startswith(_UNCHECKED_FEATURE)
     )
@@ -4429,10 +4649,7 @@ def doctor_codex(
                 "counts no run from that file, because it can't parse it. "
                 f"Check what Codex runs from this line: {line}",
             )
-    for warning in _profile_warnings(cfg, config_path, profiles):
-        report.warnings.append(warning)
-    # #1812: and it starts no handler whose [hooks.state] entry in
-    # config.toml sets `enabled = false`, and none you haven't approved.
+    report.warnings.extend(_profile_warnings(cfg, config_path, profiles))
     disabled = _disabled_entries(cfg, str(config_path))
     trusted = _trusted_hashes(cfg)
     key_home = _state_key_home(cdir, report.warnings)
@@ -4442,127 +4659,268 @@ def doctor_codex(
             ("json", CODEX_HOOKS_FILENAME), ("toml", CODEX_CONFIG_FILENAME),
         )
     }
-
-    def unapproved(
-        tag: str, event: str, g: int, h: int, group: object, item: object,
-        command: str,
-    ) -> str | None:
-        """None when Codex has approved the handler, or why it hasn't."""
-        current, why = _trust_hash(event, group, item, command)
-        if current is None:
-            return (
-                "doctor can't compute the hash Codex approves it by, because "
-                + why
-            )
-        key_file = key_files[tag]
-        if key_file is None:
-            return "doctor can't resolve the path Codex keys its approval by"
-        key = _state_key(key_file, event, g, h)
-        found = trusted.get(key)
-        if found == current:
-            return None
-        if found is None:
-            return (
-                f"no [hooks.state] entry in {config_path} approves it under "
-                f"the key Codex reads, `{key}`"
-            )
-        return (
-            f"its [hooks.state] `trusted_hash` in {config_path} isn't the hash "
-            "of the handler as it is now, so Codex skips it as modified"
-        )
     if hooks_off is not None:
         report.warnings.append(
             f"doctor counts no duplicate run, because {hooks_off}",
         )
-    covered: set[str] = set()
-    found_keys: dict[str, set[str]] = {}
-    # The values each run of a program runs on, per event (#1812).
-    runs: dict[tuple[str, str], list[frozenset[str]]] = {}
-    # The file, the path of the field that holds the command, and the
-    # command of each run, per event and program.
-    run_fields: dict[
-        tuple[str, str], list[tuple[str, tuple[object, ...], str]],
-    ] = {}
-    # The values, the command, the file, whether setup's next run replaces
-    # it, and the path of each other handler that names a program, per
-    # event.
-    maybe: dict[
-        tuple[str, str],
-        list[tuple[frozenset[str], str, str, bool, tuple[object, ...]]],
-    ] = {}
-    # (event, program) pairs with a counted run in each file, or with a
-    # copy of setup's command while a plain launch starts no hook.
-    toml_runs: set[tuple[str, str]] = set()
-    json_runs: set[tuple[str, str]] = set()
-    # True once config.toml holds a copy of setup's command.
-    toml_copies = False
-    # The values, the file, the path of the field that holds the command,
-    # the command, the file phrase, the handler's path, and why Codex
-    # hasn't approved it, for each copy of setup's command that Codex
-    # skips until you approve it (#1812).
-    pending: dict[
-        tuple[str, str],
-        list[tuple[
-            frozenset[str], str, tuple[object, ...], str, str,
-            tuple[object, ...], str,
-        ]],
-    ] = {}
-    # The path, the file phrase, the command, and why doctor counts no run,
-    # of each copy of setup's command in a file Codex may load while doctor
-    # can't tell whether it does, per event and program (#1812).
-    unsure_copies: dict[
-        tuple[str, str], list[tuple[tuple[object, ...], str, str, str]],
-    ] = {}
-    # The command, the file, and the path of each run of a program in an
-    # event where setup writes no handler of that program.
-    misplaced: dict[
-        tuple[str, str], list[tuple[str, str, tuple[object, ...]]],
-    ] = {}
-    # #1812: (file, path, program) for each place a FAIL or a warning
-    # covers, with the strings under it. The last check warns about every
-    # other string that names a program.
-    accounted: set[tuple[str, tuple[object, ...], str]] = set()
+    return _CodexDoctorContext(
+        cdir=cdir,
+        hooks_path=hooks_path,
+        config_path=config_path,
+        windows=windows,
+        win=win,
+        cfg=cfg,
+        cfg_error=cfg_error,
+        config_text=config_text,
+        toml_events=toml_events,
+        profiles=profiles,
+        hooks_off=hooks_off,
+        hooks_off_unsure=hooks_off_unsure,
+        disabled=disabled,
+        trusted=trusted,
+        key_files=key_files,
+        expected_keys=expected_keys,
+        setup_runs=setup_runs,
+        setup_groups=setup_groups,
+        expected_events=set(expected_keys),
+    )
 
-    def warn(warning: str) -> None:
-        if warning not in report.warnings:
-            report.warnings.append(warning)
 
-    def setup_writes(event: str, group: object, command: str) -> bool:
-        """True when `command` is setup's own in the group setup writes."""
-        matcher = (
-            cast(dict[str, object], group).get("matcher")
-            if isinstance(group, dict) else _ABSENT
+def _extract_item_names(
+    entry: _SourceItem,
+    path: tuple[object, ...],
+    ctx: _CodexDoctorContext,
+    state: _CodexScanState,
+) -> dict[str, str]:
+    named = _named_owned_keys(entry.item, windows=ctx.win)
+    ran = _run_command(entry.item, windows=ctx.win)
+    status = (
+        cast(dict[str, object], entry.item).get("statusMessage")
+        if ran is not None and ran in ctx.setup_runs else None
+    )
+    if isinstance(status, str):
+        named = _named_owned_keys(
+            {
+                k: v for k, v in cast(dict[str, object], entry.item).items()
+                if k != "statusMessage"
+            },
+            windows=ctx.win,
         )
-        return any(
-            command in commands and (
-                matcher == written or (
-                    event == "SessionStart"
-                    and matcher in _STALE_SESSION_START_MATCHERS
-                )
+        state.accounted.update(
+            (entry.tag, (*path, "statusMessage"), key)
+            for key in _names_in(status)
+        )
+    return named
+
+
+def _handle_hooks_off_item(
+    entry: _SourceItem,
+    named: dict[str, str],
+    ctx: _CodexDoctorContext,
+    state: _CodexScanState,
+    report: CodexDoctorReport,
+) -> None:
+    path = ("hooks", entry.event, entry.g, *entry.sub)
+    at = f"at `{_render_path(path)}`"
+    off = cast(str, ctx.hooks_off)
+    command = _run_command(entry.item, windows=ctx.win)
+    own = (
+        command is not None and command in ctx.setup_runs
+        and entry.tag == "json"
+        and ctx.setup_writes(entry.event, entry.group, command)
+    )
+    if command is not None and command in ctx.setup_runs:
+        (state.toml_runs if entry.tag == "toml" else state.json_runs).add(
+            (entry.event, ctx.setup_runs[command]),
+        )
+        if ctx.hooks_off_unsure:
+            state.unsure_copies.setdefault(
+                (entry.event, ctx.setup_runs[command]), [],
+            ).append((path, entry.where, command, off))
+    own_keys = _names_in(command) if own and command is not None else []
+    for key, cmd in sorted(named.items()):
+        if key not in own_keys:
+            _warn_unique(
+                report,
+                f"{entry.event} handler {at}{entry.where} names {key}, "
+                f"and doctor counts no run for it, because {off}. "
+                f"Handler: {cmd}",
             )
-            for written, commands in setup_groups.get(event, [])
-        )
+        state.accounted.add((entry.tag, path, key))
 
+
+def _handle_unmatched_values_item(
+    entry: _SourceItem,
+    named: dict[str, str],
+    then: str,
+    state: _CodexScanState,
+    report: CodexDoctorReport,
+) -> None:
+    path = ("hooks", entry.event, entry.g, *entry.sub)
+    at = f"at `{_render_path(path)}`"
+    group_val = entry.group
+    matcher = (
+        cast(dict[str, object], group_val).get("matcher")
+        if isinstance(group_val, dict) else None
+    )
+    why = (
+        f"its matcher, {matcher.isoformat()}, is a TOML "
+        "date or time, which Codex reads as text and doctor doesn't read"
+        if isinstance(matcher, datetime.date | datetime.time)
+        else f"doctor doesn't read the matcher {matcher!r}"
+        if entry.event in _MATCHER_VALUES or entry.event in _OPEN_EVENTS
+        else f"doctor doesn't list the values Codex tests a {entry.event} "
+        "matcher against"
+    )
+    for key, cmd in sorted(named.items()):
+        _warn_unique(
+            report,
+            f"{entry.event} handler {at}{entry.where} names {key}, "
+            f"and doctor counts no run in its group, because {why}.{then} "
+            f"If this handler runs {key}, check that no other handler runs "
+            f"{key} on the same fire. Handler: {cmd}",
+        )
+        state.accounted.add((entry.tag, path, key))
+
+
+def _scan_source_item(
+    entry: _SourceItem,
+    ctx: _CodexDoctorContext,
+    state: _CodexScanState,
+    report: CodexDoctorReport,
+) -> None:
+    path = ("hooks", entry.event, entry.g, *entry.sub)
+    at = f"at `{_render_path(path)}`"
+    named = _extract_item_names(entry, path, ctx, state)
+    replaced = (
+        entry.tag == "json" and entry.event in ctx.expected_events
+        and _handler_is_owned(entry.item, windows=ctx.windows)
+    )
+    then = (
+        " A rerun of `aelf setup --host codex` replaces this aelfrice "
+        "handler with setup's, as it does one an older install wrote at "
+        "another path."
+        if replaced else ""
+    )
+    if entry.event not in _CODEX_EVENTS:
+        for key, cmd in sorted(named.items()):
+            _warn_unique(
+                report,
+                f"{entry.event!r} handler {at}{entry.where} names {key}, "
+                "but Codex reads no hook event by that name, so it never "
+                f"runs this handler: {cmd}",
+            )
+            state.accounted.add((entry.tag, path, key))
+        return
+    if ctx.hooks_off is not None:
+        _handle_hooks_off_item(entry, named, ctx, state, report)
+        return
+    key_file = ctx.key_files[entry.tag]
+    disabled_entry = (
+        ctx.disabled.get(_state_key(
+            key_file, entry.event, entry.g, cast(int, entry.sub[1]),
+        ))
+        if entry.sub and key_file is not None else None
+    )
+    if disabled_entry is not None:
+        for key, cmd in sorted(named.items()):
+            _warn_unique(
+                report,
+                f"{entry.event} handler {at}{entry.where} names {key}, "
+                f"and doctor counts no run for it, because {disabled_entry} "
+                "sets `enabled = false` for it, and Codex skips a disabled "
+                f"handler. Handler: {cmd}",
+            )
+            state.accounted.add((entry.tag, path, key))
+        return
+    if entry.values is None:
+        _handle_unmatched_values_item(entry, named, then, state, report)
+        return
+    _record_active_source_item(entry, named, replaced, ctx, state)
+
+
+def _record_active_source_item(
+    entry: _SourceItem,
+    named: dict[str, str],
+    replaced: bool,
+    ctx: _CodexDoctorContext,
+    state: _CodexScanState,
+) -> None:
+    path = ("hooks", entry.event, entry.g, *entry.sub)
+    command = _run_command(entry.item, windows=ctx.win)
+    run = ctx.setup_runs.get(command, "") if command is not None else ""
+    values = cast(frozenset[str], entry.values)
+    if run and command is not None and state.positional[entry.tag] is None:
+        field_path = (*path, str(_run_field(entry.item, windows=ctx.win)))
+        state.toml_copies = state.toml_copies or entry.tag == "toml"
+        why_not = ctx.unapproved(
+            entry.tag,
+            entry.event,
+            (entry.g, cast(int, entry.sub[1])),
+            (entry.group, entry.item),
+            command,
+        )
+        if why_not is not None:
+            state.pending.setdefault((entry.event, run), []).append((
+                values, entry.tag, field_path, command, entry.where,
+                path, why_not,
+            ))
+        else:
+            state.runs.setdefault((entry.event, run), []).append(values)
+            state.run_fields.setdefault((entry.event, run), []).append(
+                (entry.tag, field_path, command),
+            )
+            (state.toml_runs if entry.tag == "toml" else state.json_runs).add(
+                (entry.event, run),
+            )
+        if run not in ctx.expected_keys.get(entry.event, set()):
+            state.misplaced.setdefault((entry.event, run), []).append(
+                (command, entry.where, path),
+            )
+        elif entry.tag == "json" and ctx.setup_writes(
+            entry.event, entry.group, command,
+        ):
+            state.accounted.update(
+                (entry.tag, field_path, k) for k in _names_in(command)
+            )
+    for key in sorted(named.keys() - {run}):
+        if (
+            entry.tag == "json"
+            and entry.event == "PostToolUse"
+            and key == "aelf-commit-ingest"
+            and _handler_is_owned(entry.item, windows=ctx.windows)
+        ):
+            # Flagged explicitly in tampering() as stale (#1907).
+            state.accounted.add((entry.tag, path, key))
+            continue
+        state.maybe.setdefault((entry.event, key), []).append(
+            (values, named[key], entry.where, replaced, path),
+        )
+        state.accounted.add((entry.tag, path, key))
+
+
+def _scan_codex_sources(
+    hooks_map: dict[str, object],
+    ctx: _CodexDoctorContext,
+    state: _CodexScanState,
+    report: CodexDoctorReport,
+) -> None:
     sources = (
         ("json", "", hooks_map),
-        ("toml", f" in the [hooks] table of {config_path}", toml_events),
+        ("toml", f" in the [hooks] table of {ctx.config_path}", ctx.toml_events),
     )
-    # #1812: serde reads a group or a handler written as an array by
-    # position, and doctor doesn't check that form's shape, so it can't
-    # tell whether Codex loads a file that holds one under an event. Doctor
-    # counts no run in such a file, and its last check warns about each
-    # program name there, setup's own commands included.
-    positional = {
+    state.positional = {
         tag: _positional_form(events) for tag, _where, events in sources
     }
     for tag, label in (
-        ("json", str(hooks_path)),
-        ("toml", f"the [hooks] table of {config_path}"),
+        ("json", str(ctx.hooks_path)),
+        ("toml", f"the [hooks] table of {ctx.config_path}"),
     ):
-        if positional[tag] is not None:
-            warn(
+        if state.positional[tag] is not None:
+            _warn_unique(
+                report,
                 f"{label} holds a group or a handler written as an array at "
-                f"`{_render_path(cast(tuple[object, ...], positional[tag]))}`"
+                f"`{_render_path(cast(tuple[object, ...], state.positional[tag]))}`"
                 ", which Codex reads by position and doctor doesn't check, "
                 "so doctor can't tell whether Codex loads the file and "
                 "counts no duplicate run in it",
@@ -4572,218 +4930,71 @@ def doctor_codex(
             if not isinstance(groups, list):
                 continue
             for g, group in enumerate(cast(list[object], groups)):
-                # #1812: handlers whose matchers share no value, such as
-                # tool groups under `Bash` and under `WebSearch`, never run
-                # on the same fire, so they don't count as duplicate runs.
                 values = (
                     _matched_values(event, group)
                     if event in _CODEX_EVENTS else None
                 )
                 for sub, item in _named_items(group):
-                    path = ("hooks", event, g, *sub)
-                    at = f"at `{_render_path(path)}`"
-                    named = _named_owned_keys(item, windows=win)
-                    # #1812: a handler whose command is byte-identical to
-                    # one setup writes is setup's handler to doctor, so the
-                    # names in its `statusMessage`, such as the text that
-                    # `--status-message` writes, get no line of their own.
-                    ran = _run_command(item, windows=win)
-                    status = (
-                        cast(dict[str, object], item).get("statusMessage")
-                        if ran is not None and ran in setup_runs else None
+                    _scan_source_item(
+                        _SourceItem(
+                            tag, where, event, g, group, values, sub, item,
+                        ),
+                        ctx, state, report,
                     )
-                    if isinstance(status, str):
-                        named = _named_owned_keys(
-                            {
-                                k: v for k, v in cast(
-                                    dict[str, object], item,
-                                ).items() if k != "statusMessage"
-                            },
-                            windows=win,
-                        )
-                        accounted.update(
-                            (tag, (*path, "statusMessage"), key)
-                            for key in _names_in(status)
-                        )
-                    # Setup rewrites the events it writes in hooks.json and
-                    # drops each aelfrice handler there (`_plan_install`).
-                    replaced = (
-                        tag == "json" and event in expected_events
-                        and _handler_is_owned(item, windows=windows)
-                    )
-                    then = (
-                        " A rerun of `aelf setup --host codex` replaces "
-                        "this aelfrice handler with setup's, as it does one "
-                        "an older install wrote at another path."
-                        if replaced else ""
-                    )
-                    if event not in _CODEX_EVENTS:
-                        # #1812: Codex skips a key that isn't an event
-                        # name, so a handler there never runs.
-                        for key, cmd in sorted(named.items()):
-                            warn(
-                                f"{event!r} handler {at}{where} names {key}, "
-                                "but Codex reads no hook event by that name, "
-                                f"so it never runs this handler: {cmd}",
-                            )
-                            accounted.add((tag, path, key))
-                        continue
-                    off = hooks_off
-                    if off is not None:
-                        # #1812: no run counts, and setup's own handler in
-                        # the group setup writes needs no line of its own
-                        # for the program its command runs. Another name
-                        # in it, such as in `commandWindows`, still gets one.
-                        command = _run_command(item, windows=win)
-                        own = (
-                            command is not None and command in setup_runs
-                            and tag == "json"
-                            and setup_writes(event, cast(object, group), command)
-                        )
-                        if command is not None and command in setup_runs:
-                            (toml_runs if tag == "toml" else json_runs).add(
-                                (event, setup_runs[command]),
-                            )
-                            if hooks_off is None or hooks_off_unsure:
-                                unsure_copies.setdefault(
-                                    (event, setup_runs[command]), [],
-                                ).append((path, where, command, off))
-                        own_keys = (
-                            _names_in(command)
-                            if own and command is not None else []
-                        )
-                        for key, cmd in sorted(named.items()):
-                            if key not in own_keys:
-                                warn(
-                                    f"{event} handler {at}{where} names "
-                                    f"{key}, and doctor counts no run for "
-                                    f"it, because {off}. Handler: {cmd}",
-                                )
-                            accounted.add((tag, path, key))
-                        continue
-                    key_file = key_files[tag]
-                    entry = (
-                        disabled.get(_state_key(
-                            key_file, event, g, cast(int, sub[1]),
-                        ))
-                        if sub and key_file is not None else None
-                    )
-                    if entry is not None:
-                        for key, cmd in sorted(named.items()):
-                            warn(
-                                f"{event} handler {at}{where} names {key}, "
-                                f"and doctor counts no run for it, because "
-                                f"{entry} sets `enabled = false` for it, and "
-                                f"Codex skips a disabled handler. Handler: "
-                                f"{cmd}",
-                            )
-                            accounted.add((tag, path, key))
-                        continue
-                    if values is None:
-                        # #1812: doctor fails only where it reads the
-                        # matchers the way Codex does, so it counts no run
-                        # in this group and warns about each handler that
-                        # names a program.
-                        matcher = (
-                            cast(dict[str, object], group).get("matcher")
-                            if isinstance(group, dict) else None
-                        )
-                        why = (
-                            f"its matcher, {matcher.isoformat()}, is a TOML "
-                            "date or time, which Codex reads as text and "
-                            "doctor doesn't read"
-                            if isinstance(
-                                matcher,
-                                datetime.date | datetime.time,
-                            )
-                            else f"doctor doesn't read the matcher {matcher!r}"
-                            if event in _MATCHER_VALUES
-                            or event in _OPEN_EVENTS
-                            else "doctor doesn't list the values Codex "
-                            f"tests a {event} matcher against"
-                        )
-                        for key, cmd in sorted(named.items()):
-                            warn(
-                                f"{event} handler {at}{where} names {key}, "
-                                f"and doctor counts no run in its group, "
-                                f"because {why}.{then} If this handler runs "
-                                f"{key}, check that no other handler runs "
-                                f"{key} on the same fire. Handler: {cmd}",
-                            )
-                            accounted.add((tag, path, key))
-                        continue
-                    # #1812: a handler counts as a run of a program only
-                    # when the command Codex runs for it on this platform
-                    # is one setup writes, byte for byte. Doctor reads no
-                    # shell syntax: any other handler that names an
-                    # aelfrice program may run it, so doctor warns about it.
-                    command = _run_command(item, windows=win)
-                    run = (
-                        setup_runs.get(command, "") if command is not None
-                        else ""
-                    )
-                    if (
-                        run and command is not None
-                        and positional[tag] is None
-                    ):
-                        field_path = (
-                            *path, str(_run_field(item, windows=win)),
-                        )
-                        toml_copies = toml_copies or tag == "toml"
-                        why_not = unapproved(
-                            tag, event, g, cast(int, sub[1]),
-                            cast(object, group), item, command,
-                        )
-                        if why_not is not None:
-                            pending.setdefault((event, run), []).append((
-                                values, tag, field_path, command, where,
-                                path, why_not,
-                            ))
-                        else:
-                            runs.setdefault((event, run), []).append(values)
-                            run_fields.setdefault((event, run), []).append(
-                                (tag, field_path, command),
-                            )
-                            (toml_runs if tag == "toml" else json_runs).add(
-                                (event, run),
-                            )
-                        if run not in expected_keys.get(event, set()):
-                            misplaced.setdefault((event, run), []).append(
-                                (command, where, path),
-                            )
-                        elif tag == "json" and setup_writes(
-                            event, cast(object, group), command,
-                        ):
-                            accounted.update(
-                                (tag, field_path, k)
-                                for k in _names_in(command)
-                            )
-                    for key in sorted(named.keys() - {run}):
-                        if (
-                            tag == "json"
-                            and event == "PostToolUse"
-                            and key == "aelf-commit-ingest"
-                            and _handler_is_owned(item, windows=windows)
-                        ):
-                            # Flagged explicitly in tampering() as stale (#1907).
-                            accounted.add((tag, path, key))
-                            continue
-                        maybe.setdefault((event, key), []).append(
-                            (values, named[key], where, replaced, path),
-                        )
-                        accounted.add((tag, path, key))
+
+
+def _record_owned_json_handler(
+    event: str,
+    handler: object,
+    state: _CodexScanState,
+    report: CodexDoctorReport,
+    *,
+    windows: bool | None = None,
+) -> None:
+    report.owned_handler_count += 1
+    cmd = cast(dict[str, object], handler).get("command")
+    if not isinstance(cmd, str):
+        return
+    own_key = (
+        _owned_command_key(cmd, windows=windows)
+        or command_launcher_key(cmd, windows=windows)
+    )
+    state.found_keys.setdefault(event, set()).add(own_key)
+    if (
+        event == "PostToolUse"
+        and own_key == "aelf-commit-ingest"
+        and cmd not in report.stale_commit_ingest_handlers
+    ):
+        report.stale_commit_ingest_handlers.append(cmd)
+    if is_unquoted_spaced_command(cmd, windows=windows):
+        if cmd not in report.unquoted_commands:
+            report.unquoted_commands.append(cmd)
+        return
+    exe = Path(program_token(cmd, windows=windows))
+    path = _program_path(cmd, own_key, windows=windows)
+    if (
+        exe.is_absolute()
+        and not program_exists(cmd, windows=windows)
+        and path not in report.stale_commands
+    ):
+        report.stale_commands.append(path)
+
+
+def _scan_hooks_map_coverage(
+    hooks_map: dict[str, object],
+    state: _CodexScanState,
+    report: CodexDoctorReport,
+    *,
+    windows: bool | None = None,
+) -> None:
     for event, groups in hooks_map.items():
         if not isinstance(groups, list):
             continue
         for group in cast(list[object], groups):
-            # #1412: count per handler. Gating on a fully-owned group made
-            # an aelfrice handler sharing a group with a foreign one
-            # invisible to doctor — the same blind spot that let setup
-            # duplicate it.
             owned = _owned_handlers_in(group, windows=windows)
             if not owned:
                 continue
-            covered.add(event)
+            state.covered.add(event)
             matcher = cast(dict[str, object], group).get("matcher")
             if (
                 event == "SessionStart"
@@ -4793,57 +5004,33 @@ def doctor_codex(
             ):
                 report.stale_matchers.append(str(matcher))
             for handler in owned:
-                report.owned_handler_count += 1
-                hd = cast(dict[str, object], handler)
-                cmd = hd.get("command")
-                if isinstance(cmd, str):
-                    own_key = (
-                        _owned_command_key(cmd, windows=windows)
-                        or command_launcher_key(cmd, windows=windows)
-                    )
-                    found_keys.setdefault(event, set()).add(own_key)
-                    if (
-                        event == "PostToolUse"
-                        and own_key == "aelf-commit-ingest"
-                        and cmd not in report.stale_commit_ingest_handlers
-                    ):
-                        report.stale_commit_ingest_handlers.append(cmd)
-                    if is_unquoted_spaced_command(cmd, windows=windows):
-                        if cmd not in report.unquoted_commands:
-                            report.unquoted_commands.append(cmd)
-                    else:
-                        exe = Path(program_token(cmd, windows=windows))
-                        path = _program_path(cmd, own_key, windows=windows)
-                        if (
-                            exe.is_absolute()
-                            and not program_exists(cmd, windows=windows)
-                            and path not in report.stale_commands
-                        ):
-                            report.stale_commands.append(path)
-    report.missing_events = sorted(expected_events - covered)
-    report.duplicate_runs = [
-        (event, key, count)
-        for (event, key), value_sets in sorted(runs.items())
-        if (count := _most_runs(event, value_sets)) > 1
-    ]
+                _record_owned_json_handler(
+                    event, handler, state, report, windows=windows,
+                )
+
+
+def _emit_duplicate_and_pending_warnings(
+    ctx: _CodexDoctorContext,
+    state: _CodexScanState,
+    report: CodexDoctorReport,
+) -> None:
     for event, key, _count in report.duplicate_runs:
-        for tag, field_path, command in run_fields[(event, key)]:
-            accounted.update((tag, field_path, k) for k in _names_in(command))
-        if (event, key) in toml_runs:
-            # #1812: name hooks.json only when it holds a copy as well.
+        for tag, field_path, command in state.run_fields[(event, key)]:
+            state.accounted.update(
+                (tag, field_path, k) for k in _names_in(command)
+            )
+        if (event, key) in state.toml_runs:
             also = (
-                f" as well as those in {hooks_path}"
-                if (event, key) in json_runs else ""
+                f" as well as those in {ctx.hooks_path}"
+                if (event, key) in state.json_runs else ""
             )
             report.warnings.append(
-                f"{event}: the [hooks] table in {config_path} holds a copy "
-                f"of the {key} command that `aelf setup --host codex` "
+                f"{event}: the [hooks] table in {ctx.config_path} holds a "
+                f"copy of the {key} command that `aelf setup --host codex` "
                 f"writes, and Codex runs the handlers in that table{also}",
             )
-    for (event, key), copies_of in sorted(pending.items()):
-        # #1812: a copy Codex hasn't approved counts no run. When one fire
-        # runs it beside another copy, approving both starts it twice.
-        counted = runs.get((event, key), [])
+    for (event, key), copies_of in sorted(state.pending.items()):
+        counted = state.runs.get((event, key), [])
         fires = _fires(event, counted + [c[0] for c in copies_of])
         for index, (
             _values, tag, field_path, command, where, path, why_not,
@@ -4857,21 +5044,30 @@ def doctor_codex(
                 f"once all {most} copies are approved, Codex starts the "
                 f"command {most} times"
             )
-            warn(
+            _warn_unique(
+                report,
                 f"{event} handler at `{_render_path(path)}`{where} is a copy "
                 f"of the {key} command `aelf setup --host codex` writes, and "
                 f"doctor counts no run for it, because {why_not}. Codex skips "
-                f"a handler you haven't approved, but {once} on one fire; keep "
-                f"one copy and delete the others: {command}",
+                f"a handler you haven't approved, but {once} on one fire; "
+                f"keep one copy and delete the others: {command}",
             )
-            accounted.update((tag, field_path, k) for k in _names_in(command))
-    for (event, key), copies_here in sorted(unsure_copies.items()):
-        # #1812: Codex may load the file and start each copy, so each one
-        # gets a line when an event holds more than one.
+            state.accounted.update(
+                (tag, field_path, k) for k in _names_in(command)
+            )
+
+
+def _emit_unsure_misplaced_and_maybe_warnings(
+    ctx: _CodexDoctorContext,
+    state: _CodexScanState,
+    report: CodexDoctorReport,
+) -> None:
+    for (event, key), copies_here in sorted(state.unsure_copies.items()):
         if len(copies_here) < 2:
             continue
         for path, where, command, why in copies_here:
-            warn(
+            _warn_unique(
+                report,
                 f"{event} handler at `{_render_path(path)}`{where} is a copy "
                 f"of the {key} command `aelf setup --host codex` writes, and "
                 f"doctor counts no run for it, because {why}. If Codex starts "
@@ -4879,40 +5075,33 @@ def doctor_codex(
                 "starts the command once for each; keep one copy and delete "
                 f"the others: {command}",
             )
-    for (event, key), copies in sorted(misplaced.items()):
-        # #1812: a copy of setup's command is a run, but setup writes it in
-        # another event, so it isn't setup's handler here.
+    for (event, key), copies in sorted(state.misplaced.items()):
         for cmd, where, path in copies:
-            warn(
+            _warn_unique(
+                report,
                 f"{event} handler{where} runs {key} with a command `aelf "
                 f"setup --host codex` writes, but setup writes no {key} "
                 f"handler in {event}; delete this one, at "
                 f"`{_render_path(path)}`: {cmd}",
             )
-            accounted.update(
+            state.accounted.update(
                 ("toml" if where else "json", path, k) for k in _names_in(cmd)
             )
-    for (event, key), others in sorted(maybe.items()):
-        # #1812: every handler that names the program and isn't a run of
-        # it gets a warning. One that some fire runs beside another handler
-        # of the program may run it twice; any other one may run it in a
-        # form setup doesn't write.
-        # A copy Codex hasn't approved yet runs once you approve it.
-        counted = runs.get((event, key), []) + [
-            c[0] for c in pending.get((event, key), [])
+    for (event, key), others in sorted(state.maybe.items()):
+        counted = state.runs.get((event, key), []) + [
+            c[0] for c in state.pending.get((event, key), [])
         ]
-        fires = _fires(
-            event, counted + [entry[0] for entry in others],
-        )
+        fires = _fires(event, counted + [entry[0] for entry in others])
         wrote = " or ".join(
-            f"`{c}`" for c, k in sorted(setup_runs.items()) if k == key
+            f"`{c}`" for c, k in sorted(ctx.setup_runs.items()) if k == key
         )
         for index, (_values, cmd, where, replaced, path) in enumerate(
             others, start=len(counted),
         ):
             at = f"`{_render_path(path)}`"
             if any(index in fire and len(fire) > 1 for fire in fires):
-                warn(
+                _warn_unique(
+                    report,
                     f"{event} handler{where} may also run {key}. Doctor "
                     "counts a run only for a command byte-identical to one "
                     f"`aelf setup --host codex` writes ({wrote or key}). If "
@@ -4926,7 +5115,8 @@ def doctor_codex(
                     "install wrote at another path."
                     if replaced else ""
                 )
-                warn(
+                _warn_unique(
+                    report,
                     f"{event} handler{where} names {key}, and doctor can't "
                     f"tell whether it runs {key}. Doctor counts a run only "
                     "for a command byte-identical to one `aelf setup --host "
@@ -4934,31 +5124,30 @@ def doctor_codex(
                     f"handler is the supported form. The handler is at "
                     f"{at}.{then} Handler: {cmd}",
                 )
-    # #1812: the last check reads every string in hooks.json, config.toml,
-    # and each profile file, object keys included, in any container, to the
-    # bounds of `_strings_with_paths`. A string that names an aelfrice
-    # program and that no FAIL or warning above covers gets a warning with
-    # its file and path, so no form of the files leaves a program name
-    # unreported. A file Codex rejects whole is already a FAIL.
+
+
+def _warn_unaccounted_strings(
+    hooks_doc: object,
+    json_cuts: list[tuple[object, ...]],
+    ctx: _CodexDoctorContext,
+    state: _CodexScanState,
+    report: CodexDoctorReport,
+) -> None:
     scans: list[tuple[str, str, object, tuple[object, ...]]] = []
     if hooks_doc is not None:
-        scans.append(("json", str(hooks_path), hooks_doc, ()))
+        scans.append(("json", str(ctx.hooks_path), hooks_doc, ()))
         for path in json_cuts:
-            warn(
+            _warn_unique(
+                report,
                 f"doctor didn't read the value at `{_render_path(path[:6])}"
-                f"{'...' if len(path) > 6 else ''}` in {hooks_path}, which "
-                f"nests {_JSON_DEPTH_LIMIT} levels deep under a key Codex "
-                "skips, and checked no string in it for an aelfrice program "
-                "name",
+                f"{'...' if len(path) > 6 else ''}` in {ctx.hooks_path}, "
+                f"which nests {_JSON_DEPTH_LIMIT} levels deep under a key "
+                "Codex skips, and checked no string in it for an aelfrice "
+                "program name",
             )
-    # #1812: every string of config.toml, not only of its [hooks] table,
-    # since other keys start programs too, such as `notify`, which Codex
-    # runs after each turn (config_toml.rs, lines 246-248, at
-    # openai/codex@69231e119bfca0b14453515e97d99688ce1c47c9), and
-    # `mcp_servers.<name>.command`. A profile file can hold any of them.
     if report.config_hooks_rejected is None:
-        scans.append(("toml", str(config_path), cast(object, cfg), ()))
-    for path, _name, loaded in profiles:
+        scans.append(("toml", str(ctx.config_path), cast(object, ctx.cfg), ()))
+    for path, _name, loaded in ctx.profiles:
         if loaded.rejected is None and loaded.unparsed is None:
             scans.append((
                 f"profile {path}", f"the profile file {path}",
@@ -4967,13 +5156,15 @@ def doctor_codex(
     for tag, label, value, base in scans:
         strings, cut, deep = _strings_with_paths(value, base)
         if cut:
-            warn(
+            _warn_unique(
+                report,
                 f"doctor read only the first {_MAX_SCANNED_VALUES} values of "
                 f"{label} and checked no string after them for an aelfrice "
                 "program name",
             )
         if deep:
-            warn(
+            _warn_unique(
+                report,
                 f"doctor read {label} only to a depth of "
                 f"{_MAX_SCANNED_DEPTH} and checked no string below it for an "
                 "aelfrice program name",
@@ -4982,14 +5173,15 @@ def doctor_codex(
             names = [
                 key for key in _names_in(text)
                 if not any(
-                    (tag, path[:depth], key) in accounted
+                    (tag, path[:depth], key) in state.accounted
                     for depth in range(len(path) + 1)
                 )
             ]
             if not names:
                 continue
             kind = "key" if is_key else "string"
-            warn(
+            _warn_unique(
+                report,
                 f"The {kind} at `{_render_path(path)}` in {label} names "
                 f"{', '.join(names)}, outside the handlers `aelf setup "
                 "--host codex` writes, and no other doctor check covers it. "
@@ -4997,73 +5189,17 @@ def doctor_codex(
                 "setup writes more than once, so check what Codex runs from "
                 f"this {kind}: {text}",
             )
-    report.missing_handlers = sorted(
-        f"{event}:{key}"
-        for event in sorted(expected_keys)
-        if event in covered
-        for key in sorted(expected_keys[event] - found_keys.get(event, set()))
-    )
-    for cmd in report.stale_commands:
-        report.warnings.append(f"hook command not found on disk: {cmd}")
-    for cmd in report.unquoted_commands:
-        report.warnings.append(
-            f"hook command has unquoted spaces (shell will split it): {cmd} "
-            "— re-run `aelf setup --host codex`",
-        )
-    if report.missing_events:
-        # #1412: this used to be gated on `owned_handler_count and ...`, so
-        # the *worst* state — a hooks.json present and valid with zero
-        # recognised aelfrice handlers — produced no warning at all. That is
-        # exactly what a Windows user saw: seven duplicated groups on disk,
-        # doctor reporting nothing wrong.
-        if report.owned_handler_count:
-            report.warnings.append(
-                "aelfrice hook coverage incomplete; missing events: "
-                + ", ".join(report.missing_events),
-            )
-        elif report.hooks_file_present and report.hooks_file_valid:
-            report.warnings.append(
-                "no aelfrice hook handlers recognised in "
-                f"{hooks_path}; expected events are all missing "
-                "(run `aelf setup --host codex`)",
-            )
-        elif not report.hooks_file_present:
-            # Codex is installed but has no hooks.json at all. Without this
-            # the report listed every expected event as missing and said
-            # nothing about why — the same silence the branch above was added
-            # to remove, one state over. This stays a warning, not a failure:
-            # never having run `aelf setup --host codex` is a legitimate
-            # state, and exiting nonzero on it would fail doctor on every
-            # machine that does not use the Codex host.
-            # #1812: unless config.toml `[hooks]` holds setup's handler.
-            where = (
-                f"Codex refuses to start with {config_path}, so no aelfrice "
-                "hook runs" if report.config_rejected is not None
-                else f"doctor can't parse {config_path}, so it can't tell "
-                "whether aelfrice hooks are installed" if cfg_error is not None
-                else f"only the [hooks] table in {config_path} holds aelfrice "
-                "hooks" if toml_copies
-                else f"{config_path} names an aelfrice program, as the lines "
-                "above say, in no handler `aelf setup --host codex` writes"
-                if config_text is not None and _names_in(config_text)
-                else "no aelfrice hooks are installed"
-            )
-            report.warnings.append(
-                f"{hooks_path} does not exist; {where} for the Codex host "
-                "(run `aelf setup --host codex`)",
-            )
 
-    if os.path.isfile(config_path):
-        if cfg_error is not None:
-            report.warnings.append(cfg_error)
-        # Codex 0.145+ names the feature `hooks` (stage: stable, enabled
-        # by default). Legacy 0.11x–0.12x named it `codex_hooks` (under
-        # development, off by default). A default-on feature is absent from
-        # config.toml when left at its default, so absence must read as ON,
-        # not off. Honour an explicit setting under either key; treat a
-        # parsed-but-unmentioned feature as the current default (on).
+
+def _inspect_codex_config_flags_and_approvals(
+    ctx: _CodexDoctorContext,
+    report: CodexDoctorReport,
+) -> None:
+    if os.path.isfile(ctx.config_path):
+        if ctx.cfg_error is not None:
+            report.warnings.append(ctx.cfg_error)
         hooks_flag: bool | None = None
-        features = cfg.get("features")
+        features = ctx.cfg.get("features")
         if isinstance(features, dict):
             fdict = cast(dict[str, object], features)
             if "hooks" in fdict:
@@ -5071,13 +5207,11 @@ def doctor_codex(
             elif "codex_hooks" in fdict:
                 hooks_flag = fdict.get("codex_hooks") is True
         report.feature_flag_on = True if hooks_flag is None else hooks_flag
-        hooks_cfg = cfg.get("hooks")
+        hooks_cfg = ctx.cfg.get("hooks")
         if isinstance(hooks_cfg, dict):
-            state = cast(dict[str, object], hooks_cfg).get("state")
-            if isinstance(state, dict):
-                for entry in cast(dict[str, object], state).values():
-                    # Key-membership only — the approval digest value
-                    # itself is never read, held, or logged.
+            hooks_state = cast(dict[str, object], hooks_cfg).get("state")
+            if isinstance(hooks_state, dict):
+                for entry in cast(dict[str, object], hooks_state).values():
                     if isinstance(entry, dict) and "trusted_hash" in entry:
                         report.approved_state_count += 1
     if report.feature_flag_on is False:
@@ -5087,11 +5221,6 @@ def doctor_codex(
             "remove that line or set it true (`hooks` is stable and on "
             "by default)",
         )
-    # Approval-state keying is positional today and slated to change
-    # upstream (per-handler keys vs per-group digests), so exact
-    # count arithmetic would false-positive on multi-handler groups.
-    # Warn only on the unambiguous condition: handlers configured,
-    # zero approvals recorded.
     if report.owned_handler_count and report.approved_state_count == 0:
         report.warnings.append(
             f"{report.owned_handler_count} aelfrice handler(s) configured "
@@ -5099,7 +5228,105 @@ def doctor_codex(
             "hooks are silently skipped; run /hooks in a Codex session "
             "to approve them",
         )
-    # #1812: a value serde skips can hold a lone surrogate, which no
-    # stream can encode, and a warning may quote it.
+
+
+def _finalize_codex_doctor_report(
+    ctx: _CodexDoctorContext,
+    state: _CodexScanState,
+    report: CodexDoctorReport,
+) -> None:
+    report.missing_handlers = sorted(
+        f"{event}:{key}"
+        for event in sorted(ctx.expected_keys)
+        if event in state.covered
+        for key in sorted(
+            ctx.expected_keys[event] - state.found_keys.get(event, set())
+        )
+    )
+    for cmd in report.stale_commands:
+        report.warnings.append(f"hook command not found on disk: {cmd}")
+    for cmd in report.unquoted_commands:
+        report.warnings.append(
+            f"hook command has unquoted spaces (shell will split it): {cmd} "
+            "— re-run `aelf setup --host codex`",
+        )
+    if report.missing_events:
+        if report.owned_handler_count:
+            report.warnings.append(
+                "aelfrice hook coverage incomplete; missing events: "
+                + ", ".join(report.missing_events),
+            )
+        elif report.hooks_file_present and report.hooks_file_valid:
+            report.warnings.append(
+                "no aelfrice hook handlers recognised in "
+                f"{ctx.hooks_path}; expected events are all missing "
+                "(run `aelf setup --host codex`)",
+            )
+        elif not report.hooks_file_present:
+            where = (
+                f"Codex refuses to start with {ctx.config_path}, so no "
+                "aelfrice hook runs" if report.config_rejected is not None
+                else f"doctor can't parse {ctx.config_path}, so it can't tell "
+                "whether aelfrice hooks are installed"
+                if ctx.cfg_error is not None
+                else f"only the [hooks] table in {ctx.config_path} holds "
+                "aelfrice hooks" if state.toml_copies
+                else f"{ctx.config_path} names an aelfrice program, as the "
+                "lines above say, in no handler `aelf setup --host codex` "
+                "writes"
+                if ctx.config_text is not None and _names_in(ctx.config_text)
+                else "no aelfrice hooks are installed"
+            )
+            report.warnings.append(
+                f"{ctx.hooks_path} does not exist; {where} for the Codex host "
+                "(run `aelf setup --host codex`)",
+            )
+
+    _inspect_codex_config_flags_and_approvals(ctx, report)
     report.warnings = [_printable(w) for w in report.warnings]
+
+
+def doctor_codex(
+    codex_dir: Path | None = None, *, windows: bool | None = None,
+) -> CodexDoctorReport:
+    """Scan the Codex host: hooks.json shape, coverage, flag, trust.
+
+    Read-only. Reports rather than raises; the CLI decides exit codes.
+    """
+    cdir = codex_dir if codex_dir is not None else resolve_codex_home()
+    unknown_home = _stat_failure(cdir)
+    if unknown_home is not None:
+        # #1812: such as a `~/.codex` under a folder you can't search,
+        # where Codex can't read config.toml and refuses to start.
+        raise CodexHomeError(
+            f"doctor can't tell whether {cdir} exists ({unknown_home}); "
+            "Codex can't read it either. Fix the permissions of the "
+            "folders above it"
+        )
+    report = CodexDoctorReport(
+        codex_dir_present=os.path.isdir(cdir), codex_dir=cdir,
+    )
+    if not report.codex_dir_present:
+        report.warnings.append(f"{cdir} not found — Codex not installed?")
+        return report
+
+    hooks_path = codex_hooks_path(cdir)
+    hooks_map, hooks_doc, json_cuts = _read_codex_hooks_json(hooks_path, report)
+    ctx = _load_codex_config_context(
+        cdir, hooks_path, report, windows=windows,
+    )
+    state = _CodexScanState()
+    _scan_codex_sources(hooks_map, ctx, state, report)
+    _scan_hooks_map_coverage(hooks_map, state, report, windows=windows)
+    runs = state.runs
+    report.missing_events = sorted(ctx.expected_events - state.covered)
+    report.duplicate_runs = [
+        (event, key, count)
+        for (event, key), value_sets in sorted(runs.items())
+        if (count := _most_runs(event, value_sets)) > 1
+    ]
+    _emit_duplicate_and_pending_warnings(ctx, state, report)
+    _emit_unsure_misplaced_and_maybe_warnings(ctx, state, report)
+    _warn_unaccounted_strings(hooks_doc, json_cuts, ctx, state, report)
+    _finalize_codex_doctor_report(ctx, state, report)
     return report

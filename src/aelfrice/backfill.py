@@ -192,18 +192,29 @@ def find_disagreements(
     return disagreements, agreed, skipped_locked, skipped_speculative, skipped_missing
 
 
+@dataclass(frozen=True)
+class _DisagreementSummary:
+    """Counts and disagreement records from first-pass backfill scan."""
+
+    disagreements: list[BackfillDisagreement]
+    agreed: int
+    skipped_locked: int
+    skipped_speculative: int
+    skipped_missing: int
+
+
 def _apply_disagreements(
     store: MemoryStore,
     batch_size: int,
-    disagreements: list[BackfillDisagreement],
-    agreed: int,
-    skipped_locked: int,
-    skipped_speculative: int,
-    skipped_missing: int,
+    summary: _DisagreementSummary,
     second_labels: Sequence[BackfillLabel] | None,
     *,
     dry_run: bool,
 ) -> BackfillResult:
+    disagreements = summary.disagreements
+    skipped_locked = summary.skipped_locked
+    skipped_speculative = summary.skipped_speculative
+    skipped_missing = summary.skipped_missing
     second_by_id = (
         _validate_labels(second_labels, role="second-pass")
         if second_labels is not None
@@ -247,7 +258,7 @@ def _apply_disagreements(
 
     return BackfillResult(
         batch_size=batch_size,
-        agreed=agreed,
+        agreed=summary.agreed,
         relabeled=relabeled,
         pending_second_label=pending_second_label,
         escalated=len(escalations),
@@ -278,21 +289,11 @@ def apply_backfill_labels(
     - Disagreements whose second label differs from the first new label are
       escalated to the user without modifying the stored type.
     """
-    (
-        disagreements,
-        agreed,
-        skipped_locked,
-        skipped_speculative,
-        skipped_missing,
-    ) = find_disagreements(store, first_labels)
+    summary = _DisagreementSummary(*find_disagreements(store, first_labels))
     return _apply_disagreements(
         store,
         len(first_labels),
-        disagreements,
-        agreed,
-        skipped_locked,
-        skipped_speculative,
-        skipped_missing,
+        summary,
         second_labels,
         dry_run=dry_run,
     )
@@ -315,24 +316,14 @@ def run_backfill(
     candidates = select_backfill_batch(store, batch_size=batch_size, rng=rng)
     first_fn = labeler if labeler is not None else relabel_with_classifier
     first_labels = list(first_fn(candidates))
-    (
-        disagreements,
-        agreed,
-        skipped_locked,
-        skipped_speculative,
-        skipped_missing,
-    ) = find_disagreements(store, first_labels)
+    summary = _DisagreementSummary(*find_disagreements(store, first_labels))
     second_labels: Sequence[BackfillLabel] | None = None
-    if disagreements and second_labeler is not None:
-        second_labels = list(second_labeler(disagreements))
+    if summary.disagreements and second_labeler is not None:
+        second_labels = list(second_labeler(summary.disagreements))
     return _apply_disagreements(
         store,
         len(first_labels),
-        disagreements,
-        agreed,
-        skipped_locked,
-        skipped_speculative,
-        skipped_missing,
+        summary,
         second_labels,
         dry_run=dry_run,
     )

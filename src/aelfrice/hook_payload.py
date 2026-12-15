@@ -625,6 +625,107 @@ def _strip_git_commit_messages(tokens: list[str]) -> list[str]:
     return out
 
 
+def _resolve_bash_subcmd(cmd: str, args: list[str]) -> tuple[str, list[str]]:
+    """Return `(subcmd, sub_args)` for `git` and `python -m` stages."""
+    if cmd == "git":
+        return _git_subcommand_and_args(args)
+    if cmd in ("python", "python3"):
+        for idx, arg in enumerate(args):
+            if arg == "-m" and idx + 1 < len(args):
+                return args[idx + 1].lower(), args
+    return "", args
+
+
+def _is_readonly_bash_stage(cmd: str, subcmd: str, args: list[str]) -> bool:
+    """True when the shell command stage only reads/searches."""
+    if cmd in _READONLY_SHELL_CMDS:
+        if cmd == "find" and any(a in ("-delete", "-exec", "-execdir") for a in args):
+            return False
+        return not (cmd == "tail" and any(a in ("-f", "-F", "--follow") for a in args))
+    if cmd == "git" and subcmd in _READONLY_GIT_SUBCMDS:
+        return True
+    return (
+        cmd == "aelf"
+        and bool(args)
+        and args[0].lower() in ("search", "status", "show", "locked", "core")
+    )
+
+
+def _collect_nested_bash_stages(
+    cmd: str,
+    subcmd: str,
+    args: list[str],
+    invoked: set[str],
+    depth: int,
+) -> list[tuple[set[str], set[str], set[str]]]:
+    """Record invoked subcommands/runners and expand `sh -c ...` stages."""
+    if (cmd == "git" or cmd in ("python", "python3")) and subcmd:
+        invoked.add(subcmd)
+    elif cmd == "uv" and args and args[0] == "run":
+        for arg in args[1:]:
+            if not arg.startswith("-"):
+                invoked.add(arg.rsplit("/", 1)[-1].lower())
+                break
+    elif cmd in ("sh", "bash", "zsh"):
+        nested_cmd: str | None = None
+        for idx, arg in enumerate(args):
+            if (
+                arg.startswith("-")
+                and not arg.startswith("--")
+                and "c" in arg[1:]
+                and idx + 1 < len(args)
+            ):
+                nested_cmd = args[idx + 1]
+                break
+            if not arg.startswith("-"):
+                invoked.add(arg.rsplit("/", 1)[-1].lower())
+                break
+        if nested_cmd and depth < 3:
+            return _classify_bash_stages(nested_cmd, _depth=depth + 1)
+    return []
+
+
+def _classify_bash_stage_actions(
+    cmd: str,
+    subcmd: str,
+    args: list[str],
+    sub_args: list[str],
+    redirects: list[str],
+) -> set[str]:
+    """Return action verbs for a non-readonly shell command stage."""
+    actions: set[str] = {"execute", "run", "use"}
+    if redirects:
+        actions.update(_EDIT_ACTIONS)
+    if cmd in _WRITE_SHELL_CMDS:
+        actions.update(_EDIT_ACTIONS)
+    elif cmd in ("sed", "perl", "ruby"):
+        if any(
+            a == "--in-place"
+            or a.startswith("--in-place=")
+            or (a.startswith("-") and "i" in a[1:])
+            for a in args
+        ):
+            actions.update(_EDIT_ACTIONS)
+    elif cmd in _DELETE_SHELL_CMDS or (
+        cmd == "find" and any(a == "-delete" for a in args)
+    ):
+        actions.update(_DELETE_ACTIONS)
+    elif cmd == "git":
+        if subcmd in _GIT_ACTIONS:
+            actions.add(subcmd)
+        if subcmd in ("rm", "clean"):
+            actions.update(_DELETE_ACTIONS)
+        if any(
+            a in ("-f", "--force", "--force-with-lease", "--force-if-includes")
+            or a.startswith("--force-")
+            for a in sub_args
+        ):
+            actions.add("force")
+    elif cmd in _PKG_SHELL_CMDS and "install" in args:
+        actions.add("install")
+    return actions
+
+
 def _classify_bash_stages(
     command: str,
     *,
@@ -640,129 +741,88 @@ def _classify_bash_stages(
         stage = _strip_shell_stage_prefix(raw_tokens)
         if not stage and not redirects:
             continue
-
-        actions: set[str] = set()
-        invoked: set[str] = set()
-        token_parts: list[str] = list(redirects)
-
         if not stage:
-            actions.update(_EDIT_ACTIONS)
-            out.append((actions, invoked, set(_relevance_tokens(" ".join(token_parts)))))
+            out.append((set(_EDIT_ACTIONS), set(), set(_relevance_tokens(" ".join(redirects)))))
             continue
 
         cmd = stage[0].rsplit("/", 1)[-1].lower()
         args = stage[1:]
-        subcmd = ""
-        sub_args = args
-        if cmd == "git":
-            subcmd, sub_args = _git_subcommand_and_args(args)
-        elif cmd in ("python", "python3"):
-            for idx, arg in enumerate(args):
-                if arg == "-m" and idx + 1 < len(args):
-                    subcmd = args[idx + 1].lower()
-                    break
-
-        is_readonly_cmd = False
-        if cmd in _READONLY_SHELL_CMDS:
-            if (
-                cmd == "find"
-                and any(a in ("-delete", "-exec", "-execdir") for a in args)
-            ):
-                is_readonly_cmd = False
-            elif cmd == "tail" and any(a in ("-f", "-F", "--follow") for a in args):
-                is_readonly_cmd = False
-            else:
-                is_readonly_cmd = True
-        elif cmd == "git" and subcmd in _READONLY_GIT_SUBCMDS:
-            is_readonly_cmd = True
-        elif cmd == "aelf" and args and args[0].lower() in (
-            "search", "status", "show", "locked", "core",
-        ):
-            is_readonly_cmd = True
-
-        if is_readonly_cmd:
+        subcmd, sub_args = _resolve_bash_subcmd(cmd, args)
+        if _is_readonly_bash_stage(cmd, subcmd, args):
             if redirects:
                 # Only the redirect destination is being written; read inputs stay safe.
-                actions.update(_EDIT_ACTIONS)
-                out.append((
-                    actions,
-                    invoked,
-                    set(_relevance_tokens(" ".join(redirects))),
-                ))
+                out.append((set(_EDIT_ACTIONS), set(), set(_relevance_tokens(" ".join(redirects)))))
             else:
-                out.append((
-                    {"read", "search"},
-                    invoked,
-                    set(_relevance_tokens(" ".join(raw_tokens))),
-                ))
+                out.append(({"read", "search"}, set(), set(_relevance_tokens(" ".join(raw_tokens)))))
             continue
 
-        invoked.add(cmd)
-        if cmd == "git" and subcmd:
-            invoked.add(subcmd)
-        elif cmd in ("python", "python3") and subcmd:
-            invoked.add(subcmd)
-        elif cmd == "uv" and args and args[0] == "run":
-            for arg in args[1:]:
-                if not arg.startswith("-"):
-                    invoked.add(arg.rsplit("/", 1)[-1].lower())
-                    break
-        elif cmd in ("sh", "bash", "zsh"):
-            nested_cmd: str | None = None
-            for idx, arg in enumerate(args):
-                if (
-                    arg.startswith("-")
-                    and not arg.startswith("--")
-                    and "c" in arg[1:]
-                    and idx + 1 < len(args)
-                ):
-                    nested_cmd = args[idx + 1]
-                    break
-                if not arg.startswith("-"):
-                    invoked.add(arg.rsplit("/", 1)[-1].lower())
-                    break
-            if nested_cmd and _depth < 3:
-                out.extend(_classify_bash_stages(nested_cmd, _depth=_depth + 1))
-
-        actions.update({"execute", "run", "use"})
-        if redirects:
-            actions.update(_EDIT_ACTIONS)
-
+        invoked: set[str] = {cmd}
+        out.extend(_collect_nested_bash_stages(cmd, subcmd, args, invoked, _depth))
+        actions = _classify_bash_stage_actions(cmd, subcmd, args, sub_args, redirects)
+        token_parts: list[str] = list(redirects)
         if cmd == "git" and subcmd == "commit":
             token_parts.extend(_strip_git_commit_messages(raw_tokens))
         else:
             token_parts.extend(raw_tokens)
-
-        if cmd in _WRITE_SHELL_CMDS:
-            actions.update(_EDIT_ACTIONS)
-        elif cmd in ("sed", "perl", "ruby"):
-            if any(
-                a == "--in-place"
-                or a.startswith("--in-place=")
-                or (a.startswith("-") and "i" in a[1:])
-                for a in args
-            ):
-                actions.update(_EDIT_ACTIONS)
-        elif cmd in _DELETE_SHELL_CMDS:
-            actions.update(_DELETE_ACTIONS)
-        elif cmd == "find" and any(a == "-delete" for a in args):
-            actions.update(_DELETE_ACTIONS)
-        elif cmd == "git":
-            if subcmd in _GIT_ACTIONS:
-                actions.add(subcmd)
-            if subcmd in ("rm", "clean"):
-                actions.update(_DELETE_ACTIONS)
-            if any(
-                a in ("-f", "--force", "--force-with-lease", "--force-if-includes")
-                or a.startswith("--force-")
-                for a in sub_args
-            ):
-                actions.add("force")
-        elif cmd in _PKG_SHELL_CMDS and "install" in args:
-            actions.add("install")
-
         out.append((actions, invoked, set(_relevance_tokens(" ".join(token_parts)))))
     return out
+
+
+def _classify_edit_tool_stage(
+    tool_name: str,
+    tool_input: Mapping[str, object],
+) -> list[tuple[set[str], set[str], set[str]]]:
+    """Classify a file-editing tool call into a single stage."""
+    parts: list[str] = []
+    for key in (
+        "file_path", "path", "notebook_path", "target_file",
+        "TargetFile", "Path", "AbsolutePath",
+    ):
+        val = tool_input.get(key)
+        if isinstance(val, str) and val.strip():
+            parts.append(val)
+    patch_val = tool_input.get("patch") or tool_input.get("input")
+    if tool_name == "apply_patch" and not parts and isinstance(patch_val, str):
+        parts.extend(
+            line.split("File:", 1)[1]
+            for line in patch_val.splitlines()
+            if line.startswith("*** ") and "File:" in line
+        )
+    if not parts:
+        return []
+    actions = set(_EDIT_ACTIONS)
+    if (
+        tool_name == "apply_patch"
+        and isinstance(patch_val, str)
+        and "*** Delete File:" in patch_val
+    ):
+        actions.update(_DELETE_ACTIONS)
+    return [(actions, set(), set(_relevance_tokens(" ".join(parts))))]
+
+
+def _classify_read_search_stage(
+    tool_name: str,
+    tool_input: Mapping[str, object],
+) -> list[tuple[set[str], set[str], set[str]]]:
+    """Classify a read/search/fetch tool call into a single stage."""
+    parts: list[str] = []
+    for key in (
+        "file_path", "path", "pattern", "query", "prompt", "url",
+        "Path", "AbsolutePath", "Pattern", "Query", "SearchPath",
+        "SearchDirectory",
+    ):
+        val = tool_input.get(key)
+        if isinstance(val, str) and val.strip():
+            parts.append(val)
+    if not parts:
+        return []
+    if tool_name in _ANTIGRAVITY_READ_TOOLS:
+        actions = {"read"}
+    elif tool_name == "WebFetch":
+        actions = {"fetch", "read"}
+    else:
+        actions = {"search"}
+    return [(actions, set(), set(_relevance_tokens(" ".join(parts))))]
 
 
 def _classify_tool_stages(
@@ -777,52 +837,85 @@ def _classify_tool_stages(
         if not isinstance(cmd, str) or not cmd.strip():
             return []
         return _classify_bash_stages(cmd)
-
     if tool_name in _FILE_EDIT_TOOLS:
-        parts: list[str] = []
-        for key in (
-            "file_path", "path", "notebook_path", "target_file",
-            "TargetFile", "Path", "AbsolutePath",
-        ):
-            val = tool_input.get(key)
-            if isinstance(val, str) and val.strip():
-                parts.append(val)
-        if tool_name == "apply_patch" and not parts:
-            patch_val = tool_input.get("patch") or tool_input.get("input")
-            if isinstance(patch_val, str):
-                for line in patch_val.splitlines():
-                    if line.startswith("*** ") and "File:" in line:
-                        parts.append(line.split("File:", 1)[1])
-        if not parts:
-            return []
-        actions = set(_EDIT_ACTIONS)
-        if tool_name == "apply_patch":
-            patch_val = tool_input.get("patch") or tool_input.get("input")
-            if isinstance(patch_val, str) and "*** Delete File:" in patch_val:
-                actions.update(_DELETE_ACTIONS)
-        return [(actions, set(), set(_relevance_tokens(" ".join(parts))))]
-
+        return _classify_edit_tool_stage(tool_name, tool_input)
     if tool_name in _READ_SEARCH_TOOLS:
-        parts = []
-        for key in (
-            "file_path", "path", "pattern", "query", "prompt", "url",
-            "Path", "AbsolutePath", "Pattern", "Query", "SearchPath",
-            "SearchDirectory",
-        ):
-            val = tool_input.get(key)
-            if isinstance(val, str) and val.strip():
-                parts.append(val)
-        if not parts:
-            return []
-        if tool_name in _ANTIGRAVITY_READ_TOOLS:
-            actions = {"read"}
-        elif tool_name == "WebFetch":
-            actions = {"fetch", "read"}
-        else:
-            actions = {"search"}
-        return [(actions, set(), set(_relevance_tokens(" ".join(parts))))]
-
+        return _classify_read_search_stage(tool_name, tool_input)
     return []
+
+
+def _extract_clause_actions_and_targets(
+    main_part: str,
+) -> tuple[set[str], set[str], list[str]]:
+    """Extract `(actions, required_actions, target_tokens)` from the main clause body."""
+    actions: set[str] = set()
+    required_actions: set[str] = set()
+    target_tokens: list[str] = []
+    seen_target: set[str] = set()
+    for tok in _relevance_tokens(main_part):
+        if tok in _PROHIBITION_META_WORDS:
+            continue
+        lemma = _ACTION_LEMMAS.get(tok)
+        if lemma is not None:
+            if lemma in _EDIT_ACTIONS:
+                actions.update(_EDIT_ACTIONS)
+                required_actions.add("edit")
+            elif lemma in _DELETE_ACTIONS:
+                actions.update(_DELETE_ACTIONS)
+                required_actions.add("delete")
+            elif lemma in _GIT_ACTIONS:
+                actions.add(lemma)
+                required_actions.add(lemma)
+            elif lemma in _EXEC_ACTIONS:
+                actions.update({"run", "execute", "use"})
+                if lemma == "install":
+                    actions.add("install")
+            elif lemma in _READ_ACTIONS:
+                actions.add(lemma)
+            continue
+        if tok not in seen_target:
+            seen_target.add(tok)
+            target_tokens.append(tok)
+    return actions, required_actions, target_tokens
+
+
+def _parse_single_prohibitive_clause(
+    clause: str,
+) -> tuple[set[str], set[str], list[str], list[str]] | None:
+    """Parse one prohibitive clause, or return `None` if it is non-actionable."""
+    if _PROHIBITION_RE.search(clause) is None:
+        return None
+    parts = _EXCEPTION_SPLIT_RE.split(clause, maxsplit=1)
+    main_part = parts[0]
+    exc_part = parts[1] if len(parts) > 1 else ""
+
+    actions, required_actions, target_tokens = _extract_clause_actions_and_targets(
+        main_part,
+    )
+    exc_tokens_all = [
+        tok for tok in _relevance_tokens(exc_part)
+        if tok not in _PROHIBITION_META_WORDS and tok not in _ACTION_LEMMAS
+    ]
+    exc_substantive = [
+        tok for tok in exc_tokens_all if tok not in _GENERIC_EXCEPTION_WORDS
+    ]
+    exc_tokens = exc_substantive if exc_substantive else exc_tokens_all
+
+    non_generic = [
+        tok for tok in target_tokens if tok not in _GENERIC_TARGET_WORDS
+    ]
+    effective_targets = non_generic if non_generic else target_tokens
+
+    if effective_targets:
+        if not actions:
+            actions = set(_EXEC_ACTIONS)
+        return (actions, set(), effective_targets, exc_tokens)
+    if len(required_actions) >= 2 or (
+        required_actions and required_actions <= (_GIT_ACTIONS - {"force"})
+    ):
+        # Action-only prohibition such as "Never force push." or "Never push."
+        return (actions, required_actions, [], exc_tokens)
+    return None
 
 
 def _parse_prohibitive_clauses(
@@ -838,66 +931,9 @@ def _parse_prohibitive_clauses(
         clause = raw_clause.strip()
         if not clause:
             continue
-        match = _PROHIBITION_RE.search(clause)
-        if match is None:
-            continue
-
-        parts = _EXCEPTION_SPLIT_RE.split(clause, maxsplit=1)
-        main_part = parts[0]
-        exc_part = parts[1] if len(parts) > 1 else ""
-
-        actions: set[str] = set()
-        required_actions: set[str] = set()
-        target_tokens: list[str] = []
-        seen_target: set[str] = set()
-        for tok in _relevance_tokens(main_part):
-            if tok in _PROHIBITION_META_WORDS:
-                continue
-            lemma = _ACTION_LEMMAS.get(tok)
-            if lemma is not None:
-                if lemma in _EDIT_ACTIONS:
-                    actions.update(_EDIT_ACTIONS)
-                    required_actions.add("edit")
-                elif lemma in _DELETE_ACTIONS:
-                    actions.update(_DELETE_ACTIONS)
-                    required_actions.add("delete")
-                elif lemma in _GIT_ACTIONS:
-                    actions.add(lemma)
-                    required_actions.add(lemma)
-                elif lemma in _EXEC_ACTIONS:
-                    actions.update({"run", "execute", "use"})
-                    if lemma == "install":
-                        actions.add("install")
-                elif lemma in _READ_ACTIONS:
-                    actions.add(lemma)
-                continue
-            if tok not in seen_target:
-                seen_target.add(tok)
-                target_tokens.append(tok)
-
-        exc_tokens_all = [
-            tok for tok in _relevance_tokens(exc_part)
-            if tok not in _PROHIBITION_META_WORDS and tok not in _ACTION_LEMMAS
-        ]
-        exc_substantive = [
-            tok for tok in exc_tokens_all if tok not in _GENERIC_EXCEPTION_WORDS
-        ]
-        exc_tokens = exc_substantive if exc_substantive else exc_tokens_all
-
-        non_generic = [
-            tok for tok in target_tokens if tok not in _GENERIC_TARGET_WORDS
-        ]
-        effective_targets = non_generic if non_generic else target_tokens
-
-        if effective_targets:
-            if not actions:
-                actions = set(_EXEC_ACTIONS)
-            clauses.append((actions, set(), effective_targets, exc_tokens))
-        elif len(required_actions) >= 2 or (
-            required_actions and required_actions <= (_GIT_ACTIONS - {"force"})
-        ):
-            # Action-only prohibition such as "Never force push." or "Never push."
-            clauses.append((actions, required_actions, [], exc_tokens))
+        parsed = _parse_single_prohibitive_clause(clause)
+        if parsed is not None:
+            clauses.append(parsed)
     return clauses
 
 
@@ -905,9 +941,7 @@ def _token_present_with_plural(tok: str, bag: Iterable[str]) -> bool:
     bag_set = bag if isinstance(bag, (set, frozenset)) else set(bag)
     if tok in bag_set or f"{tok}s" in bag_set or f"{tok}es" in bag_set:
         return True
-    if tok.endswith("s") and len(tok) > 3 and tok[:-1] in bag_set:
-        return True
-    return False
+    return tok.endswith("s") and len(tok) > 3 and tok[:-1] in bag_set
 
 
 def is_actionable_tool_call(
@@ -926,6 +960,47 @@ def is_actionable_tool_call(
         actions and tokens and not (actions <= _READ_ACTIONS)
         for actions, _invoked, tokens in stages
     )
+
+
+def _clause_matches_stage(
+    stage_actions: set[str],
+    invoked: set[str],
+    stage_tokens: set[str],
+    clause: tuple[set[str], set[str], list[str], list[str]],
+    actionable_stage_tokens: set[str],
+) -> bool:
+    """True when a parsed prohibitive clause is violated by the given stage."""
+    prohibited_actions, required_actions, target_tokens, exc_tokens = clause
+    if prohibited_actions and not (stage_actions & prohibited_actions):
+        return False
+    if required_actions and not (required_actions <= stage_actions):
+        return False
+    exc_satisfied = bool(
+        exc_tokens
+        and all(
+            _token_present_with_plural(tok, actionable_stage_tokens)
+            for tok in exc_tokens
+        )
+    )
+    if not target_tokens:
+        return not exc_satisfied
+    if (
+        invoked
+        and prohibited_actions <= _EXEC_ACTIONS
+        and not (invoked & set(target_tokens))
+    ):
+        return False
+    matched = sum(
+        1 for tok in target_tokens
+        if _token_present_with_plural(tok, stage_tokens)
+    )
+    n_target = len(target_tokens)
+    target_hit = (
+        matched == n_target
+        if n_target <= 3
+        else matched >= 2 and (matched / n_target) >= 0.75
+    )
+    return target_hit and not exc_satisfied
 
 
 def check_lock_violation(
@@ -965,43 +1040,13 @@ def check_lock_violation(
         if not clauses:
             continue
         for stage_actions, invoked, stage_tokens in actionable:
-            for prohibited_actions, required_actions, target_tokens, exc_tokens in clauses:
-                if prohibited_actions and not (stage_actions & prohibited_actions):
-                    continue
-                if required_actions and not (required_actions <= stage_actions):
-                    continue
-                if not target_tokens:
-                    if exc_tokens and all(
-                        _token_present_with_plural(tok, actionable_stage_tokens)
-                        for tok in exc_tokens
-                    ):
-                        continue
-                    return bid, content
-
-                if (
-                    invoked
-                    and prohibited_actions <= _EXEC_ACTIONS
-                    and not (invoked & set(target_tokens))
-                ):
-                    continue
-
-                matched = sum(
-                    1 for tok in target_tokens
-                    if _token_present_with_plural(tok, stage_tokens)
+            if any(
+                _clause_matches_stage(
+                    stage_actions, invoked, stage_tokens, clause,
+                    actionable_stage_tokens,
                 )
-                n_target = len(target_tokens)
-                if n_target <= 3:
-                    target_hit = matched == n_target
-                else:
-                    target_hit = matched >= 2 and (matched / n_target) >= 0.75
-                if not target_hit:
-                    continue
-
-                if exc_tokens and all(
-                    _token_present_with_plural(tok, actionable_stage_tokens)
-                    for tok in exc_tokens
-                ):
-                    continue
+                for clause in clauses
+            ):
                 return bid, content
     return None
 
@@ -1059,6 +1104,49 @@ def is_antigravity_payload(
     return any(key in payload for key in _ANTIGRAVITY_CAMEL_KEYS)
 
 
+_ANTIGRAVITY_TOP_LEVEL_STR_ALIASES: Final[tuple[tuple[str, str], ...]] = (
+    ("session_id", "conversationId"),
+    ("prompt", "lastUserInput"),
+    ("transcript_path", "transcriptPath"),
+    ("hook_event_name", "hookEventName"),
+)
+
+
+def _has_nonempty_str(mapping: Mapping[str, object], key: str) -> bool:
+    val = mapping.get(key)
+    return isinstance(val, str) and bool(val.strip())
+
+
+def _normalize_antigravity_cwd(out: dict[str, object]) -> None:
+    if _has_nonempty_str(out, "cwd"):
+        return
+    ws = out.get("workspacePaths")
+    if isinstance(ws, list):
+        for entry in cast(list[object], ws):
+            if isinstance(entry, str) and entry.strip():
+                out["cwd"] = entry
+                return
+
+
+def _normalize_antigravity_tool_call(out: dict[str, object]) -> None:
+    tool_call = out.get("toolCall")
+    if not isinstance(tool_call, dict):
+        return
+    tc = cast(dict[str, object], tool_call)
+    if not _has_nonempty_str(out, "tool_name"):
+        tc_name = tc.get("name")
+        if isinstance(tc_name, str) and tc_name.strip():
+            out["tool_name"] = tc_name
+    if isinstance(out.get("tool_input"), dict):
+        return
+    raw_args = next(
+        (tc[k] for k in ("args", "arguments", "input") if isinstance(tc.get(k), dict)),
+        None,
+    )
+    if isinstance(raw_args, dict):
+        out["tool_input"] = _normalize_tool_input(cast(dict[str, object], raw_args))
+
+
 def normalize_hook_payload(
     payload: Mapping[str, object], *, host: str = _CLAUDE_HOST,
 ) -> dict[str, object]:
@@ -1071,51 +1159,14 @@ def normalize_hook_payload(
     if not is_antigravity_payload(out, host=host):
         return out
 
-    if not isinstance(out.get("session_id"), str) or not str(out.get("session_id")).strip():
-        conv_id = out.get("conversationId")
-        if isinstance(conv_id, str) and conv_id.strip():
-            out["session_id"] = conv_id
+    for target_key, source_key in _ANTIGRAVITY_TOP_LEVEL_STR_ALIASES:
+        if not _has_nonempty_str(out, target_key):
+            val = out.get(source_key)
+            if isinstance(val, str) and val.strip():
+                out[target_key] = val
 
-    if not isinstance(out.get("prompt"), str) or not str(out.get("prompt")).strip():
-        last_input = out.get("lastUserInput")
-        if isinstance(last_input, str) and last_input.strip():
-            out["prompt"] = last_input
-
-    if not isinstance(out.get("transcript_path"), str) or not str(out.get("transcript_path")).strip():
-        tp = out.get("transcriptPath")
-        if isinstance(tp, str) and tp.strip():
-            out["transcript_path"] = tp
-
-    if not isinstance(out.get("cwd"), str) or not str(out.get("cwd")).strip():
-        ws = out.get("workspacePaths")
-        if isinstance(ws, list):
-            for entry in cast(list[object], ws):
-                if isinstance(entry, str) and entry.strip():
-                    out["cwd"] = entry
-                    break
-
-    if not isinstance(out.get("hook_event_name"), str) or not str(out.get("hook_event_name")).strip():
-        ev = out.get("hookEventName")
-        if isinstance(ev, str) and ev.strip():
-            out["hook_event_name"] = ev
-
-    tool_call = out.get("toolCall")
-    if isinstance(tool_call, dict):
-        tc = cast(dict[str, object], tool_call)
-        if not isinstance(out.get("tool_name"), str) or not str(out.get("tool_name")).strip():
-            tc_name = tc.get("name")
-            if isinstance(tc_name, str) and tc_name.strip():
-                out["tool_name"] = tc_name
-        if not isinstance(out.get("tool_input"), dict):
-            raw_args = tc.get("args")
-            if not isinstance(raw_args, dict):
-                raw_args = tc.get("arguments")
-            if not isinstance(raw_args, dict):
-                raw_args = tc.get("input")
-            if isinstance(raw_args, dict):
-                out["tool_input"] = _normalize_tool_input(
-                    cast(dict[str, object], raw_args),
-                )
+    _normalize_antigravity_cwd(out)
+    _normalize_antigravity_tool_call(out)
 
     existing_ti = out.get("tool_input")
     if isinstance(existing_ti, dict):

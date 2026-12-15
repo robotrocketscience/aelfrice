@@ -138,7 +138,155 @@ class ScoredHop:
     owning_scope: str | None = None
 
 
-def expand_bfs(
+@dataclass(frozen=True)
+class _BfsParams:
+    nodes_per_hop: int
+    total_budget: int
+    min_path_score: float
+    exclude_ids: AbstractSet[str]
+    excluded_out: set[str] | None
+
+
+@dataclass
+class _BfsState:
+    visited: set[str]
+    expanded: list[ScoredHop]
+    nodes_used: int = 0
+
+
+_FrontierEntry = tuple[str, float, int, list[str], tuple[str, ...], str | None]
+
+
+def _collect_bfs_neighbours(
+    store: MemoryStore,
+    current_id: str,
+    scope: str | None,
+    visited: set[str],
+    params: _BfsParams,
+) -> list[tuple[str, str, float]]:
+    """Return up to `nodes_per_hop` ranked, deduplicated novel neighbours."""
+    # Neighbours reachable from `current_id`, normalised to
+    # (neighbour_id, edge_type, edge.weight). Outbound edges give
+    # their `dst`; the reverse-traversed types (#1170) are read
+    # from the inbound side and give their `src`, so a hit on a
+    # superseded belief steps forward to its replacement rather
+    # than the other way round.
+    neighbours: list[tuple[str, str, float]] = [
+        (e.dst, e.type, e.weight)
+        for e in store.edges_from_in_scope(current_id, scope)
+        if e.type not in REVERSE_TRAVERSED_EDGE_TYPES
+    ]
+    neighbours += [
+        (e.src, e.type, e.weight)
+        for e in store.edges_to_in_scope(current_id, scope)
+        if e.type in REVERSE_TRAVERSED_EDGE_TYPES
+    ]
+    # Determinism: rank by (-edge-type-weight, -edge.weight,
+    # neighbour id). Filter already-visited and excluded ids BEFORE
+    # ranking so the top-k slice is over genuinely-novel candidates.
+    if params.exclude_ids and params.excluded_out is not None:
+        for n in neighbours:
+            if n[0] not in visited and n[0] in params.exclude_ids:
+                params.excluded_out.add(n[0])
+    candidates = [
+        n for n in neighbours
+        if n[0] not in visited and n[0] not in params.exclude_ids
+    ]
+    ordered = sorted(
+        candidates,
+        key=lambda n: (
+            -BFS_EDGE_WEIGHTS.get(n[1], 0.0),
+            -n[2],
+            n[0],
+        ),
+    )
+    # Deduplicate by neighbour id BEFORE the top-k slice, keeping
+    # the strongest edge to each. Two edges in one hop can name
+    # the same neighbour — different types between one pair are
+    # permitted by the `(src, dst, type)` PK, and since #1170 an
+    # outbound edge and a reverse-traversed inbound one can also
+    # collide. Slicing first would let the duplicate consume a
+    # slot and drop an otherwise-eligible neighbour, underfilling
+    # the hop. That is not exotic: `resolve_contradiction` writes
+    # SUPERSEDES between a pair that already carries CONTRADICTS,
+    # and those are the two highest weights in the table, so the
+    # duplicate reliably lands at the top of the ranking.
+    ranked: list[tuple[str, str, float]] = []
+    seen_this_hop: set[str] = set()
+    for cand in ordered:
+        if cand[0] in seen_this_hop:
+            continue
+        seen_this_hop.add(cand[0])
+        ranked.append(cand)
+        if len(ranked) >= params.nodes_per_hop:
+            break
+    return ranked
+
+
+def _expand_bfs_node(
+    store: MemoryStore,
+    entry: _FrontierEntry,
+    next_frontier: list[_FrontierEntry],
+    state: _BfsState,
+    params: _BfsParams,
+) -> None:
+    """Expand one frontier node into `state.expanded` and `next_frontier`."""
+    current_id, score, depth, path, trail, scope = entry
+    ranked = _collect_bfs_neighbours(
+        store, current_id, scope, state.visited, params,
+    )
+    for neighbour_id, edge_type, _edge_weight in ranked:
+        if state.nodes_used >= params.total_budget:
+            break
+        if neighbour_id in state.visited:
+            # Defence in depth. `candidates` is filtered against
+            # `visited` before ranking and `ranked` is deduped
+            # within the hop, so nothing should reach here —
+            # emitting a duplicate would return the same belief
+            # twice and charge the node budget twice.
+            continue
+        edge_w = BFS_EDGE_WEIGHTS.get(edge_type, 0.0)
+        if edge_w == 0.0:
+            # Unknown / zero-weighted edge type — skip,
+            # don't mark visited (a future hop might still
+            # reach this dst on a higher-weight path).
+            continue
+        new_score = score * edge_w
+        if new_score < params.min_path_score:
+            continue
+        # Mark visited BEFORE the materialisation guard so a
+        # missing-belief race doesn't re-queue the same id
+        # later in this same call.
+        state.visited.add(neighbour_id)
+        belief = store.get_belief_in_scope(neighbour_id, scope)
+        if belief is None:
+            # Race: belief was deleted between the edge read
+            # and get_belief. Skip; the next mutation cycle
+            # will fire the cache invalidation that re-runs
+            # this query.
+            continue
+        new_path = path + [edge_type]
+        new_trail = trail + (neighbour_id,)
+        state.expanded.append(
+            ScoredHop(
+                belief=belief,
+                score=new_score,
+                depth=depth + 1,
+                path=new_path,
+                belief_id_trail=new_trail,
+                owning_scope=scope,
+            )
+        )
+        next_frontier.append(
+            (
+                neighbour_id, new_score, depth + 1,
+                new_path, new_trail, scope,
+            )
+        )
+        state.nodes_used += 1
+
+
+def expand_bfs(  # noqa: PLR0913 -- public BFS expansion API; callers pass keyword arguments
     seeds: list[Belief],
     store: MemoryStore,
     *,
@@ -218,7 +366,6 @@ def expand_bfs(
         return []
 
     scopes_in: dict[str, str | None] = seed_scopes or {}
-    visited: set[str] = {b.id for b in seeds}
     # Frontier entries: (belief_id, path_score, depth, path_edge_types,
     # belief_id_trail, owning_scope). The trail tracks every belief id
     # the BFS has walked through to reach `belief_id`, starting from
@@ -226,130 +373,30 @@ def expand_bfs(
     # CONTRADICTS, #645 R2) reconstruct paths from this without
     # re-walking the graph. `owning_scope` is the federation scope
     # whose edges the next hop reads (None = local; #690).
-    frontier: list[
-        tuple[str, float, int, list[str], tuple[str, ...], str | None]
-    ] = [
+    frontier: list[_FrontierEntry] = [
         (b.id, 1.0, 0, [], (b.id,), scopes_in.get(b.id))
         for b in seeds
     ]
-    expanded: list[ScoredHop] = []
-    nodes_used: int = 0
+    state = _BfsState(visited={b.id for b in seeds}, expanded=[])
+    params = _BfsParams(
+        nodes_per_hop=nodes_per_hop,
+        total_budget=total_budget,
+        min_path_score=min_path_score,
+        exclude_ids=exclude_ids,
+        excluded_out=excluded_out,
+    )
 
-    while frontier and nodes_used < total_budget:
-        next_frontier: list[
-            tuple[str, float, int, list[str], tuple[str, ...], str | None]
-        ] = []
-        for current_id, score, depth, path, trail, scope in frontier:
-            if depth >= max_depth:
+    while frontier and state.nodes_used < total_budget:
+        next_frontier: list[_FrontierEntry] = []
+        for entry in frontier:
+            if entry[2] >= max_depth:
                 continue
-            if nodes_used >= total_budget:
+            if state.nodes_used >= total_budget:
                 break
-            # Neighbours reachable from `current_id`, normalised to
-            # (neighbour_id, edge_type, edge.weight). Outbound edges give
-            # their `dst`; the reverse-traversed types (#1170) are read
-            # from the inbound side and give their `src`, so a hit on a
-            # superseded belief steps forward to its replacement rather
-            # than the other way round.
-            neighbours: list[tuple[str, str, float]] = [
-                (e.dst, e.type, e.weight)
-                for e in store.edges_from_in_scope(current_id, scope)
-                if e.type not in REVERSE_TRAVERSED_EDGE_TYPES
-            ]
-            neighbours += [
-                (e.src, e.type, e.weight)
-                for e in store.edges_to_in_scope(current_id, scope)
-                if e.type in REVERSE_TRAVERSED_EDGE_TYPES
-            ]
-            # Determinism: rank by (-edge-type-weight, -edge.weight,
-            # neighbour id). Filter already-visited and excluded ids BEFORE
-            # ranking so the top-k slice is over genuinely-novel candidates.
-            if exclude_ids and excluded_out is not None:
-                for n in neighbours:
-                    if n[0] not in visited and n[0] in exclude_ids:
-                        excluded_out.add(n[0])
-            candidates = [
-                n for n in neighbours
-                if n[0] not in visited and n[0] not in exclude_ids
-            ]
-            ordered = sorted(
-                candidates,
-                key=lambda n: (
-                    -BFS_EDGE_WEIGHTS.get(n[1], 0.0),
-                    -n[2],
-                    n[0],
-                ),
-            )
-            # Deduplicate by neighbour id BEFORE the top-k slice, keeping
-            # the strongest edge to each. Two edges in one hop can name
-            # the same neighbour — different types between one pair are
-            # permitted by the `(src, dst, type)` PK, and since #1170 an
-            # outbound edge and a reverse-traversed inbound one can also
-            # collide. Slicing first would let the duplicate consume a
-            # slot and drop an otherwise-eligible neighbour, underfilling
-            # the hop. That is not exotic: `resolve_contradiction` writes
-            # SUPERSEDES between a pair that already carries CONTRADICTS,
-            # and those are the two highest weights in the table, so the
-            # duplicate reliably lands at the top of the ranking.
-            ranked: list[tuple[str, str, float]] = []
-            seen_this_hop: set[str] = set()
-            for cand in ordered:
-                if cand[0] in seen_this_hop:
-                    continue
-                seen_this_hop.add(cand[0])
-                ranked.append(cand)
-                if len(ranked) >= nodes_per_hop:
-                    break
-            for neighbour_id, edge_type, _edge_weight in ranked:
-                if nodes_used >= total_budget:
-                    break
-                if neighbour_id in visited:
-                    # Defence in depth. `candidates` is filtered against
-                    # `visited` before ranking and `ranked` is deduped
-                    # within the hop, so nothing should reach here —
-                    # emitting a duplicate would return the same belief
-                    # twice and charge the node budget twice.
-                    continue
-                edge_w = BFS_EDGE_WEIGHTS.get(edge_type, 0.0)
-                if edge_w == 0.0:
-                    # Unknown / zero-weighted edge type — skip,
-                    # don't mark visited (a future hop might still
-                    # reach this dst on a higher-weight path).
-                    continue
-                new_score = score * edge_w
-                if new_score < min_path_score:
-                    continue
-                # Mark visited BEFORE the materialisation guard so a
-                # missing-belief race doesn't re-queue the same id
-                # later in this same call.
-                visited.add(neighbour_id)
-                belief = store.get_belief_in_scope(neighbour_id, scope)
-                if belief is None:
-                    # Race: belief was deleted between the edge read
-                    # and get_belief. Skip; the next mutation cycle
-                    # will fire the cache invalidation that re-runs
-                    # this query.
-                    continue
-                new_path = path + [edge_type]
-                new_trail = trail + (neighbour_id,)
-                expanded.append(
-                    ScoredHop(
-                        belief=belief,
-                        score=new_score,
-                        depth=depth + 1,
-                        path=new_path,
-                        belief_id_trail=new_trail,
-                        owning_scope=scope,
-                    )
-                )
-                next_frontier.append(
-                    (
-                        neighbour_id, new_score, depth + 1,
-                        new_path, new_trail, scope,
-                    )
-                )
-                nodes_used += 1
+            _expand_bfs_node(store, entry, next_frontier, state, params)
         frontier = next_frontier
 
+    expanded = state.expanded
     expanded.sort(key=lambda s: (-s.score, s.belief.id))
     # Marker-edge demotion (#1207). `BFS_EDGE_WEIGHTS` pins
     # POTENTIALLY_STALE at 0.0 on the grounds that demotion happens in

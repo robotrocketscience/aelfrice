@@ -20,12 +20,16 @@ Per memo D5(C). Per memo D3, beliefs whose only log rows have
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from aelfrice.derivation import DerivationInput, derive
 from aelfrice.derivation_worker import _route_overrides_from_raw_meta
 from aelfrice.models import INGEST_SOURCE_LEGACY_UNKNOWN
 from aelfrice.store import INGEST_META_PURGED_AT, MemoryStore
+
+if TYPE_CHECKING:
+    from aelfrice.derivation import DerivationOutput
+    from aelfrice.models import Belief
 
 
 @dataclass(frozen=True)
@@ -340,6 +344,224 @@ def _logged_edge_set(blob: object) -> set[tuple[str, str, str]]:
     return out
 
 
+_META_OVERRIDE_BELIEF_TYPE = "override_belief_type"
+
+
+@dataclass
+class _ReplayAccumulator:
+    """Mutable counters and bounded drift examples for `replay_full_equality`."""
+
+    drift_examples: int
+    matched: int = 0
+    mismatched: int = 0
+    derived_orphan: int = 0
+    legacy_origin_backfill: int = 0
+    mutable_divergence: int = 0
+    mutable_field_counts: dict[str, int] = field(default_factory=dict[str, int])
+    edge_set_divergence: int = 0
+    examples_mismatched: list[dict[Any, Any]] = field(default_factory=list[dict[Any, Any]])
+    examples_derived_orphan: list[dict[Any, Any]] = field(default_factory=list[dict[Any, Any]])
+    examples_mutable: list[dict[Any, Any]] = field(default_factory=list[dict[Any, Any]])
+    examples_edge_set: list[dict[Any, Any]] = field(default_factory=list[dict[Any, Any]])
+
+
+def _build_derivation_input(row: Any, json_mod: Any) -> DerivationInput:
+    """Reconstruct a `DerivationInput` from one `ingest_log` row."""
+    raw_text = str(row["raw_text"])
+    source_kind = str(row["source_kind"])
+    source_path = row["source_path"]
+    session_id = row["session_id"]
+    ts = str(row["ts"])
+    classifier_version = row["classifier_version"]
+    rule_set_hash = row["rule_set_hash"]
+
+    # Reconstruct override_belief_type and route_overrides from
+    # raw_meta when present — mirrors
+    # derivation_worker._derivation_input_from_row so replay equality
+    # holds for #264 slice 2 host-classified rows AND for #265 PR-B
+    # LLM-routed rows. `route_overrides` are frozen at ingest time
+    # per the memo at docs/design/v2_view_flip_scanner_call_site.md;
+    # replay must re-apply them verbatim, otherwise the canonical
+    # belief (which carries the router's fields) drifts from the
+    # re-derived shell (which would carry derive()'s defaults).
+    raw_meta_blob = row["raw_meta"]
+    override_belief_type: str | None = None
+    meta_obj: object | None = None
+    if raw_meta_blob:
+        try:
+            meta_obj = json_mod.loads(raw_meta_blob)
+        except json_mod.JSONDecodeError:
+            meta_obj = None
+    meta_dict: dict[str, object] | None = None
+    if isinstance(meta_obj, dict):
+        meta_dict = cast(dict[str, object], meta_obj)
+        ov = meta_dict.get(_META_OVERRIDE_BELIEF_TYPE)
+        if isinstance(ov, str) and ov:
+            override_belief_type = ov
+    route_overrides = _route_overrides_from_raw_meta(meta_dict)
+    return DerivationInput(
+        raw_text=raw_text,
+        source_kind=source_kind,
+        source_path=source_path if source_path is not None else None,
+        # #1167: raw_meta must round-trip verbatim. `derive()` reads
+        # `raw_meta["role"]` to route source_kind=transcript user
+        # turns to the undeflated USER_SOURCE prior and
+        # ORIGIN_USER_TRANSCRIPT (derivation.py, #888/#1089).
+        # Nulling it here re-derived every user-typed belief as
+        # agent_inferred at 1/5 the alpha, so `aelf doctor --replay`
+        # reported drift on every healthy store.
+        raw_meta=meta_dict,
+        session_id=session_id if session_id is not None else None,
+        ts=ts,
+        classifier_version=classifier_version if classifier_version is not None else None,
+        rule_set_hash=rule_set_hash if rule_set_hash is not None else None,
+        override_belief_type=override_belief_type,
+        route_overrides=route_overrides,
+    )
+
+
+def _check_edge_set_divergence(
+    acc: _ReplayAccumulator,
+    canonical_id: str,
+    log_row_id: str,
+    logged_blob: object,
+    out: DerivationOutput,
+) -> None:
+    # #1354: the edge set, which unlike the mutable fields IS
+    # log-derivable, so a divergence is drift.
+    #
+    # The guard tests the raw blob for SQL NULL, not the decoded set
+    # and not truthiness. `_logged_edge_set` collapses NULL, '[]',
+    # malformed JSON and wrong-shape rows all to the empty set, so
+    # guarding on its output would silently exempt corruption as
+    # well as history. NULL means no edge-aware writer ever stamped
+    # this row (the pre-#1354 cohort, or a call site that writes the
+    # log row without run_worker); '[]' means stamped-and-empty and
+    # IS compared.
+    if logged_blob is None:
+        return
+    derived_edges = {(e.src, e.dst, e.type) for e in out.edges}
+    logged_edges = _logged_edge_set(logged_blob)
+    if logged_edges != derived_edges:
+        acc.edge_set_divergence += 1
+        if len(acc.examples_edge_set) < acc.drift_examples:
+            acc.examples_edge_set.append({
+                "belief_id": canonical_id,
+                "log_row_id": log_row_id,
+                "canonical": sorted(logged_edges),
+                "derived": sorted(derived_edges),
+            })
+
+
+def _record_mutable_divergence(
+    acc: _ReplayAccumulator,
+    canonical: Belief,
+    synthesized: Belief,
+    log_row_id: str,
+) -> None:
+    # #1167: compare the fields outside the strict contract too. Counted
+    # and exampled separately; never promoted into `has_drift`.
+    mutable_diff = _mutable_fields_diff(canonical, synthesized)
+    if not mutable_diff:
+        return
+    acc.mutable_divergence += 1
+    for name in mutable_diff:
+        acc.mutable_field_counts[name] = acc.mutable_field_counts.get(name, 0) + 1
+    if len(acc.examples_mutable) < acc.drift_examples:
+        acc.examples_mutable.append({
+            "belief_id": canonical.id,
+            "log_row_id": log_row_id,
+            "fields_diff": mutable_diff,
+        })
+
+
+def _record_shape_comparison(
+    acc: _ReplayAccumulator,
+    canonical: Belief,
+    synthesized: Belief,
+    log_row_id: str,
+    raw_text: str,
+) -> None:
+    # Origin equality: canonical origin IS NULL is treated as a match
+    # (legacy backfill cohort). In practice the DB stores 'unknown' as
+    # default, not SQL NULL, so we also treat 'unknown' as the backfill
+    # sentinel when the derived origin is more specific.
+    origin_canonical = canonical.origin or ""
+    origin_derived = synthesized.origin or ""
+    origin_null = (
+        origin_canonical in ("", "unknown")
+        and origin_derived not in ("", "unknown")
+    )
+    content_hash_match = canonical.content_hash == synthesized.content_hash
+    type_match = canonical.type == synthesized.type
+    origin_match = (origin_canonical == origin_derived) or origin_null
+
+    if content_hash_match and type_match and origin_match:
+        acc.matched += 1
+        if origin_null:
+            acc.legacy_origin_backfill += 1
+    else:
+        acc.mismatched += 1
+        if len(acc.examples_mismatched) < acc.drift_examples:
+            fields_diff: dict[str, object] = {}
+            if not content_hash_match:
+                fields_diff["content_hash"] = {
+                    "canonical": canonical.content_hash,
+                    "derived": synthesized.content_hash,
+                }
+            if not type_match:
+                fields_diff["type"] = {
+                    "canonical": canonical.type,
+                    "derived": synthesized.type,
+                }
+            if not origin_match:
+                fields_diff["origin"] = {
+                    "canonical": origin_canonical,
+                    "derived": origin_derived,
+                }
+            acc.examples_mismatched.append({
+                "belief_id": canonical.id,
+                "log_row_id": log_row_id,
+                "raw_text": raw_text[:200],
+                "fields_diff": fields_diff,
+            })
+
+
+def _process_replay_row(
+    store: MemoryStore,
+    row: Any,
+    acc: _ReplayAccumulator,
+    json_mod: Any,
+) -> None:
+    raw_text = str(row["raw_text"])
+    log_row_id = str(row["id"])
+    inp = _build_derivation_input(row, json_mod)
+    out = derive(inp)
+    if out.belief is None:
+        # persist=False skip path — informational, not a derived_orphan
+        return
+
+    synthesized = out.belief
+    # include_retired (#1210): this reconciles ingest_log against the
+    # rows that exist, and a tombstone is still a row. Under the default
+    # every retired belief would reclassify as a derived_orphan and
+    # inflate the drift counts the replay-soak gate reads.
+    canonical = store.get_belief(synthesized.id, include_retired=True)
+    if canonical is None:
+        acc.derived_orphan += 1
+        if len(acc.examples_derived_orphan) < acc.drift_examples:
+            acc.examples_derived_orphan.append({
+                "log_row_id": log_row_id,
+                "raw_text": raw_text[:200],
+                "synthesized_belief_id": synthesized.id,
+            })
+        return
+
+    _check_edge_set_divergence(acc, canonical.id, log_row_id, row["derived_edge_ids"], out)
+    _record_mutable_divergence(acc, canonical, synthesized, log_row_id)
+    _record_shape_comparison(acc, canonical, synthesized, log_row_id, raw_text)
+
+
 def replay_full_equality(
     store: MemoryStore,
     *,
@@ -418,184 +640,10 @@ def replay_full_equality(
     rows = cur.fetchall()
 
     import json as _json  # noqa: PLC0415 - keep replay's stdlib footprint local
-    _META_OVERRIDE_BELIEF_TYPE = "override_belief_type"
 
-    total_log_rows = len(rows)
-    matched = 0
-    mismatched = 0
-    derived_orphan = 0
-    legacy_origin_backfill = 0
-    mutable_divergence = 0
-    mutable_field_counts: dict[str, int] = {}
-    edge_set_divergence = 0
-
-    examples_mismatched: list[dict] = []     # type: ignore[type-arg]
-    examples_derived_orphan: list[dict] = [] # type: ignore[type-arg]
-    examples_mutable: list[dict] = []        # type: ignore[type-arg]
-    examples_edge_set: list[dict] = []       # type: ignore[type-arg]
-
+    acc = _ReplayAccumulator(drift_examples=drift_examples)
     for row in rows:
-        raw_text = str(row["raw_text"])
-        source_kind = str(row["source_kind"])
-        source_path = row["source_path"]
-        session_id = row["session_id"]
-        ts = str(row["ts"])
-        classifier_version = row["classifier_version"]
-        rule_set_hash = row["rule_set_hash"]
-        log_row_id = str(row["id"])
-
-        # Reconstruct override_belief_type and route_overrides from
-        # raw_meta when present — mirrors
-        # derivation_worker._derivation_input_from_row so replay equality
-        # holds for #264 slice 2 host-classified rows AND for #265 PR-B
-        # LLM-routed rows. `route_overrides` are frozen at ingest time
-        # per the memo at docs/design/v2_view_flip_scanner_call_site.md;
-        # replay must re-apply them verbatim, otherwise the canonical
-        # belief (which carries the router's fields) drifts from the
-        # re-derived shell (which would carry derive()'s defaults).
-        raw_meta_blob = row["raw_meta"]
-        override_belief_type: str | None = None
-        meta_obj: object | None = None
-        if raw_meta_blob:
-            try:
-                meta_obj = _json.loads(raw_meta_blob)
-            except _json.JSONDecodeError:
-                meta_obj = None
-            if isinstance(meta_obj, dict):
-                ov = meta_obj.get(_META_OVERRIDE_BELIEF_TYPE)
-                if isinstance(ov, str) and ov:
-                    override_belief_type = ov
-        meta_dict: dict[str, object] | None = (
-            meta_obj if isinstance(meta_obj, dict) else None
-        )
-        route_overrides = _route_overrides_from_raw_meta(meta_dict)
-        inp = DerivationInput(
-            raw_text=raw_text,
-            source_kind=source_kind,
-            source_path=source_path if source_path is not None else None,
-            # #1167: raw_meta must round-trip verbatim. `derive()` reads
-            # `raw_meta["role"]` to route source_kind=transcript user
-            # turns to the undeflated USER_SOURCE prior and
-            # ORIGIN_USER_TRANSCRIPT (derivation.py, #888/#1089).
-            # Nulling it here re-derived every user-typed belief as
-            # agent_inferred at 1/5 the alpha, so `aelf doctor --replay`
-            # reported drift on every healthy store.
-            raw_meta=meta_dict,
-            session_id=session_id if session_id is not None else None,
-            ts=ts,
-            classifier_version=classifier_version if classifier_version is not None else None,
-            rule_set_hash=rule_set_hash if rule_set_hash is not None else None,
-            override_belief_type=override_belief_type,
-            route_overrides=route_overrides,
-        )
-
-        out = derive(inp)
-
-        if out.belief is None:
-            # persist=False skip path — informational, not a derived_orphan
-            continue
-
-        synthesized = out.belief
-        # include_retired (#1210): this reconciles ingest_log against the
-        # rows that exist, and a tombstone is still a row. Under the default
-        # every retired belief would reclassify as a derived_orphan and
-        # inflate the drift counts the replay-soak gate reads.
-        canonical = store.get_belief(synthesized.id, include_retired=True)
-
-        if canonical is None:
-            # Belief id not in canonical store → derived_orphan
-            derived_orphan += 1
-            if len(examples_derived_orphan) < drift_examples:
-                examples_derived_orphan.append({
-                    "log_row_id": log_row_id,
-                    "raw_text": raw_text[:200],
-                    "synthesized_belief_id": synthesized.id,
-                })
-            continue
-
-        # Belief found — check shape-equality
-        # Origin equality: canonical origin IS NULL is treated as a match
-        # (legacy backfill cohort). In practice the DB stores 'unknown' as
-        # default, not SQL NULL, so we also treat 'unknown' as the backfill
-        # sentinel when the derived origin is more specific.
-        origin_canonical = canonical.origin or ""
-        origin_derived = synthesized.origin or ""
-
-        origin_null = (origin_canonical in ("", "unknown") and
-                       origin_derived not in ("", "unknown"))
-
-        content_hash_match = canonical.content_hash == synthesized.content_hash
-        type_match = canonical.type == synthesized.type
-        origin_match = (origin_canonical == origin_derived) or origin_null
-
-        # #1354: the edge set, which unlike the mutable fields IS
-        # log-derivable, so a divergence is drift.
-        #
-        # The guard tests the raw blob for SQL NULL, not the decoded set
-        # and not truthiness. `_logged_edge_set` collapses NULL, '[]',
-        # malformed JSON and wrong-shape rows all to the empty set, so
-        # guarding on its output would silently exempt corruption as
-        # well as history. NULL means no edge-aware writer ever stamped
-        # this row (the pre-#1354 cohort, or a call site that writes the
-        # log row without run_worker); '[]' means stamped-and-empty and
-        # IS compared.
-        logged_blob = row["derived_edge_ids"]
-        if logged_blob is not None:
-            derived_edges = {(e.src, e.dst, e.type) for e in out.edges}
-            logged_edges = _logged_edge_set(logged_blob)
-            if logged_edges != derived_edges:
-                edge_set_divergence += 1
-                if len(examples_edge_set) < drift_examples:
-                    examples_edge_set.append({
-                        "belief_id": canonical.id,
-                        "log_row_id": log_row_id,
-                        "canonical": sorted(logged_edges),
-                        "derived": sorted(derived_edges),
-                    })
-
-        # #1167: compare the fields outside the strict contract too. Counted
-        # and exampled separately; never promoted into `has_drift`.
-        mutable_diff = _mutable_fields_diff(canonical, synthesized)
-        if mutable_diff:
-            mutable_divergence += 1
-            for name in mutable_diff:
-                mutable_field_counts[name] = mutable_field_counts.get(name, 0) + 1
-            if len(examples_mutable) < drift_examples:
-                examples_mutable.append({
-                    "belief_id": canonical.id,
-                    "log_row_id": log_row_id,
-                    "fields_diff": mutable_diff,
-                })
-
-        if content_hash_match and type_match and origin_match:
-            matched += 1
-            if origin_null:
-                legacy_origin_backfill += 1
-        else:
-            mismatched += 1
-            if len(examples_mismatched) < drift_examples:
-                fields_diff: dict[str, object] = {}
-                if not content_hash_match:
-                    fields_diff["content_hash"] = {
-                        "canonical": canonical.content_hash,
-                        "derived": synthesized.content_hash,
-                    }
-                if not type_match:
-                    fields_diff["type"] = {
-                        "canonical": canonical.type,
-                        "derived": synthesized.type,
-                    }
-                if not origin_match:
-                    fields_diff["origin"] = {
-                        "canonical": origin_canonical,
-                        "derived": origin_derived,
-                    }
-                examples_mismatched.append({
-                    "belief_id": canonical.id,
-                    "log_row_id": log_row_id,
-                    "raw_text": raw_text[:200],
-                    "fields_diff": fields_diff,
-                })
+        _process_replay_row(store, row, acc, _json)
 
     # --- Canonical orphans -------------------------------------------------
     # A canonical belief is an orphan when every log row pointing at it is
@@ -615,23 +663,26 @@ def replay_full_equality(
 
     return FullEqualityReport(
         implemented=True,
-        total_log_rows=total_log_rows,
+        total_log_rows=len(rows),
         excluded_legacy_unknown=excluded_legacy,
         excluded_purged=excluded_purged,
-        matched=matched,
-        mismatched=mismatched,
-        derived_orphan=derived_orphan,
+        matched=acc.matched,
+        mismatched=acc.mismatched,
+        derived_orphan=acc.derived_orphan,
         canonical_orphan=canonical_orphan,
-        legacy_origin_backfill=legacy_origin_backfill,
+        legacy_origin_backfill=acc.legacy_origin_backfill,
         feedback_derived_edges=feedback_derived_edges,
-        mutable_divergence=mutable_divergence,
-        mutable_field_counts=mutable_field_counts,
-        edge_set_divergence=edge_set_divergence,
-        drift_examples={
-            "mismatched": examples_mismatched,
-            "derived_orphan": examples_derived_orphan,
-            "canonical_orphan": examples_canonical_orphan,
-            "mutable_divergence": examples_mutable,
-            "edge_set": examples_edge_set,
-        },
+        mutable_divergence=acc.mutable_divergence,
+        mutable_field_counts=acc.mutable_field_counts,
+        edge_set_divergence=acc.edge_set_divergence,
+        drift_examples=cast(
+            "dict[str, list[dict]]",  # type: ignore[type-arg]
+            {
+                "mismatched": acc.examples_mismatched,
+                "derived_orphan": acc.examples_derived_orphan,
+                "canonical_orphan": examples_canonical_orphan,
+                "mutable_divergence": acc.examples_mutable,
+                "edge_set": acc.examples_edge_set,
+            },
+        ),
     )
