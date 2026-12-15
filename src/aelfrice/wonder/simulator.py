@@ -208,7 +208,7 @@ def populate_store(
     weaker Beta(0.7, 0.7) so their differential entropy clears
     the RW seed-floor reliably.
     """
-    rng_local = random.Random(rng.random())
+    rng_local = random.Random(rng.random())  # noqa: S311 - deterministic child PRNG for synthetic priors, non-cryptographic
     for atom in corpus.atoms:
         if rng_local.random() < high_uncertainty_fraction:
             alpha, beta = 0.7, 0.7
