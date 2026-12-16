@@ -58,7 +58,7 @@ ONBOARD_NEGATED_RULE: dict[str, str] = {
 TRANSCRIPT_NEGATED_RULE: dict[str, str] = {
     "must_not": "Secrets must not be logged.",
     "fails_if": (
-        "The job fails if the cache is not warmed, so warming is required."
+        "The job fails if the cache is not warmed, so warming is mandatory."
     ),
 }
 

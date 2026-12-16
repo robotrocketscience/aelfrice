@@ -22,7 +22,6 @@ from dataclasses import dataclass
 from typing import Final
 
 from aelfrice import correction as _correction
-from aelfrice.correction import announces_correction, detect_correction
 from aelfrice.models import (
     BELIEF_CORRECTION,
     BELIEF_FACTUAL,
@@ -61,88 +60,116 @@ USER_SOURCE: Final[str] = "user"
 #
 # Not `core_gate.CLASSIFIER_VERSION` (#1638): that one versions the
 # post-ingest core-admission rubric, which never derives an ingest row.
-INGEST_CLASSIFIER_VERSION: Final[str] = "1.1.0"
+INGEST_CLASSIFIER_VERSION: Final[str] = "2.0.0"
 
-# --- Heuristic keyword sets ---------------------------------------------
+# --- Syntactic / regex rule tables (#1937, v2.0.0) ----------------------
+#
+# Refit from R5 (#1937) Variant (a) (`classify_rules_tightened`): pure
+# deterministic syntactic guards + regexes (#605 compliant, zero external
+# weight blobs). Replaces the v1.1.0 bare keyword + 2-signal correction
+# heuristic, which over-triggered `correction` / `requirement` on
+# descriptive prose containing negation or modal words.
 
-# #1159 §6: these were tested with bare substring containment, which typed
-# "See requirements.txt …", "Mustard is not a dependency." and any SQL
-# sentence mentioning a FOREIGN KEY `constraint` as BELIEF_REQUIREMENT at
-# the 94.7% prior. Two changes:
-#  - matching is a word-boundary alternation (`_REQUIREMENT_RE`), the shape
-#    `directive_detector.py` already uses. Inflections that used to ride in
-#    on the substring ("requires", "required") are now spelled out; the
-#    plural "requirements" is deliberately absent so a bare mention of the
-#    filename stem cannot type a belief on its own.
-#
-# `constraint` STAYS in this set, and that is a deliberate exclusion rather
-# than an oversight. #1368's acceptance asks for it to be dropped or
-# tightened, but the operator ruling of 2026-08-06 split this issue: the
-# word-boundary work is mechanical and ships now, while dropping a keyword
-# is a judgment call deferred behind a funded must-survive corpus, because
-# the write path is irreversible for beliefs it discards. So the FOREIGN KEY
-# sentence in that acceptance list still types as a requirement here; the
-# boundary fix narrows `constraint` to the whole word, nothing more.
-#
-# The inflection compensation has to be SYMMETRIC or the boundary fix
-# becomes a silent recall cut. Substring containment matched every plural
-# for free — `"constraint" in "constraints"` — so spelling out only the
-# `require` family and leaving the others singular costs the type on real
-# beliefs. Measured on a 44,687-belief live store: 96 beliefs typed
-# `requirement` under substring containment and stop typing under a
-# boundary regex built from the singular set. **46** of them are plurals
-# of keywords already in this set — 42 `constraints`, 4 `hard rules` —
-# and the remaining **50** are the intended false-positive removals
-# (beliefs, not occurrences: `requirements` 17, `constraint_failure` 10, `mustang` 5,
-# `belief_requirement` 3, `required_status_checks`, …). The two halves
-# partition the 96, and the 50 is the loss the shipped set below actually
-# takes: those two plurals are added for that reason, not to widen the
-# surface.
-#
-# `requirements` is deliberately still absent, and this is the one
-# judgment call in the group. The dotted-stem guard below makes it safe to
-# add (`requirements.txt` and `requirements.in` stay non-matching), so the
-# reason is not safety: the 17 live beliefs it would recover are dominated
-# by document headings rather than stated requirements, and a bare mention
-# of the filename stem should not type a belief on its own. Recorded here
-# the way the `constraint` deferral is, so an omission does not read as an
-# oversight.
-_REQUIREMENT_KEYWORDS: Final[tuple[str, ...]] = (
-    "must",
-    "require",
-    "requires",
-    "required",
-    "requirement",
-    "mandatory",
-    "hard cap",
-    "constraint",
-    "constraints",
-    "hard rule",
-    "hard rules",
+_DOC_SCHEMA_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?:^---\s*\n"
+    r"|^\|.+\|\s*\n\|[-:| ]+\|"
+    r"|type\s*[∈=:]\s*\{?\"?(?:factual|requirement|correction|preference)"
+    r"|\bbelief_(?:factual|requirement|correction|preference)\b)"
 )
-
-# Word-boundary alternation, length-descending so multi-word phrases match
-# ahead of their single-word prefixes. The trailing guard rejects a keyword
-# that is really a dotted filename stem ("requirements.txt",
-# "requirements.in", "requirement.md"): those are paths a document points
-# at, not requirements a document states.
-_REQUIREMENT_RE: Final[re.Pattern[str]] = re.compile(
-    r"\b(?:"
-    + "|".join(
-        re.escape(kw)
-        for kw in sorted(_REQUIREMENT_KEYWORDS, key=len, reverse=True)
-    )
-    + r")\b(?!\.[a-z0-9])"
+_MD_TABLE_ROW_RE: Final[re.Pattern[str]] = re.compile(r"^\|.+\|.+\|$", re.M)
+_DATED_REPORT_RE: Final[re.Pattern[str]] = re.compile(
+    r"^(?:as\s+of|measured|worked|found|hit|verified|confirmed)\s+\d{4}-\d{2}-\d{2}\b"
 )
-
-_PREFERENCE_KEYWORDS: Final[tuple[str, ...]] = (
-    "prefer",
-    "favorite",
-    "always use",
-    "never use",
-    "i like",
-    "i hate",
-    "i want",
+_CORR_LEAD_RE: Final[re.Pattern[str]] = re.compile(
+    r"^(?:no\s*[,.!;:—–-]|nope(?![\w-])|wrong\b|(?:actually|instead)\b\s*[,—–:-]"
+    r"|correction\s*[:(\[]|\[invalidated\]|\*\*correction\b)"
+)
+_CORR_STRONG_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?:"
+    r"\b(?:was|were|is|are)\s+(?:fundamentally\s+)?(?:wrong|incorrect|broken|stale|phantom|contaminated)\b"
+    r"|\b(?:invalidated|falsified|superseded\s+by|supersedes)\b"
+    r"|\binstead\s+of\b"
+    r"|\binstead,\s+not\b"
+    r"|\b(?:as\s+)?we\s+(?:agreed|decided|discussed)\b"
+    r"|\bnot\s+[^.!?\n]{1,35}\s+as\s+(?:claimed|stated|previously|expected|said)\b"
+    r"|\b(?:prior|previous|earlier)\s+[^.!?\n]{1,40}\s+(?:wrong|broken|stale|counted|claimed|asserted|missed|did\s+not)\b"
+    r"|\bpremise\s+stale\b"
+    r"|\b(?:actually|correction)\s*[:—–-]"
+    r"|\bit\s+should\s+say\b[^.!?\n]{1,50}\bnot\b"
+    r"|\bis\s+not\s+(?:a|an|the)\s+[^.!?\n]{1,30}\s*[—–-]\s*it\s+is\b"
+    r"|\b(?:is|was|are)\s+about\s+[^.!?\n]{1,40},\s*not\s+\w"
+    r"|\bis\s+\d+,\s*not\s+\d+\b"
+    r")"
+)
+_CORR_KEEP_TERMS: Final[tuple[str, ...]] = (
+    "invalidated",
+    "wrong",
+    "correction",
+    "superseded",
+    "broken",
+    "we agreed",
+    "we decided",
+    "we discussed",
+)
+_PREF_STRONG_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?:"
+    r"\b(?:i|we)(?:'d\s+like|\s+(?:would\s+like|prefer|hate|love|want\s+to))\b"
+    r"|\b(?:im|i'm|i\s+am)\s+interested\s+in\b"
+    r"|\b(?:should\s+prefer|prefer\s+\(|prefer\s+to|prefer\s+using|preferable|preferably|favorite)\b"
+    r"|^prefer(?:ence\s*:|\b)"
+    r"|\b(?:reads\s+better|better\s+for\s+a|default\s+to\s+[a-z]+ing|would\s+be\s+worth|reasonable\s+defensive)\b"
+    r")"
+)
+_PREF_PERSONAL_RE: Final[re.Pattern[str]] = re.compile(
+    r"\b(?:i'd\s+like|i\s+want|im\s+interested|prefer)\b"
+)
+_REQ_STRONG_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?:"
+    r"\b(?:must\s+not|mustn't|shall\s+not|should\s+never|should\s+always|do\s+not|don't|dont)\b"
+    r"|\b(?:mandatory|forbidden|prohibited|hard\s+cap|hard\s+rules?|never-inline|ground\s+rule)\b"
+    r"|\bnever\s+(?:use|call|run|edit|modify|commit|push|delete|touch|leave|allow|skip|bypass|expose|ignore|emit|write|read|trust|assume|poll|sleep|print|spawn|inline|exceed|build|keep|drop|merge)\b"
+    r"|\balways\s+(?:use|run|check|verify|pass|include|set|keep|read|write|return|validate|enforce|open)\b"
+    r"|\b(?:cannot|can't)\s+(?:override|extend|bypass|skip|commit|push|modify)\b"
+    r")"
+)
+_REQ_MODAL_RE: Final[re.Pattern[str]] = re.compile(
+    r"\b(?:must|shall|should|needs?\s+to|required\s+to|have\s+to)\b"
+    r"(?!\s+(?:have|be\s+because|be\s+that|be\s+the\s+case))"
+)
+# Hard obligation modals that survive speculative-float hedging ("maybe the
+# commits must be signed.") while softer "should" floats ("maybe we should
+# cache the tree.") still drop with persist=False.
+_REQ_HARD_MODAL_RE: Final[re.Pattern[str]] = re.compile(
+    r"\b(?:must|shall)\b"
+    r"(?!\s+(?:have|be\s+because|be\s+that|be\s+the\s+case))"
+)
+_IMP_VERBS: Final[str] = (
+    r"(?:use|add|remove|update|follow|convert|make|do|try|run|keep|leave|report|"
+    r"copy|stop|never|always|avoid|ensure|check|verify|prefer|pick|choose|write|"
+    r"read|pass|set|call|open|close|wait|skip|drop|enforce|require|route|give|"
+    r"ask|treat|limit|restrict|pin|put|create|build|test|push|merge|rebase|"
+    r"install|send|remember|cite|record|output|return|cap|express|question|"
+    r"email|review|pre-register)"
+)
+_REQ_IMP_LEAD_RE: Final[re.Pattern[str]] = re.compile(
+    rf"^(?:[-*]\s+|\d+\.\s+)?{_IMP_VERBS}\b"
+)
+_REQ_COLON_IMP_RE: Final[re.Pattern[str]] = re.compile(
+    rf"(?::|;)\s*{_IMP_VERBS}\b"
+)
+_DESCRIPTIVE_SUBJECT_RE: Final[re.Pattern[str]] = re.compile(
+    r"^(?:claim:|note:|summary:|pattern:|result:|status:|observed:|measured:|"
+    r"for\s+example|the\s+(?:module|parser|function|class|script|store|test|"
+    r"sim|system|article|paper|benchmark|code|doc|docs|issue|pr)\b)"
+)
+_EPISTEMIC_MUST_RE: Final[re.Pattern[str]] = re.compile(r"\b(?:must|should)\s+have\b")
+_NON_IMP_LEAD_RE: Final[re.Pattern[str]] = re.compile(
+    r"^(?:use\s+case|run\s+\d|make\s+sense|set\s+of|check\s+out|read\s+only|"
+    r"open\s+issue|test\s+(?:failed|passed|run)|build\s+(?:failed|passed)|"
+    r"review\s+(?:is|was|are|were)\b)"
+)
+_DESCRIPTIVE_REQ_RE: Final[re.Pattern[str]] = re.compile(
+    r"\b(?:is\s+required\s+for|(?:is|are)\s+required\b(?!\s+to))"
 )
 
 _QUESTION_PREFIXES: Final[tuple[str, ...]] = (
@@ -320,24 +347,118 @@ def _is_speculative_float(text_lower: str) -> bool:
     return any(phrase in s for phrase in _FLOAT_INTERNAL_HEDGES)
 
 
-def _has_any(text_lower: str, keywords: tuple[str, ...]) -> bool:
-    return any(kw in text_lower for kw in keywords)
+def _result(
+    belief_type: str,
+    source: str,
+    *,
+    persist: bool = True,
+) -> ClassificationResult:
+    """Build a ClassificationResult with source-adjusted Beta priors."""
+    alpha, beta = get_source_adjusted_prior(belief_type, source)
+    return ClassificationResult(
+        belief_type=belief_type,
+        alpha=alpha,
+        beta=beta,
+        persist=persist,
+        pending_classification=True,
+    )
+
+
+def _is_doc_schema_or_table(text_lower: str) -> bool:
+    """True when text is markdown frontmatter/table/schema documentation."""
+    return (
+        _DOC_SCHEMA_RE.search(text_lower) is not None
+        or len(_MD_TABLE_ROW_RE.findall(text_lower)) >= 2
+    )
+
+
+def _is_correction_type(text_lower: str) -> bool:
+    """True when text leads with or strongly states a correction."""
+    has_lead = _CORR_LEAD_RE.search(text_lower) is not None
+    if not has_lead and _CORR_STRONG_RE.search(text_lower) is None:
+        return False
+    return not (
+        not has_lead
+        and _REQ_STRONG_RE.search(text_lower) is not None
+        and not any(term in text_lower for term in _CORR_KEEP_TERMS)
+    )
+
+
+def _classify_preference_or_requirement(text_lower: str) -> str | None:
+    """Return preference or requirement when a preference pattern matches."""
+    if _PREF_STRONG_RE.search(text_lower) is None:
+        return None
+    if (
+        _REQ_STRONG_RE.search(text_lower) is not None
+        and _PREF_PERSONAL_RE.search(text_lower) is None
+    ):
+        return BELIEF_REQUIREMENT
+    return BELIEF_PREFERENCE
+
+
+def _is_weak_requirement(text_lower: str) -> bool:
+    """True for unguarded imperative or modal requirement phrasing."""
+    if text_lower.endswith("?") or _DESCRIPTIVE_SUBJECT_RE.match(text_lower) is not None:
+        return False
+    has_imp = (
+        _REQ_IMP_LEAD_RE.match(text_lower) is not None
+        or _REQ_COLON_IMP_RE.search(text_lower) is not None
+    )
+    if has_imp and _NON_IMP_LEAD_RE.match(text_lower) is None:
+        return True
+    return (
+        _REQ_MODAL_RE.search(text_lower) is not None
+        and _EPISTEMIC_MUST_RE.search(text_lower) is None
+        and _DESCRIPTIVE_REQ_RE.search(text_lower) is None
+    )
+
+
+def _is_hard_modal_requirement(text_lower: str) -> bool:
+    """True for hard obligation modals (`must`/`shall`) in hedged sentences."""
+    return (
+        not text_lower.endswith("?")
+        and _DESCRIPTIVE_SUBJECT_RE.match(text_lower) is None
+        and _REQ_HARD_MODAL_RE.search(text_lower) is not None
+        and _EPISTEMIC_MUST_RE.search(text_lower) is None
+        and _DESCRIPTIVE_REQ_RE.search(text_lower) is None
+    )
+
+
+def _classify_typed_non_float(text_lower: str) -> str | None:
+    """Evaluate doc-schema, correction, preference, dated-report, and strong req."""
+    if _is_doc_schema_or_table(text_lower):
+        return (
+            BELIEF_CORRECTION
+            if _CORR_LEAD_RE.search(text_lower) is not None
+            else BELIEF_FACTUAL
+        )
+    if _is_correction_type(text_lower):
+        return BELIEF_CORRECTION
+    pref_or_req = _classify_preference_or_requirement(text_lower)
+    if pref_or_req is not None:
+        return pref_or_req
+    if _DATED_REPORT_RE.match(text_lower) is not None:
+        return BELIEF_FACTUAL
+    if _REQ_STRONG_RE.search(text_lower) is not None:
+        return BELIEF_REQUIREMENT
+    return None
 
 
 # The steps of `classify_sentence`, in evaluation order. The rule-set
 # digest hashes this tuple and the pattern tables, so it changes when
 # one of them changes. It doesn't see an edit to the logic of
-# `classify_sentence` or `announces_correction`: when you reorder the
-# steps, update this tuple so that `aelf doctor` counts the rows typed
-# under the earlier order.
+# `classify_sentence`: when you reorder the steps, update this tuple so
+# that `aelf doctor` counts the rows typed under the earlier order.
 _STEP_ORDER: Final[tuple[str, ...]] = (
     "empty",
     "question",
-    "announced_correction",
-    "requirement",
+    "doc_schema_or_table",
     "correction",
     "preference",
+    "dated_report",
+    "strong_requirement",
     "speculative_float",
+    "weak_requirement",
     "factual",
 )
 
@@ -346,19 +467,25 @@ _STEP_ORDER: Final[tuple[str, ...]] = (
 
 
 def classify_sentence(text: str, source: str) -> ClassificationResult:
-    """Synchronous, deterministic classification.
+    """Synchronous, deterministic classification (v2.0.0 syntactic refit, #1937).
 
     Pipeline (in evaluation order):
     1. Empty / whitespace-only -> factual, persist=False.
     2. Question form -> factual, persist=False.
-    3. Correction-detector positive that also announces a correction
-       (`announces_correction`) -> correction, even when the sentence
-       states a rule.
-    4. Requirement keywords -> requirement.
-    5. Correction-detector positive -> correction.
-    6. Preference keywords -> preference.
-    7. Speculative float (hedged musing, #1081) -> factual, persist=False.
-    8. Default -> factual.
+    3. Doc-schema / markdown table guard -> correction if leading correction,
+       else factual.
+    4. Leading or strong correction -> correction (unless non-leading strong
+       requirement overrides without keep terms).
+    5. Explicit preference -> preference (unless non-personal strong
+       requirement overrides).
+    6. Dated report lead -> factual.
+    7. Strong requirement -> requirement.
+    8. Speculative float (#1081) -> factual, persist=False (unless hard
+       `must`/`shall` obligation modal survives hedging).
+    9. Unguarded imperative or modal requirement (excluding descriptive
+       subjects, epistemic `must/should have`, and `is/are required`) ->
+       requirement.
+    10. Default -> factual.
 
     `_STEP_ORDER` names these steps in this order for the rule-set
     digest; keep the two in step.
@@ -371,118 +498,22 @@ def classify_sentence(text: str, source: str) -> ClassificationResult:
     """
     text_lower = text.lower().strip()
 
-    # 1. Empty.
-    if not text_lower:
-        alpha, beta = get_source_adjusted_prior(BELIEF_FACTUAL, source)
-        return ClassificationResult(
-            belief_type=BELIEF_FACTUAL,
-            alpha=alpha,
-            beta=beta,
-            persist=False,
-            pending_classification=True,
-        )
+    if not text_lower or _is_question(text_lower):
+        return _result(BELIEF_FACTUAL, source, persist=False)
 
-    # 2. Questions don't persist.
-    if _is_question(text_lower):
-        alpha, beta = get_source_adjusted_prior(BELIEF_FACTUAL, source)
-        return ClassificationResult(
-            belief_type=BELIEF_FACTUAL,
-            alpha=alpha,
-            beta=beta,
-            persist=False,
-            pending_classification=True,
-        )
+    typed = _classify_typed_non_float(text_lower)
+    if typed is not None:
+        return _result(typed, source)
 
-    # 3. Announced correction. A sentence the detector flags that also
-    #    announces a correction (a correction anchor such as "instead"
-    #    or "actually", a prior-reference term, or a leading "No" or
-    #    "Nope" as `announces_correction` defines them) is typed
-    #    correction even when it states a rule (ruled 2026-11-29).
-    #    The announcement matters because "must not" alone counts as an
-    #    imperative signal and "not" as negation, so a plain negated
-    #    rule such as "The build must not fail." clears the detector's
-    #    threshold without correcting anything; it stays a requirement.
-    cresult = detect_correction(text)
-    if cresult.is_correction and announces_correction(text):
-        alpha, beta = get_source_adjusted_prior(BELIEF_CORRECTION, source)
-        return ClassificationResult(
-            belief_type=BELIEF_CORRECTION,
-            alpha=alpha,
-            beta=beta,
-            persist=True,
-            pending_classification=True,
-        )
-
-    # 4. Requirement keywords (must, mandatory, hard rule, ...)
-    #    Originally gated on `source == USER_SOURCE` to suppress
-    #    document-text false positives. Per #226: that gate caused
-    #    every onboard-extracted requirement (source = `doc:…`,
-    #    `ast:…`, `git:…`) to mis-classify, producing zero
-    #    requirement counts on the labeled corpus. The
-    #    source-prior-deflation in `get_source_adjusted_prior`
-    #    already lowers alpha for non-user sources, so the
-    #    false-positive risk is handled at the scoring layer
-    #    rather than by gating classification.
-    if _REQUIREMENT_RE.search(text_lower) is not None:
-        alpha, beta = get_source_adjusted_prior(BELIEF_REQUIREMENT, source)
-        return ClassificationResult(
-            belief_type=BELIEF_REQUIREMENT,
-            alpha=alpha,
-            beta=beta,
-            persist=True,
-            pending_classification=True,
-        )
-
-    # 5. Correction (per the no-LLM detector). Same #226 reasoning:
-    #    the user-only gate suppressed onboard-extracted corrections;
-    #    deflated alpha at non-user sources handles the false-positive
-    #    concern.
-    if cresult.is_correction:
-        alpha, beta = get_source_adjusted_prior(BELIEF_CORRECTION, source)
-        return ClassificationResult(
-            belief_type=BELIEF_CORRECTION,
-            alpha=alpha,
-            beta=beta,
-            persist=True,
-            pending_classification=True,
-        )
-
-    # 6. Preference keywords (any source).
-    if _has_any(text_lower, _PREFERENCE_KEYWORDS):
-        alpha, beta = get_source_adjusted_prior(BELIEF_PREFERENCE, source)
-        return ClassificationResult(
-            belief_type=BELIEF_PREFERENCE,
-            alpha=alpha,
-            beta=beta,
-            persist=True,
-            pending_classification=True,
-        )
-
-    # 7. Speculative float (#1081): a hedged musing that reached the
-    #    default-factual bucket (not a typed requirement/correction/
-    #    preference). Declarative in form but tentative in force — passive
-    #    capture was storing these conversational fragments as beliefs.
-    #    persist=False, like questions. Placed last so a hedged sentence
-    #    that IS a requirement/correction/preference is kept.
     if _is_speculative_float(text_lower):
-        alpha, beta = get_source_adjusted_prior(BELIEF_FACTUAL, source)
-        return ClassificationResult(
-            belief_type=BELIEF_FACTUAL,
-            alpha=alpha,
-            beta=beta,
-            persist=False,
-            pending_classification=True,
-        )
+        if _is_hard_modal_requirement(text_lower):
+            return _result(BELIEF_REQUIREMENT, source)
+        return _result(BELIEF_FACTUAL, source, persist=False)
 
-    # 8. Default: factual.
-    alpha, beta = get_source_adjusted_prior(BELIEF_FACTUAL, source)
-    return ClassificationResult(
-        belief_type=BELIEF_FACTUAL,
-        alpha=alpha,
-        beta=beta,
-        persist=True,
-        pending_classification=True,
-    )
+    if _is_weak_requirement(text_lower):
+        return _result(BELIEF_REQUIREMENT, source)
+
+    return _result(BELIEF_FACTUAL, source)
 
 
 # --- Rule-set digest (#1658) ----------------------------------------------
@@ -515,9 +546,23 @@ def _rule_set_payload() -> dict[str, object]:
             "agent_inferred_deflation": _AGENT_INFERRED_DEFLATION,
             "deflated_alpha_floor": _DEFLATED_ALPHA_FLOOR,
             "user_source": USER_SOURCE,
-            "requirement_keywords": list(_REQUIREMENT_KEYWORDS),
-            "requirement_re": _pattern_entry(_REQUIREMENT_RE),
-            "preference_keywords": list(_PREFERENCE_KEYWORDS),
+            "doc_schema_re": _pattern_entry(_DOC_SCHEMA_RE),
+            "md_table_row_re": _pattern_entry(_MD_TABLE_ROW_RE),
+            "dated_report_re": _pattern_entry(_DATED_REPORT_RE),
+            "corr_lead_re": _pattern_entry(_CORR_LEAD_RE),
+            "corr_strong_re": _pattern_entry(_CORR_STRONG_RE),
+            "corr_keep_terms": list(_CORR_KEEP_TERMS),
+            "pref_strong_re": _pattern_entry(_PREF_STRONG_RE),
+            "pref_personal_re": _pattern_entry(_PREF_PERSONAL_RE),
+            "req_strong_re": _pattern_entry(_REQ_STRONG_RE),
+            "req_modal_re": _pattern_entry(_REQ_MODAL_RE),
+            "req_hard_modal_re": _pattern_entry(_REQ_HARD_MODAL_RE),
+            "req_imp_lead_re": _pattern_entry(_REQ_IMP_LEAD_RE),
+            "req_colon_imp_re": _pattern_entry(_REQ_COLON_IMP_RE),
+            "descriptive_subject_re": _pattern_entry(_DESCRIPTIVE_SUBJECT_RE),
+            "epistemic_must_re": _pattern_entry(_EPISTEMIC_MUST_RE),
+            "non_imp_lead_re": _pattern_entry(_NON_IMP_LEAD_RE),
+            "descriptive_req_re": _pattern_entry(_DESCRIPTIVE_REQ_RE),
             "question_prefixes": list(_QUESTION_PREFIXES),
             "float_leading_hedges": list(_FLOAT_LEADING_HEDGES),
             "float_internal_hedges": list(_FLOAT_INTERNAL_HEDGES),

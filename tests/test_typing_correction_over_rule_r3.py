@@ -45,7 +45,7 @@ _TRANSCRIPT_ORIGIN = "user_transcript"
 
 # Rules that open with "No" or "Nope" but announce nothing.
 ONBOARD_UNANNOUNCED: dict[str, str] = {
-    "no_secrets": "No secrets go in logs, so redaction is required.",
+    "no_secrets": "No secrets go in logs, so redaction is mandatory.",
     "no_secrets_flagged": (
         "No secrets may be logged; redaction must not be skipped."
     ),
@@ -53,7 +53,7 @@ ONBOARD_UNANNOUNCED: dict[str, str] = {
 }
 
 TRANSCRIPT_UNANNOUNCED: dict[str, str] = {
-    "no_tokens": "No tokens go in commits, so a scan is required.",
+    "no_tokens": "No tokens go in commits, so a scan is mandatory.",
     "no_tokens_flagged": (
         "No tokens may be committed; the scan must not be skipped."
     ),

@@ -106,7 +106,7 @@ def test_a_marked_row_takes_the_agent_prior() -> None:
 @pytest.mark.parametrize(("sentence", "expected_type"), [
     ("The widget cache holds forty entries per region.", BELIEF_FACTUAL),
     ("All worker processes must emit structured audit logs.", BELIEF_REQUIREMENT),
-    ("We always use immutable snapshots for nightly exports.", BELIEF_PREFERENCE),
+    ("We prefer immutable snapshots for nightly exports.", BELIEF_PREFERENCE),
     ("Actually, the billing queue retries four times, not three.", BELIEF_CORRECTION),
 ])
 def test_pasted_marker_applies_agent_prior_scaling_across_belief_types(

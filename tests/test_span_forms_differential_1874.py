@@ -246,8 +246,8 @@ def test_every_type_verdict_equals_the_one_on_the_holed_text() -> None:
     ("sentence", "belief_type"),
     [
         ("See https://ex.invalid/required-status-checks for the widget.", "factual"),
-        ("Use `don't do that` as the widget title.", "factual"),
-        ("Set `prefer_fast` on the widget.", "factual"),
+        ("Show `don't do that` as the widget title.", "factual"),
+        ("Display `I prefer fast` on the widget.", "factual"),
     ],
 )
 def test_span_text_can_not_set_the_type(tmp_path: Path, sentence: str, belief_type: str) -> None:
@@ -341,7 +341,7 @@ def test_a_row_from_before_1874_replays_as_it_was_written() -> None:
     expected = classify_sentence(raw, USER_SOURCE)
     assert derived is not None
     assert derived.type == expected.belief_type
-    assert derived.type == "correction"
+    assert derived.type == "requirement"
 
 
 def test_the_log_row_carries_the_holed_text_only_when_it_differs(tmp_path: Path) -> None:
@@ -357,11 +357,11 @@ def test_the_log_row_carries_the_holed_text_only_when_it_differs(tmp_path: Path)
 
 
 def test_other_sources_ignore_the_holed_text() -> None:
-    text = "Use `never push to main` as the widget title."
+    text = "The title is `instead of foo` for the widget."
     derived = derive(
         DerivationInput(
             raw_text=text, source_kind=INGEST_SOURCE_TRANSCRIPT, source_path="session-end",
-            raw_meta={"role": "user", META_HOLED: "Use   as the widget title."},
+            raw_meta={"role": "user", META_HOLED: "The title is   for the widget."},
             ts="2026-11-06T00:00:00+00:00",
         )
     ).belief
@@ -449,7 +449,7 @@ def test_the_classifier_reads_other_sources_as_stored(
     ).belief
     assert derived is not None
     assert derived.type == classify_sentence(text, source_path).belief_type
-    assert derived.type == "correction"
+    assert derived.type == "requirement"
 
 
 def test_a_lock_prompt_takes_no_window_from_inside_a_span() -> None:

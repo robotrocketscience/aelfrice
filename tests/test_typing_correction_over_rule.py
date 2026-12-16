@@ -77,12 +77,12 @@ TRANSCRIPT_CORRECT_RULE: dict[str, str] = {
 
 ONBOARD_RULE_ONLY: dict[str, str] = {
     "must": "The deploy script must run from the tools directory.",
-    "requires": "Every release requires a signed tag.",
+    "mandatory": "A signed tag is mandatory for every release.",
 }
 
 TRANSCRIPT_RULE_ONLY: dict[str, str] = {
     "must": "Uploads must go to the staging bucket first.",
-    "require": "Release builds require the pinned compiler.",
+    "required_to": "Release builds are required to use the pinned compiler.",
 }
 
 ONBOARD_CORRECTION_ONLY: dict[str, str] = {

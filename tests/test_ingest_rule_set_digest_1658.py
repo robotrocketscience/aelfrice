@@ -88,12 +88,26 @@ _INPUTS: dict[str, tuple[object, str]] = {
         classification_core, "_DEFLATED_ALPHA_FLOOR",
     ),
     "classification_core.user_source": (classification_core, "USER_SOURCE"),
-    "classification_core.requirement_keywords": (
-        classification_core, "_REQUIREMENT_KEYWORDS",
+    "classification_core.doc_schema_re": (classification_core, "_DOC_SCHEMA_RE"),
+    "classification_core.md_table_row_re": (classification_core, "_MD_TABLE_ROW_RE"),
+    "classification_core.dated_report_re": (classification_core, "_DATED_REPORT_RE"),
+    "classification_core.corr_lead_re": (classification_core, "_CORR_LEAD_RE"),
+    "classification_core.corr_strong_re": (classification_core, "_CORR_STRONG_RE"),
+    "classification_core.corr_keep_terms": (classification_core, "_CORR_KEEP_TERMS"),
+    "classification_core.pref_strong_re": (classification_core, "_PREF_STRONG_RE"),
+    "classification_core.pref_personal_re": (classification_core, "_PREF_PERSONAL_RE"),
+    "classification_core.req_strong_re": (classification_core, "_REQ_STRONG_RE"),
+    "classification_core.req_modal_re": (classification_core, "_REQ_MODAL_RE"),
+    "classification_core.req_hard_modal_re": (classification_core, "_REQ_HARD_MODAL_RE"),
+    "classification_core.req_imp_lead_re": (classification_core, "_REQ_IMP_LEAD_RE"),
+    "classification_core.req_colon_imp_re": (classification_core, "_REQ_COLON_IMP_RE"),
+    "classification_core.descriptive_subject_re": (
+        classification_core, "_DESCRIPTIVE_SUBJECT_RE",
     ),
-    "classification_core.requirement_re": (classification_core, "_REQUIREMENT_RE"),
-    "classification_core.preference_keywords": (
-        classification_core, "_PREFERENCE_KEYWORDS",
+    "classification_core.epistemic_must_re": (classification_core, "_EPISTEMIC_MUST_RE"),
+    "classification_core.non_imp_lead_re": (classification_core, "_NON_IMP_LEAD_RE"),
+    "classification_core.descriptive_req_re": (
+        classification_core, "_DESCRIPTIVE_REQ_RE",
     ),
     "classification_core.question_prefixes": (
         classification_core, "_QUESTION_PREFIXES",
@@ -140,7 +154,9 @@ def _edit_pattern(value: re.Pattern[str]) -> re.Pattern[str]:
     """Return a pattern of the same length and flags with one character changed.
 
     It swaps the case of the first letter that still compiles once
-    swapped, for example `\\b` to `\\B` or `use` to `Use`.
+    swapped, for example `\\b` to `\\B` or `use` to `Use`, falling back
+    to a quantifier swap (`+` -> `*`) when a pattern has no alpha
+    characters (e.g. `_MD_TABLE_ROW_RE`).
     """
     text = value.pattern
     for i, char in enumerate(text):
@@ -151,6 +167,14 @@ def _edit_pattern(value: re.Pattern[str]) -> re.Pattern[str]:
             return re.compile(candidate, value.flags)
         except re.error:
             continue
+    for i, char in enumerate(text):
+        if char in (".", "+"):
+            alt = "x" if char == "." else "*"
+            candidate = text[:i] + alt + text[i + 1:]
+            try:
+                return re.compile(candidate, value.flags)
+            except re.error:
+                continue
     raise AssertionError(f"no same-length edit compiles for {text!r}")
 
 

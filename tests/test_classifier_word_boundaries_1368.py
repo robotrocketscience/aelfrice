@@ -61,16 +61,20 @@ MUST_SURVIVE_CORPUS: tuple[tuple[str, str], ...] = (
     # "Mustard".
     ("See requirements.txt for the pinned dependency list.", BELIEF_FACTUAL),
     ("Mustard is not a dependency.", BELIEF_FACTUAL),
-    ("Read requirement.md before filing.", BELIEF_FACTUAL),
-    # NOT here, deliberately: "The FOREIGN KEY constraint on edges cascades
-    # on delete." #1368's acceptance lists it, and it still types as a
-    # requirement — see test_bare_constraint_still_types_as_a_requirement
-    # for why that is a deferral rather than a miss.
+    ("See requirement.md before filing.", BELIEF_FACTUAL),
+    # #1937: `constraint` / `constraints` / `requires` / `is required` were
+    # dropped from the requirement pattern because R8 showed they fire
+    # predominantly on descriptive factual prose (14/22 `constraint`,
+    # 15/25 `requires`, 3/3 `is required` are factual). Meanwhile bare
+    # imperatives ("Add ...", "Stop ...") now type as BELIEF_REQUIREMENT.
+    ("The FOREIGN KEY constraint on edges cascades on delete.", BELIEF_FACTUAL),
+    ("Add a UNIQUE constraint on the id column.", BELIEF_REQUIREMENT),
     # #1159 §4 — one token satisfying two "independent" signal categories.
     # "cannot" fired `_REQUIREMENT_ANCHOR_RE` *and* negation's `"not "`;
     # "stop" fired the imperative bank, negation and emphasis at once.
     ("The store cannot be opened read-only.", BELIEF_FACTUAL),
-    ("Stop the server before running migrations.", BELIEF_FACTUAL),
+    ("Stop the server before running migrations.", BELIEF_REQUIREMENT),
+    ("The server stopped before running migrations.", BELIEF_FACTUAL),
     # Real onboarded rows named in the #1159 §4 evidence as mis-typed
     # `correction`.
     (
@@ -79,21 +83,17 @@ MUST_SURVIVE_CORPUS: tuple[tuple[str, str], ...] = (
     ),
     ("Newest ts in the canonical turns.jsonl, or None.", BELIEF_FACTUAL),
     # The other direction: genuine requirements must NOT be lost to an
-    # over-tightened keyword set.
+    # over-tightened keyword set, while descriptive `requires` /
+    # `is required` / `constraint` prose stays factual (#1937).
     ("Commits must be signed.", BELIEF_REQUIREMENT),
     ("Signed commits are mandatory.", BELIEF_REQUIREMENT),
     ("Hard rule: every PR has a test.", BELIEF_REQUIREMENT),
-    ("The gate requires two approvals.", BELIEF_REQUIREMENT),
-    ("Review is required before merge.", BELIEF_REQUIREMENT),
+    ("The gate requires two approvals.", BELIEF_FACTUAL),
+    ("Review is required before merge.", BELIEF_FACTUAL),
     ("The hard cap is 50 beliefs.", BELIEF_REQUIREMENT),
-    ("That is a hard constraint on the budget.", BELIEF_REQUIREMENT),
-    # Plurals. Substring containment matched these for free, so the
-    # boundary fix drops them unless the inflection is spelled out —
-    # 46 live beliefs lost the requirement type to exactly this before
-    # `constraints` / `hard rules` were added alongside the `require`
-    # family. Without these two rows the asymmetry is invisible.
+    ("That is a hard constraint on the budget.", BELIEF_FACTUAL),
     ("These are the hard rules for the merge train.", BELIEF_REQUIREMENT),
-    ("Additional constraints apply to the merge train.", BELIEF_REQUIREMENT),
+    ("Additional constraints apply to the merge train.", BELIEF_FACTUAL),
     # The hyphen compounds that a bare `\b` on the right newly typed as
     # `correction` at the 0.947 prior. These assert the *outcome* rather
     # than the negation signal, which is the thing that actually reaches
@@ -102,12 +102,10 @@ MUST_SURVIVE_CORPUS: tuple[tuple[str, str], ...] = (
     ("Idempotent: re-promotion is a no-op.", BELIEF_FACTUAL),
     ("The no-match path emits a sentinel string on every call.", BELIEF_FACTUAL),
     ("Running aelf setup with --no-search-tool removes it.", BELIEF_FACTUAL),
-    # Requirement still precedes preference in `classify_sentence`'s
-    # pipeline, so a sentence carrying both signals types as the former.
-    # That ordering is unchanged by #1368 (its acceptance asks for word
-    # boundaries, not a re-ordered pipeline); the row is pinned here so a
-    # later re-ordering is a deliberate, visible change.
-    ("I prefer uv, but the CI must use pip.", BELIEF_REQUIREMENT),
+    # #1937 v2.0.0: explicit personal preference precedes soft modal
+    # requirements (`must`), while non-personal strong requirements still
+    # override weak non-personal preference phrases.
+    ("I prefer uv, but the CI must use pip.", BELIEF_PREFERENCE),
     # Preference keywords with no requirement keyword are untouched.
     ("I prefer uv over pip.", BELIEF_PREFERENCE),
 )
@@ -255,44 +253,12 @@ def test_negation_fires_when_the_word_is_punctuation_adjacent(text: str) -> None
     [
         "See requirements.txt for the pinned dependency list.",
         "Mustard is not a dependency.",
-        "Read requirement.md before filing.",
+        "See requirement.md before filing.",
         "The mustache template is checked in.",
     ],
 )
 def test_requirement_keywords_do_not_substring_match(text: str) -> None:
     assert classify_sentence(text, "user").belief_type != BELIEF_REQUIREMENT
-
-
-def test_bare_constraint_still_types_as_a_requirement() -> None:
-    """Pins the ONE #1368 acceptance row this PR deliberately does not fix.
-
-    #1368 asks for `constraint` to be "dropped or tightened". It is
-    neither here. The operator ruling of 2026-08-06 split this issue:
-    word-boundary matching is mechanical and ships now, but *removing* a
-    keyword changes what the write path admits, and the write path is
-    irreversible for beliefs it discards — so keyword removals wait for a
-    funded must-survive corpus.
-
-    The boundary fix does apply to `constraint`; it just narrows it to the
-    whole word rather than deleting it. Both rows below therefore still
-    type as requirements, including the FOREIGN KEY sentence #1368's
-    acceptance names.
-
-    This test exists to fail loudly when the deferred half lands: whoever
-    drops the keyword must delete this test and move its rows into the
-    must-survive corpus above, rather than discovering the acceptance row
-    was quietly left unfixed.
-    """
-    assert (
-        classify_sentence("Add a UNIQUE constraint on the id column.", "user").belief_type
-        == BELIEF_REQUIREMENT
-    )
-    assert (
-        classify_sentence(
-            "The FOREIGN KEY constraint on edges cascades on delete.", "user"
-        ).belief_type
-        == BELIEF_REQUIREMENT
-    )
 
 
 # --- #1159 §4: signal categories are token-disjoint -------------------

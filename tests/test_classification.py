@@ -7,6 +7,7 @@ exist yet at v0.5.0; it lands in v0.6.0 with the MCP server.
 from __future__ import annotations
 
 from aelfrice.classification import (
+    INGEST_CLASSIFIER_VERSION,
     TYPE_PRIORS,
     ClassificationResult,
     classify_sentence,
@@ -378,3 +379,124 @@ def test_case_insensitive_keyword_match() -> None:
     upper = classify_sentence("COMMITS MUST BE SIGNED", "user")
     lower = classify_sentence("commits must be signed", "user")
     assert upper.belief_type == lower.belief_type
+
+
+# --- #1937 v2.0.0 syntactic refit: R8 error modes & guards ----------------
+
+
+def test_ingest_classifier_version_is_v2() -> None:
+    assert INGEST_CLASSIFIER_VERSION == "2.0.0"
+
+
+def test_descriptive_and_dated_prose_with_negations_stays_factual() -> None:
+    """R8 error mode: descriptive/dated/negated prose must not flip to
+    correction or requirement."""
+    for text in (
+        "As of 2026-08-06 all checks must have passed.",
+        "Measured 2026-07-31 on LongMemEval-S: never drops below 0.90.",
+        "Found 2026-08-06 that the gate cannot be bypassed.",
+        "Claim: the parser should not fail on empty input.",
+        "Note: never-seen tokens stay at floor.",
+        "The module must have cached the result.",
+        "The cache should have warmed by now.",
+        "An explicit ruling is required before merge.",
+        "Two approvals are required for this gate.",
+        "The build did not fail, and the flag is not set.",
+        "The parser cannot be invoked without a store.",
+        "Use case: batch ingestion.",
+        "Make sense of the diff before committing.",
+        "Read only access is enabled on the mirror.",
+        "Test failed on Linux due to timeout.",
+    ):
+        r = classify_sentence(text, "user")
+        assert r.belief_type == BELIEF_FACTUAL, (text, r)
+        assert r.persist is True
+
+
+def test_doc_schema_and_markdown_tables_stay_factual_unless_leading_correction() -> None:
+    for text in (
+        "---\nlayout: page\n---\nNever do this.",
+        "| type | weight |\n|---|---|\n| requirement | 2.5 |",
+        "type = requirement in the schema",
+        "BELIEF_REQUIREMENT is the constant name.",
+    ):
+        r = classify_sentence(text, "doc")
+        assert r.belief_type == BELIEF_FACTUAL, (text, r)
+        assert r.persist is True
+
+    corr = classify_sentence("No, `type: factual` is wrong here.", "user")
+    assert corr.belief_type == BELIEF_CORRECTION
+    assert corr.persist is True
+
+
+def test_bare_and_colon_imperatives_classify_requirement() -> None:
+    """R8 error mode: bare and colon-introduced imperatives type requirement."""
+    for text in (
+        "Pin all GitHub Actions by SHA.",
+        "Run tests before pushing.",
+        "Check status before merging.",
+        "Rule: verify outputs before reporting.",
+        "- Follow the merge-train protocol.",
+        "1. Verify every claim against files.",
+        "Never commit secrets to git.",
+        "Always run ruff before pushing.",
+        "You cannot bypass the merge gate.",
+        "Workers are required to validate inputs.",
+    ):
+        r = classify_sentence(text, "user")
+        assert r.belief_type == BELIEF_REQUIREMENT, (text, r)
+        assert r.persist is True
+
+
+def test_user_corrections_classify_correction() -> None:
+    """R8 error mode: explicit leading/strong corrections classify correction."""
+    for text in (
+        "No, use uv instead of pip.",
+        "Nope, the build target is staging.",
+        "Wrong — that table was dropped.",
+        "Actually, the budget is 2400 tokens.",
+        "Instead, route all queries through FTS5.",
+        "Correction: use SHA-pinned actions.",
+        "[invalidated] The prior threshold was stale.",
+        "The old claim was fundamentally wrong.",
+        "The previous threshold was stale.",
+        "Use uv instead of pip.",
+        "The count is 5, not 3.",
+        "That hypothesis was invalidated by the sweep.",
+    ):
+        r = classify_sentence(text, "user")
+        assert r.belief_type == BELIEF_CORRECTION, (text, r)
+        assert r.persist is True
+
+
+def test_explicit_preferences_classify_preference() -> None:
+    """R8 error mode: explicit user/style preferences classify preference."""
+    for text in (
+        "I prefer uv over pip.",
+        "We prefer ruff for linting.",
+        "Prefer small pull requests over large ones.",
+        "I'd like concise diffs.",
+        "Preference: tabs over spaces.",
+        "We would like to default to squashing commits.",
+    ):
+        r = classify_sentence(text, "user")
+        assert r.belief_type == BELIEF_PREFERENCE, (text, r)
+        assert r.persist is True
+
+
+def test_precedence_between_correction_preference_and_requirement() -> None:
+    # Non-leading correction + strong requirement without keep terms -> requirement.
+    req = classify_sentence("Use uv instead of pip; never commit lockfile edits.", "user")
+    assert req.belief_type == BELIEF_REQUIREMENT
+
+    # Keep terms or leading correction keep correction over strong requirement.
+    corr = classify_sentence("This rule is wrong: never inline user input.", "user")
+    assert corr.belief_type == BELIEF_CORRECTION
+
+    # Non-personal preference phrase + strong requirement -> requirement.
+    non_personal = classify_sentence("This reads better, and never commit secrets.", "user")
+    assert non_personal.belief_type == BELIEF_REQUIREMENT
+
+    # Personal preference overrides weak modal requirement.
+    personal = classify_sentence("I prefer uv, even though CI must support pip.", "user")
+    assert personal.belief_type == BELIEF_PREFERENCE
