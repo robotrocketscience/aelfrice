@@ -544,7 +544,7 @@ def test_user_lock_share_still_caps_lane_matched_user_locks(tmp_path: Path) -> N
     env = _env(tmp_path, "share")
     env[ENV_GATED_LOCKS] = "1"
     env["AELFRICE_USER_LOCK_SHARE"] = "0.05"
-    env["AELFRICE_RETRIEVAL_TOKEN_BUDGET"] = "2500"
+    env["AELFRICE_RETRIEVAL_TOKEN_BUDGET"] = "3200"
 
     repo = MemoryStore(env["AELFRICE_DB"])
     repo_pad = "calibration step details " * 25

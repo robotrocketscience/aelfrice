@@ -1474,6 +1474,7 @@ def _hermetic_home() -> Iterator[Path]:
         k: os.environ.get(k)
         for k in (
             "HOME", "USERPROFILE", "AELFRICE_USER_DB", "AELF_NO_SIDECAR_WARM",
+            "AELFRICE_DIRICHLET_QL",
         )
     }
     with _scratch("aelf-ceiling-home-") as home:
@@ -1488,6 +1489,9 @@ def _hermetic_home() -> Iterator[Path]:
         # beside it. No figure reads it, and each fire's folder is removed
         # when the fire returns.
         os.environ["AELF_NO_SIDECAR_WARM"] = "1"
+        # #1933: pin pre-#1933 BM25F ranking for historical #1551/#1560/#1639
+        # block-ceiling figures.
+        os.environ["AELFRICE_DIRICHLET_QL"] = "0"
         try:
             yield home
         finally:

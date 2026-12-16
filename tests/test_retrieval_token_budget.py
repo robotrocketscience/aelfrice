@@ -45,13 +45,16 @@ def _mk(
     content: str,
     lock_level: str = LOCK_NONE,
     locked_at: str | None = None,
+    *,
+    alpha: float = 1.0,
+    beta: float = 1.0,
 ) -> Belief:
     return Belief(
         id=bid,
         content=content,
         content_hash=f"h_{bid}",
-        alpha=1.0,
-        beta=1.0,
+        alpha=alpha,
+        beta=beta,
         type=BELIEF_FACTUAL,
         lock_level=lock_level,
         locked_at=locked_at,
@@ -140,7 +143,11 @@ def test_a_tighter_budget_can_return_more_results_when_prices_differ() -> None:
     """
     store = MemoryStore(":memory:")
     try:
-        dear = _mk("dear", "tomato staked " * 12 + "gardening notes season")
+        dear = _mk(
+            "dear",
+            "tomato staked " * 12 + "gardening notes season",
+            alpha=50.0,
+        )
         cheap = [
             _mk("c0", "tomato staked SFO"),
             _mk("c1", "tomato staked JFK"),

@@ -77,6 +77,12 @@ else:
     sp = _LazyModuleProxy("scipy.sparse")
 
 from aelfrice.models import Belief
+from aelfrice.scoring import (
+    DEFAULT_DIRICHLET_MU,
+    DIRICHLET_MU_FLOOR,
+    PARTIAL_BAYESIAN_BM25_FLOOR,
+    dirichlet_ql_score,
+)
 from aelfrice.sidecar_outcome import (
     SIDECAR_FRESH,
     SIDECAR_FULL_REBUILD,
@@ -296,7 +302,12 @@ _SERIALIZE_MAGIC: Final[bytes] = b"AELFBM25"
 # source text, not the tokens, so `update_from` would rebuild nothing
 # and return a hybrid index. Rejecting the blob at deserialize is what
 # closes both paths. Costs one rebuild per store, same posture as v3.
-_SERIALIZE_VERSION: Final[int] = 6
+# v7 (#1933): appends T0 Dirichlet Query-Likelihood collection and doc
+# stats (`total_tokens`, `vocab_size`, `cf`, `dl_log1p`) so warm sidecar
+# reload supplies O(1) collection frequencies and log1p-saturated doc
+# lengths without rescanning the corpus. Older v6 blobs are rejected on
+# load and cleanly rebuilt.
+_SERIALIZE_VERSION: Final[int] = 7
 
 
 def tokenize(text: str) -> list[str]:
@@ -742,6 +753,38 @@ def _compute_build_idf(
     return np.zeros(0, dtype=np.float32)
 
 
+def _compute_ql_stats(
+    tf: sp.csr_matrix,
+    n_docs: int,
+    n_terms: int,
+) -> tuple[np.ndarray, int, int, np.ndarray]:
+    """Compute collection term counts and per-doc log1p lengths from `tf`."""
+    import numpy as np  # noqa: PLC0415
+
+    if n_docs <= 0 or n_terms <= 0:
+        return (
+            np.zeros(max(n_terms, 0), dtype=np.int64),
+            0,
+            0,
+            np.zeros(max(n_docs, 0), dtype=np.float64),
+        )
+    cf = np.asarray(tf.sum(axis=0)).ravel().astype(np.int64)
+    total_tokens = int(cf.sum())
+    vocab_size = int(np.count_nonzero(cf))
+    if tf.nnz == 0:
+        dl_log1p = np.zeros(n_docs, dtype=np.float64)
+    else:
+        row_idx = np.repeat(
+            np.arange(n_docs, dtype=np.int64), np.diff(tf.indptr),
+        )
+        dl_log1p = np.bincount(
+            row_idx,
+            weights=np.log1p(tf.data.astype(np.float64, copy=False)),
+            minlength=n_docs,
+        ).astype(np.float64, copy=False)
+    return cf, total_tokens, vocab_size, dl_log1p
+
+
 @dataclass(frozen=True)
 class _UpdatedStreamContext:
     reuse_new_arr: np.ndarray
@@ -990,6 +1033,13 @@ class BM25Index:
     b_anchor: float = DEFAULT_B_ANCHOR
     content_fp: np.ndarray | None = None
     anchor_fp: np.ndarray | None = None
+    cf: np.ndarray | None = None
+    total_tokens: int = 0
+    vocab_size: int = 0
+    dl_log1p: np.ndarray | None = None
+    _row_of_id_cache: dict[str, int] | None = field(
+        default=None, init=False, repr=False, compare=False,
+    )
 
     # --- Construction -----------------------------------------------------
 
@@ -1082,6 +1132,9 @@ class BM25Index:
         # Robertson 2004 smoothed idf. Always non-negative on
         # df <= n_docs, so no clamping needed.
         idf = _compute_build_idf(content_terms, anchor_terms, n_docs, n_terms)
+        cf, total_tokens, vocab_size, dl_log1p = _compute_ql_stats(
+            tf, n_docs, n_terms,
+        )
 
         return cls(
             belief_ids=belief_ids,
@@ -1101,6 +1154,10 @@ class BM25Index:
             b_anchor=b_anchor,
             content_fp=np.asarray(content_fp_list, dtype=np.uint64),
             anchor_fp=np.asarray(anchor_fp_list, dtype=np.uint64),
+            cf=cf,
+            total_tokens=total_tokens,
+            vocab_size=vocab_size,
+            dl_log1p=dl_log1p,
         )
 
     @classmethod
@@ -1244,6 +1301,9 @@ class BM25Index:
         idf = np.log(
             1.0 + (n_docs - df_counts + 0.5) / (df_counts + 0.5)
         ).astype(np.float32)
+        cf, total_tokens, vocab_size, dl_log1p = _compute_ql_stats(
+            tf, n_docs, n_terms,
+        )
 
         return cls(
             belief_ids=belief_ids,
@@ -1263,6 +1323,10 @@ class BM25Index:
             b_anchor=b_anchor,
             content_fp=new_content_fp,
             anchor_fp=new_anchor_fp,
+            cf=cf,
+            total_tokens=total_tokens,
+            vocab_size=vocab_size,
+            dl_log1p=dl_log1p,
         )
 
     # --- Scoring ----------------------------------------------------------
@@ -1457,6 +1521,182 @@ class BM25Index:
             for i in picked
         ]
 
+    def _ensure_ql_stats(self) -> tuple[np.ndarray, int, int, np.ndarray]:
+        """Return ``(cf, total_tokens, vocab_size, dl_log1p)``, computing lazily."""
+        if self.cf is None or self.dl_log1p is None:
+            cf, total_tokens, vocab_size, dl_log1p = _compute_ql_stats(
+                self.tf, len(self.belief_ids), len(self.vocabulary),
+            )
+            self.cf = cf
+            self.total_tokens = total_tokens
+            self.vocab_size = vocab_size
+            self.dl_log1p = dl_log1p
+        return self.cf, self.total_tokens, self.vocab_size, self.dl_log1p
+
+    def _row_of_id(self) -> dict[str, int]:
+        """Cached mapping from belief_id to CSR row index."""
+        if self._row_of_id_cache is None:
+            self._row_of_id_cache = {
+                bid: i for i, bid in enumerate(self.belief_ids)
+            }
+        return self._row_of_id_cache
+
+    def score_dirichlet_ql(
+        self,
+        query: str,
+        candidate_ids: Sequence[str],
+        *,
+        mu: float = DEFAULT_DIRICHLET_MU,
+        saturate_log1p: bool = True,
+    ) -> dict[str, float]:
+        """Score `candidate_ids` using Dirichlet-smoothed query likelihood (#1933).
+
+        Returns a dict mapping each known candidate `belief_id` to its
+        Dirichlet query log-likelihood ``sum_{t in Q} log P(t | theta_d)``
+        using ``log1p``-saturated TF (when `saturate_log1p` is True) and
+        stored collection counts ``(cf, total_tokens, vocab_size)``.
+        """
+        if not query or not query.strip() or not candidate_ids:
+            return {}
+        q_tokens = tokenize_stemmed(query)
+        if not q_tokens:
+            return {}
+
+        import numpy as np  # noqa: PLC0415
+
+        cf, total_tokens, vocab_size, dl_log1p = self._ensure_ql_stats()
+        row_of_id = self._row_of_id()
+
+        rows: list[int] = []
+        matched_ids: list[str] = []
+        for bid in candidate_ids:
+            r = row_of_id.get(bid)
+            if r is not None:
+                rows.append(r)
+                matched_ids.append(bid)
+        if not rows:
+            return {}
+
+        stopword_stems = _high_df_stopword_stems()
+        q_counts: dict[str, int] = {}
+        non_stop_counts: dict[str, int] = {}
+        for t in q_tokens:
+            q_counts[t] = q_counts.get(t, 0) + 1
+            col = self.vocabulary.get(t)
+            if not (
+                col is not None
+                and t in stopword_stems
+                and float(self.idf[col]) <= _HALF_CORPUS_IDF
+            ):
+                non_stop_counts[t] = non_stop_counts.get(t, 0) + 1
+        if non_stop_counts:
+            q_counts = non_stop_counts
+
+        mu_safe = float(mu) if mu > DIRICHLET_MU_FLOOR else DIRICHLET_MU_FLOOR
+        denom_c = float(total_tokens + vocab_size)
+        if denom_c <= 0.0:
+            denom_c = 1.0
+
+        in_cols: list[int] = []
+        in_qfs: list[float] = []
+        in_mu_p: list[float] = []
+        oov_qf_total = 0.0
+        oov_mu_p = mu_safe * (1.0 / denom_c)
+
+        for term, qf_count in q_counts.items():
+            # Apply Robertson-Walker query-term saturation so k3=0 weights each
+            # unique query term once (preventing repeated prompt wrappers from
+            # drowning out recent-turn domain terms).
+            q_weight = (self.k3 + 1.0) * qf_count / (self.k3 + qf_count)
+            col = self.vocabulary.get(term)
+            if col is None:
+                oov_qf_total += q_weight
+            else:
+                in_cols.append(col)
+                in_qfs.append(q_weight)
+                in_mu_p.append(mu_safe * ((float(cf[col]) + 1.0) / denom_c))
+
+        row_arr = np.asarray(rows, dtype=np.int64)
+        len_arr = dl_log1p[row_arr] if saturate_log1p else self.dl[row_arr].astype(np.float64)
+        denom_d = len_arr + mu_safe
+
+        scores_arr = np.zeros(len(rows), dtype=np.float64)
+        if in_cols:
+            col_arr = np.asarray(in_cols, dtype=np.int64)
+            tf_sub = self.tf[row_arr][:, col_arr].toarray().astype(np.float64)
+            tf_eff = np.log1p(tf_sub) if saturate_log1p else tf_sub
+            mu_p_arr = np.asarray(in_mu_p, dtype=np.float64)
+            qf_arr = np.asarray(in_qfs, dtype=np.float64)
+            probs = (tf_eff + mu_p_arr[None, :]) / denom_d[:, None]
+            np.maximum(probs, PARTIAL_BAYESIAN_BM25_FLOOR, out=probs)
+            scores_arr += np.log(probs) @ qf_arr
+
+        if oov_qf_total > 0.0:
+            # Clamp per-doc ratio safely against floor as well.
+            oov_probs = np.maximum(oov_mu_p / denom_d, PARTIAL_BAYESIAN_BM25_FLOOR)
+            scores_arr += oov_qf_total * np.log(oov_probs)
+
+        return {
+            bid: float(scores_arr[i])
+            for i, bid in enumerate(matched_ids)
+        }
+
+    def score_dirichlet_ql_text(
+        self,
+        query: str,
+        text: str,
+        *,
+        mu: float = DEFAULT_DIRICHLET_MU,
+        saturate_log1p: bool = True,
+    ) -> float:
+        """Score raw `text` (e.g. an external user lock) against index stats."""
+        if not query or not query.strip():
+            return 0.0
+        q_tokens = tokenize_stemmed(query)
+        if not q_tokens:
+            return 0.0
+        from aelfrice.scoring import dirichlet_ql_term_score  # noqa: PLC0415
+
+        cf, total_tokens, vocab_size, _ = self._ensure_ql_stats()
+        doc_tokens = tokenize_stemmed(text)
+        doc_tfs: dict[str, int] = {}
+        for t in doc_tokens:
+            doc_tfs[t] = doc_tfs.get(t, 0) + 1
+        doc_eff_len = (
+            sum(math.log1p(c) for c in doc_tfs.values())
+            if saturate_log1p
+            else float(len(doc_tokens))
+        )
+        stopword_stems = _high_df_stopword_stems()
+        q_counts: dict[str, int] = {}
+        non_stop_counts: dict[str, int] = {}
+        for t in q_tokens:
+            q_counts[t] = q_counts.get(t, 0) + 1
+            col = self.vocabulary.get(t)
+            if not (
+                col is not None
+                and t in stopword_stems
+                and float(self.idf[col]) <= _HALF_CORPUS_IDF
+            ):
+                non_stop_counts[t] = non_stop_counts.get(t, 0) + 1
+        if non_stop_counts:
+            q_counts = non_stop_counts
+        total = 0.0
+        for term, qf_count in q_counts.items():
+            q_weight = (self.k3 + 1.0) * qf_count / (self.k3 + qf_count)
+            col = self.vocabulary.get(term)
+            cf_term = int(cf[col]) if col is not None else 0
+            total += q_weight * dirichlet_ql_term_score(
+                float(doc_tfs.get(term, 0)),
+                doc_eff_len,
+                cf_term,
+                total_tokens,
+                vocab_size,
+                mu=mu,
+                saturate_log1p=saturate_log1p,
+            )
+        return total
+
     def score_beliefs(
         self,
         store: MemoryStore,
@@ -1618,6 +1858,13 @@ class BM25Index:
             buf.write(np.asarray(self.content_fp, dtype=np.uint64).tobytes())
             buf.write(np.asarray(self.anchor_fp, dtype=np.uint64).tobytes())
 
+        # v7 (#1933): T0 Dirichlet QL collection counts and doc log1p lengths.
+        cf, total_tokens, vocab_size, dl_log1p = self._ensure_ql_stats()
+        buf.write(np.uint64(total_tokens).tobytes())
+        buf.write(np.uint64(vocab_size).tobytes())
+        buf.write(np.asarray(cf, dtype=np.int64).tobytes())
+        buf.write(np.asarray(dl_log1p, dtype=np.float64).tobytes())
+
         return buf.getvalue()
 
     @classmethod
@@ -1722,6 +1969,12 @@ class BM25Index:
                 _read(np.dtype(np.uint64), n_docs), copy=True,
             )
 
+        # v7 (#1933): T0 Dirichlet QL collection & doc log1p stats.
+        total_tokens = int(_read(np.dtype(np.uint64), 1)[0])
+        vocab_size = int(_read(np.dtype(np.uint64), 1)[0])
+        cf = np.array(_read(np.dtype(np.int64), n_terms), copy=True)
+        dl_log1p = np.array(_read(np.dtype(np.float64), n_docs), copy=True)
+
         return cls(
             belief_ids=belief_ids,
             vocabulary=vocab,
@@ -1740,6 +1993,10 @@ class BM25Index:
             b_anchor=b_anchor,
             content_fp=content_fp,
             anchor_fp=anchor_fp,
+            cf=cf,
+            total_tokens=total_tokens,
+            vocab_size=vocab_size,
+            dl_log1p=dl_log1p,
         )
 
 
@@ -2069,6 +2326,130 @@ class BM25IndexCache:
             )
 
 
+@dataclass
+class CollectionTermStats:
+    """Incremental collection & per-doc stemmed TF index for T0 QL (#1933).
+
+    Maintains ``cf``, ``total_tokens``, ``vocab_size``, ``doc_tfs``, and
+    ``doc_log1p_len`` with O(|doc|) insert, retire, and update operations
+    whose state matches a full store rebuild exactly.
+    """
+
+    cf: dict[str, int] = field(default_factory=dict)
+    total_tokens: int = 0
+    vocab_size: int = 0
+    doc_tfs: dict[str, dict[str, int]] = field(default_factory=dict)
+    doc_log1p_len: dict[str, float] = field(default_factory=dict)
+    doc_raw_len: dict[str, int] = field(default_factory=dict)
+
+    def add_doc_tokens(self, belief_id: str, stemmed_tokens: Sequence[str]) -> None:
+        """Insert or replace `belief_id` using pre-stemmed tokens."""
+        if belief_id in self.doc_tfs:
+            self.retire_doc(belief_id)
+        tf_map: dict[str, int] = {}
+        for tok in stemmed_tokens:
+            tf_map[tok] = tf_map.get(tok, 0) + 1
+        log1p_len = 0.0
+        for tok, count in tf_map.items():
+            prev = self.cf.get(tok, 0)
+            if prev == 0:
+                self.vocab_size += 1
+            self.cf[tok] = prev + count
+            log1p_len += math.log1p(count)
+        raw_len = len(stemmed_tokens)
+        self.total_tokens += raw_len
+        self.doc_tfs[belief_id] = tf_map
+        self.doc_log1p_len[belief_id] = log1p_len
+        self.doc_raw_len[belief_id] = raw_len
+
+    def add_doc(self, belief_id: str, content: str) -> None:
+        """Insert or replace `belief_id` from raw belief `content`."""
+        self.add_doc_tokens(belief_id, tokenize_stemmed(content))
+
+    def retire_doc(self, belief_id: str) -> bool:
+        """Remove `belief_id` from collection counts in O(|unique doc terms|)."""
+        tf_map = self.doc_tfs.pop(belief_id, None)
+        if tf_map is None:
+            return False
+        self.doc_log1p_len.pop(belief_id, None)
+        raw_len = self.doc_raw_len.pop(belief_id, 0)
+        self.total_tokens -= raw_len
+        for tok, count in tf_map.items():
+            rem = self.cf.get(tok, 0) - count
+            if rem <= 0:
+                self.cf.pop(tok, None)
+                self.vocab_size = max(0, self.vocab_size - 1)
+            else:
+                self.cf[tok] = rem
+        return True
+
+    def update_doc(self, belief_id: str, content: str) -> None:
+        """Update `belief_id` content incrementally."""
+        self.retire_doc(belief_id)
+        self.add_doc(belief_id, content)
+
+    @classmethod
+    def build(
+        cls,
+        store: MemoryStore,
+        *,
+        anchor_weight: int = 0,
+    ) -> CollectionTermStats:
+        """Build fresh stats from all active beliefs in `store`."""
+        stats = cls()
+        belief_ids, contents, incoming = _collect_store_corpus(
+            store, anchor_weight,
+        )
+        for bid in belief_ids:
+            tokens = tokenize_stemmed(contents.get(bid, ""))
+            if anchor_weight > 0:
+                for anchor in incoming.get(bid, ()):
+                    a_tokens = tokenize_stemmed(anchor)
+                    for _ in range(anchor_weight):
+                        tokens.extend(a_tokens)
+            stats.add_doc_tokens(bid, tokens)
+        return stats
+
+    def score_candidates(
+        self,
+        query: str,
+        candidate_ids: Sequence[str],
+        *,
+        mu: float = DEFAULT_DIRICHLET_MU,
+        saturate_log1p: bool = True,
+    ) -> dict[str, float]:
+        """Score `candidate_ids` using Dirichlet-smoothed query likelihood."""
+        if not query or not query.strip() or not candidate_ids:
+            return {}
+        q_tokens = tokenize_stemmed(query)
+        if not q_tokens:
+            return {}
+        q_counts: dict[str, int] = {}
+        for t in q_tokens:
+            q_counts[t] = q_counts.get(t, 0) + 1
+        out: dict[str, float] = {}
+        for bid in candidate_ids:
+            tf_map = self.doc_tfs.get(bid)
+            if tf_map is None:
+                continue
+            eff_len = (
+                self.doc_log1p_len[bid]
+                if saturate_log1p
+                else float(self.doc_raw_len[bid])
+            )
+            out[bid] = dirichlet_ql_score(
+                q_counts,
+                tf_map,
+                eff_len,
+                self.cf,
+                self.total_tokens,
+                self.vocab_size,
+                mu=mu,
+                saturate_log1p=saturate_log1p,
+            )
+        return out
+
+
 __all__ = [
     "DEFAULT_ANCHOR_WEIGHT",
     "DEFAULT_K1",
@@ -2078,6 +2459,7 @@ __all__ = [
     "DEFAULT_TOP_K",
     "BM25Index",
     "BM25IndexCache",
+    "CollectionTermStats",
     "tokenize",
     # #1407 re-exports from `aelfrice.sidecar_outcome`. Listed so the
     # import above reads as a deliberate re-export rather than dead weight:

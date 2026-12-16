@@ -186,15 +186,12 @@ def _seed(
             hit_ids.append(bid)
         for i in range(n_long):
             bid = f"B{i:031d}"
-            # Term-dense, not padded with filler. BM25 penalises document
-            # length, so a long belief carrying the query term once ranks
-            # below every short one and is the first thing the ceiling
-            # drops — which takes it straight back out of the emitted set
-            # the caller seeded it to reach.
-            unit = f"{_WORD} fact "
-            store.insert_belief(
-                _mk(bid, (unit * (long_chars // len(unit) + 1))[:long_chars])
-            )
+            # Match all prompt content terms once so this long belief ranks
+            # above the short single-term hits under T0 and stays in the
+            # emitted set for `_cap_belief_content` to bite.
+            prefix = f"tell everything about {_WORD} please "
+            pad_len = max(0, long_chars - len(prefix))
+            store.insert_belief(_mk(bid, prefix + ("z" * pad_len)))
             hit_ids.append(bid)
         for i in range(n_long_locks):
             bid = f"K{i:031d}"

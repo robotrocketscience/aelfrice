@@ -859,6 +859,10 @@ The literal `False` costs the **kwarg** tier. `retrieve()` exposes no `use_origi
 
 BM25F-only L1 shipped default-on at v1.7.0 (see `use_bm25f_anchors`). The heat-kernel lane and the HRR-structural lane shipped default-on at v2.1.0, after the #154 composition-tracker bench gate cleared 11/11 against the #437 reproducibility-harness corpus (see `use_heat_kernel` and `use_hrr_structural` below). #1162 returned `use_heat_kernel` to default-off, and left the HRR-structural lane alone. For the v1.3 contract and the analysis of the rejected alternatives, see [`docs/design/bayesian_ranking.md`](../design/bayesian_ranking.md).
 
+### `use_dirichlet_ql_rerank`
+
+Boolean, default `true` ([#1933](https://github.com/robotrocketscience/aelfrice/issues/1933)). Reranks the BM25F top-200 L1 candidates by Dirichlet-smoothed query likelihood (`mu = 25.0`, `log1p`-saturated term frequencies) using stored collection term counts (`cf`, `total_tokens`, `vocab_size`) and per-document `log1p` lengths persisted in the `.bm25f` sidecar. Precedence: `AELFRICE_DIRICHLET_QL` env var > explicit `use_dirichlet_ql_rerank` kwarg > `[retrieval] use_dirichlet_ql_rerank` in `.aelfrice.toml` > `true`.
+
 ### `use_fan_effect`
 
 Boolean, default `false` (v4.x+, [#1176](https://github.com/robotrocketscience/aelfrice/issues/1176)). This key ranks the **L2.5 entity tier** by the fan-weighted activation of Adaptive Control of Thought—Rational (ACT-R). Without the key, that tier ranks by a raw count of entity overlaps.
@@ -2036,6 +2040,7 @@ Every `AELFRICE_*`, `AELF_*`, and related environment variable read by `src/aelf
 | `AELFRICE_L1_LIMIT` | `50` | Overrides `[retrieval] l1_limit`. |
 | `AELFRICE_RETRIEVAL_TOKEN_BUDGET` | `2400` (also `2400` in UPS hook) | Overrides `[retrieval] token_budget` and explicit caller budgets. |
 | `AELFRICE_BM25F` | `true` | Overrides `[retrieval] use_bm25f_anchors`. |
+| `AELFRICE_DIRICHLET_QL` | `true` | Overrides `[retrieval] use_dirichlet_ql_rerank` (T0 `mu=25.0`, `log1p` QL rerank over BM25 top-200). |
 | `AELFRICE_BM25_K3` | `0.0` | Overrides `[retrieval] bm25_k3`. |
 | `AELFRICE_BM25F_PER_FIELD` | `false` | Overrides `[retrieval] bm25f_per_field`. |
 | `AELFRICE_BM25_B_ANCHOR` | `0.75` | Overrides `[retrieval] bm25_b_anchor`. |

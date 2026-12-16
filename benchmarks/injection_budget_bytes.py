@@ -1943,8 +1943,12 @@ def _hermetic_environment(tmp: Path) -> Iterator[None]:
         # #2038: these #1526/#1547/#1552 derived figures measure the pre-#2038
         # verbatim hook renderer while `use_type_aware_compression` stays on.
         os.environ["AELFRICE_HOOK_KIND_COMPRESSION"] = "0"
+        # #1933: pin pre-#1933 BM25F ranking for the historical #1526/#1547/#1552
+        # render-cost measurements.
+        os.environ["AELFRICE_DIRICHLET_QL"] = "0"
         yield
     finally:
+        os.environ.pop("AELFRICE_DIRICHLET_QL", None)
         os.environ.pop("AELFRICE_HOOK_KIND_COMPRESSION", None)
         for name in _GIT_LOCATION_VARS:
             os.environ.pop(name, None)

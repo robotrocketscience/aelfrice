@@ -67,13 +67,15 @@ def census() -> Any:
     return _load_census()
 
 
-def _belief(bid: str, content: str) -> Belief:
+def _belief(
+    bid: str, content: str, *, alpha: float = 1.0, beta: float = 1.0,
+) -> Belief:
     return Belief(
         id=bid,
         content=content,
         content_hash=f"t_{bid}",
-        alpha=1.0,
-        beta=1.0,
+        alpha=alpha,
+        beta=beta,
         type=BELIEF_FACTUAL,
         lock_level=LOCK_NONE,
         locked_at=None,
@@ -206,7 +208,9 @@ def test_raising_a_budget_can_evict_a_belief_a_lower_budget_admitted() -> None:
     store = MemoryStore(":memory:")
     try:
         dear = _belief(
-            "dear", "tomato staked " * 12 + "gardening notes for the season"
+            "dear",
+            "tomato staked " * 12 + "gardening notes for the season",
+            alpha=50.0,
         )
         lean = _belief("lean", "tomato staked lightly")
         for b in (dear, lean):

@@ -126,10 +126,13 @@ from aelfrice.render_cost import (
     chars_to_tokens,
 )
 from aelfrice.scoring import (
+    DEFAULT_DIRICHLET_MU,
+    DEFAULT_DIRICHLET_QL_CANDIDATES,
     DEFAULT_POSTERIOR_WEIGHT,
     ZETA_ALPHA_DEFAULT,
     ZETA_BETA_DEFAULT,
     ZETA_SCALE_DEFAULT,
+    dirichlet_ql_bayesian_score,
     gamma_posterior_score,
     partial_bayesian_score,
     posterior_mean,
@@ -458,6 +461,9 @@ ENV_USE_GAMMA_POSTERIOR_TEMPERATURE: Final[str] = (
 ENV_USE_ZETA_POSTERIOR_RERANK: Final[str] = (
     "AELFRICE_USE_ZETA_POSTERIOR_RERANK"
 )
+# #1933 T0 Dirichlet-smoothed Query-Likelihood rerank over BM25 top-200.
+DIRICHLET_QL_RERANK_FLAG: Final[str] = "use_dirichlet_ql_rerank"
+ENV_DIRICHLET_QL_RERANK: Final[str] = "AELFRICE_DIRICHLET_QL"
 # v1.3.0 posterior-weight env override. Float-typed; "0.0" is the
 # only value that fully disables (collapsing to BM25-only ordering).
 # Empty / non-numeric values fall through to the next precedence
@@ -900,6 +906,21 @@ def _env_bm25f_override() -> bool | None:
     truthy/falsy value, else None. Symmetric to `_env_bfs_override`.
     """
     raw = os.environ.get(ENV_BM25F)
+    if raw is None:
+        return None
+    norm = raw.strip().lower()
+    if norm in _ENV_FALSY:
+        return False
+    if norm in _ENV_TRUTHY:
+        return True
+    return None
+
+
+def _env_dirichlet_ql_rerank_override() -> bool | None:
+    """Return True/False if AELFRICE_DIRICHLET_QL is set to a recognised
+    truthy/falsy value, else None (#1933).
+    """
+    raw = os.environ.get(ENV_DIRICHLET_QL_RERANK)
     if raw is None:
         return None
     norm = raw.strip().lower()
@@ -2553,6 +2574,30 @@ def resolve_use_bm25f_anchors(
     return True
 
 
+def resolve_use_dirichlet_ql_rerank(
+    explicit: bool | None = None,
+    *,
+    start: Path | None = None,
+) -> bool:
+    """Resolve the #1933 T0 Dirichlet QL rerank flag.
+
+    Precedence:
+      1. ``AELFRICE_DIRICHLET_QL`` env var.
+      2. Explicit ``explicit`` kwarg.
+      3. ``[retrieval] use_dirichlet_ql_rerank`` in ``.aelfrice.toml``.
+      4. Default: ``True`` (#1933 adoption verdict).
+    """
+    env = _env_dirichlet_ql_rerank_override()
+    if env is not None:
+        return env
+    if explicit is not None:
+        return explicit
+    toml_value = _read_toml_flag_for(DIRICHLET_QL_RERANK_FLAG, start)
+    if toml_value is not None:
+        return toml_value
+    return True
+
+
 def is_hrr_structural_enabled(
     explicit: bool | None = None,
     *,
@@ -3974,6 +4019,7 @@ class _L1RerankConfig:
     utterance_prior_weight: float
     up_penalty_fn: Callable[[Any, str, float], float] | None
     hash_n_literals: frozenset[str]
+    use_dirichlet_ql: bool = False
 
 
 @dataclass(frozen=True)
@@ -4051,6 +4097,67 @@ def _should_short_circuit_l1(
         and not cfg.use_supersession_demote
         and cfg.utterance_prior_weight == 0.0
         and not user_lock_candidates
+        and not cfg.use_dirichlet_ql
+    )
+
+
+def _base_l1_rerank_score(
+    b: Belief,
+    raw: float,
+    cfg: _L1RerankConfig,
+    *,
+    bm25_is_positive: bool,
+    heat_map: dict[str, float] | None,
+    ql_scores: dict[str, float] | None,
+) -> float:
+    """Compute the base log-space relevance + posterior score for one candidate."""
+    pos_bm25 = max(float(raw), 1e-9) if bm25_is_positive else max(-raw, 1e-9)
+    neg_bm25 = -raw if bm25_is_positive else raw
+    if heat_map is not None:
+        from aelfrice import graph_spectral as _gs  # noqa: PLC0415
+
+        return _gs.combine_log_scores(
+            bm25f=pos_bm25,
+            heat=heat_map.get(b.id, _gs.HEAT_SCORE_FLOOR),
+            posterior=posterior_mean(b.alpha, b.beta),
+            heat_weight=_gs.DEFAULT_HEAT_KERNEL_WEIGHT,
+            posterior_weight=(
+                cfg.posterior_weight if cfg.posterior_weight > 0.0
+                else _gs.DEFAULT_POSTERIOR_LOG_WEIGHT
+            ),
+        )
+    ql_log = ql_scores.get(b.id) if ql_scores is not None else None
+    if cfg.gamma_temperature is not None:
+        _record_lane_fired("gamma_rerank_scored")
+        _fsites.tag_ids("P07", (b.id,))
+        if ql_log is not None:
+            # bm25_raw=-1.0 gives log(1.0)=0.0 so gamma_posterior_score
+            # returns the exact posterior temperature term.
+            return ql_log + gamma_posterior_score(
+                -1.0, b.alpha, b.beta, cfg.gamma_temperature,
+            )
+        return gamma_posterior_score(
+            neg_bm25, b.alpha, b.beta, cfg.gamma_temperature,
+        )
+    if cfg.zeta_params is not None:
+        _record_lane_fired("zeta_rerank_scored")
+        _fsites.tag_ids("P08", (b.id,))
+        ζα, ζβ, ζscale = cfg.zeta_params
+        if ql_log is not None:
+            return ql_log + zeta_posterior_score(
+                -1.0, ζα, ζβ, ζscale,
+                posterior_mean(b.alpha, b.beta),
+            )
+        return zeta_posterior_score(
+            neg_bm25, ζα, ζβ, ζscale,
+            posterior_mean(b.alpha, b.beta),
+        )
+    if ql_log is not None:
+        return dirichlet_ql_bayesian_score(
+            ql_log, b.alpha, b.beta, cfg.posterior_weight,
+        )
+    return partial_bayesian_score(
+        neg_bm25, b.alpha, b.beta, cfg.posterior_weight,
     )
 
 
@@ -4062,13 +4169,18 @@ def _rerank_l1_candidates(
     cfg: _L1RerankConfig,
     *,
     bm25_is_positive: bool,
+    candidate_limit: int | None = None,
+    ql_scorer: Callable[[list[Belief]], dict[str, float]] | None = None,
 ) -> list[Belief]:
     """Resolve supersession, apply posterior/heat/demotion scoring, and sort."""
     sup: frozenset[str] | None = None
     if base_hits and cfg.use_supersession_demote:
         if cfg.supersession_treatment == SUPERSESSION_TREATMENT_EXCLUDE:
+            fetch_lim = (
+                candidate_limit if candidate_limit is not None else cfg.l1_limit
+            )
             base_hits, sup = _fetch_excluding_superseded(
-                store, fetch_candidates, cfg.l1_limit,
+                store, fetch_candidates, fetch_lim,
             )
             if not base_hits and not user_lock_candidates:
                 return []
@@ -4087,6 +4199,11 @@ def _rerank_l1_candidates(
             *[(b, -rel_val) for b, rel_val in user_lock_candidates],
         ]
 
+    ql_scores = (
+        ql_scorer([b for b, _ in merged])
+        if ql_scorer is not None and merged
+        else None
+    )
     heat_map = (
         _heat_by_id(cfg.eigenbasis_cache, bm25_pos_by_id)  # type: ignore[arg-type]
         if cfg.heat_active and base_hits else None
@@ -4103,39 +4220,14 @@ def _rerank_l1_candidates(
 
     keyed: list[tuple[float, str, Belief]] = []
     for b, raw in merged:
-        pos_bm25 = max(float(raw), 1e-9) if bm25_is_positive else max(-raw, 1e-9)
-        neg_bm25 = -raw if bm25_is_positive else raw
-        if heat_map is not None:
-            from aelfrice import graph_spectral as _gs  # noqa: PLC0415
-
-            s = _gs.combine_log_scores(
-                bm25f=pos_bm25,
-                heat=heat_map.get(b.id, _gs.HEAT_SCORE_FLOOR),
-                posterior=posterior_mean(b.alpha, b.beta),
-                heat_weight=_gs.DEFAULT_HEAT_KERNEL_WEIGHT,
-                posterior_weight=(
-                    cfg.posterior_weight if cfg.posterior_weight > 0.0
-                    else _gs.DEFAULT_POSTERIOR_LOG_WEIGHT
-                ),
-            )
-        elif cfg.gamma_temperature is not None:
-            _record_lane_fired("gamma_rerank_scored")
-            _fsites.tag_ids("P07", (b.id,))
-            s = gamma_posterior_score(
-                neg_bm25, b.alpha, b.beta, cfg.gamma_temperature,
-            )
-        elif cfg.zeta_params is not None:
-            _record_lane_fired("zeta_rerank_scored")
-            _fsites.tag_ids("P08", (b.id,))
-            ζα, ζβ, ζscale = cfg.zeta_params
-            s = zeta_posterior_score(
-                neg_bm25, ζα, ζβ, ζscale,
-                posterior_mean(b.alpha, b.beta),
-            )
-        else:
-            s = partial_bayesian_score(
-                neg_bm25, b.alpha, b.beta, cfg.posterior_weight,
-            )
+        s = _base_l1_rerank_score(
+            b,
+            raw,
+            cfg,
+            bm25_is_positive=bm25_is_positive,
+            heat_map=heat_map,
+            ql_scores=ql_scores,
+        )
         s = _hash_n_boosted(s, b.content, cfg.hash_n_literals)
         s += _entity_persist_penalty(ep, b.id)
         s += _supersession_penalty(sup, b.id, cfg.supersession_factor)
@@ -4163,22 +4255,29 @@ def _run_bm25f_l1(
     user_lock_candidates: list[tuple[Belief, float]],
     cfg: _L1RerankConfig,
 ) -> list[Belief]:
+    if cfg.l1_limit <= 0:
+        return []
     cache = (
         bm25f_cache_for_lane(store, now_ts=fetch_ctx.effective_now_ts)
         if bm25f_cache is None
         else bm25f_cache
     )
     index = cache.get()
-    scored_pairs = index.score(query, top_k=cfg.l1_limit)
+    candidate_k = (
+        max(cfg.l1_limit, DEFAULT_DIRICHLET_QL_CANDIDATES)
+        if cfg.use_dirichlet_ql
+        else cfg.l1_limit
+    )
+    scored_pairs = index.score(query, top_k=candidate_k)
     _update_bm25f_l0_ratio_meta(
-        store, scored_pairs, fetch_ctx.effective_now_ts,
+        store, scored_pairs[:cfg.l1_limit], fetch_ctx.effective_now_ts,
     )
 
     def _bm25f_candidates(top_k: int) -> list[tuple[Belief, float]]:
         if fetch_ctx.exclude_ids:
             pairs = _widen_excluding_ids(
                 lambda lim: (
-                    scored_pairs if lim == cfg.l1_limit
+                    scored_pairs if lim == candidate_k
                     else index.score(query, top_k=lim)
                 ),
                 limit=top_k,
@@ -4189,7 +4288,7 @@ def _run_bm25f_l1(
             )
         else:
             pairs = (
-                scored_pairs if top_k == cfg.l1_limit
+                scored_pairs if top_k == candidate_k
                 else index.score(query, top_k=top_k)
             )
         out: list[tuple[Belief, float]] = []
@@ -4200,11 +4299,23 @@ def _run_bm25f_l1(
             out.append((b, raw))
         return out
 
-    beliefs = _bm25f_candidates(cfg.l1_limit)
+    beliefs = _bm25f_candidates(candidate_k)
     if not beliefs and not user_lock_candidates:
         return []
     if _should_short_circuit_l1(cfg, user_lock_candidates):
-        return [b for b, _ in beliefs]
+        return [b for b, _ in beliefs[:cfg.l1_limit]]
+
+    def _score_ql(cands: list[Belief]) -> dict[str, float]:
+        scores = index.score_dirichlet_ql(
+            query, [b.id for b in cands], mu=DEFAULT_DIRICHLET_MU,
+        )
+        for b in cands:
+            if b.id not in scores:
+                scores[b.id] = index.score_dirichlet_ql_text(
+                    query, b.content, mu=DEFAULT_DIRICHLET_MU,
+                )
+        return scores
+
     return _rerank_l1_candidates(
         store,
         beliefs,
@@ -4212,6 +4323,8 @@ def _run_bm25f_l1(
         user_lock_candidates,
         cfg,
         bm25_is_positive=True,
+        candidate_limit=candidate_k,
+        ql_scorer=_score_ql if cfg.use_dirichlet_ql else None,
     )
 
 
@@ -4283,6 +4396,7 @@ def _l1_hits(  # noqa: PLR0913 -- lane entry point; callers and tests pass keywo
     locked_ids: AbstractSet[str] = frozenset(),
     excluded_out: set[str] | None = None,
     unpinned_user_locks: Sequence[Belief] = (),
+    use_dirichlet_ql_rerank: bool | None = None,
 ) -> list[Belief]:
     """Run L1: FTS5 BM25 search (default) or BM25F sparse-matvec
     (v1.5.0 opt-in), optionally reranked by partial-Bayesian score.
@@ -4370,6 +4484,10 @@ def _l1_hits(  # noqa: PLR0913 -- lane entry point; callers and tests pass keywo
     user_lock_candidates = _collect_user_lock_candidates(
         query, unpinned_user_locks,
     )
+    use_dirichlet_ql = (
+        use_bm25f_anchors
+        and resolve_use_dirichlet_ql_rerank(use_dirichlet_ql_rerank)
+    )
     cfg = _L1RerankConfig(
         l1_limit=l1_limit,
         posterior_weight=posterior_weight,
@@ -4385,6 +4503,7 @@ def _l1_hits(  # noqa: PLR0913 -- lane entry point; callers and tests pass keywo
         utterance_prior_weight=utterance_prior_weight,
         up_penalty_fn=up_penalty_fn,
         hash_n_literals=hash_n_literals,
+        use_dirichlet_ql=use_dirichlet_ql,
     )
     fetch_ctx = _L1FetchContext(
         exclude_ids=exclude_ids,
@@ -4420,6 +4539,7 @@ def retrieve(  # noqa: PLR0913 -- public retrieval API; callers pass keyword arg
     bfs_min_path_score: float = BFS_DEFAULT_MIN_PATH_SCORE,
     posterior_weight: float | None = None,
     use_bm25f_anchors: bool | None = None,
+    use_dirichlet_ql_rerank: bool | None = None,
     bm25f_cache: BM25IndexCache | None = None,
     heat_kernel_enabled: bool | None = None,
     eigenbasis_cache: GraphEigenbasisCache | None = None,
@@ -4535,6 +4655,7 @@ def retrieve(  # noqa: PLR0913 -- public retrieval API; callers pass keyword arg
         bfs_min_path_score=bfs_min_path_score,
         posterior_weight=posterior_weight,
         use_bm25f=use_bm25f_anchors,
+        use_dirichlet_ql_rerank=use_dirichlet_ql_rerank,
         bm25f_cache=bm25f_cache,
         heat_kernel_enabled=heat_kernel_enabled,
         eigenbasis_cache=eigenbasis_cache,
@@ -4605,6 +4726,7 @@ class _TierFlagOverrides:
     entity_index_enabled: bool | None
     bfs_enabled: bool | None
     use_bm25f_anchors: bool | None
+    use_dirichlet_ql_rerank: bool | None
     posterior_weight: float | None
     l1_limit: int | None
     token_budget: int | None
@@ -4622,6 +4744,7 @@ class _TierRunConfig:
     enabled: bool
     bfs_on: bool
     bm25f_on: bool
+    dirichlet_ql_on: bool
     weight: float
     l1_limit: int
     token_budget: int
@@ -4643,6 +4766,7 @@ def _resolve_tier_run_config(
     enabled = is_entity_index_enabled(ov.entity_index_enabled)
     bfs_on = is_bfs_enabled(ov.bfs_enabled)
     bm25f_on = resolve_use_bm25f_anchors(ov.use_bm25f_anchors)
+    dirichlet_ql_on = resolve_use_dirichlet_ql_rerank(ov.use_dirichlet_ql_rerank)
     if enabled:
         _fsites.step_ran("L01")
     if bfs_on:
@@ -4703,6 +4827,7 @@ def _resolve_tier_run_config(
         enabled=enabled,
         bfs_on=bfs_on,
         bm25f_on=bm25f_on,
+        dirichlet_ql_on=dirichlet_ql_on,
         weight=weight,
         l1_limit=l1_limit,
         token_budget=token_budget,
@@ -5010,6 +5135,7 @@ def retrieve_with_tiers(  # noqa: PLR0913 -- public retrieval API; callers pass 
     bfs_min_path_score: float = BFS_DEFAULT_MIN_PATH_SCORE,
     posterior_weight: float | None = None,
     use_bm25f_anchors: bool | None = None,
+    use_dirichlet_ql_rerank: bool | None = None,
     bm25f_cache: BM25IndexCache | None = None,
     heat_kernel_enabled: bool | None = None,
     eigenbasis_cache: GraphEigenbasisCache | None = None,
@@ -5086,6 +5212,7 @@ def retrieve_with_tiers(  # noqa: PLR0913 -- public retrieval API; callers pass 
             entity_index_enabled=entity_index_enabled,
             bfs_enabled=bfs_enabled,
             use_bm25f_anchors=use_bm25f_anchors,
+            use_dirichlet_ql_rerank=use_dirichlet_ql_rerank,
             posterior_weight=posterior_weight,
             l1_limit=l1_limit,
             token_budget=token_budget,
@@ -5210,7 +5337,9 @@ def retrieve_with_tiers(  # noqa: PLR0913 -- public retrieval API; callers pass 
         raw_l1: list[Belief] = _l1_hits(
             store, query,
             l1_limit=rc.l1_limit, posterior_weight=rc.weight,
-            use_bm25f_anchors=rc.bm25f_on, bm25f_cache=bm25f_cache,
+            use_bm25f_anchors=rc.bm25f_on,
+            use_dirichlet_ql_rerank=rc.dirichlet_ql_on,
+            bm25f_cache=bm25f_cache,
             eigenbasis_cache=eigenbasis_cache, heat_kernel_on=rc.heat_on,
             gamma_temperature=rc.gamma_t,
             zeta_params=rc.zeta_params,
@@ -5330,6 +5459,7 @@ def retrieve_v2(  # noqa: PLR0913 -- public retrieval API; callers pass keyword 
     bfs_min_path_score: float = BFS_DEFAULT_MIN_PATH_SCORE,
     posterior_weight: float | None = None,
     use_bm25f: bool | None = None,
+    use_dirichlet_ql_rerank: bool | None = None,
     bm25f_cache: BM25IndexCache | None = None,
     temporal_sort: bool = False,
     temporal_half_life_seconds: float | None = None,
@@ -5569,6 +5699,7 @@ def retrieve_v2(  # noqa: PLR0913 -- public retrieval API; callers pass keyword 
         bfs_min_path_score=bfs_min_path_score,
         posterior_weight=posterior_weight,
         use_bm25f_anchors=use_bm25f,
+        use_dirichlet_ql_rerank=use_dirichlet_ql_rerank,
         bm25f_cache=bm25f_cache,
         now_ts=effective_now_ts,
         use_type_aware_compression=use_type_aware_compression,

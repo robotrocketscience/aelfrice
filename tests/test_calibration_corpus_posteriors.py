@@ -173,7 +173,7 @@ def test_disabling_the_blend_changes_the_ranking(
 
 
 def test_equal_metrics_do_not_imply_an_unchanged_ranking(
-    fixtures: list[dict],
+    fixtures: list[dict], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Why the guard above cannot be written against the metrics (#1584).
 
@@ -189,6 +189,7 @@ def test_equal_metrics_do_not_imply_an_unchanged_ranking(
     collision itself, and fails if the corpus stops exhibiting it and
     the weaker guard silently becomes sufficient again.
     """
+    monkeypatch.setenv("AELFRICE_DIRICHLET_QL", "0")
     off = _run_at_weight(fixtures, "0.0")
     collided = _run_at_weight(fixtures, "1.5")
 

@@ -36,9 +36,17 @@ for the rejected-alternative analysis.
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 from typing import Final
 
 from aelfrice.models import Belief
+
+# #1933 T0 Dirichlet-smoothed Query-Likelihood reranking defaults.
+# Pinned by the R3 mu x TF-saturation sweep & two-family blind grading
+# (mu=25.0, log1p saturated TF over BM25 top-200 candidates).
+DEFAULT_DIRICHLET_MU: Final[float] = 25.0
+DEFAULT_DIRICHLET_QL_CANDIDATES: Final[int] = 200
+DIRICHLET_MU_FLOOR: Final[float] = 1e-6
 
 # Numerical floor for the BM25-side log term. SQLite FTS5 returns
 # `0.0` for non-matches and very small magnitudes (~1e-6) for
@@ -258,3 +266,75 @@ def zeta_posterior_score(
     x = beta * (math.log(p_safe) - math.log(0.5))
     sigmoid = 1.0 / (1.0 + math.exp(-x))
     return log_bm25 + alpha * (sigmoid - 0.5) * scale
+
+
+def dirichlet_ql_term_score(
+    tf_doc: float,
+    doc_eff_len: float,
+    cf_term: int,
+    total_tokens: int,
+    vocab_size: int,
+    mu: float = DEFAULT_DIRICHLET_MU,
+    *,
+    saturate_log1p: bool = True,
+) -> float:
+    """Single-term Dirichlet-smoothed query log-likelihood (#1933 T0).
+
+    Computes ``log((tf_eff + mu * p(w|C)) / (doc_eff_len + mu))`` where
+    ``tf_eff = log1p(tf_doc)`` when ``saturate_log1p`` is True and
+    ``p(w|C) = (cf_term + 1.0) / (total_tokens + vocab_size)``.
+    """
+    mu_safe = mu if mu > DIRICHLET_MU_FLOOR else DIRICHLET_MU_FLOOR
+    tf_eff = (
+        math.log1p(tf_doc)
+        if saturate_log1p and tf_doc > 0.0
+        else max(0.0, tf_doc)
+    )
+    denom_c = total_tokens + vocab_size
+    p_c = (cf_term + 1.0) / denom_c if denom_c > 0 else 1.0
+    prob = (tf_eff + mu_safe * p_c) / (max(0.0, doc_eff_len) + mu_safe)
+    return math.log(max(prob, PARTIAL_BAYESIAN_BM25_FLOOR))
+
+
+def dirichlet_ql_score(
+    query_tfs: Mapping[str, int],
+    doc_tfs: Mapping[str, int],
+    doc_eff_len: float,
+    cf: Mapping[str, int],
+    total_tokens: int,
+    vocab_size: int,
+    *,
+    mu: float = DEFAULT_DIRICHLET_MU,
+    saturate_log1p: bool = True,
+) -> float:
+    """Multinomial Dirichlet-smoothed query log-likelihood (#1933 T0)."""
+    if not query_tfs:
+        return 0.0
+    total = 0.0
+    for term, qf in query_tfs.items():
+        if qf <= 0:
+            continue
+        total += qf * dirichlet_ql_term_score(
+            float(doc_tfs.get(term, 0)),
+            doc_eff_len,
+            cf.get(term, 0),
+            total_tokens,
+            vocab_size,
+            mu=mu,
+            saturate_log1p=saturate_log1p,
+        )
+    return total
+
+
+def dirichlet_ql_bayesian_score(
+    ql_log_score: float,
+    alpha: float,
+    beta: float,
+    posterior_weight: float = DEFAULT_POSTERIOR_WEIGHT,
+) -> float:
+    """Combine Dirichlet QL log-probability with Beta-Bernoulli posterior."""
+    if posterior_weight == 0.0:
+        return ql_log_score
+    p = posterior_mean(alpha, beta)
+    p_safe = p if p > 0.0 else PARTIAL_BAYESIAN_BM25_FLOOR
+    return ql_log_score + posterior_weight * math.log(p_safe)

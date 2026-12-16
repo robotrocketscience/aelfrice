@@ -488,7 +488,10 @@ def test_s0_04_s0_07_seeded_counts(run: s.RunFolder, scenario: str, k: int) -> N
 
 ENTITY_NOTES = s.FIXTURES / "entities.md"
 TWIN_PROMPTS = [
-    "what does scripts/deploy.sh do",
+    # T0 Dirichlet QL already ranks `scripts/deploy.sh` at #1 without L01;
+    # `release.yml` (longer release-checklist note in entities.md vs shorter
+    # notes.md variant) exercises L01's entity-lane boost (#1933).
+    "what about release.yml",
     "tell me about the web host",
     s.QUERY,
     LONG_MISS,
