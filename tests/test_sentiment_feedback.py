@@ -6,9 +6,11 @@ corpus lives at tests/bench_gate/test_sentiment.py.
 from __future__ import annotations
 
 import os
-from typing import Iterator
+from typing import Iterator, cast
 
 import pytest
+
+from aelfrice import sentiment_feedback as sf
 
 from aelfrice.feedback import apply_feedback
 from aelfrice.models import BELIEF_FACTUAL, LOCK_NONE, LOCK_USER, Belief
@@ -89,8 +91,8 @@ def clean_env() -> Iterator[None]:
 # --- detect_sentiment: positive base patterns ----------------------------
 
 
-def test_detect_yes_returns_positive() -> None:
-    s = detect_sentiment("yes")
+def test_detect_ok_good_returns_positive() -> None:
+    s = detect_sentiment("ok good")
     assert s is not None and s.sentiment == POSITIVE
 
 
@@ -140,13 +142,13 @@ def test_strong_negative_uses_amplified_valence() -> None:
 
 
 def test_base_positive_uses_base_valence() -> None:
-    s = detect_sentiment("yes")
+    s = detect_sentiment("thanks")
     assert s is not None
     assert s.valence == BASE_VALENCE
 
 
 def test_strong_pattern_higher_confidence_than_base() -> None:
-    base = detect_sentiment("yes")
+    base = detect_sentiment("thanks")
     strong = detect_sentiment("perfect")
     assert base is not None and strong is not None
     assert strong.confidence > base.confidence
@@ -182,13 +184,10 @@ _INTERJECTION_IMPERATIVES = (
     "all correct the imports",
 )
 
-# "yes correct the path" is excluded from the not-positive arm: the
-# pre-existing standalone `("yes", r"\byes\b")` pattern — untouched by
-# #1372 — still scores it positive at the base tier. That residual is
-# pinned by its own test below rather than papered over here.
-_CORRECTIVE_IMPERATIVES = _BARE_IMPERATIVES + tuple(
-    p for p in _INTERJECTION_IMPERATIVES if p != _YES_PREFIXED_IMPERATIVE
-)
+# Since #2053 removed the standalone `yes` pattern, "yes correct the path"
+# now belongs in the not-positive arm alongside every other interjection
+# imperative, and is also pinned individually below.
+_CORRECTIVE_IMPERATIVES = _BARE_IMPERATIVES + _INTERJECTION_IMPERATIVES
 
 # Control arm. Genuine praise must STILL score positive — otherwise the
 # imperative fix is a recall regression dressed up as a correctness fix.
@@ -233,19 +232,9 @@ def test_interjection_prefix_is_not_an_evaluative_frame(prompt: str) -> None:
     )
 
 
-def test_yes_prefixed_imperative_residual_is_base_tier_only() -> None:
-    """Pins the known residual so it cannot be mistaken for a clean fix.
-
-    "yes correct the path" still scores positive, but through the
-    pre-existing standalone `yes` pattern at +1.0 — not through the
-    `correct` frame at +1.5. Fixing `yes` is out of #1372's scope; this
-    test fails if the frame ever re-admits the interjection.
-    """
-    s = detect_sentiment(_YES_PREFIXED_IMPERATIVE)
-    assert s is not None
-    assert s.pattern == "yes"
-    assert s.sentiment == POSITIVE
-    assert s.valence == BASE_VALENCE
+def test_yes_prefixed_imperative_is_neutral_after_2053() -> None:
+    """#1372 + #2053: neither `correct` nor `yes` fires on "yes correct the path"."""
+    assert detect_sentiment(_YES_PREFIXED_IMPERATIVE) is None
 
 
 def test_framed_correct_keeps_the_strong_tier() -> None:
@@ -260,14 +249,14 @@ def test_framed_correct_keeps_the_strong_tier() -> None:
 
 
 def test_strong_negative_wins_over_base_positive_in_same_prompt() -> None:
-    # "yes thats wrong" contains both a base-positive and a strong-negative.
-    s = detect_sentiment("yes thats wrong")
+    # "thanks, thats wrong" contains both a base-positive and a strong-negative.
+    s = detect_sentiment("thanks, thats wrong")
     assert s is not None
     assert s.sentiment == NEGATIVE
 
 
 def test_long_prompt_returns_none() -> None:
-    long_prompt = "yes " + ("x" * (MAX_PROMPT_CHARS + 1))
+    long_prompt = "thanks " + ("x" * (MAX_PROMPT_CHARS + 1))
     assert detect_sentiment(long_prompt) is None
 
 
@@ -295,7 +284,7 @@ def test_pattern_id_records_pattern_name() -> None:
 
 
 def test_classify_positive() -> None:
-    assert classify("yes") == "positive"
+    assert classify("thanks") == "positive"
 
 
 def test_classify_negative() -> None:
@@ -307,7 +296,7 @@ def test_classify_neutral() -> None:
 
 
 def test_classify_long_prompt_neutral() -> None:
-    assert classify("yes " + ("x" * (MAX_PROMPT_CHARS + 1))) == "neutral"
+    assert classify("thanks " + ("x" * (MAX_PROMPT_CHARS + 1))) == "neutral"
 
 
 # --- detect_correction_frequency -----------------------------------------
@@ -318,7 +307,7 @@ def _neg() -> SentimentSignal:
 
 
 def _pos() -> SentimentSignal:
-    return SentimentSignal(POSITIVE, BASE_VALENCE, 0.6, "yes", "yes")
+    return SentimentSignal(POSITIVE, BASE_VALENCE, 0.6, "thanks", "thanks")
 
 
 def test_correction_frequency_below_min_turns_returns_false() -> None:
@@ -356,7 +345,7 @@ def test_correction_frequency_threshold_override() -> None:
 def test_apply_distributes_positive_signal_across_all_pending(
     store: MemoryStore,
 ) -> None:
-    sig = SentimentSignal(POSITIVE, BASE_VALENCE, 0.6, "yes", "yes")
+    sig = SentimentSignal(POSITIVE, BASE_VALENCE, 0.6, "thanks", "thanks")
     results = apply_sentiment_to_pending(store, sig, ["b1", "b2", "b3"])
     assert len(results) == 3
     for bid in ("b1", "b2", "b3"):
@@ -462,7 +451,7 @@ def test_all_locked_pack_moves_nothing_and_offers_exactly_one_unit() -> None:
 
 def test_divisor_counts_only_live_beliefs(store: MemoryStore) -> None:
     """A since-deleted pending id must not eat part of the unit."""
-    sig = SentimentSignal(POSITIVE, BASE_VALENCE, 0.6, "yes", "yes")
+    sig = SentimentSignal(POSITIVE, BASE_VALENCE, 0.6, "thanks", "thanks")
     results = apply_sentiment_to_pending(store, sig, ["b1", "ghost", "b2"])
     assert len(results) == 2
     applied = sum(abs(r.valence) for r in results)
@@ -474,12 +463,12 @@ def test_divisor_counts_only_live_beliefs(store: MemoryStore) -> None:
 
 
 def test_apply_all_pending_missing_returns_empty(store: MemoryStore) -> None:
-    sig = SentimentSignal(POSITIVE, BASE_VALENCE, 0.6, "yes", "yes")
+    sig = SentimentSignal(POSITIVE, BASE_VALENCE, 0.6, "thanks", "thanks")
     assert apply_sentiment_to_pending(store, sig, ["ghost1", "ghost2"]) == []
 
 
 def test_apply_uses_sentiment_inferred_source(store: MemoryStore) -> None:
-    sig = SentimentSignal(POSITIVE, BASE_VALENCE, 0.6, "yes", "yes")
+    sig = SentimentSignal(POSITIVE, BASE_VALENCE, 0.6, "thanks", "thanks")
     apply_sentiment_to_pending(store, sig, ["b1"])
     rows = store._conn.execute(
         "SELECT source FROM feedback_history WHERE belief_id = ?", ("b1",)
@@ -489,7 +478,7 @@ def test_apply_uses_sentiment_inferred_source(store: MemoryStore) -> None:
 
 
 def test_apply_skips_missing_belief_silently(store: MemoryStore) -> None:
-    sig = SentimentSignal(POSITIVE, BASE_VALENCE, 0.6, "yes", "yes")
+    sig = SentimentSignal(POSITIVE, BASE_VALENCE, 0.6, "thanks", "thanks")
     results = apply_sentiment_to_pending(store, sig, ["b1", "ghost", "b2"])
     assert len(results) == 2
     assert {r.belief_id for r in results} == {"b1", "b2"}
@@ -517,7 +506,7 @@ def test_apply_escalated_negative_uses_doubled_magnitude(
 def test_apply_escalated_does_not_affect_positive_signal(
     store: MemoryStore,
 ) -> None:
-    sig = SentimentSignal(POSITIVE, BASE_VALENCE, 0.6, "yes", "yes")
+    sig = SentimentSignal(POSITIVE, BASE_VALENCE, 0.6, "thanks", "thanks")
     apply_sentiment_to_pending(store, sig, ["b1"], escalated=True)
     b = store.get_belief("b1")
     assert b is not None
@@ -525,7 +514,7 @@ def test_apply_escalated_does_not_affect_positive_signal(
 
 
 def test_apply_empty_pending_returns_empty(store: MemoryStore) -> None:
-    sig = SentimentSignal(POSITIVE, BASE_VALENCE, 0.6, "yes", "yes")
+    sig = SentimentSignal(POSITIVE, BASE_VALENCE, 0.6, "thanks", "thanks")
     results = apply_sentiment_to_pending(store, sig, [])
     assert results == []
 
@@ -908,3 +897,72 @@ def test_count_relay_sentiment_audit_events_aggregates_only() -> None:
     assert counts.events == 2
     assert counts.applied_events == 1
     assert counts.belief_updates == 2
+
+
+# ---------------------------------------------------------------------------
+# #2053 — pruned weak positive patterns (`yes`, `yeah`, `works`)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "prompt",
+    [
+        "yes",
+        "Yes!",
+        "yes, let's check the logs",
+        "yeah",
+        "yeah, keep going",
+        "it works",
+        "that works",
+        "it work",
+        "that work",
+    ],
+)
+def test_pruned_weak_positive_patterns_do_not_fire_2053(prompt: str) -> None:
+    """#2053: R6 measured `yes` (6.7%), `yeah` (6.7%), `works` (20.0%) precision;
+    plain matches must stay neutral."""
+    assert detect_sentiment(prompt) is None, prompt
+    assert classify(prompt) == "neutral", prompt
+
+
+@pytest.mark.parametrize(
+    ("prompt", "expected_pattern", "expected_valence"),
+    [
+        ("ok good", "ok_good", BASE_VALENCE),
+        ("perfect", "perfect", AMPLIFIED_VALENCE),
+        ("great", "great", BASE_VALENCE),
+        ("nice", "nice", BASE_VALENCE),
+        ("thanks", "thanks", BASE_VALENCE),
+        ("that's correct", "correct", AMPLIFIED_VALENCE),
+        ("that's right", "right", AMPLIFIED_VALENCE),
+        ("looks good", "looks_good", BASE_VALENCE),
+        ("good job", "good_job", AMPLIFIED_VALENCE),
+    ],
+)
+def test_remaining_positive_patterns_fire_2053(
+    prompt: str, expected_pattern: str, expected_valence: float,
+) -> None:
+    """#2053: all 9 remaining high-precision positive patterns continue to fire."""
+    sig = detect_sentiment(prompt)
+    assert sig is not None, prompt
+    assert sig.sentiment == POSITIVE
+    assert sig.pattern == expected_pattern
+    assert sig.valence == expected_valence
+
+
+def test_positive_pattern_bank_pruned_to_nine_2053() -> None:
+    """#2053: positive bank pruned from 12 to 9 (`yes`, `yeah`, `works` removed)."""
+    patterns = cast(tuple[tuple[str, str], ...], getattr(sf, "_POSITIVE_PATTERNS"))
+    names = {name for name, _ in patterns}
+    assert len(patterns) == 9
+    assert names == {
+        "ok_good",
+        "perfect",
+        "great",
+        "nice",
+        "thanks",
+        "correct",
+        "right",
+        "looks_good",
+        "good_job",
+    }

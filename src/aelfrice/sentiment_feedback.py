@@ -1,6 +1,6 @@
 """Implicit sentiment-from-prose feedback (#193, v2.0 opt-in).
 
-Reads each user prompt, regex-matches against 12 positive and
+Reads each user prompt, regex-matches against 9 positive and
 11 negative sentiment patterns, and emits a `SentimentSignal`.
 The signal is split equally across the previous turn's retrieved
 beliefs via `apply_sentiment_to_pending`, which calls
@@ -29,9 +29,11 @@ Design contract (spec: `docs/design/v2_sentiment_feedback.md`):
     assumed task content, not user feedback. `detect_sentiment` returns
     `None` for these so the regex bank does not match incidental phrases
     in long pastes.
-  * **Pattern provenance.** 12 positive patterns ported from the
+  * **Pattern provenance.** 9 positive patterns (the ported 12 from the
     research-line `agentmemory/sentiment_feedback.py` per the v2.0
-    ratification, and 11 negative patterns: the ported set, narrowed by
+    ratification, narrowed by #2053 after R6 blind-graded measurement
+    found `yes` at 6.7%, `yeah` at 6.7%, and `works` at 20.0% precision),
+    and 11 negative patterns: the ported set, narrowed by
     #1647 after a two-grader measurement on real prompts found negative
     fires 58-64% precise. A bare "no" anywhere, "fix it" and "try again"
     mostly open a new instruction rather than judge the previous answer,
@@ -41,7 +43,7 @@ Design contract (spec: `docs/design/v2_sentiment_feedback.md`):
     re-derives them by importing this module, and CI hard-fails if a
     pattern is added or dropped without this prose moving with it
     (#1469).
-    <!-- derived: benchmarks/published_constants.py#sentiment_positive_patterns = 12 -->
+    <!-- derived: benchmarks/published_constants.py#sentiment_positive_patterns = 9 -->
     <!-- derived: benchmarks/published_constants.py#sentiment_negative_patterns = 11 -->
     <!-- derived: benchmarks/published_constants.py#sentiment_max_prompt_chars = 200 -->
     Two strong-amplifier subsets
@@ -173,26 +175,21 @@ interjections (`yes|yep|yup|absolutely|exactly|totally|all`), which
 reopened the defect at full magnitude: "yes correct the path" is an
 agreement followed by a corrective imperative, and it scored
 positive/+1.5 on the `correct` pattern. Those alternatives are gone.
-None of them is load-bearing for praise, because an interjection that
-means praise stands on its own ("yes", "exactly") rather than needing
-`correct` after it. Residual, not introduced here: the pre-existing
-standalone `("yes", r"\byes\b")` pattern still scores "yes correct the
-path" positive at the *base* tier (+1.0, pattern `yes`). Narrowing that
-one is a different change — it is the whole of what fires on a plain
-"yes" — and is left for #1372's successor.
+#2053 subsequently removed the standalone `yes` (along with `yeah` and
+`works`) pattern from `_POSITIVE_PATTERNS` after R6 measured 6.7%-20.0%
+precision, so "yes correct the path" now stays neutral (`None`).
 """
 
+# #2053: pruned `yes` (6.7%), `yeah` (6.7%), and `works` (20.0%) after R6
+# blind-graded measurement found them too imprecise for auto-feedback.
 _POSITIVE_PATTERNS: Final[tuple[tuple[str, str], ...]] = (
     ("ok_good", r"\bok(ay)?[\s,!.]+good\b"),
-    ("yes", r"\byes\b"),
-    ("yeah", r"\byeah\b"),
     ("perfect", r"\bperfect\b"),
     ("great", r"\bgreat\b"),
     ("nice", r"\bnice\b"),
     ("thanks", r"\bthanks?\b"),
     ("correct", _CORRECT_PRAISE),
     ("right", r"\bthat'?s right\b"),
-    ("works", r"\b(it|that) works?\b"),
     ("looks_good", r"\blooks? good\b"),
     ("good_job", r"\bgood (job|work)\b"),
 )

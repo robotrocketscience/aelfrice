@@ -258,8 +258,8 @@ def test_prompt_shape_gate_audit_records_skip_reason(
     rc = user_prompt_submit(stdin=sin, stdout=sout)
     assert rc == 0
     audit_path = _audit_path_for_db(db)
-    # Since #1647 the sentiment lane runs by default, so "yes" also writes
-    # its own sentiment row (an abstention: nothing was injected before it).
+    # Filter to UPS records so any rows from other hook lanes don't perturb
+    # the assertion.
     records = [r for r in read_hook_audit(audit_path)
                if r.get("hook") == AUDIT_HOOK_USER_PROMPT_SUBMIT]
     assert len(records) == 1
