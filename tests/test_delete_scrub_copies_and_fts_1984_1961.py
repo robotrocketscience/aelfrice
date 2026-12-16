@@ -613,8 +613,18 @@ def test_ingest_jsonl_multi_sentence_turn_scrubbed_on_first_sentence_delete(
 
         edge_before = store.get_edge(third_id, surv_id, EDGE_DERIVED_FROM)
         assert edge_before is not None
-        assert edge_before.anchor_text is not None
-        assert DELETED_TEXT in edge_before.anchor_text
+        # #1953: fresh ingest_jsonl leaves inter-turn anchor_text as None.
+        assert edge_before.anchor_text is None
+        # Seed a legacy pre-#1953 cross-turn anchor_text to keep #1984 scrubbing covered.
+        store.update_edge(
+            Edge(
+                src=third_id,
+                dst=surv_id,
+                type=EDGE_DERIVED_FROM,
+                weight=1.0,
+                anchor_text=f"{DELETED_TEXT} {SURVIVING_TEXT}",
+            )
+        )
 
         store.delete_belief(del_id)
 

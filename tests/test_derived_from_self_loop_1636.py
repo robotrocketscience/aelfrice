@@ -141,7 +141,7 @@ def test_the_anchor_after_a_skipped_loop_is_the_later_turns_text(
     c, s_id = _bid(store, _C), _bid(store, shared)
     edges = [e for e in store.iter_all_edges()
              if e.type == EDGE_DERIVED_FROM and e.src == c]
-    assert [(e.dst, e.anchor_text) for e in edges] == [(s_id, t2)]
+    assert [(e.dst, e.anchor_text) for e in edges] == [(s_id, None)]
 
 
 @pytest.mark.timeout(30)

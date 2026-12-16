@@ -74,12 +74,20 @@ def _block(tag: str, *lines: str) -> str:
 _PRE_1649_CLOCK = 1_789_380_000.0
 
 
+def _legacy_inter_turn_anchor(prior_text: str) -> str:
+    """Historical pre-#1953 Writer 2 inter-turn anchor_text builder."""
+    return prior_text[:ANCHOR_TEXT_MAX_LEN]
+
+
 @pytest.fixture
 def pre_1875(monkeypatch: pytest.MonkeyPatch) -> None:
     """Ingest as it ran before #1649: the raw record split and anchored."""
     assert _PRE_1649_CLOCK * 1000 < RAW_RECORD_CUTOFF_MS
     monkeypatch.setattr(
         ingest_module, "_user_speech", lambda text: text if text.strip() else None,
+    )
+    monkeypatch.setattr(
+        ingest_module, "_inter_turn_anchor_text", _legacy_inter_turn_anchor,
     )
     monkeypatch.setattr(store_module, "ulid", make_generator(
         rand_source=bytes, time_source=lambda: _PRE_1649_CLOCK,
@@ -94,6 +102,9 @@ def between_1649_and_1875(monkeypatch: pytest.MonkeyPatch) -> None:
     block cut, which takes a `cross-session-message` block, ran from #1649 on.
     """
     monkeypatch.setattr(ingest_module, "cut_relay", lambda text: text)
+    monkeypatch.setattr(
+        ingest_module, "_inter_turn_anchor_text", _legacy_inter_turn_anchor,
+    )
 
 
 def _ingest(
@@ -968,6 +979,9 @@ def test_a_later_ingest_of_the_record_stops_the_anchor(
     try:
         with monkeypatch.context() as m:
             m.setattr(ingest_module, "_user_speech", lambda t: t if t.strip() else None)
+            m.setattr(
+                ingest_module, "_inter_turn_anchor_text", _legacy_inter_turn_anchor,
+            )
             m.setattr(store_module, "ulid", make_generator(
                 rand_source=bytes, time_source=lambda: _PRE_1649_CLOCK,
             ))
@@ -976,6 +990,9 @@ def test_a_later_ingest_of_the_record_stops_the_anchor(
         assert before.rows_by_shape[SHAPE_BLOCK] == 2
         with monkeypatch.context() as m:
             m.setattr(ingest_module, "cut_relay", lambda text: text)
+            m.setattr(
+                ingest_module, "_inter_turn_anchor_text", _legacy_inter_turn_anchor,
+            )
             ingest_jsonl(s, log, source_label="session-end")
         after = retire_relay_rows(s, dry_run=True)
         assert after.rows_by_shape[SHAPE_BLOCK] == 0
@@ -1177,6 +1194,9 @@ def _ingest_at(
             m.setattr(ingest_module, "_user_speech", lambda t: t if t.strip() else None)
         else:
             m.setattr(ingest_module, "cut_relay", lambda t: t)
+        m.setattr(
+            ingest_module, "_inter_turn_anchor_text", _legacy_inter_turn_anchor,
+        )
         m.setattr(store_module, "ulid", make_generator(
             rand_source=bytes, time_source=lambda: (ms + 0.5) / 1000,
         ))

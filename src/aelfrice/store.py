@@ -11436,25 +11436,40 @@ class MemoryStore:
             yield _row_to_edge(r, has_writer=self._edges_has_writer)
 
     def iter_incoming_anchor_text(self) -> Iterable[tuple[str, str]]:
-        """Yield `(dst_belief_id, anchor_text)` for every edge whose
+        """Yield `(dst_belief_id, anchor_text)` for indexable edges whose
         `anchor_text` is non-NULL and non-empty, ordered by
         `(dst, src, type)` for deterministic iteration.
 
         Used by `aelfrice.bm25.BM25Index.build` to construct each
         belief's BM25F augmented document — the belief's own content
         plus the concatenation of its incoming edges' anchor text
-        (replicated by a fixed weight). Edges the commit-ingest hook
-        stored from v1.2 until it stopped writing carry
-        `Edge.anchor_text`; pre-v1.2 rows have NULL and contribute
-        nothing.
+        (replicated by a fixed weight).
+
+        #1953: skips inter-turn `DERIVED_FROM` edges (Writer 2 on existing
+        databases where `src` and `dst` come from different turns), while
+        preserving intra-turn `DERIVED_FROM` anchors (Writer 1, same
+        `created_at` and `session_id`) and all non-`DERIVED_FROM` typed
+        edge anchors (Writer 3).
 
         One row per edge (not per belief); callers group by `dst`.
         """
         cur = self._conn.execute(
-            "SELECT dst, anchor_text FROM edges "  # noqa: S608 -- interpolates constant predicate _EDGE_IN_USE
-            "WHERE anchor_text IS NOT NULL AND anchor_text != '' "
-            f"AND {_EDGE_IN_USE} "
-            "ORDER BY dst ASC, src ASC, type ASC"
+            "SELECT e.dst, e.anchor_text "  # noqa: S608 -- interpolates constant predicate _E_EDGE_IN_USE
+            "FROM edges e "
+            "LEFT JOIN beliefs bs ON bs.id = e.src "
+            "LEFT JOIN beliefs bd ON bd.id = e.dst "
+            "WHERE e.anchor_text IS NOT NULL AND e.anchor_text != '' "
+            f"AND {_E_EDGE_IN_USE} "
+            "AND ("
+            "  e.type != ? "
+            "  OR ("
+            "    bs.id IS NOT NULL AND bd.id IS NOT NULL "
+            "    AND bs.created_at = bd.created_at "
+            "    AND bs.session_id IS bd.session_id"
+            "  )"
+            ") "
+            "ORDER BY e.dst ASC, e.src ASC, e.type ASC",
+            (EDGE_DERIVED_FROM,),
         )
         for row in cur.fetchall():
             yield (str(row["dst"]), str(row["anchor_text"]))

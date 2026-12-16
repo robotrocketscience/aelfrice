@@ -238,8 +238,9 @@ def test_a_host_record_that_is_not_a_person_typing_is_skipped(
 
 
 def test_the_chain_anchor_is_the_cleaned_text(tmp_path: Path) -> None:
-    """The DERIVED_FROM anchor carries the previous turn's text. It must be
-    the user's words, not the harness block that sat beside them."""
+    """The DERIVED_FROM edge links to the cleaned user turn (#1649), and
+    omits inter-turn anchor_text (#1953) rather than storing the harness block.
+    """
     log = _write(tmp_path / "turns.jsonl", [
         _tl(USER + "\n" + NOTICE),
         {**_tl("We ship the release from the publish script."),
@@ -248,13 +249,23 @@ def test_the_chain_anchor_is_the_cleaned_text(tmp_path: Path) -> None:
     store = MemoryStore(str(tmp_path / "memory.db"))
     try:
         ingest_jsonl(store, log)
-        anchors = [r[0] for r in store._conn.execute(  # noqa: SLF001
-            "SELECT anchor_text FROM edges WHERE type = 'DERIVED_FROM'")]
+        edges = store._conn.execute(  # noqa: SLF001
+            "SELECT dst, anchor_text FROM edges WHERE type = 'DERIVED_FROM'"
+        ).fetchall()
+        dst_contents = [
+            b.content
+            for dst, _ in edges
+            if (b := store.get_belief(str(dst))) is not None
+        ]
     finally:
         store.close()
-    assert anchors, "expected a DERIVED_FROM edge between the two turns"
-    assert all("mutation harness" not in (a or "") for a in anchors), anchors
-    assert any("pyright" in (a or "") for a in anchors), anchors
+    assert edges, "expected a DERIVED_FROM edge between the two turns"
+    assert all(anchor is None for _, anchor in edges), edges
+    assert any("pyright" in c for c in dst_contents), dst_contents
+    assert all("mutation harness" not in c for c in dst_contents), dst_contents
+    cleaned = _user_speech(USER + "\n" + NOTICE)
+    assert cleaned is not None
+    assert "pyright" in cleaned and "mutation harness" not in cleaned
 
 
 from aelfrice.ingest import _user_speech  # noqa: E402

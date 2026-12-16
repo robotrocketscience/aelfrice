@@ -908,9 +908,9 @@ def ingest_jsonl(
         Claude Code session logs).
 
     Within a session, consecutive user turns are linked with DERIVED_FROM
-    edges from turn N+1's last belief back to turn N's last belief,
-    `anchor_text` set to the prior turn's text (truncated to
-    ANCHOR_TEXT_MAX_LEN). Assistant-role lines are excluded from belief
+    edges from turn N+1's last belief back to turn N's last belief, with
+    `anchor_text=None` (inter-turn anchor indexing dropped per #1953).
+    Assistant-role lines are excluded from belief
     creation and edge-wiring by the #785 speaker-attribution gate, so
     edges bridge across any intervening assistant turns rather than
     linking strictly consecutive lines.
@@ -1065,6 +1065,11 @@ def iter_jsonl_user_turns(
             yield parsed
 
 
+def _inter_turn_anchor_text(_prior_text: str) -> str | None:
+    """Anchor text for inter-turn DERIVED_FROM edges (omitted since #1953)."""
+    return None
+
+
 def ingest_jsonl_with_counts(
     store: MemoryStore,
     jsonl_path: Path | str,
@@ -1093,7 +1098,7 @@ def ingest_jsonl_with_counts(
     edges_inserted = 0
     skipped = 0
     last_per_session: dict[str, tuple[str, str]] = {}
-    # session_id -> (last_belief_id_inserted, last_turn_text)
+    # session_id -> (last_belief_id_resolved, last_turn_speech)
     capture_print_mode: bool | None = None
     log_support: bool | None = None
     log_user_support: bool | None = None
@@ -1160,18 +1165,20 @@ def ingest_jsonl_with_counts(
             # #1636: a turn that repeats the one before it resolves to the
             # same head. `insert_edge` refuses the resulting self-loop and
             # reports it did, so it is not counted; the pointer still
-            # advances below, so the next turn links to this one and its
-            # anchor carries this turn's text.
+            # advances below so the next turn links to this one.
+            # #1953: omit anchor_text on inter-turn DERIVED_FROM edges (Writer 2);
+            # intra-turn DERIVED_FROM (Writer 1) and typed edges (Writer 3) keep theirs.
             if prior is not None:
                 prior_id, prior_text = prior
-                anchor = prior_text[:ANCHOR_TEXT_MAX_LEN]
                 edge = Edge(
                     src=head_id, dst=prior_id, type=EDGE_DERIVED_FROM,
-                    weight=1.0, anchor_text=anchor,
+                    weight=1.0, anchor_text=_inter_turn_anchor_text(prior_text),
                 )
-                if store.get_edge(edge.src, edge.dst, edge.type) is None:
-                    if store.insert_edge(edge):
-                        edges_inserted += 1
+                if (
+                    store.get_edge(edge.src, edge.dst, edge.type) is None
+                    and store.insert_edge(edge)
+                ):
+                    edges_inserted += 1
             last_per_session[sess_str] = (head_id, speech)
 
     return (

@@ -127,8 +127,8 @@ def test_consecutive_turns_get_derived_from_edge(tmp_path: Path) -> None:
             "SELECT * FROM edges WHERE type = ?", (EDGE_DERIVED_FROM,)
         ).fetchall()
         assert len(edges) >= 1
-        # Anchor text is the *prior* turn's text.
-        assert any(e["anchor_text"] == "Pi equals 3.14." for e in edges)
+        # #1953: inter-turn DERIVED_FROM edges no longer populate anchor_text.
+        assert all(e["anchor_text"] is None for e in edges)
     finally:
         store.close()
 
@@ -235,8 +235,10 @@ def test_anchor_text_truncated_at_cap(tmp_path: Path) -> None:
             "SELECT anchor_text FROM edges WHERE type = ?",
             (EDGE_DERIVED_FROM,),
         ).fetchall()
+        assert len(edges) >= 1
+        # #1953: inter-turn DERIVED_FROM omits anchor_text even for overlong turns.
         for e in edges:
-            assert len(e["anchor_text"]) <= ANCHOR_TEXT_MAX_LEN
+            assert e["anchor_text"] is None
     finally:
         store.close()
 
@@ -332,16 +334,20 @@ def test_transcript_logger_assistant_role_edges_still_construct(
         r = ingest_jsonl(store, p)
         assert r.edges_inserted >= 1
         edges = store._conn.execute(  # pyright: ignore[reportPrivateUsage]
-            "SELECT anchor_text FROM edges WHERE type = ?",
+            "SELECT src, dst, anchor_text FROM edges WHERE type = ?",
             (EDGE_DERIVED_FROM,),
         ).fetchall()
-        # The anchor is the prior USER turn's text, not the assistant's:
-        # the gate skips assistant rows without updating
-        # last_per_session, so edges chain user→user.
-        anchors = [e["anchor_text"] for e in edges]
-        assert any(a == "Pi equals 3.14." for a in anchors), (
-            f"expected user→user edge with prior-user anchor; got {anchors}"
+        # The gate skips assistant rows without updating last_per_session, so
+        # edges chain user→user across intervening assistant turns (#785 §1),
+        # with anchor_text omitted (#1953).
+        from aelfrice.derivation import belief_id
+
+        pi_id = belief_id("Pi equals 3.14.", INGEST_SOURCE_TRANSCRIPT)
+        tau_id = belief_id("Tau equals 6.28.", INGEST_SOURCE_TRANSCRIPT)
+        assert any(e["src"] == tau_id and e["dst"] == pi_id for e in edges), (
+            f"expected user→user edge {tau_id} -> {pi_id}; got {[(e['src'], e['dst']) for e in edges]}"
         )
+        assert all(e["anchor_text"] is None for e in edges)
     finally:
         store.close()
 
