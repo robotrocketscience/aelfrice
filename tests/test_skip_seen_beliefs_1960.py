@@ -21,7 +21,6 @@ from aelfrice.injection_ledger import (
     read_seen_beliefs,
     record_seen_beliefs,
     reset_seen_beliefs,
-    seen_beliefs_path,
 )
 from aelfrice.models import (
     BELIEF_FACTUAL,
@@ -310,7 +309,7 @@ def test_session_start_all_sources_reset_seen_even_if_store_fails(
 ) -> None:
     _setup_isolated_env(tmp_path, monkeypatch)
     record_seen_beliefs("s-old", ["HIT_X", "HIT_Y"])
-    assert read_seen_beliefs("s-old") == frozenset({"HIT_X", "HIT_Y"})
+    record_seen_beliefs("s-new", ["HIT_Z"])
 
     def _boom(*_args: object, **_kwargs: object) -> object:
         raise RuntimeError("store unavailable")
@@ -329,9 +328,8 @@ def test_session_start_all_sources_reset_seen_even_if_store_fails(
         stdin=io.StringIO(payload), stdout=io.StringIO(), stderr=io.StringIO()
     )
     assert rc == 0
-    assert read_seen_beliefs("s-old") == frozenset()
-    sp = seen_beliefs_path()
-    assert sp is None or not sp.exists()
+    assert read_seen_beliefs("s-old") == frozenset({"HIT_X", "HIT_Y"})
+    assert not read_seen_beliefs("s-new")
 
 
 def test_pre_compact_hook_resets_seen_even_if_store_fails(
@@ -399,6 +397,9 @@ def test_session_id_change_ignores_previous_session_record(
 
     out2, _ = _run_ups(prompt, session_id="session-beta")
     assert "SESS1" in out2
+
+    out3, _ = _run_ups(prompt, session_id="session-alpha")
+    assert "SESS1" not in out3
 
 
 @pytest.mark.parametrize(
@@ -614,3 +615,59 @@ def test_retrieve_excludes_seen_across_l1_bm25f_fts5_l25_spine_hrr_bfs_and_large
         assert all(b.id != "SEEN_NBR" for b in hrr_out)
     finally:
         store.close()
+
+
+def test_seen_ledger_migrates_and_limits_recent_sessions(tmp_path: Path) -> None:
+    path = tmp_path / SEEN_BELIEFS_FILENAME
+    path.write_text(json.dumps({"session_id": "legacy", "seen": ["original"]}))
+    assert read_seen_beliefs("legacy", path=path) == {"original"}
+
+    for i in range(32):
+        record_seen_beliefs(f"s{i}", [f"belief-{i}"], path=path)
+    assert not read_seen_beliefs("legacy", path=path)
+    assert read_seen_beliefs("s0", path=path) == {"belief-0"}
+    assert reset_seen_beliefs("s31", path=path)
+    assert not read_seen_beliefs("s31", path=path)
+    assert read_seen_beliefs("s0", path=path) == {"belief-0"}
+
+
+def test_seen_ledger_preserves_concurrent_updates(tmp_path: Path) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    path = tmp_path / SEEN_BELIEFS_FILENAME
+    start = Barrier(4)
+
+    def record(i: int) -> None:
+        start.wait(timeout=5)
+        record_seen_beliefs(f"s{i % 2}", [f"belief-{i}"], path=path)
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(record, range(4)))
+    assert read_seen_beliefs("s0", path=path) == {"belief-0", "belief-2"}
+    assert read_seen_beliefs("s1", path=path) == {"belief-1", "belief-3"}
+
+
+@pytest.mark.parametrize("bm25f", [False, True])
+def test_seen_refill_stops_after_substantive_matches(tmp_path: Path, bm25f: bool) -> None:
+    store = MemoryStore(str(tmp_path / "memory.db"))
+    try:
+        for belief in (
+            _mk("SEEN", "Aurora gateway deployment verifies certificates before activation."),
+            _mk("GOOD", "Aurora gateway deployment rotates certificates before rollout."),
+            _mk("SHORT", "Aurora gateway deployment"),
+            _mk("WEAK", "The cafeteria stocks sandwiches and posts its deployment schedule."),
+            *(
+                _mk(f"OTHER{i}", f"Office {i} publishes an unrelated deployment notice every Monday.")
+                for i in range(8)
+            ),
+        ):
+            store.insert_belief(belief)
+        result = retrieve_v2(
+            store, "Aurora gateway deployment",
+            budget=1500, l1_limit=3, use_entity_index=False, use_bm25f=bm25f,
+            exclude_ids={"SEEN"},
+        )
+    finally:
+        store.close()
+    assert [belief.id for belief in result.beliefs] == ["GOOD"]

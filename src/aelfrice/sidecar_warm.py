@@ -111,6 +111,7 @@ def spawn_sidecar_warm(env: dict[str, str] | None = None) -> bool:
     # Stage 0: K03 writes B05's ran line before the child starts, and
     # flushes it so the line is on disk ahead of the child's own.
     from aelfrice import feature_sites  # noqa: PLC0415
+    from aelfrice.config_discovery import hook_workspace  # noqa: PLC0415
 
     feature_sites.ran("B05")
     feature_sites.flush()
@@ -125,6 +126,7 @@ def spawn_sidecar_warm(env: dict[str, str] | None = None) -> bool:
             stderr=subprocess.DEVNULL,
             start_new_session=True,
             close_fds=True,
+            cwd=hook_workspace.get(),
         )
         return True
     except Exception:

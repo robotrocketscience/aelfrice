@@ -2041,14 +2041,14 @@
       }
     },
     {
-      "id": "L103-feat-hook-budget-2400-1995",
-      "source": "CHANGELOG/unreleased/feat-hook-budget-2400-1995.md",
-      "claim": "The prompt hook now uses DEFAULT_HOOK_TOKEN_BUDGET = 2400 (up from 1500, matching retrieval.DEFAULT_TOKEN_BUDGET), while DEFAULT_SESSION_START_CORE_TOKEN_BUDGET stays unchanged at 1500 and HOOK_BLOCK_TOKEN_CEILING stays 6000.",
-      "test": "tests/test_hook_user_prompt_submit.py::test_hook_default_budget_is_2400_and_session_start_core_stays_1500",
+      "id": "L103-fix-hook-budget-1500-2189",
+      "source": "CHANGELOG/unreleased/2189-token-usage.md",
+      "claim": "The prompt hook uses a default retrieval budget of 1,500 tokens.",
+      "test": "tests/test_hook_user_prompt_submit.py::test_hook_default_budget_is_1500_and_session_start_core_stays_1500",
       "mutant": {
         "file": "src/aelfrice/hook.py",
-        "old": "DEFAULT_HOOK_TOKEN_BUDGET: Final[int] = 2400",
-        "new": "DEFAULT_HOOK_TOKEN_BUDGET: Final[int] = 1500"
+        "old": "DEFAULT_HOOK_TOKEN_BUDGET: Final[int] = 1500",
+        "new": "DEFAULT_HOOK_TOKEN_BUDGET: Final[int] = 2400"
       }
     }
   ],

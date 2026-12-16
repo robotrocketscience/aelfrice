@@ -29,7 +29,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import TYPE_CHECKING, Any, Final, cast
 
-from aelfrice.config_discovery import WORKTREE_MARKER, discover_config, safe_home
+from aelfrice.config_discovery import WORKTREE_MARKER, discover_config, hook_workspace, safe_home
 from aelfrice.models import BELIEF_SCOPE_PROJECT, BELIEF_SCOPE_USER
 from aelfrice.store import MemoryStore
 
@@ -749,6 +749,7 @@ def resolve_store(start: Path | None = None) -> StoreSelection:
     Raises `StoreMarkerError` when the nearest marker names no usable
     store. A config file that can't be found or read is no marker.
     """
+    start = start if start is not None else hook_workspace.get()
     return _resolve(start, start)
 
 

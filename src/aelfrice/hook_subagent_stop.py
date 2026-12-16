@@ -404,12 +404,21 @@ def main(
     sout = stdout if stdout is not None else sys.stdout
     serr = stderr if stderr is not None else sys.stderr
     ensure_utf8_streams((sout, serr))
+    from aelfrice.config_discovery import hook_workspace  # noqa: PLC0415
+
+    workspace_token = None
     try:
         payload = _read_payload(sin, serr, host=host)
         if payload is not None:
+            cwd = payload.get("cwd")
+            if host == ANTIGRAVITY_HOST and isinstance(cwd, str) and cwd:
+                workspace_token = hook_workspace.set(Path(cwd))
             _capture_report(payload, serr, host=host, env=env)
     except Exception as exc:  # noqa: BLE001 — non-blocking hook contract
         _log_ignored_exc("subagent_stop hook error (non-blocking)", exc)
+    finally:
+        if workspace_token is not None:
+            hook_workspace.reset(workspace_token)
     if host == ANTIGRAVITY_HOST:
         sout.write("{}\n")
     return 0

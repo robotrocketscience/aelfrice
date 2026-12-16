@@ -1002,7 +1002,9 @@ def test_antigravity_preinvocation_gates_continuations_and_compaction_reinject_2
 
     _UNSET = object()
 
-    def _fire_preinvocation(prompt: str, inv: object = _UNSET) -> dict[str, object]:
+    def _fire_preinvocation(
+        prompt: str, inv: object = _UNSET, *, prompt_id: str | None = None,
+    ) -> dict[str, object]:
         payload: dict[str, object] = {
             "conversationId": "ag-2189-sess",
             "lastUserInput": prompt,
@@ -1011,6 +1013,8 @@ def test_antigravity_preinvocation_gates_continuations_and_compaction_reinject_2
         }
         if inv is not _UNSET:
             payload["invocationNum"] = inv
+        if prompt_id is not None:
+            payload["promptId"] = prompt_id
         out = io.StringIO()
         assert hook.run_user_prompt_submit(
             stdin=io.StringIO(json.dumps(payload)),
@@ -1050,6 +1054,10 @@ def test_antigravity_preinvocation_gates_continuations_and_compaction_reinject_2
     cont_cmd = _fire_preinvocation("/aelf status", inv=2)
     assert cont_cmd == {}
     assert _audit_count() == audit_after_first
+    assert _db_counts() == (inj_after_first, alpha_after_first)
+
+    # Background wakeups can reuse the same text with a reset invocation counter.
+    assert _fire_preinvocation("Check alpha_service gateway retry", inv=0) == {}
     assert _db_counts() == (inj_after_first, alpha_after_first)
 
     # 3. Absent or malformed invocationNum falls back to prompt_key dedup.
@@ -1096,6 +1104,11 @@ def test_antigravity_preinvocation_gates_continuations_and_compaction_reinject_2
         host="antigravity",
     ) == 0
     assert _fire_preinvocation("Check beta_queue worker pool", inv=3) == {}
+    prompt = "Check beta_queue worker pool"
+    assert _fire_preinvocation(prompt, inv=0, prompt_id="first")
+    assert _fire_preinvocation(prompt, inv=0, prompt_id="first") == {}
+    assert _fire_preinvocation(prompt, inv=0) == {}
+    assert _fire_preinvocation(prompt, inv=0, prompt_id="second")
     _ = datetime.now(timezone.utc)
 
 
@@ -1170,3 +1183,59 @@ def test_antigravity_transcript_logger_skips_preinvocation_continuations_2189(
     assert _log_pre("Second distinct user prompt", inv=0) == {}
     assert len(_rows()) == 3
 
+
+
+def test_antigravity_routes_workspace_store_from_outside_workspace(
+    ag_sandbox: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from aelfrice.injection_ledger import read_seen_beliefs
+
+    workspace = tmp_path / "workspace"
+    store_dir = workspace / "memory"
+    store_dir.mkdir(parents=True)
+    (workspace / ".aelfrice.toml").write_text('[store]\npath = "memory"\n', encoding="utf-8")
+    monkeypatch.chdir(ag_sandbox)
+    monkeypatch.delenv("AELFRICE_DB", raising=False)
+    monkeypatch.delenv("AELFRICE_TRANSCRIPTS_DIR", raising=False)
+    db = store_dir / "memory.db"
+    store = MemoryStore(str(db))
+    try:
+        _seed_row(store, "WORK_LOCK", "Always verify the sapphire gateway release.", locked=True)
+        _seed_row(store, "WORK_HIT", "Sapphire gateway certificates rotate before release.")
+    finally:
+        store.close()
+
+    sid = "workspace-session"
+    common = {"conversationId": sid, "workspacePaths": [str(workspace)]}
+
+    def payload(event: str, **extra: object) -> io.StringIO:
+        return io.StringIO(json.dumps({**common, **extra, "hookEventName": event}))
+
+    out = io.StringIO()
+    assert hook.session_start(
+        stdin=payload("SessionStart"), stdout=out, stderr=io.StringIO(), host="antigravity",
+    ) == 0
+    assert "WORK_LOCK" in out.getvalue()
+
+    out = io.StringIO()
+    assert hook.run_user_prompt_submit(
+        stdin=payload("PreInvocation", invocationNum=0, lastUserInput="Check sapphire gateway certificates"),
+        stdout=out, stderr=io.StringIO(), host="antigravity",
+    ) == 0
+    assert "WORK_HIT" in out.getvalue()
+    assert read_seen_beliefs(sid, start=workspace) == {"WORK_HIT"}
+
+    out = io.StringIO()
+    assert agent_context_hook.main(
+        stdin=payload("PreToolUse", toolCall={"name": "invoke_subagent", "args": {"Prompt": "Audit release"}}),
+        stdout=out, stderr=io.StringIO(), host="antigravity",
+    ) == 0
+    assert "WORK_LOCK" in out.getvalue()
+
+    assert hook.pre_compact(stdin=payload("PreCompact"), stderr=io.StringIO()) == 0
+    assert not read_seen_beliefs(sid, start=workspace)
+
+    assert hook.stop(
+        stdin=payload("Stop"), stdout=io.StringIO(), stderr=io.StringIO(), host="antigravity",
+    ) == 0
+    assert not (ag_sandbox / ".aelfrice" / "memory.db").exists()

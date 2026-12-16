@@ -54,6 +54,7 @@ from aelfrice import feature_sites
 from aelfrice.config_discovery import safe_home
 from aelfrice.hosts import ANTIGRAVITY_HOST, DEFAULT_HOST, resolve_hook_host
 from aelfrice.stream_encoding import ensure_utf8_streams, read_payload_text
+from aelfrice.config_discovery import hook_workspace
 from aelfrice.hook_payload import normalize_hook_payload, payload_prompt_id
 
 # Imported lazily to keep module import fast for the hook hot path.
@@ -205,7 +206,8 @@ def transcripts_dir() -> Path:
     selection = resolve_store()
     if selection.rule == STORE_RULE_MARKER:
         return selection.path.parent / TRANSCRIPTS_SUBDIR
-    git_dir = _git_common_dir()
+    workspace = hook_workspace.get()
+    git_dir = _git_common_dir(workspace) if workspace is not None else _git_common_dir()
     if git_dir is not None:
         return git_dir / "aelfrice" / TRANSCRIPTS_SUBDIR
     return _legacy_transcripts_dir()
@@ -1286,12 +1288,12 @@ def _append_stop_reply(payload: dict[str, object]) -> None:
     _append_turn(line)
 
 
-def _reset_seen_beliefs_on_compaction() -> None:
+def _reset_seen_beliefs_on_compaction(session_id: object = None) -> None:
     """Clear #1960's per-session seen-beliefs record at a compaction boundary."""
     try:
         from aelfrice.injection_ledger import reset_seen_beliefs  # noqa: PLC0415
 
-        reset_seen_beliefs()
+        reset_seen_beliefs(session_id if isinstance(session_id, str) else None)
     except Exception as exc:
         # Best-effort compaction reset; never fail the PreCompact hook.
         _debug_log("reset_seen_beliefs failed during compaction: %s", exc)
@@ -1304,8 +1306,7 @@ def _handle_pre_compact(payload: dict[str, object]) -> None:
     detached subprocess that does not block this hook's return. A turn
     lock held elsewhere adds at most `_TURN_LOCK_TIMEOUT_SECONDS`.
     """
-    _ = payload  # currently unused; reserved for compaction metadata
-    _reset_seen_beliefs_on_compaction()
+    _reset_seen_beliefs_on_compaction(payload.get("session_id"))
     tdir = transcripts_dir()
     src = tdir / TURNS_FILENAME
     archive_dir = tdir / ARCHIVE_DIRNAME
@@ -1332,8 +1333,7 @@ def _handle_pre_compact(payload: dict[str, object]) -> None:
 
 
 def _handle_post_compact(payload: dict[str, object]) -> None:
-    _ = payload
-    _reset_seen_beliefs_on_compaction()
+    _reset_seen_beliefs_on_compaction(payload.get("session_id"))
     tdir = transcripts_dir()
     tdir.mkdir(parents=True, exist_ok=True)
     target = tdir / TURNS_FILENAME
@@ -1371,6 +1371,7 @@ def _spawn_background_ingest(archive_file: Path) -> bool:
                 argv,
                 stdin=devnull, stdout=devnull, stderr=devnull,
                 start_new_session=True, close_fds=True,
+                cwd=hook_workspace.get(),
             )
     except (FileNotFoundError, OSError):
         # `aelf` not on PATH (highly unusual) or fork failure.
@@ -1535,10 +1536,14 @@ def main(
     sout = stdout if stdout is not None else sys.stdout
     serr = stderr if stderr is not None else sys.stderr
     ensure_utf8_streams((serr,))
+    workspace_token = None
     try:
         payload = _read_payload(sin, serr, host=resolved_host)
         if payload is None:
             return 0
+        cwd = payload.get("cwd")
+        if resolved_host == ANTIGRAVITY_HOST and isinstance(cwd, str) and cwd:
+            workspace_token = hook_workspace.set(Path(cwd))
         if stdin is None:
             # Stage 0: the console script's run, not an in-process call.
             _counters_begin(payload)
@@ -1569,6 +1574,8 @@ def main(
         if resolved_host == ANTIGRAVITY_HOST:
             sout.write("{}\n")
         feature_sites.finish()
+        if workspace_token is not None:
+            hook_workspace.reset(workspace_token)
     return 0
 
 

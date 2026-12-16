@@ -139,15 +139,15 @@ two pairs below are its before and after.
   only when the cut would be its last render — keeps nothing here;
   <!-- derived: scripts/measure_block_ceiling.py#resume_recap_elements_untrimmed = 60 -->
   <!-- derived: scripts/measure_block_ceiling.py#resume_recap_elements_trimmed = 0 -->
-* prompt-matched beliefs reaching the model, 10 without the recap and 10
+* prompt-matched beliefs reaching the model, 6 without the recap and 6
   with it, of 20 seeded. Both an element and a `seen` pointer count as
   reaching it, so #1547's dedupe is not read as a loss. Before #1564 this
   pair read 6 against 0 (at the pre-#1995 1500-token budget): the recap sat
   at the head of the per-turn hits bucket, so the hits shed first, and the
   recap's ids also collapsed the surviving hits to `seen` pointers the trim
   then deleted.
-  <!-- derived: scripts/measure_block_ceiling.py#resume_hits_without_recap = 10 -->
-  <!-- derived: scripts/measure_block_ceiling.py#resume_hits_with_recap = 10 -->
+  <!-- derived: scripts/measure_block_ceiling.py#resume_hits_without_recap = 6 -->
+  <!-- derived: scripts/measure_block_ceiling.py#resume_hits_with_recap = 6 -->
 
 The three arms get a store each rather than sharing one, because a fire
 writes `last_retrieved_at` on every belief it renders and so reorders the

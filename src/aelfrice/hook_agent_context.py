@@ -52,6 +52,7 @@ import os
 import sys
 import traceback
 from collections.abc import Sequence
+from pathlib import Path
 from typing import IO, TYPE_CHECKING, Final, cast
 
 if TYPE_CHECKING:
@@ -272,17 +273,12 @@ def _do_inject(
         )
         return False
 
-    # The store resolves from the hook process's cwd, which the host sets to
-    # the session's directory. Every in-turn consumer resolves the same way
-    # (#1630, #1701); the payload `cwd` is not consulted.
     p = db_path()
     if str(p) != ":memory:" and not p.exists():
         # No store: passthrough. Unlike the search-tool lane there is no
         # value in a "no beliefs" sentinel — the worker cannot skip its
         # dispatch, so an empty block would be pure noise.
         return False
-
-    from pathlib import Path  # noqa: PLC0415
 
     cwd_obj = payload.get("cwd")
     payload_cwd = Path(cwd_obj) if isinstance(cwd_obj, str) and cwd_obj else None
@@ -357,6 +353,9 @@ def main(
     serr = stderr if stderr is not None else sys.stderr
     ensure_utf8_streams((sout, serr))
     wrote = False
+    from aelfrice.config_discovery import hook_workspace  # noqa: PLC0415
+
+    workspace_token = None
     try:
         payload = _read_payload(sin, serr, host=resolved_host)
         if payload is None:
@@ -364,6 +363,9 @@ def main(
         if stdin is None:
             # Stage 0: the console script's run, not an in-process call.
             feature_sites.begin_payload_hook("K06", payload)
+        cwd = payload.get("cwd")
+        if resolved_host == ANTIGRAVITY_HOST and isinstance(cwd, str) and cwd:
+            workspace_token = hook_workspace.set(Path(cwd))
         wrote = _do_inject(payload, sout, stderr=serr, host=resolved_host)
     except Exception:  # non-blocking: surface but never raise
         traceback.print_exc(file=serr)
@@ -373,6 +375,8 @@ def main(
                 json.dumps(format_antigravity_pre_tool_use("allow")) + "\n"
             )
         feature_sites.finish()
+        if workspace_token is not None:
+            hook_workspace.reset(workspace_token)
     return 0
 
 

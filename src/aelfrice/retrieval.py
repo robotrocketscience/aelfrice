@@ -104,6 +104,7 @@ from aelfrice.config_discovery import (
 from aelfrice import feature_sites as _fsites
 from aelfrice.doc_linker import DocAnchor
 from aelfrice.entity_extractor import extract_entities
+from aelfrice.hook_payload import relevance_tokens
 # #1971 review: the reference-lock manifest helpers live in
 # `lock_manifest` so `user_locks` can use them without importing this
 # module. Re-exported here under the names they had before.
@@ -3624,6 +3625,7 @@ def _l25_hits(  # noqa: PLR0913 -- lane entry point; callers and tests pass keyw
         exclude_ids=exclude_ids,
         protected_ids=locked_ids,
         excluded_out=excluded_out,
+        refill_candidate=lambda pair, _top: _has_refill_content(store.get_belief(pair[0])),
     )
     if use_fan_effect:
         _fsites.step_ran("L10")
@@ -3920,8 +3922,30 @@ def bm25f_cache_for_lane(store: MemoryStore, *, now_ts: int) -> BM25IndexCache:
 # supersession is most active.
 SUPERSESSION_REFETCH_ROUNDS: Final[int] = 8
 SEEN_REFETCH_ROUNDS: Final[int] = 8
+_SEEN_REFILL_SCORE_RATIO: Final[float] = 0.1
+_SEEN_REFILL_MIN_WORDS: Final[int] = 4
 
 _T = TypeVar("_T")
+
+
+def _has_refill_content(belief: Belief | None) -> bool:
+    return belief is not None and (
+        belief.lock_level == LOCK_USER
+        or len(belief.content.split(maxsplit=_SEEN_REFILL_MIN_WORDS - 1)) >= _SEEN_REFILL_MIN_WORDS
+    )
+
+
+def _is_text_refill(
+    belief: Belief | None, score: float, top_score: float, query_terms: set[str],
+) -> bool:
+    if belief is None or not _has_refill_content(belief):
+        return False
+    # A rare term can dominate the top score. Keep substantive candidates
+    # that match multiple query terms even if those terms are common.
+    return (
+        score >= top_score * _SEEN_REFILL_SCORE_RATIO
+        or len(query_terms.intersection(relevance_tokens(belief.content))) >= 2
+    )
 
 
 def _widen_excluding_ids(
@@ -3933,8 +3957,9 @@ def _widen_excluding_ids(
     protected_ids: AbstractSet[str] = frozenset(),
     excluded_out: set[str] | None = None,
     rounds: int = SEEN_REFETCH_ROUNDS,
+    refill_candidate: Callable[[_T, _T], bool] | None = None,
 ) -> list[_T]:
-    """Fetch up to `limit` items not in `exclude_ids`, widening in bounded rounds (#1960)."""
+    """Widen after a seen-ID exclusion while the ranked lane has relevant candidates."""
     if limit <= 0:
         return []
     if not exclude_ids:
@@ -3946,13 +3971,20 @@ def _widen_excluding_ids(
         if not rows:
             return []
         kept = []
+        excluded = False
         for row in rows:
             rid = item_id(row)
             if rid in exclude_ids and rid not in protected_ids:
+                excluded = True
                 if excluded_out is not None:
                     excluded_out.add(rid)
                 continue
             kept.append(row)
+        if excluded and refill_candidate is not None:
+            kept = [
+                row for row in kept
+                if item_id(row) in protected_ids or refill_candidate(row, rows[0])
+            ]
         if len(kept) >= limit or len(rows) < cur_limit:
             return kept[:limit]
         cur_limit *= 2
@@ -4273,6 +4305,8 @@ def _run_bm25f_l1(
         store, scored_pairs[:cfg.l1_limit], fetch_ctx.effective_now_ts,
     )
 
+    query_terms = set(relevance_tokens(query)) if fetch_ctx.exclude_ids else set[str]()
+
     def _bm25f_candidates(top_k: int) -> list[tuple[Belief, float]]:
         if fetch_ctx.exclude_ids:
             pairs = _widen_excluding_ids(
@@ -4285,6 +4319,9 @@ def _run_bm25f_l1(
                 exclude_ids=fetch_ctx.exclude_ids,
                 protected_ids=fetch_ctx.locked_ids,
                 excluded_out=fetch_ctx.excluded_out,
+                refill_candidate=lambda pair, top: _is_text_refill(
+                    store.get_belief(pair[0]), pair[1], top[1], query_terms,
+                ),
             )
         else:
             pairs = (
@@ -4335,17 +4372,13 @@ def _run_fts5_l1(
     user_lock_candidates: list[tuple[Belief, float]],
     cfg: _L1RerankConfig,
 ) -> list[Belief]:
-    if _should_short_circuit_l1(cfg, user_lock_candidates):
-        return _widen_excluding_ids(
-            lambda lim: store.search_beliefs(
-                query, limit=lim, origin_tiebreak=fetch_ctx.use_origin_tiebreak,
-            ),
-            limit=cfg.l1_limit,
-            item_id=lambda b: b.id,
-            exclude_ids=fetch_ctx.exclude_ids,
-            protected_ids=fetch_ctx.locked_ids,
-            excluded_out=fetch_ctx.excluded_out,
+    short_circuit = _should_short_circuit_l1(cfg, user_lock_candidates)
+    if short_circuit and not fetch_ctx.exclude_ids:
+        return store.search_beliefs(
+            query, limit=cfg.l1_limit, origin_tiebreak=fetch_ctx.use_origin_tiebreak,
         )
+
+    query_terms = set(relevance_tokens(query)) if fetch_ctx.exclude_ids else set[str]()
 
     def _fts_scored(lim: int) -> list[tuple[Belief, float]]:
         return _widen_excluding_ids(
@@ -4358,9 +4391,14 @@ def _run_fts5_l1(
             exclude_ids=fetch_ctx.exclude_ids,
             protected_ids=fetch_ctx.locked_ids,
             excluded_out=fetch_ctx.excluded_out,
+            refill_candidate=lambda pair, top: _is_text_refill(
+                pair[0], -pair[1], -top[1], query_terms,
+            ),
         )
 
     scored = _fts_scored(cfg.l1_limit)
+    if short_circuit:
+        return [belief for belief, _ in scored]
     if not scored and not user_lock_candidates:
         return []
     return _rerank_l1_candidates(

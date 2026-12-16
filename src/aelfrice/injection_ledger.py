@@ -63,10 +63,15 @@ import json
 import os
 from collections.abc import Iterable
 from pathlib import Path
-from typing import Any, Final, cast
+from typing import Final, cast
+
+from aelfrice.session_ring import FileLockTimeout, exclusive_file_lock
+from aelfrice.session_ring import _atomic_write  # pyright: ignore[reportPrivateUsage]
 
 LEDGER_FILENAME: Final[str] = "session_injection_ledger.json"
 SEEN_BELIEFS_FILENAME: Final[str] = "session_seen_beliefs.json"
+_MAX_SEEN_SESSIONS: Final[int] = 32
+_SEEN_LOCK_TIMEOUT: Final[float] = 0.2
 
 TURN_DIFFERENTIAL_ENV_VAR: Final[str] = "AELFRICE_TURN_DIFFERENTIAL"
 """Set to a truthy value (1/true/yes/on) to enable the turn-differential; the
@@ -124,13 +129,13 @@ def is_turn_differential_enabled(explicit: bool | None = None) -> bool:
     return False
 
 
-def ledger_path() -> Path | None:
+def ledger_path(start: Path | None = None) -> Path | None:
     """Sibling of memory.db under `<git-common-dir>/aelfrice/`, or None for an
     in-memory store (tests with no real path), so callers gate on None."""
     try:
         from aelfrice.db_paths import db_path  # noqa: PLC0415
 
-        p = db_path()
+        p = db_path(start)
     except Exception:
         return None
     if str(p) == ":memory:":
@@ -138,71 +143,43 @@ def ledger_path() -> Path | None:
     return p.parent / LEDGER_FILENAME
 
 
-def seen_beliefs_path() -> Path | None:
+def seen_beliefs_path(start: Path | None = None) -> Path | None:
     """Sibling of `memory.db` holding non-locked belief ids seen this session (#1960)."""
-    lp = ledger_path()
+    lp = ledger_path(start)
     if lp is None:
         return None
     return lp.parent / SEEN_BELIEFS_FILENAME
 
 
-def _read_session_set(
-    session_id: str | None,
-    *,
-    field: str,
-    path: Path | None,
-) -> frozenset[str]:
-    if not session_id:
-        return frozenset()
-    if path is None or not path.exists():
-        return frozenset()
-    try:
-        data: Any = json.loads(path.read_text(encoding="utf-8"))
-    except (ValueError, OSError):
-        # ValueError, not JSONDecodeError: non-UTF-8 bytes raise
-        # UnicodeDecodeError out of read_text, a sibling of JSONDecodeError
-        # under ValueError rather than of OSError.
-        return frozenset()
-    if not isinstance(data, dict):
-        return frozenset()
-    obj = cast(dict[str, object], data)
-    if obj.get("session_id") != session_id:
-        return frozenset()  # a different epoch/session record is not ours to trust
-    raw = obj.get(field)
-    if not isinstance(raw, list):
-        return frozenset()
-    items = cast(list[object], raw)
-    return frozenset(s for s in items if isinstance(s, str) and s)
-
-
-def _write_session_set(
-    session_id: str,
-    ids: frozenset[str],
-    *,
-    field: str,
-    path: Path | None,
-) -> None:
+def _read_record(path: Path | None) -> dict[str, object]:
     if path is None:
-        return
+        return {}
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-        tmp.write_text(
-            json.dumps(
-                # Sorted so the file is byte-stable across runs with the same
-                # content — an unstable ordering makes every turn look like a
-                # change to anything diffing or checksumming it.
-                {"session_id": session_id, field: sorted(ids)},
-                indent=2,
-            )
-            + "\n",
-            encoding="utf-8",
-        )
-        os.replace(tmp, path)
-    except OSError:
-        # Non-blocking hook contract: an unwritable record costs redundant
-        # injections next turn, which is the safe direction.
-        return
+        data: object = json.loads(path.read_text(encoding="utf-8"))
+    except (ValueError, OSError):
+        return {}
+    return cast(dict[str, object], data) if isinstance(data, dict) else {}
+
+
+def _read_ids(value: object) -> frozenset[str]:
+    if not isinstance(value, list):
+        return frozenset()
+    return frozenset(s for s in cast(list[object], value) if isinstance(s, str) and s)
+
+
+def _read_seen_sessions(path: Path | None) -> dict[str, frozenset[str]]:
+    record = _read_record(path)
+    sessions = record.get("sessions")
+    if isinstance(sessions, dict):
+        return {
+            sid: _read_ids(ids)
+            for sid, ids in cast(dict[str, object], sessions).items()
+            if sid
+        }
+    sid = record.get("session_id")
+    if isinstance(sid, str) and sid:
+        return {sid: _read_ids(record.get("seen"))}
+    return {}
 
 
 def _unlink_record(path: Path | None) -> bool:
@@ -225,12 +202,21 @@ def read_rendered(
     behaviour that predates this file.
     """
     p = path if path is not None else ledger_path()
-    return _read_session_set(session_id, field="rendered", path=p)
+    record = _read_record(p)
+    if not session_id or record.get("session_id") != session_id:
+        return frozenset()
+    return _read_ids(record.get("rendered"))
 
 
 def _write(session_id: str, ids: frozenset[str], path: Path | None) -> None:
     p = path if path is not None else ledger_path()
-    _write_session_set(session_id, ids, field="rendered", path=p)
+    if p is None:
+        return
+    try:
+        data = {"session_id": session_id, "rendered": sorted(ids)}
+        _atomic_write(p, json.dumps(data, indent=2) + "\n")
+    except OSError:
+        return
 
 
 def begin_epoch(
@@ -283,42 +269,61 @@ def record_rendered(
 
 
 def read_seen_beliefs(
-    session_id: str | None, *, path: Path | None = None
+    session_id: str | None, *, path: Path | None = None, start: Path | None = None,
 ) -> frozenset[str]:
-    """Non-locked belief ids already emitted by UserPromptSubmit in this session (#1960).
+    """Read the non-locked IDs emitted in this session (#1960)."""
+    if not session_id:
+        return frozenset()
+    p = path if path is not None else seen_beliefs_path(start)
+    return _read_seen_sessions(p).get(session_id, frozenset())
 
-    Returns empty when the record is missing, unreadable, malformed, or belongs
-    to another `session_id`.
-    """
-    p = path if path is not None else seen_beliefs_path()
-    return _read_session_set(session_id, field="seen", path=p)
+
+def _update_seen_beliefs(
+    path: Path | None, session_id: str | None, ids: frozenset[str],
+) -> bool:
+    if path is None:
+        return True
+    try:
+        with exclusive_file_lock(path, timeout=_SEEN_LOCK_TIMEOUT):
+            if not session_id:
+                return _unlink_record(path)
+            sessions = _read_seen_sessions(path)
+            previous = sessions.pop(session_id, frozenset())
+            if ids:
+                sessions[session_id] = previous | ids
+            elif not previous:
+                return True
+            if not sessions:
+                return _unlink_record(path)
+            recent = list(sessions.items())[-_MAX_SEEN_SESSIONS:]
+            data = {"sessions": {sid: sorted(seen) for sid, seen in recent}}
+            _atomic_write(path, json.dumps(data, indent=2) + "\n")
+    except (FileLockTimeout, OSError):
+        return False
+    return True
 
 
 def record_seen_beliefs(
-    session_id: str | None, ids: Iterable[str], *, path: Path | None = None
+    session_id: str | None,
+    ids: Iterable[str],
+    *,
+    path: Path | None = None,
+    start: Path | None = None,
 ) -> None:
-    """Union emitted non-locked belief ids into the current session's record (#1960)."""
+    """Union emitted non-locked IDs into the current session's record."""
     clean = frozenset(s for s in ids if s)
     if not session_id or not clean:
         return
+    p = path if path is not None else seen_beliefs_path(start)
+    _update_seen_beliefs(p, session_id, clean)
+
+
+def reset_seen_beliefs(session_id: str | None = None, *, path: Path | None = None) -> bool:
+    """Clear one session at a boundary, or the store's record if no ID is known."""
     p = path if path is not None else seen_beliefs_path()
-    _write_session_set(
-        session_id,
-        read_seen_beliefs(session_id, path=p) | clean,
-        field="seen",
-        path=p,
-    )
-
-
-def reset_seen_beliefs(*, path: Path | None = None) -> bool:
-    """Reset the per-session seen-beliefs record to empty (#1960).
-
-    Called at SessionStart (all sources), PreCompact, and PostCompact before
-    any store read. Removes the record file so any `session_id` (known or
-    absent) starts from empty. Returns whether the file is now gone.
-    """
-    p = path if path is not None else seen_beliefs_path()
-    return _unlink_record(p)
+    if p is not None and not p.parent.exists():
+        return True
+    return _update_seen_beliefs(p, session_id, frozenset())
 
 
 __all__ = [

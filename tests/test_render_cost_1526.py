@@ -994,11 +994,9 @@ def test_a_probe_too_small_to_admit_a_belief_is_a_crash_not_a_label(
     the producer must raise rather than emit the label. Deleting the `confirm`
     render in `_measure` reds this on `DID NOT RAISE`.
 
-    Uses `lengths=(7170,)` (top of the pre-18600 arm): after #1995 raised
-    `DEFAULT_HOOK_TOKEN_BUDGET` to 2400 (`2400 * 4 = 9600`), `ups` clears two
-    locks at 18,600 without hitting `confirm`, whereas `agent_context` (`600 *
-    4 = 2400`, confirm `4800`) still hits `PoolProbeTooSmall` at 7,170
-    characters (where two locks cost ~3,586 tokens).
+    Uses `lengths=(7170,)` so two locks cost about 3,586 tokens. This
+    exceeds the agent-context factor probe of 2,400 tokens and exercises
+    its 4,800-token confirmation.
     `producer_figures` is deliberately not requested: this test needs its own
     producer run at its own monkeypatched module state, and requesting the
     module fixture as well could charge it a second, full-grid run it cannot

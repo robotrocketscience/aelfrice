@@ -576,17 +576,18 @@ def test_gate_ack_prompt_returns_empty_bm25(
     assert sout.getvalue() == ""
 
 
-def test_gate_task_notification_returns_empty_bm25(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("tag", ["task-notification", "system-reminder", "SYSTEM_MESSAGE"])
+def test_gate_system_envelope_returns_empty_bm25(
+    tag: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A <task-notification> prompt must produce no BM25 block."""
+    """System envelopes must produce no BM25 block."""
     db = tmp_path / "memory.db"
     _seed_db(db, [_mk("F1", "the kitchen is full of bananas")])
     _set_db(monkeypatch, db)
     sout = io.StringIO()
     rc = user_prompt_submit(
         stdin=io.StringIO(
-            _payload("<task-notification>build step succeeded</task-notification>")
+            _payload(f"<{tag}>the kitchen is full of bananas</{tag}>")
         ),
         stdout=sout,
     )
@@ -840,11 +841,11 @@ def _seed_budget_store(db_path: Path, count: int = 12) -> list[Belief]:
     return beliefs
 
 
-def test_hook_default_budget_is_2400_and_session_start_core_stays_1500(
+def test_hook_default_budget_is_1500_and_session_start_core_stays_1500(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """#1995 raises DEFAULT_HOOK_TOKEN_BUDGET to 2400 while leaving SessionStart core at 1500."""
-    assert DEFAULT_HOOK_TOKEN_BUDGET == 2400
+    """The prompt pack and SessionStart core each default to 1500 tokens."""
+    assert DEFAULT_HOOK_TOKEN_BUDGET == 1500
     assert DEFAULT_SESSION_START_CORE_TOKEN_BUDGET == 1500
     monkeypatch.delenv("AELFRICE_RETRIEVAL_TOKEN_BUDGET", raising=False)
     monkeypatch.chdir(tmp_path)
@@ -861,14 +862,13 @@ def test_hook_default_budget_is_2400_and_session_start_core_stays_1500(
     assert rc == 0
     out = sout.getvalue()
     emitted = [b.id for b in beliefs if f'id="{b.id}"' in out]
-    # 12 beliefs * ~180 tok ~= 2160 tok: > 1500 (at most 8) and <= 2400 (all 12).
-    assert len(emitted) >= 10, f"expected >1500-token pack (~12 hits), got {len(emitted)}"
+    assert 1 <= len(emitted) <= 8
 
 
-def test_hook_retrieval_token_budget_env_overrides_2400_default(
+def test_hook_retrieval_token_budget_env_overrides_1500_default(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """AELFRICE_RETRIEVAL_TOKEN_BUDGET=1500 still overrides DEFAULT_HOOK_TOKEN_BUDGET=2400."""
+    """The environment can raise the prompt budget above its default."""
     monkeypatch.chdir(tmp_path)
     (tmp_path / "default").mkdir()
     (tmp_path / "override").mkdir()
@@ -886,7 +886,7 @@ def test_hook_retrieval_token_budget_env_overrides_2400_default(
         stderr=io.StringIO(),
     ) == 0
 
-    monkeypatch.setenv("AELFRICE_RETRIEVAL_TOKEN_BUDGET", "1500")
+    monkeypatch.setenv("AELFRICE_RETRIEVAL_TOKEN_BUDGET", "2400")
     _set_db(monkeypatch, db_override)
     out_override = io.StringIO()
     assert user_prompt_submit(
@@ -897,6 +897,5 @@ def test_hook_retrieval_token_budget_env_overrides_2400_default(
 
     n_default = sum(1 for b in beliefs if f'id="{b.id}"' in out_default.getvalue())
     n_override = sum(1 for b in beliefs if f'id="{b.id}"' in out_override.getvalue())
-    assert n_default >= 10
-    assert 1 <= n_override <= 8, f"expected 1500-token override to pack <= 8 hits, got {n_override}"
-    assert n_override < n_default
+    assert 1 <= n_default <= 8
+    assert n_override >= 10

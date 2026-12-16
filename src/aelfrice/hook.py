@@ -445,13 +445,11 @@ def _counters_finish() -> None:
         fs.finish()
 
 
-DEFAULT_HOOK_TOKEN_BUDGET: Final[int] = 2400
+DEFAULT_HOOK_TOKEN_BUDGET: Final[int] = 1500
 """Default per-prompt token budget for hook-injected context.
 
-Raised from 1500 to 2400 in #1995 (matching `retrieval.DEFAULT_TOKEN_BUDGET`)
-after the CONFIG defaults wave 1 replay (1,177 real prompts across 8 stores)
-showed +0.70 relevant beliefs gained per changed prompt (95% CI 0.52 to 0.89)
-at +1.65 ms p50 hook latency.
+The hook uses a smaller default than the library retrieval API to limit
+repeated context costs.
 
 **#1526 did not move this number, and it changed what the number buys.**
 The packers used to charge `len(b.content)` while the hook emitted
@@ -467,8 +465,7 @@ hook passes this value to `retrieve()` as an explicit kwarg, and
 `retrieval.resolve_token_budget_with_provenance` ranks an explicit kwarg
 above TOML. So `[retrieval] token_budget` in `.aelfrice.toml` does not move
 the UserPromptSubmit budget; `AELFRICE_RETRIEVAL_TOKEN_BUDGET`, which
-outranks the kwarg, does (set `AELFRICE_RETRIEVAL_TOKEN_BUDGET=1500` to keep
-the pre-#1995 budget). (`aelf search` shadows the key the same way — its
+outranks the kwarg, does. (`aelf search` shadows the key the same way — its
 `--budget` has a default, so it is always passed.)
 """
 
@@ -635,14 +632,14 @@ touching the recap. Before #1564 (at the pre-#1995 1500-token budget),
 it with one. The operator ruled on 2026-09-17 that the recap sheds first,
 and whole, and never suppresses a hit; it is now a lane ahead of `<core>`,
 its span is cut in one piece, and its ids are outside the envelope dedupe,
-so the same fixture reaches 10 of 10 at the 2400-token budget (6 of 6 at
-1500). Re-derive with `uv run python
+so all 6 prompt-matched beliefs reach the model at the 1500-token budget.
+Re-derive with `uv run python
 scripts/measure_block_ceiling.py --resume-drop`;
 `test_hook_recap_shed_order_1564.py` pins the directions. Both counts take
 an element and a `seen` pointer alike, so #1547's dedupe is not miscounted
 as a loss.
-<!-- derived: scripts/measure_block_ceiling.py#resume_hits_without_recap = 10 -->
-<!-- derived: scripts/measure_block_ceiling.py#resume_hits_with_recap = 10 -->
+<!-- derived: scripts/measure_block_ceiling.py#resume_hits_without_recap = 6 -->
+<!-- derived: scripts/measure_block_ceiling.py#resume_hits_with_recap = 6 -->
 
 With the payload bound lifted, one fire with all four writers live puts
 10349 estimated tokens on stdout, of which this ceiling bounded 5898. That
@@ -2471,6 +2468,7 @@ def _dedup_by_rendered_text(hits: list[Belief]) -> list[Belief]:
 _SYSTEM_TAG_PREFIXES: Final[tuple[str, ...]] = (
     "<task-notification>",
     "<system-",
+    "<system_message>",
     "<tool-result>",
 )
 
@@ -2529,16 +2527,17 @@ def _should_skip_bm25(prompt: str) -> tuple[bool, str | None]:
     """
     stripped = prompt.strip()
 
+    normalized = stripped.lower()
+
     # Filter A: system-message prefix
     for prefix in _SYSTEM_TAG_PREFIXES:
-        if stripped.startswith(prefix):
+        if normalized.startswith(prefix):
             return True, f"system-tag:{prefix}"
 
     # Filter B: triviality
     if len(stripped) < _MIN_PROMPT_LEN:
         return True, "trivial:short"
 
-    normalized = stripped.lower()
     if normalized in _ACK_SET:
         return True, f"trivial:ack:{normalized}"
 
@@ -3447,7 +3446,7 @@ def _load_ups_seen_beliefs(
             read_seen_beliefs,
         )
 
-        return enabled, read_seen_beliefs(session_id)
+        return enabled, read_seen_beliefs(session_id, start=payload_cwd)
     except Exception:
         return enabled, frozenset()
 
@@ -3477,6 +3476,7 @@ def _persist_ups_seen_beliefs(
     *,
     emit_memory_block: bool,
     enabled: bool,
+    payload_cwd: Path | None,
 ) -> None:
     """Record actually emitted non-locked belief IDs for this session (#1960)."""
     if not emit_memory_block or not enabled or not session_id:
@@ -3492,7 +3492,7 @@ def _persist_ups_seen_beliefs(
             if getattr(h, "id", None) and h.lock_level != LOCK_USER
         )
         if seen_to_record:
-            record_seen_beliefs(session_id, seen_to_record)
+            record_seen_beliefs(session_id, seen_to_record, start=payload_cwd)
     except Exception as exc:  # fail-soft: costs a repeat, never a drop
         _log_ignored_exc("record_seen_beliefs failed", exc)
 
@@ -3534,6 +3534,9 @@ def user_prompt_submit(
     serr = stderr if stderr is not None else sys.stderr
     if not _IMPORTS_OK:
         return _report_incomplete_install(_IMPORT_ERR, serr)
+    from aelfrice.config_discovery import hook_workspace  # noqa: PLC0415
+
+    workspace_token: Token[Path | None] | None = None
     payload_used = 0
     ups_store: MemoryStore | None = None
     kind_compression_token: Token[bool | None] | None = None
@@ -3541,10 +3544,13 @@ def user_prompt_submit(
     proj_token: Token[Any] | None = None
     try:
         _maybe_check_for_update_async()
-        turn_input = _read_ups_turn_input(stdin, serr, host)
+        turn_input = _read_ups_turn_input(stdin, serr)
         if turn_input is None:
             return 0
-        raw, prompt, session_id, is_new_prompt = turn_input
+        raw, prompt, session_id = turn_input
+        payload_cwd = _extract_ups_payload_cwd(raw)
+        workspace_token = hook_workspace.set(payload_cwd)
+        is_new_prompt = _begin_ups_prompt_turn(raw, prompt, session_id, host, serr)
         if not is_new_prompt:
             return 0
         first_prompt, command_outcome = _prepare_ups_command_phase(
@@ -3573,9 +3579,9 @@ def user_prompt_submit(
                 ))
             payload_used += len(command_block)
         _stamp_ups_bash_turn(is_new_prompt, session_id, serr)
-        payload_cwd, share_token, proj_token = _prepare_ups_cwd_and_tokens(raw, serr)
+        share_token, proj_token = _pin_ups_lock_tokens(payload_cwd, serr)
         try:
-            p = db_path()
+            p = db_path(payload_cwd)
             if str(p) != ":memory:":
                 p.parent.mkdir(parents=True, exist_ok=True)
                 ups_store = MemoryStore(str(p))
@@ -3640,6 +3646,8 @@ def user_prompt_submit(
         _cleanup_ups_turn(
             kind_compression_token, ups_store, share_token, proj_token,
         )
+        if workspace_token is not None:
+            hook_workspace.reset(workspace_token)
     return 0
 
 
@@ -3719,7 +3727,7 @@ def _begin_ups_prompt_turn(
             parsed_raw = {}
         if isinstance(parsed_raw, dict):
             parsed_dict = cast(dict[str, object], parsed_raw)
-            prompt_id_val = payload_prompt_id(parsed_dict)
+            prompt_id_val = payload_prompt_id(normalize_hook_payload(parsed_dict, host=host))
             raw_inv = parsed_dict.get("invocationNum")
             if (
                 isinstance(raw_inv, int)
@@ -3729,19 +3737,17 @@ def _begin_ups_prompt_turn(
                 invocation_num = raw_inv
             if not is_ag_turn:
                 is_ag_turn = is_antigravity_payload(parsed_dict, host=host)
-        if prompt_id_val:
-            prompt_key = f"id:{prompt_id_val}"
-        else:
-            raw_bytes = prompt.encode("utf-8", errors="surrogatepass")
-            h1 = 0xCBF29CE484222325
-            for b in raw_bytes:
-                h1 = ((h1 ^ b) * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
-            prompt_key = f"txt:{len(raw_bytes)}:{h1:016x}"
+        raw_bytes = prompt.encode("utf-8", errors="surrogatepass")
+        h1 = 0xCBF29CE484222325
+        for b in raw_bytes:
+            h1 = ((h1 ^ b) * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+        text_key = f"txt:{len(raw_bytes)}:{h1:016x}"
+        prompt_key = f"id:{prompt_id_val}" if prompt_id_val else text_key
         if is_ag_turn:
             return begin_prompt_turn(
                 session_id,
                 prompt_key=prompt_key,
-                explicit_new_prompt=None,
+                prompt_text_key=text_key,
                 invocation_num=invocation_num,
                 stderr=serr,
             )
@@ -4287,6 +4293,7 @@ def _finalize_ups_hits_emit(
         emitted_hits,
         emit_memory_block=emit_memory_block,
         enabled=ret.skip_seen_enabled,
+        payload_cwd=ctx.payload_cwd,
     )
     if emit_memory_block and _turn_differential_enabled():
         try:
@@ -4529,27 +4536,14 @@ def _run_ups_pipeline(
 def _read_ups_turn_input(
     stdin: IO[str] | None,
     serr: IO[str],
-    host: str,
-) -> tuple[str, str, str | None, bool] | None:
-    """Read UPS payload and run the Antigravity pre-invocation turn gate."""
+) -> tuple[str, str, str | None] | None:
+    """Read the UPS payload, prompt text and session ID."""
     sin = stdin if stdin is not None else sys.stdin
     raw = read_payload_text(sin, serr) or ""
     prompt = _extract_prompt(raw)
     if prompt is None:
         return None
-    session_id = _extract_session_id(raw)
-    is_new_prompt = _begin_ups_prompt_turn(raw, prompt, session_id, host, serr)
-    return raw, prompt, session_id, is_new_prompt
-
-
-def _prepare_ups_cwd_and_tokens(
-    raw: str,
-    serr: IO[str],
-) -> tuple[Path | None, Token[Any] | None, Token[Any] | None]:
-    """Extract `payload_cwd` and pin user-lock share/project tokens."""
-    payload_cwd = _extract_ups_payload_cwd(raw)
-    share_token, proj_token = _pin_ups_lock_tokens(payload_cwd, serr)
-    return payload_cwd, share_token, proj_token
+    return raw, prompt, _extract_session_id(raw)
 
 
 def _build_ups_emit_plan(
@@ -5530,12 +5524,14 @@ def _begin_injection_epoch(
         _log_ignored_exc("reset_injection_ledger failed", exc)
 
 
-def _reset_seen_beliefs(*, stderr: IO[str] | None = None) -> None:
+def _reset_seen_beliefs(
+    session_id: str | None = None, *, stderr: IO[str] | None = None,
+) -> None:
     """Reset the #1960 per-session seen-beliefs record at a context boundary."""
     try:
         from aelfrice.injection_ledger import reset_seen_beliefs  # noqa: PLC0415
 
-        if not reset_seen_beliefs():
+        if not reset_seen_beliefs(session_id):
             print(
                 "aelfrice: could not clear the seen-beliefs record at a context "
                 "boundary; set AELFRICE_SKIP_SEEN_BELIEFS=0 to disable.",
@@ -7618,11 +7614,17 @@ def pre_compact(
         # `session_id` the next fire matches. SessionStart(source="compact")
         # resets it too, but only when its baseline renders — a store with no
         # locked beliefs emits nothing there, which is the hole this closes.
-        _begin_injection_epoch(_extract_session_id(raw), stderr=serr)
-        _reset_seen_beliefs(stderr=serr)
-        _reset_prompt_turn_state(
-            _extract_session_id(raw), needs_reinject=True, stderr=serr,
-        )
+        session_id = _extract_session_id(raw)
+        payload_cwd = _extract_ups_payload_cwd(raw)
+        from aelfrice.config_discovery import hook_workspace  # noqa: PLC0415
+
+        workspace_token = hook_workspace.set(payload_cwd)
+        try:
+            _begin_injection_epoch(session_id, stderr=serr)
+            _reset_seen_beliefs(session_id, stderr=serr)
+            _reset_prompt_turn_state(session_id, needs_reinject=True, stderr=serr)
+        finally:
+            hook_workspace.reset(workspace_token)
         payload = _parse_pre_compact_payload(raw)
         if payload is None:
             return 0
@@ -8206,19 +8208,41 @@ def _session_start_impl(
     """Core SessionStart implementation writing raw context to `stdout`."""
     sin = stdin if stdin is not None else sys.stdin
     sout = stdout if stdout is not None else sys.stdout
-    # #1639: the recap line is printed last, after both blocks, but it is
-    # priced first so they leave it room -- and before the retrieval `try`,
-    # because the recap is independent of retrieval (#1527).
-    recap_enabled = _recap_enabled()
-    recap_line = _read_session_start_recap(recap_enabled)
     serr = stderr if stderr is not None else sys.stderr
     if not _IMPORTS_OK:
         if tally is not None:
             tally.failed = type(_IMPORT_ERR).__name__
         return _report_incomplete_install(_IMPORT_ERR, serr)
+    from aelfrice.config_discovery import hook_workspace  # noqa: PLC0415
+
+    session_id, payload, source, payload_cwd = _read_session_start_payload(
+        sin, serr, tally,
+    )
+    workspace_token = hook_workspace.set(payload_cwd)
+    try:
+        return _session_start_in_workspace(
+            session_id, payload, source, payload_cwd, sout, serr, tally, host,
+        )
+    finally:
+        hook_workspace.reset(workspace_token)
+
+
+def _session_start_in_workspace(
+    session_id: str | None,
+    payload: dict[str, Any],
+    source: str,
+    payload_cwd: Path | None,
+    sout: IO[str],
+    serr: IO[str],
+    tally: _SessionStartTally | None,
+    host: str | None,
+) -> int:
+    # Price trailing notices before retrieval so both blocks leave room.
+    recap_enabled = _recap_enabled()
+    recap_line = _read_session_start_recap(recap_enabled)
     _spawn_sidecar_warm()
     try:
-        lock_gap_line = build_lock_gap_notice(stderr=stderr)
+        lock_gap_line = build_lock_gap_notice(stderr=serr)
     except Exception:
         lock_gap_line = None
     payload_room = HOOK_PAYLOAD_CHAR_LIMIT - (
@@ -8228,9 +8252,6 @@ def _session_start_impl(
     stale_onboard_line: str | None = None
     ss_proj_token: Token[Any] | None = None
     try:
-        session_id, payload, source, payload_cwd = _read_session_start_payload(
-            sin, serr, tally,
-        )
         try:
             from aelfrice.user_locks import (  # noqa: PLC0415
                 pin_user_lock_project,
@@ -8246,7 +8267,7 @@ def _session_start_impl(
             if stale_onboard_line:
                 payload_room = max(0, payload_room - (len(stale_onboard_line) + 1))
         _begin_injection_epoch(session_id, stderr=serr)
-        _reset_seen_beliefs(stderr=serr)
+        _reset_seen_beliefs(session_id, stderr=serr)
         _reset_prompt_turn_state(
             session_id,
             needs_reinject=(source == _SESSION_SOURCE_COMPACT),
@@ -9453,6 +9474,9 @@ def _stop_impl(
     serr = stderr if stderr is not None else sys.stderr
     if not _IMPORTS_OK:
         return 0
+    from aelfrice.config_discovery import hook_workspace  # noqa: PLC0415
+
+    workspace_token: Token[Path | None] | None = None
     try:
         raw = read_payload_text(sin, serr) or ""
         if not raw or not raw.strip():
@@ -9464,6 +9488,7 @@ def _stop_impl(
         if not isinstance(raw_payload, dict):
             return 0
         payload = normalize_hook_payload(cast(dict[str, object], raw_payload))
+        workspace_token = hook_workspace.set(_extract_ups_payload_cwd(raw))
         session_id = _extract_session_id(raw)
         if not session_id:
             return 0
@@ -9570,6 +9595,9 @@ def _stop_impl(
             f"aelfrice: stop hook unexpected error (non-fatal): {exc}",
             file=serr,
         )
+    finally:
+        if workspace_token is not None:
+            hook_workspace.reset(workspace_token)
     return 0
 
 

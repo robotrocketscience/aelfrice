@@ -47,8 +47,13 @@ __all__ = [
     "WORKTREE_MARKER",
     "config_discovery_scope",
     "discover_config",
+    "hook_workspace",
     "safe_home",
 ]
+
+# Default workspace for store lookups made within a hook dispatch.
+hook_workspace: ContextVar[Path | None] = ContextVar("hook_workspace", default=None)
+
 
 # The project-config filename every reader walks up looking for.
 CONFIG_FILENAME: Final[str] = ".aelfrice.toml"

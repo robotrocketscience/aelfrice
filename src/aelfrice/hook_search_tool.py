@@ -2090,6 +2090,9 @@ def main(
     sout = stdout if stdout is not None else sys.stdout
     serr = stderr if stderr is not None else sys.stderr
     ensure_utf8_streams((sout, serr))
+    from aelfrice.config_discovery import hook_workspace  # noqa: PLC0415
+
+    workspace_token = None
     try:
         payload = _read_payload(sin, serr, host=host)
         if payload is None:
@@ -2102,6 +2105,9 @@ def main(
             # Stage 0: the console script's run, not an in-process call.
             feature_sites.begin_payload_hook("K05", payload)
         if host == ANTIGRAVITY_HOST:
+            cwd = payload.get("cwd")
+            if isinstance(cwd, str) and cwd:
+                workspace_token = hook_workspace.set(Path(cwd))
             return _run_antigravity_pre_tool_use(payload, sout, serr)
         rc = _check_action_lock_violation(payload, serr, host=host)
         if rc != 0:
@@ -2115,6 +2121,8 @@ def main(
             )
     finally:
         feature_sites.finish()
+        if workspace_token is not None:
+            hook_workspace.reset(workspace_token)
     return 0
 
 

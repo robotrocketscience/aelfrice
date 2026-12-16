@@ -383,6 +383,7 @@ _SEARCH_FIRST_MAX_RETRY_KEYS: Final[int] = 64
 def _empty_search_first_entry() -> dict[str, Any]:
     return {
         "prompt_key": "",
+        "prompt_text_key": "",
         "seen_ids": [],
         "retry_keys": [],
         "invocation_num": None,
@@ -417,6 +418,7 @@ def _normalize_search_first_state(raw: Any) -> dict[str, dict[str, Any]]:
             continue
         fields = cast("dict[Any, Any]", entry)
         pk = fields.get("prompt_key")
+        text_key = fields.get("prompt_text_key", pk)
         inv = fields.get("invocation_num")
         inv_num = (
             inv
@@ -425,6 +427,7 @@ def _normalize_search_first_state(raw: Any) -> dict[str, dict[str, Any]]:
         )
         clean[sid] = {
             "prompt_key": pk if isinstance(pk, str) else "",
+            "prompt_text_key": text_key if isinstance(text_key, str) else "",
             "seen_ids": _dedup_str_list(fields.get("seen_ids"), _SEARCH_FIRST_MAX_IDS),
             "retry_keys": _dedup_str_list(
                 fields.get("retry_keys"), _SEARCH_FIRST_MAX_RETRY_KEYS,
@@ -1519,6 +1522,7 @@ def begin_prompt_turn(
     session_id: str | None,
     *,
     prompt_key: str = "",
+    prompt_text_key: str = "",
     explicit_new_prompt: bool | None = None,
     invocation_num: int | None = None,
     stderr: IO[str] | None = None,
@@ -1548,7 +1552,13 @@ def begin_prompt_turn(
         elif prev is not None and prev.get("needs_reinject") is True:
             is_new = True
         elif invocation_num is not None:
-            is_new = invocation_num == 0
+            # Background wakeups can restart invocation numbering.
+            is_new = invocation_num == 0 and (
+                prev is None
+                or (prompt_key.startswith("id:") and prev["prompt_key"] != prompt_key)
+                or prev["prompt_text_key"] != (prompt_text_key or prompt_key)
+                or not prev["prompt_key"]
+            )
         elif prev is None:
             is_new = True
         elif not prompt_key:
@@ -1559,6 +1569,7 @@ def begin_prompt_turn(
         if is_new:
             entry = _empty_search_first_entry()
             entry["prompt_key"] = prompt_key
+            entry["prompt_text_key"] = prompt_text_key or prompt_key
             entry["invocation_num"] = invocation_num
             started_new = True
         else:

@@ -349,7 +349,7 @@ def test_ups_ceiling_sheds_core_before_the_prompts_own_hits(
     cap_dir.mkdir()
     ctl_dir.mkdir()
     # 7 hits (~3,300 chars) + 10 locks (~1,900 chars) fit well inside the
-    # 9,500-char payload bound at the 2,400-token hook budget, so adding 20
+    # 9,500-char payload bound at the 1,500-token hook budget, so adding 20
     # `<core>` beliefs (~5,200 chars) forces the dropper to shed `<core>`
     # without exhausting `<core>` and spilling into the prompt's own hits.
     _, core_ids, hit_ids = _seed(

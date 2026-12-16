@@ -206,10 +206,16 @@ def test_claude_subagent_stop_transcript_fallback(tmp_path: Path) -> None:
 
 
 def test_antigravity_post_tool_use_invoke_subagent_and_non_matching_tool(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     db_file = tmp_path / "memory.db"
     _init_db(db_file)
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / ".aelfrice.toml").write_text(
+        '[store]\npath = ".."\n', encoding="utf-8",
+    )
+    monkeypatch.delenv("AELFRICE_DB")
 
     stdout = io.StringIO()
     ag_payload = {
@@ -223,7 +229,7 @@ def test_antigravity_post_tool_use_invoke_subagent_and_non_matching_tool(
         "toolResponse": {
             "report": "Connection pools must set statement timeouts under five seconds.",
         },
-        "cwd": str(tmp_path / "work"),
+        "workspacePaths": [str(workspace)],
     }
     rc = hook_subagent_stop.main(
         argv=["--host", "antigravity"],

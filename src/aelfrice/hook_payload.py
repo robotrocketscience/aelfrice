@@ -205,7 +205,7 @@ _RELEVANCE_STOPWORDS: Final[frozenset[str]] = frozenset({
 })
 
 
-def _relevance_tokens(text: str) -> list[str]:
+def relevance_tokens(text: str) -> list[str]:
     """Tokenize *text* into lowercase alphanumeric terms, dropping stopwords."""
     raw = _RELEVANCE_TOKEN_RE.findall(text.lower())
     filtered = [tok for tok in raw if tok not in _RELEVANCE_STOPWORDS]
@@ -223,7 +223,7 @@ def score_lock_relevance(
     if not locks:
         return {}
     scores: dict[str, float] = {bid: 0.0 for bid, _ in locks}
-    q_tokens = _relevance_tokens(query)
+    q_tokens = relevance_tokens(query)
     if not q_tokens:
         return scores
 
@@ -235,7 +235,7 @@ def score_lock_relevance(
         if bid in seen:
             continue
         seen.add(bid)
-        toks = _relevance_tokens(text)
+        toks = relevance_tokens(text)
         docs.append((bid, toks))
         total_len += len(toks)
         for tok in set(toks):
@@ -742,7 +742,7 @@ def _classify_bash_stages(
         if not stage and not redirects:
             continue
         if not stage:
-            out.append((set(_EDIT_ACTIONS), set(), set(_relevance_tokens(" ".join(redirects)))))
+            out.append((set(_EDIT_ACTIONS), set(), set(relevance_tokens(" ".join(redirects)))))
             continue
 
         cmd = stage[0].rsplit("/", 1)[-1].lower()
@@ -751,9 +751,9 @@ def _classify_bash_stages(
         if _is_readonly_bash_stage(cmd, subcmd, args):
             if redirects:
                 # Only the redirect destination is being written; read inputs stay safe.
-                out.append((set(_EDIT_ACTIONS), set(), set(_relevance_tokens(" ".join(redirects)))))
+                out.append((set(_EDIT_ACTIONS), set(), set(relevance_tokens(" ".join(redirects)))))
             else:
-                out.append(({"read", "search"}, set(), set(_relevance_tokens(" ".join(raw_tokens)))))
+                out.append(({"read", "search"}, set(), set(relevance_tokens(" ".join(raw_tokens)))))
             continue
 
         invoked: set[str] = {cmd}
@@ -764,7 +764,7 @@ def _classify_bash_stages(
             token_parts.extend(_strip_git_commit_messages(raw_tokens))
         else:
             token_parts.extend(raw_tokens)
-        out.append((actions, invoked, set(_relevance_tokens(" ".join(token_parts)))))
+        out.append((actions, invoked, set(relevance_tokens(" ".join(token_parts)))))
     return out
 
 
@@ -797,7 +797,7 @@ def _classify_edit_tool_stage(
         and "*** Delete File:" in patch_val
     ):
         actions.update(_DELETE_ACTIONS)
-    return [(actions, set(), set(_relevance_tokens(" ".join(parts))))]
+    return [(actions, set(), set(relevance_tokens(" ".join(parts))))]
 
 
 def _classify_read_search_stage(
@@ -822,7 +822,7 @@ def _classify_read_search_stage(
         actions = {"fetch", "read"}
     else:
         actions = {"search"}
-    return [(actions, set(), set(_relevance_tokens(" ".join(parts))))]
+    return [(actions, set(), set(relevance_tokens(" ".join(parts))))]
 
 
 def _classify_tool_stages(
@@ -852,7 +852,7 @@ def _extract_clause_actions_and_targets(
     required_actions: set[str] = set()
     target_tokens: list[str] = []
     seen_target: set[str] = set()
-    for tok in _relevance_tokens(main_part):
+    for tok in relevance_tokens(main_part):
         if tok in _PROHIBITION_META_WORDS:
             continue
         lemma = _ACTION_LEMMAS.get(tok)
@@ -893,7 +893,7 @@ def _parse_single_prohibitive_clause(
         main_part,
     )
     exc_tokens_all = [
-        tok for tok in _relevance_tokens(exc_part)
+        tok for tok in relevance_tokens(exc_part)
         if tok not in _PROHIBITION_META_WORDS and tok not in _ACTION_LEMMAS
     ]
     exc_substantive = [
@@ -1107,6 +1107,7 @@ def is_antigravity_payload(
 _ANTIGRAVITY_TOP_LEVEL_STR_ALIASES: Final[tuple[tuple[str, str], ...]] = (
     ("session_id", "conversationId"),
     ("prompt", "lastUserInput"),
+    ("prompt_id", "promptId"),
     ("transcript_path", "transcriptPath"),
     ("hook_event_name", "hookEventName"),
 )
