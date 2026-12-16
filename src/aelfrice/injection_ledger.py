@@ -315,7 +315,7 @@ def record_seen_beliefs(
     if not session_id or not clean:
         return
     p = path if path is not None else seen_beliefs_path(start)
-    _update_seen_beliefs(p, session_id, clean)
+    _ = _update_seen_beliefs(p, session_id, clean)
 
 
 def reset_seen_beliefs(session_id: str | None = None, *, path: Path | None = None) -> bool:
