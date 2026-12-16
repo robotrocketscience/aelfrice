@@ -3446,7 +3446,7 @@ def _load_ups_seen_beliefs(
             read_seen_beliefs,
         )
 
-        return enabled, read_seen_beliefs(session_id, start=payload_cwd)
+        return enabled, read_seen_beliefs(session_id)
     except Exception:
         return enabled, frozenset()
 
@@ -3492,7 +3492,7 @@ def _persist_ups_seen_beliefs(
             if getattr(h, "id", None) and h.lock_level != LOCK_USER
         )
         if seen_to_record:
-            record_seen_beliefs(session_id, seen_to_record, start=payload_cwd)
+            record_seen_beliefs(session_id, seen_to_record)
     except Exception as exc:  # fail-soft: costs a repeat, never a drop
         _log_ignored_exc("record_seen_beliefs failed", exc)
 
@@ -3549,7 +3549,7 @@ def user_prompt_submit(
             return 0
         raw, prompt, session_id = turn_input
         payload_cwd = _extract_ups_payload_cwd(raw)
-        workspace_token = hook_workspace.set(payload_cwd)
+        workspace_token = hook_workspace.set(_hook_workspace_cwd(raw, host))
         is_new_prompt = _begin_ups_prompt_turn(raw, prompt, session_id, host, serr)
         if not is_new_prompt:
             return 0
@@ -3581,7 +3581,7 @@ def user_prompt_submit(
         _stamp_ups_bash_turn(is_new_prompt, session_id, serr)
         share_token, proj_token = _pin_ups_lock_tokens(payload_cwd, serr)
         try:
-            p = db_path(payload_cwd)
+            p = db_path()
             if str(p) != ":memory:":
                 p.parent.mkdir(parents=True, exist_ok=True)
                 ups_store = MemoryStore(str(p))
@@ -3833,6 +3833,25 @@ def _extract_ups_payload_cwd(raw: str) -> Path | None:
     except Exception:
         return None
     return None
+
+
+def _hook_workspace_cwd(raw: str, host: str = "claude") -> Path | None:
+    """Payload `cwd` for an Antigravity payload, else None.
+
+    Antigravity spawns hook processes with process cwd = HOME and names
+    the workspace in the payload. Every other host spawns them in the
+    project root, and #1630 requires those to resolve the store from the
+    process cwd, never from `payload["cwd"]`.
+    """
+    try:
+        payload_obj = json.loads(raw) if raw else {}
+    except Exception:
+        return None
+    if not isinstance(payload_obj, dict):
+        return None
+    if not is_antigravity_payload(cast(dict[str, object], payload_obj), host=host):
+        return None
+    return _extract_ups_payload_cwd(raw)
 
 
 def _pin_ups_lock_tokens(
@@ -7618,7 +7637,7 @@ def pre_compact(
         payload_cwd = _extract_ups_payload_cwd(raw)
         from aelfrice.config_discovery import hook_workspace  # noqa: PLC0415
 
-        workspace_token = hook_workspace.set(payload_cwd)
+        workspace_token = hook_workspace.set(_hook_workspace_cwd(raw))
         try:
             _begin_injection_epoch(session_id, stderr=serr)
             _reset_seen_beliefs(session_id, stderr=serr)
@@ -8035,8 +8054,12 @@ def _read_session_start_payload(
     sin: IO[str],
     serr: IO[str],
     tally: _SessionStartTally | None,
-) -> tuple[str | None, dict[str, Any], str, Path | None]:
-    """Read SessionStart stdin payload and extract `(session_id, payload, source, cwd)`."""
+    host: str = "claude",
+) -> tuple[str | None, dict[str, Any], str, Path | None, Path | None]:
+    """Read SessionStart stdin payload and extract `(session_id, payload, source, cwd, workspace)`.
+
+    `workspace` is the payload `cwd` for Antigravity only (see `_hook_workspace_cwd`).
+    """
     raw = ""
     try:
         raw = read_payload_text(sin, serr) or ""
@@ -8050,7 +8073,7 @@ def _read_session_start_payload(
     payload_cwd = Path(cwd_obj) if isinstance(cwd_obj, str) and cwd_obj else None
     if tally is not None:
         tally.cwd = cwd_obj if isinstance(cwd_obj, str) and cwd_obj else None
-    return session_id, payload, source, payload_cwd
+    return session_id, payload, source, payload_cwd, _hook_workspace_cwd(raw, host)
 
 
 def _session_start_non_compact_trusted(
@@ -8215,10 +8238,10 @@ def _session_start_impl(
         return _report_incomplete_install(_IMPORT_ERR, serr)
     from aelfrice.config_discovery import hook_workspace  # noqa: PLC0415
 
-    session_id, payload, source, payload_cwd = _read_session_start_payload(
-        sin, serr, tally,
+    session_id, payload, source, payload_cwd, workspace = _read_session_start_payload(
+        sin, serr, tally, host or "claude",
     )
-    workspace_token = hook_workspace.set(payload_cwd)
+    workspace_token = hook_workspace.set(workspace)
     try:
         return _session_start_in_workspace(
             session_id, payload, source, payload_cwd, sout, serr, tally, host,
@@ -9488,7 +9511,7 @@ def _stop_impl(
         if not isinstance(raw_payload, dict):
             return 0
         payload = normalize_hook_payload(cast(dict[str, object], raw_payload))
-        workspace_token = hook_workspace.set(_extract_ups_payload_cwd(raw))
+        workspace_token = hook_workspace.set(_hook_workspace_cwd(raw))
         session_id = _extract_session_id(raw)
         if not session_id:
             return 0

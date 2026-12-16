@@ -85,7 +85,7 @@ NONLOCK_ELEM_RE = re.compile(r'<belief id="[^"]*" lock="none"[^>]*>.*?</belief>'
 HOOK_PAYLOAD_CHAR_LIMIT = 9_500                         # hook_payload
 SESSION_START_CORE_BUDGET = 1500                        # hook.DEFAULT_SESSION_START_CORE_TOKEN_BUDGET
 CORE_NEAR_CAP_TOKENS = 1275                             # 85 percent of the budget
-HOOK_TOKEN_BUDGET = 2400                                # hook.DEFAULT_HOOK_TOKEN_BUDGET
+HOOK_TOKEN_BUDGET = 1500                                # hook.DEFAULT_HOOK_TOKEN_BUDGET
 HOOK_BLOCK_TOKEN_CEILING = 6000                         # hook.HOOK_BLOCK_TOKEN_CEILING
 PAYLOAD_TOKENS = HOOK_PAYLOAD_CHAR_LIMIT // 4
 MAX_CONV_AWARE_WEIGHT = 8                               # hook.MAX_CONV_AWARE_WEIGHT

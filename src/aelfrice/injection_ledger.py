@@ -129,13 +129,13 @@ def is_turn_differential_enabled(explicit: bool | None = None) -> bool:
     return False
 
 
-def ledger_path(start: Path | None = None) -> Path | None:
+def ledger_path() -> Path | None:
     """Sibling of memory.db under `<git-common-dir>/aelfrice/`, or None for an
     in-memory store (tests with no real path), so callers gate on None."""
     try:
         from aelfrice.db_paths import db_path  # noqa: PLC0415
 
-        p = db_path(start)
+        p = db_path()
     except Exception:
         return None
     if str(p) == ":memory:":
@@ -143,9 +143,9 @@ def ledger_path(start: Path | None = None) -> Path | None:
     return p.parent / LEDGER_FILENAME
 
 
-def seen_beliefs_path(start: Path | None = None) -> Path | None:
+def seen_beliefs_path() -> Path | None:
     """Sibling of `memory.db` holding non-locked belief ids seen this session (#1960)."""
-    lp = ledger_path(start)
+    lp = ledger_path()
     if lp is None:
         return None
     return lp.parent / SEEN_BELIEFS_FILENAME
@@ -269,12 +269,12 @@ def record_rendered(
 
 
 def read_seen_beliefs(
-    session_id: str | None, *, path: Path | None = None, start: Path | None = None,
+    session_id: str | None, *, path: Path | None = None,
 ) -> frozenset[str]:
     """Read the non-locked IDs emitted in this session (#1960)."""
     if not session_id:
         return frozenset()
-    p = path if path is not None else seen_beliefs_path(start)
+    p = path if path is not None else seen_beliefs_path()
     return _read_seen_sessions(p).get(session_id, frozenset())
 
 
@@ -308,13 +308,12 @@ def record_seen_beliefs(
     ids: Iterable[str],
     *,
     path: Path | None = None,
-    start: Path | None = None,
 ) -> None:
     """Union emitted non-locked IDs into the current session's record."""
     clean = frozenset(s for s in ids if s)
     if not session_id or not clean:
         return
-    p = path if path is not None else seen_beliefs_path(start)
+    p = path if path is not None else seen_beliefs_path()
     _ = _update_seen_beliefs(p, session_id, clean)
 
 

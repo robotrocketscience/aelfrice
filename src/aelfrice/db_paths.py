@@ -197,6 +197,7 @@ def _git_common_dir(start: Path | None = None) -> Path | None:
     cwd itself can't be read, nothing is cached and the lookup runs as
     before.
     """
+    start = start if start is not None else hook_workspace.get()
     try:
         where = os.getcwd() if start is None else os.path.abspath(start)
         key = (where, *(os.environ.get(k) for k in _GIT_DISCOVERY_ENV))

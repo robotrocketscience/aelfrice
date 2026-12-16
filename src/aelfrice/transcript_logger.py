@@ -206,8 +206,7 @@ def transcripts_dir() -> Path:
     selection = resolve_store()
     if selection.rule == STORE_RULE_MARKER:
         return selection.path.parent / TRANSCRIPTS_SUBDIR
-    workspace = hook_workspace.get()
-    git_dir = _git_common_dir(workspace) if workspace is not None else _git_common_dir()
+    git_dir = _git_common_dir()
     if git_dir is not None:
         return git_dir / "aelfrice" / TRANSCRIPTS_SUBDIR
     return _legacy_transcripts_dir()

@@ -1188,7 +1188,7 @@ def test_antigravity_transcript_logger_skips_preinvocation_continuations_2189(
 def test_antigravity_routes_workspace_store_from_outside_workspace(
     ag_sandbox: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from aelfrice.injection_ledger import read_seen_beliefs
+    from aelfrice.injection_ledger import SEEN_BELIEFS_FILENAME, read_seen_beliefs
 
     workspace = tmp_path / "workspace"
     store_dir = workspace / "memory"
@@ -1223,7 +1223,7 @@ def test_antigravity_routes_workspace_store_from_outside_workspace(
         stdout=out, stderr=io.StringIO(), host="antigravity",
     ) == 0
     assert "WORK_HIT" in out.getvalue()
-    assert read_seen_beliefs(sid, start=workspace) == {"WORK_HIT"}
+    assert read_seen_beliefs(sid, path=store_dir / SEEN_BELIEFS_FILENAME) == {"WORK_HIT"}
 
     out = io.StringIO()
     assert agent_context_hook.main(
@@ -1233,7 +1233,7 @@ def test_antigravity_routes_workspace_store_from_outside_workspace(
     assert "WORK_LOCK" in out.getvalue()
 
     assert hook.pre_compact(stdin=payload("PreCompact"), stderr=io.StringIO()) == 0
-    assert not read_seen_beliefs(sid, start=workspace)
+    assert not read_seen_beliefs(sid, path=store_dir / SEEN_BELIEFS_FILENAME)
 
     assert hook.stop(
         stdin=payload("Stop"), stdout=io.StringIO(), stderr=io.StringIO(), host="antigravity",
