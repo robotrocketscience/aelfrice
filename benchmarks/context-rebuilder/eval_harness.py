@@ -234,23 +234,30 @@ REPLAY_RESPONSES_FILENAME: Final[str] = "replay_responses.jsonl"
 
 POST_CLEAR_INSTRUCTION: Final[str] = (
     "You are answering a single user question, given rebuilt context "
-    "from a prior session that was cleared. Answer only the question "
-    "the user actually asked. Do not answer adjacent or related "
-    "questions that the rebuilt context might also support. When the "
-    "user's question asks about a specific fact (a file path, an error "
-    "symptom, a root cause, a verification step, a fix), draw that "
-    "fact from the rebuilt context rather than substituting a related "
-    "fact from a neighbouring topic. If the rebuilt context does not "
-    "contain the specific fact the user asks for, say so plainly "
-    "rather than guessing or recapitulating an adjacent fact."
+    "from a prior session that was cleared. Anchor your answer to the "
+    "user's question: answer what they asked and cite the relevant "
+    "context details and identifiers tied to it (such as file path, "
+    "line number, fixture or function name, error symptom or root "
+    "cause, verification step, or fix) without padding with "
+    "unrelated Q&As from adjacent topics. When the user's question "
+    "asks about a specific fact, draw that fact from the rebuilt "
+    "context rather than substituting an unrelated fact from another "
+    "topic. If `<recent-turns>` or `<retrieved-beliefs>` notes a "
+    "plausible or likely lead (for example, a likely fixture type, "
+    "location, or suggested fix), include and attribute it "
+    "transparently as noted there (e.g., 'noted as likely ...') "
+    "rather than suppressing it or claiming it was not recorded; "
+    "only say a requested detail is missing if the rebuilt context "
+    "contains no relevant lead for it."
 )
 """Cooperative-reader instruction prepended to every post-clear replay
 prompt (#797). Measurement scope is documented in
 `docs/concepts/BENCHMARKS.md` § "Bench measurement scope". Wording is
-deliberately conservative — it tells the reader which atom to anchor
-on, not which atoms to recite. Verbatim-recap wording was rejected
-because it would let any pack containing the named atoms score 1.0
-regardless of pack quality."""
+deliberately conservative — it anchors on the user's question and allows
+citing relevant context details and plausible leads transparently,
+rather than reciting the whole pack verbatim. Verbatim-recap wording
+was rejected because it would let any pack containing the named atoms
+score 1.0 regardless of pack quality."""
 
 
 def _assemble_post_clear_prompt(rebuilt_block: str, user_turn: str) -> str:

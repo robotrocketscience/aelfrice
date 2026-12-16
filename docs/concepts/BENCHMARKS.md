@@ -386,12 +386,18 @@ assembles the replay prompt, which prepends `POST_CLEAR_INSTRUCTION`.
 `POST_CLEAR_INSTRUCTION` is a conservative cooperative-reader instruction that
 asks the dispatched child task to:
 
-1. Answer the specific question the user_turn asks (no question
-   conflation across adjacent atoms in the rebuild block).
-2. Cite the specific fact from the rebuild block that the user_turn
-   asks about (no dropped facts when the answer is present in pack).
+1. Answer the specific question the user_turn asks without padding with
+   unrelated Q&As from adjacent topics (no question conflation across
+   adjacent atoms in the rebuild block).
+2. Cite the specific fact and directly relevant context details and
+   identifiers (file path, function name, root cause/symptom, fix) from
+   the rebuild block that the user_turn asks about (no dropped facts
+   when the answer is present in pack).
 3. Stay scoped to the user_turn's atom (no cross-contamination from
-   adjacent atoms even when they are present in the pack).
+   adjacent topics even when they are present in the pack).
+4. Report plausible or likely leads (and suggested fixes or locations)
+   noted in `<recent-turns>` or `<retrieved-beliefs>` transparently as
+   noted there rather than suppressing them.
 
 The instruction is deliberately conservative. It does **not** ask the
 reader to recapitulate named atoms verbatim. #797 rejected the

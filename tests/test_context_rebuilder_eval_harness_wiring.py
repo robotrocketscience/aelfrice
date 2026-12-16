@@ -408,6 +408,11 @@ def test_post_clear_instruction_anchors_on_user_turn(
     assert "substituting" in instruction or "substitut" in instruction
     # (d) asks for the specific fact (idx 9)
     assert "specific fact" in instruction
+    # (e) avoids stripping context identifiers/details or suppressing
+    # plausible leads from <recent-turns>/<retrieved-beliefs> (#797 R9)
+    assert "answer only" not in instruction
+    assert "plausible" in instruction or "likely" in instruction
+    assert "recent-turns" in instruction and "retrieved-beliefs" in instruction
 
 
 def test_assemble_post_clear_prompt_is_deterministic(
