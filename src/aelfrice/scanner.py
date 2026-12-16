@@ -20,6 +20,7 @@ from __future__ import annotations
 import ast
 import hashlib
 import os
+import re
 import shutil
 import subprocess
 from collections.abc import Sequence
@@ -487,6 +488,67 @@ def _iter_transcript_files(root: Path) -> list[Path]:
     return _iter_files(root, frozenset({_TRANSCRIPT_EXTENSION}))
 
 
+# GFM pipe-table delimiter cell (`---`, `:---`, `---:`, `:---:`) and
+# ATX heading guard so headings containing `|` are never read as headers.
+_TABLE_SEP_CELL_RE: Final[re.Pattern[str]] = re.compile(r"^[ \t]*:?-{1,}:?[ \t]*$")
+_ATX_HEADING_RE: Final[re.Pattern[str]] = re.compile(r"^[ \t]*#{1,6}[ \t]+\S")
+
+
+def _is_table_separator(line: str) -> bool:
+    """Return True if `line` is a GFM markdown pipe-table delimiter row."""
+    stripped = line.rstrip("\r\n").strip(" \t")
+    if "|" not in stripped:
+        return False
+    inner = stripped[1:] if stripped.startswith("|") else stripped
+    if inner.endswith("|"):
+        inner = inner[:-1]
+    cells = inner.split("|")
+    if len(cells) < 2 and not (stripped.startswith("|") and stripped.endswith("|")):
+        return False
+    return all(_TABLE_SEP_CELL_RE.match(cell) is not None for cell in cells)
+
+
+def _is_pipe_table_line(line: str, *, require_leading_pipe: bool = False) -> bool:
+    """Return True if `line` can participate as a header or body row of a pipe table."""
+    body = line.rstrip("\r\n")
+    stripped = body.strip(" \t")
+    if not stripped or "|" not in stripped:
+        return False
+    if require_leading_pipe:
+        return stripped.startswith("|")
+    if _ATX_HEADING_RE.match(body) is not None:
+        return False
+    return not stripped.startswith(("```", ">"))
+
+
+def _strip_markdown_tables(text: str) -> str:
+    """Remove markdown pipe-table blocks while preserving surrounding prose.
+
+    Matches a pipe-containing header line immediately followed by a GFM
+    delimiter row (`|---|---|`, `|:---|---:|`, `--- | ---`, etc.) and any
+    contiguous pipe rows. Replaced with a blank line so prose directly
+    above and below a table stays separated into distinct paragraphs.
+    """
+    lines = text.splitlines(keepends=True)
+    n = len(lines)
+    out: list[str] = []
+    i = 0
+    while i < n:
+        if i + 1 < n and _is_pipe_table_line(lines[i]) and _is_table_separator(lines[i + 1]):
+            sep_stripped = lines[i + 1].rstrip("\r\n").strip(" \t")
+            header_stripped = lines[i].rstrip("\r\n").strip(" \t")
+            outer_piped = sep_stripped.startswith("|") or header_stripped.startswith("|")
+            j = i + 2
+            while j < n and _is_pipe_table_line(lines[j], require_leading_pipe=outer_piped):
+                j += 1
+            out.append("\n")
+            i = j
+            continue
+        out.append(lines[i])
+        i += 1
+    return "".join(out)
+
+
 def _split_paragraphs(text: str) -> list[str]:
     """Split a document into paragraph-shaped units.
 
@@ -502,6 +564,13 @@ def _split_paragraphs(text: str) -> list[str]:
     rule and a fenced block over `_MIN_PARAGRAPH_CHARS` was stored
     verbatim as a belief on the onboard path only.
 
+    Markdown pipe-table blocks are removed next (#1942 Amendment T):
+    a header row followed by a GFM delimiter row (`|---|---|`,
+    `|:---|---:|`, etc.) and any contiguous pipe rows are replaced with
+    a blank line before splitting, so table blocks are not emitted as
+    oversized `factual` candidates while prose above and below tables
+    stays intact as separate paragraphs.
+
     Stripping precedes the split, matching `extract_sentences`' ordering:
     a fence sitting between blank lines collapses to whitespace and its
     paragraph drops on length, while a fence inline in a prose paragraph
@@ -509,7 +578,8 @@ def _split_paragraphs(text: str) -> list[str]:
     is left alone — also matching the transcript path, so the two agree
     on the malformed case rather than only the well-formed one.
     """
-    raw_paragraphs = [p.strip() for p in strip_code_fences(text, " ").split("\n\n")]
+    cleaned = _strip_markdown_tables(strip_code_fences(text, " "))
+    raw_paragraphs = [p.strip() for p in cleaned.split("\n\n")]
     return [p for p in raw_paragraphs if len(p) >= _MIN_PARAGRAPH_CHARS]
 
 
