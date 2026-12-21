@@ -40,6 +40,157 @@ _FENCE_LINE_RE: re.Pattern[str] = re.compile(
     r"(?m)^[ \t]{0,3}```([^\r\n]*)\r?$"
 )
 
+# Hook-injected XML tags whose closed blocks are stripped before code-fence
+# removal when they open outside a paired fenced code block (#2214). Anchored
+# to line starts so mid-sentence prose mentioning `<belief>` is preserved.
+_HOOK_XML_BLOCK_TAGS: tuple[str, ...] = (
+    "aelfrice-[a-z0-9-]+",
+    "belief",
+    "locked",
+    "core",
+    "session-start",
+    "recent-work",
+    "cadence-checkpoint",
+)
+_HOOK_XML_TAG_ALT: str = "|".join(_HOOK_XML_BLOCK_TAGS)
+_HOOK_XML_OPENER_RE: re.Pattern[str] = re.compile(
+    rf"(?mi)^[ \t]*<({_HOOK_XML_TAG_ALT})(?=[\s>/])",
+)
+_HOOK_XML_CLOSER_RE: re.Pattern[str] = re.compile(
+    rf"(?i)</({_HOOK_XML_TAG_ALT})\s*>",
+)
+_XML_FENCE_LINE_RE: re.Pattern[str] = re.compile(
+    r"(?m)^[ \t]{0,3}(`{3,}|~{3,})([^\r\n]*)\r?$"
+)
+
+
+def _strip_hook_xml_outside_fences(text: str, repl: str = " ") -> str:
+    """Strip closed hook-XML blocks outside paired Markdown code fences in O(n) (#2214).
+
+    An unmatched code fence inside `<belief>...</belief>` is removed with its
+    enclosing XML block so it cannot pair with a later fence and swallow user
+    prose. Conversely, `<belief>` or `</belief>` inside a paired fenced code
+    example (3+ backticks or 3+ tildes) is skipped untouched so
+    `strip_code_fences` drops only the fence. Self-closing tags (`<belief/>`)
+    and nested same-tag blocks are handled without swallowing trailing prose.
+    """
+    xml_openers = [
+        (m.start(), m.end(), m.group(1).lower())
+        for m in _HOOK_XML_OPENER_RE.finditer(text)
+    ]
+    if not xml_openers:
+        return text
+
+    xml_closers: dict[str, list[tuple[int, int]]] = {}
+    for m in _HOOK_XML_CLOSER_RE.finditer(text):
+        xml_closers.setdefault(m.group(1).lower(), []).append((m.start(), m.end()))
+    if not xml_closers:
+        return text
+
+    fences = [
+        (
+            m.start(),
+            m.end(),
+            m.group(1)[0],
+            len(m.group(1)),
+            m.group(2).strip(" \t") == "",
+            m.end() < len(text) and text[m.end()] == "\n",
+        )
+        for m in _XML_FENCE_LINE_RE.finditer(text)
+    ]
+
+    # Pre-index openers per tag for O(n) nesting depth tracking.
+    openers_by_tag: dict[str, list[tuple[int, int]]] = {}
+    for o_start, o_end, o_tag in xml_openers:
+        openers_by_tag.setdefault(o_tag, []).append((o_start, o_end))
+
+    parts: list[str] = []
+    out_cursor = 0
+    scan_pos = 0
+    fi = 0
+    xi = 0
+    xc_cursors: dict[str, int] = {}
+    xo_cursors: dict[str, int] = {}
+    gt = -1
+    no_gt = False
+
+    while True:
+        while fi < len(fences) and (fences[fi][0] < scan_pos or not fences[fi][5]):
+            fi += 1
+        while xi < len(xml_openers) and xml_openers[xi][0] < scan_pos:
+            xi += 1
+        has_fence = fi < len(fences)
+        has_xml = xi < len(xml_openers)
+        if not has_xml:
+            break
+        if has_fence and fences[fi][0] < xml_openers[xi][0]:
+            f_char = fences[fi][2]
+            f_len = fences[fi][3]
+            c_idx = -1
+            for j in range(fi + 1, len(fences)):
+                if fences[j][4] and fences[j][2] == f_char and fences[j][3] >= f_len:
+                    c_idx = j
+                    break
+            if c_idx != -1:
+                scan_pos = fences[c_idx][1]
+                fi = c_idx + 1
+            else:
+                fi = len(fences)
+            continue
+
+        x_start, x_end, tag = xml_openers[xi]
+        xi += 1
+        if not no_gt and gt < x_end:
+            gt = text.find(">", x_end)
+            no_gt = gt < 0
+        if no_gt:
+            break
+        # Self-closing tag (e.g. `<belief/>`): never hunt for a later closer.
+        if text[x_end:gt].rstrip().endswith("/"):
+            continue
+        closers = xml_closers.get(tag)
+        if not closers:
+            continue
+        k = xc_cursors.get(tag, 0)
+        while k < len(closers) and closers[k][0] <= gt:
+            k += 1
+        if k == len(closers):
+            xc_cursors[tag] = k
+            continue
+
+        # Track nested same-tag openers so an inner `</tag>` does not close the outer block.
+        tag_openers = openers_by_tag[tag]
+        ok = xo_cursors.get(tag, 0)
+        while ok < len(tag_openers) and tag_openers[ok][0] <= gt:
+            ok += 1
+        depth = 1
+        c_end = -1
+        while k < len(closers):
+            c_start, cand_end = closers[k]
+            while ok < len(tag_openers) and tag_openers[ok][0] < c_start:
+                inner_gt = text.find(">", tag_openers[ok][1])
+                if inner_gt >= 0 and not text[tag_openers[ok][1]:inner_gt].rstrip().endswith("/"):
+                    depth += 1
+                ok += 1
+            depth -= 1
+            k += 1
+            if depth == 0:
+                c_end = cand_end
+                break
+        xc_cursors[tag] = k
+        xo_cursors[tag] = ok
+        if c_end == -1:
+            continue
+        parts.append(text[out_cursor:x_start])
+        parts.append(repl)
+        out_cursor = c_end
+        scan_pos = c_end
+
+    if out_cursor == 0:
+        return text
+    parts.append(text[out_cursor:])
+    return "".join(parts)
+
 
 def strip_code_fences(text: str, repl: str = " ") -> str:
     """Replace fenced code blocks in `text` with `repl` in linear O(n) time (#1994).
@@ -203,6 +354,10 @@ def sentence_forms(text: str) -> list[SentenceForms]:
 
     A U+001F in the input reads as a space, because that's the stand-in.
     """
+    # Step 0 (#2214): strip closed hook XML blocks that open outside paired
+    # code fences so an unmatched fence inside `<belief>...</belief>` cannot
+    # pair with a later fence and swallow user prose.
+    text = _strip_hook_xml_outside_fences(text, " ")
     # Step 1: strip code blocks (triple-backtick regions, including language tag)
     cleaned: str = strip_code_fences(text, " ").replace(_HOLD, " ")
 
@@ -268,6 +423,8 @@ def sentence_forms(text: str) -> list[SentenceForms]:
 
     # Every pass above keeps every stand-in, in order, so the next one read is
     # always the stand-in for the next held span, even in a discarded fragment.
+    from aelfrice.noise_filter import is_bare_lead_ack_noise  # noqa: PLC0415
+
     spans = iter(held)
     forms: list[SentenceForms] = []
     pending_lead: str | None = None
@@ -295,6 +452,13 @@ def sentence_forms(text: str) -> list[SentenceForms]:
                     else stripped_lead
                 )
                 continue
+            if pending_lead is not None:
+                part_holed = part.replace(_HOLD, " ").strip()
+                if is_bare_lead_ack_noise(part_holed):
+                    if _HOLD in part:
+                        re.sub(_HOLD, lambda _: next(spans), part)
+                    pending_lead = None
+                    continue
             combined = (
                 f"{pending_lead} {part.lstrip(' \t')}"
                 if pending_lead is not None

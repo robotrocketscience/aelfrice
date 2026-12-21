@@ -143,7 +143,7 @@ def test_empty_record_is_byte_identical_to_setting_off(
     out_off, _ = _run_ups(prompt, session_id="s-ident-off")
 
     monkeypatch.delenv(ENV_SKIP_SEEN_BELIEFS, raising=False)
-    reset_seen_beliefs()
+    reset_seen_beliefs(clear_all=True)
     out_on_empty, _ = _run_ups(prompt, session_id="s-ident-on")
 
     assert out_on_empty == out_off

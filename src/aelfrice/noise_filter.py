@@ -1144,6 +1144,108 @@ _TRANSCRIPT_ACK_PHRASES: Final[frozenset[str]] = frozenset({
 # Folded rather than listed twice, so a phrase cannot be half-covered.
 _APOSTROPHE_FOLD: Final[dict[int, str]] = str.maketrans({"’": "'"})
 
+# #2214: conversational transcript noise that slips past `?`-only question
+# detection and the #1371 ack allowlist (which is pinned at 8 entries).
+# High-precision, length-capped, and guarded against durable policy words so
+# project rules, directives, and architectural facts are never dropped.
+_CONV_POLICY_GUARD_RE: Final[re.Pattern[str]] = re.compile(
+    r"\b(?:always|never|must|shall|should|requires?|required|forbidden|"
+    r"prohibited|mandatory|whenever|unless|until|only|after|before|without|"
+    r"except|instead|every\s+time)\b",
+    re.IGNORECASE,
+)
+_TRANSCRIPT_CONV_ACK_RE: Final[re.Pattern[str]] = re.compile(
+    r"^(?:(?:ok(?:ay)?|alright|all\s+right|sure|cool|great|good|yes|yeah|yep|no|nope|nah)[,!]?\s+)?"
+    r"(?:ok(?:ay)?|sure(?:\s+thing)?|sounds\s+(?:good|great|right|fair|reasonable)"
+    r"|looks\s+(?:good|great)(?:\s+to\s+me)?|lgtm|got\s+it|makes\s+sense"
+    r"|all\s+good|fair\s+enough|will\s+do|understood|copy\s+that|acknowledged"
+    r"|thanks?(?:\s+a\s+lot|\s+so\s+much)?|thank\s+you(?:\s+so\s+much)?"
+    r"|cool|nice|great|awesome|perfect|alright|all\s+right|yep|yeah|yup|nah|nope"
+    r"|fine\s+by\s+me|works\s+for\s+me|good(?:\s+to\s+go)?|please\s+verify)[.!?]*$",
+    re.IGNORECASE,
+)
+_TRANSCRIPT_STATUS_QUESTION_RE: Final[re.Pattern[str]] = re.compile(
+    r"^(?:(?:ok(?:ay)?|hey|so|good)[,!\s]+)*"
+    r"(?:what(?:'?s|\s+is)\s+(?:the\s+)?(?:status|state|progress|latest|update|eta)"
+    r"(?:\s+(?:of|on|with|for)\b[^\n!?]*)?"
+    r"|what(?:'?s|\s+is)\s+next(?:\s+[^\n!?]*)?"
+    r"|how(?:'?s|\s+is)\s+(?:that|it|this|the\s+\S+(?:\s+\S+){0,4})\s+(?:going|looking|coming\s+along)\b[^\n!?]*"
+    r"|any\s+updates?(?:\s+(?:on|for|about)\b[^\n!?]*)?"
+    r"|where\s+(?:are\s+we|do\s+we\s+stand)(?:\s+(?:on|with|at)\b[^\n!?]*)?)[.!?]*$",
+    re.IGNORECASE,
+)
+_TRANSCRIPT_SESSION_STATUS_RE: Final[re.Pattern[str]] = re.compile(
+    r"^(?:(?:ok(?:ay)?|alright|all\s+right|cool|great|hey|so)[,!\s]+)*"
+    r"(?:(?:i'?m|i\s+am)\s+(?:(?:back|here|ready)(?:\s+now)?|looking\s+at\s+it|checking\s+now"
+    r"|(?:in|on)\s+(?:the|a|my|this)\s+(?:[^.!?;]{0,40}\s+)?"
+    r"(?:session|terminal|shell|window|tab|pane|branch|worktree|repo|dir|directory|folder|vm)(?:\s+(?:now|here))?)"
+    r"|(?:ok(?:ay)?|alright|all\s+right)[,!\s]+(?:i'?m|i\s+am)\s+(?:in|on|at|back|here|ready|done|good|set)\b[^.!?;]{0,60})[.!?]*$",
+    re.IGNORECASE,
+)
+_TRANSCRIPT_BARE_IMPERATIVE_RE: Final[re.Pattern[str]] = re.compile(
+    r"^(?:(?:ok(?:ay)?|alright|all\s+right|good|great|sure|yes|yeah|yep|please|now|then)[,!\s]+)*"
+    r"(?:let'?s\s+)?"
+    r"(?:(?:proceed|continue|carry\s+on)(?:\s+(?:with|on|to)(?:\s+[a-z0-9_-]+){1,5})?"
+    r"|go\s+ahead(?:\s+(?:and|with)(?:\s+[a-z0-9_-]+){1,5})?"
+    r"|keep\s+going(?:\s+(?:with|on)(?:\s+[a-z0-9_-]+){1,4})?"
+    r"|go\s+(?:for|with)\s+(?:it|that|this)(?:\s+(?:now|please))?"
+    r"|(?:do|run|ship|send|push|merge|try|check|fix|verify|test|start|stop|resume|restart)"
+    r"\s+(?:it|that|this)(?:\s+(?:now|please|again))?)[.!?]*$",
+    re.IGNORECASE,
+)
+_CONV_STATUS_QUESTION_MAX_CHARS: Final[int] = 120
+_CONV_SESSION_STATUS_MAX_CHARS: Final[int] = 100
+_CONV_BARE_IMPERATIVE_MAX_CHARS: Final[int] = 65
+
+
+def is_bare_lead_ack_noise(sentence: str) -> bool:
+    """True when `sentence` following a bare lead ('Nope.', 'No.') is pure ack noise (#2214).
+
+    Deliberately excludes `_TRANSCRIPT_ACK_RE` ('No <40 chars>') so unpunctuated
+    prohibitions like 'Nope.\\nNo network calls' are preserved as corrections.
+    """
+    stripped = sentence.strip()
+    if not stripped:
+        return False
+    folded = stripped.translate(_APOSTROPHE_FOLD)
+    if _TRANSCRIPT_ACK_BARE_RE.match(stripped) is not None:
+        return True
+    if folded in _TRANSCRIPT_ACK_PHRASES:
+        return True
+    return _TRANSCRIPT_CONV_ACK_RE.match(folded) is not None
+
+
+def is_transcript_ack_noise(sentence: str) -> bool:
+    """True when `sentence` is a contentless conversational acknowledgment (#2214)."""
+    stripped = sentence.strip()
+    if not stripped:
+        return False
+    if is_bare_lead_ack_noise(stripped):
+        return True
+    return (
+        _TRANSCRIPT_ACK_RE.match(stripped) is not None
+        and not _looks_like_written_prose(stripped)
+    )
+
+
+def is_conversational_transcript_noise(sentence: str) -> bool:
+    """True for ephemeral conversational prompts, status remarks, or bare turn imperatives (#2214)."""
+    stripped = sentence.strip()
+    if not stripped:
+        return False
+    if is_transcript_ack_noise(stripped):
+        return True
+    folded = stripped.translate(_APOSTROPHE_FOLD)
+    if len(folded) <= _CONV_STATUS_QUESTION_MAX_CHARS and _TRANSCRIPT_STATUS_QUESTION_RE.match(folded) is not None:
+        return True
+    if _CONV_POLICY_GUARD_RE.search(folded) is not None:
+        return False
+    if len(folded) <= _CONV_SESSION_STATUS_MAX_CHARS and _TRANSCRIPT_SESSION_STATUS_RE.match(folded) is not None:
+        return True
+    if len(folded) <= _CONV_BARE_IMPERATIVE_MAX_CHARS and _TRANSCRIPT_BARE_IMPERATIVE_RE.match(folded) is not None:
+        return True
+    return False
+
 
 def _looks_like_written_prose(sentence: str) -> bool:
     """True when `sentence` ends the way a written sentence ends.
@@ -1542,12 +1644,8 @@ def is_transcript_noise(sentence: str) -> bool:
     # A bare keyword is always an ack. A keyword with a continuation is an
     # ack only when it is not written prose (see `_looks_like_written_prose`),
     # which is what separates "Yes keep working" from "No behavior change."
-    if _TRANSCRIPT_ACK_BARE_RE.match(sentence) is not None:
+    if is_conversational_transcript_noise(sentence):
         return True
-    if sentence.translate(_APOSTROPHE_FOLD) in _TRANSCRIPT_ACK_PHRASES:
-        return True
-    if _TRANSCRIPT_ACK_RE.match(sentence) is not None:
-        return not _looks_like_written_prose(sentence)
 
     return False
 

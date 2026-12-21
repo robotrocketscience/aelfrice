@@ -1288,11 +1288,16 @@ def _append_stop_reply(payload: dict[str, object]) -> None:
 
 
 def _reset_seen_beliefs_on_compaction(session_id: object = None) -> None:
-    """Clear #1960's per-session seen-beliefs record at a compaction boundary."""
+    """Clear #1960's per-session seen-beliefs record at a compaction boundary.
+
+    Passing a missing or blank `session_id` delegates to `reset_seen_beliefs(None)`,
+    which is a safe no-op (#2214) so concurrent sessions stay intact.
+    """
     try:
         from aelfrice.injection_ledger import reset_seen_beliefs  # noqa: PLC0415
 
-        reset_seen_beliefs(session_id if isinstance(session_id, str) else None)
+        sid = session_id if isinstance(session_id, str) and session_id.strip() else None
+        reset_seen_beliefs(sid)
     except Exception as exc:
         # Best-effort compaction reset; never fail the PreCompact hook.
         _debug_log("reset_seen_beliefs failed during compaction: %s", exc)

@@ -317,12 +317,24 @@ def record_seen_beliefs(
     _ = _update_seen_beliefs(p, session_id, clean)
 
 
-def reset_seen_beliefs(session_id: str | None = None, *, path: Path | None = None) -> bool:
-    """Clear one session at a boundary, or the store's record if no ID is known."""
+def reset_seen_beliefs(
+    session_id: str | None = None,
+    *,
+    clear_all: bool = False,
+    path: Path | None = None,
+) -> bool:
+    """Clear one session at a boundary, or all sessions when `clear_all=True`.
+
+    When `session_id` is absent or blank and `clear_all` is False, this is a
+    no-op so an ID-less lifecycle event never wipes concurrent sessions'
+    seen-belief records (#2214).
+    """
+    if not clear_all and (not isinstance(session_id, str) or not session_id.strip()):
+        return True
     p = path if path is not None else seen_beliefs_path()
     if p is not None and not p.parent.exists():
         return True
-    return _update_seen_beliefs(p, session_id, frozenset())
+    return _update_seen_beliefs(p, None if clear_all else session_id, frozenset())
 
 
 __all__ = [

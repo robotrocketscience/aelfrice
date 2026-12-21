@@ -5546,7 +5546,13 @@ def _begin_injection_epoch(
 def _reset_seen_beliefs(
     session_id: str | None = None, *, stderr: IO[str] | None = None,
 ) -> None:
-    """Reset the #1960 per-session seen-beliefs record at a context boundary."""
+    """Reset the #1960 per-session seen-beliefs record at a context boundary.
+
+    An absent or blank `session_id` is a no-op so ID-less lifecycle events
+    never wipe other concurrent sessions' seen sets (#2214).
+    """
+    if not session_id or not session_id.strip():
+        return
     try:
         from aelfrice.injection_ledger import reset_seen_beliefs  # noqa: PLC0415
 
