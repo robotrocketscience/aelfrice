@@ -39,3 +39,6 @@ mutants/
 .claude/
 .gemini/
 .codex/
+
+# Local code-graph build outputs (never source; keep out of sdist/wheels).
+graphify-out/
