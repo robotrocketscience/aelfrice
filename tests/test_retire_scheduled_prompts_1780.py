@@ -30,6 +30,7 @@ from aelfrice.doctor import FEEDBACK_SOURCE_RETENTION_PROMOTION
 from aelfrice.feedback import (
     ENV_VALENCE_PROPAGATION,
     PROPAGATION_SOURCE_PREFIX,
+    RESTATEMENT_SOURCE_PREFIX,
     SESSION_FADE_REVERT_SOURCE_PREFIX,
     apply_feedback,
 )
@@ -528,6 +529,26 @@ def test_apply_retires_a_belief_only_an_audit_row_touched(
     assert bid not in _active_ids(store)
 
 
+def test_apply_retires_a_belief_with_a_restatement_boost(
+    store: MemoryStore, tmp_path: Path,
+) -> None:
+    """A scheduled prompt replayed across sessions can accrue an automatic
+    `restatement:<session_id>` boost; that boost must not keep it alive."""
+    host = _seed(store, tmp_path)
+    bid = _belief_id(store, SCHEDULED_ONLY)
+    apply_feedback(
+        store,
+        bid,
+        0.5,
+        source=f"{RESTATEMENT_SOURCE_PREFIX}{SESSION_B}",
+        propagate=False,
+    )
+    report = retire_scheduled_prompt_beliefs(store, [host], dry_run=False)
+    assert bid in {c for c, _ in report.candidates}
+    assert bid not in report.other_evidence
+    assert bid not in _active_ids(store)
+
+
 def test_automatic_sources_match_their_writers() -> None:
     # The module holds literals; this keeps them in step with the writers.
     assert AUTOMATIC_FEEDBACK_SOURCES == {
@@ -539,6 +560,7 @@ def test_automatic_sources_match_their_writers() -> None:
     assert AUTOMATIC_FEEDBACK_SOURCE_PREFIXES == (
         PROPAGATION_SOURCE_PREFIX,
         SESSION_FADE_REVERT_SOURCE_PREFIX,
+        RESTATEMENT_SOURCE_PREFIX,
     )
 
 
@@ -588,6 +610,11 @@ _FEEDBACK_WRITERS: dict[tuple[str, str], tuple[str, ...]] = {
     ),
     ("sentiment_feedback.py", "apply_sentiment_to_pending"): (
         "automatic: sentiment_inferred",
+        "automatic: sentiment_inferred",
+        "automatic: propagation:sentiment_inferred",
+    ),
+    ("store.py", "MemoryStore.apply_restatement_boost"): (
+        "automatic: restatement:<session_id>",
     ),
     ("store.py", "MemoryStore.insert_feedback_event"): ("the caller's source",),
     ("store.py", "MemoryStore.insert_or_corroborate"): (

@@ -42,12 +42,22 @@ from __future__ import annotations
 
 import os
 import sys
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import TYPE_CHECKING, Final
 
 from aelfrice.models import EXPOSURE_ONLY_FEEDBACK_SOURCES, LOCK_USER, Belief
-from aelfrice.store import MemoryStore
+from aelfrice.store import (
+    CONFIG_FEEDBACK_SECTION,
+    CONFIG_RESTATEMENT_KEY,
+    ENV_RESTATEMENT_BOOST,
+    RESTATEMENT_BOOST_VALENCE,
+    RESTATEMENT_SOURCE_PREFIX,
+    MemoryStore,
+    is_restatement_boost_enabled,
+)
 
 if TYPE_CHECKING:
     from aelfrice.feature_counters import CounterRun
@@ -65,6 +75,16 @@ ENV_VALENCE_PROPAGATION: Final[str] = "AELFRICE_VALENCE_PROPAGATION"
 # event's source is appended so provenance chains stay readable
 # (e.g. "propagation:user").
 PROPAGATION_SOURCE_PREFIX: Final[str] = "propagation:"
+
+# Re-exported from aelfrice.store so store.py never imports feedback.py (#1631).
+_RESTATEMENT_REEXPORTS: Final[tuple[object, ...]] = (
+    CONFIG_FEEDBACK_SECTION,
+    CONFIG_RESTATEMENT_KEY,
+    ENV_RESTATEMENT_BOOST,
+    RESTATEMENT_BOOST_VALENCE,
+    RESTATEMENT_SOURCE_PREFIX,
+    is_restatement_boost_enabled,
+)
 
 # #2040 session fading: unlocked beliefs retrieved in a session that
 # receive no positive use feedback in that session get one negative
@@ -450,3 +470,48 @@ def fade_unused_session_beliefs(
                 )
                 results.append(res)
     return results
+
+
+def maybe_boost_on_restatement(
+    store: MemoryStore,
+    belief: Belief,
+    *,
+    source_type: str,
+    session_id: str | None,
+    speaker: str | None,
+    ts: str | None = None,
+    start: Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> FeedbackResult | None:
+    """Raise confidence once per new session when the user restates a belief.
+
+    Opt-in behind ``[feedback] restatement_boost = true`` or
+    ``AELFRICE_FEEDBACK_RESTATEMENT_BOOST=1`` (Core #5 Q4). Eligible only for
+    active, unlocked, locally owned beliefs restated in a non-empty session
+    different from ``belief.session_id`` by an explicit user command or a user
+    transcript turn. Idempotent once per ``(belief.id, session_id)``.
+    """
+    applied = store.apply_restatement_boost(
+        belief,
+        source_type=source_type,
+        session_id=session_id,
+        speaker=speaker,
+        ts=ts,
+        start=start,
+        env=env,
+    )
+    if applied is None:
+        return None
+    event_id, prior_alpha, prior_beta, new_alpha, new_beta, boost_source = applied
+    return FeedbackResult(
+        belief_id=belief.id,
+        event_id=event_id,
+        prior_alpha=prior_alpha,
+        prior_beta=prior_beta,
+        new_alpha=new_alpha,
+        new_beta=new_beta,
+        valence=RESTATEMENT_BOOST_VALENCE,
+        source=boost_source,
+        posterior_applied=True,
+        skipped_locked=False,
+    )

@@ -6474,6 +6474,8 @@ def _apply_sentiment_to_prior(
     session_id: str,
     signal: Any,
     serr: IO[str],
+    *,
+    spread: bool = False,
 ) -> int:
     """Apply detected sentiment signal to the prior UPS turn's beliefs."""
     prior_ids = _load_prior_ups_belief_ids(session_id, stderr=serr)
@@ -6496,6 +6498,7 @@ def _apply_sentiment_to_prior(
             store=store,
             signal=signal,
             pending_belief_ids=prior_ids,
+            spread=spread,
         )
     finally:
         store.close()
@@ -6552,7 +6555,14 @@ def apply_sentiment_feedback(
         if signal.sentiment == sf.NEGATIVE and not sf.is_negative_enabled(toml_cfg):
             _record_disabled_negative_sentiment(prompt, session_id, signal, serr)
             return 0
-        return _apply_sentiment_to_prior(sf, prompt, session_id, signal, serr)
+        return _apply_sentiment_to_prior(
+            sf,
+            prompt,
+            session_id,
+            signal,
+            serr,
+            spread=sf.is_spread_enabled(toml_cfg),
+        )
     except Exception as exc:
         print(
             f"aelfrice: sentiment-feedback hook failed (non-fatal): {exc}",

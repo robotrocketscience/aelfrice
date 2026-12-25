@@ -106,6 +106,12 @@ CONFIG_RESOLVERS: dict[tuple[str, str], tuple[str, tuple[object, ...]]] = {
     ("user_prompt_submit_hook", "gated_locks"): (
         "hook_audit:is_gated_locks_enabled", (),
     ),
+    ("feedback", "restatement_boost"): (
+        "feedback:is_restatement_boost_enabled", (),
+    ),
+    ("feedback", "sentiment_spread"): (
+        "sentiment_feedback:is_spread_enabled", ({},),
+    ),
 }
 
 

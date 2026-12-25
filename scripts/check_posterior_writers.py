@@ -113,8 +113,16 @@ MANIFEST: dict[str, tuple[str, str]] = {
         CREATES,
         "delegates to store.py::insert_belief on the miss path, so it is "
         "the same write counted twice — declared because the gate keys on "
-        "call sites. A hit records a corroboration and does NOT move the "
-        "posterior",
+        "call sites. A hit records a corroboration and may call "
+        "apply_restatement_boost when opt-in restatement_boost is enabled",
+    ),
+    "store.py::apply_restatement_boost::bump_posterior": (
+        MOVES,
+        "opt-in once-per-new-session restatement boost (+0.5 on alpha, "
+        "Core #5 Q4). Atomic with insert_feedback_event inside BEGIN "
+        "IMMEDIATE; enforces local ownership, active row, LOCK_USER floor, "
+        "and once-per-(belief, session) idempotency without importing "
+        "feedback.py from store.py",
     ),
 
     # --- outside the store ---------------------------------------------

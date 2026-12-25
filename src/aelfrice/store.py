@@ -25,6 +25,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import (
+    IO,
     TYPE_CHECKING,
     Any,
     Callable,
@@ -46,7 +47,7 @@ if TYPE_CHECKING:
     # The #435 doc-linker anchor type, for the same reason (#2023).
     from aelfrice.doc_linker_types import DocAnchor
 
-from aelfrice.config_discovery import discover_config
+from aelfrice.config_discovery import discover_config, hook_workspace
 
 from aelfrice.models import (
     ANCHOR_TEXT_MAX_LEN,
@@ -1473,6 +1474,74 @@ def is_version_vectors_enabled(
     if toml_val is not None:
         return toml_val
     return False
+
+
+# Core #5 Q4: once-per-new-session restatement confidence boost (opt-in).
+RESTATEMENT_BOOST_VALENCE: Final[float] = 0.5
+RESTATEMENT_SOURCE_PREFIX: Final[str] = "restatement:"
+ENV_RESTATEMENT_BOOST: Final[str] = "AELFRICE_FEEDBACK_RESTATEMENT_BOOST"
+CONFIG_FEEDBACK_SECTION: Final[str] = "feedback"
+CONFIG_RESTATEMENT_KEY: Final[str] = "restatement_boost"
+_RESTATEMENT_ENV_TRUTHY: Final[frozenset[str]] = frozenset({"1", "true", "yes", "on"})
+_RESTATEMENT_ENV_FALSY: Final[frozenset[str]] = frozenset({"0", "false", "no", "off"})
+
+
+def _restatement_env_override(env: Mapping[str, str] | None) -> bool | None:
+    """Return True/False when ``ENV_RESTATEMENT_BOOST`` is recognized, else None."""
+    src = env if env is not None else os.environ
+    raw = src.get(ENV_RESTATEMENT_BOOST)
+    if raw is None:
+        return None
+    norm = raw.strip().lower()
+    if norm in _RESTATEMENT_ENV_TRUTHY:
+        return True
+    if norm in _RESTATEMENT_ENV_FALSY:
+        return False
+    return None
+
+
+def _read_restatement_toml(start: Path | None, stderr: IO[str]) -> bool | None:
+    """Read ``[feedback] restatement_boost`` from the nearest ``.aelfrice.toml``.
+
+    Returns None when the file, section, or key is absent, malformed, or not
+    a boolean. Never raises.
+    """
+    import tomllib
+
+    effective_start = start if start is not None else hook_workspace.get()
+    candidate = discover_config(effective_start)
+    if candidate is None:
+        return None
+    try:
+        parsed: dict[str, Any] = tomllib.loads(
+            candidate.read_bytes().decode("utf-8", errors="replace"),
+        )
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        print(
+            f"aelfrice feedback: cannot read {candidate}: {exc}",
+            file=stderr,
+        )
+        return None
+    section_obj: Any = parsed.get(CONFIG_FEEDBACK_SECTION, {})
+    if not isinstance(section_obj, dict):
+        return None
+    val: Any = cast("dict[str, Any]", section_obj).get(CONFIG_RESTATEMENT_KEY)
+    return val if isinstance(val, bool) else None
+
+
+def is_restatement_boost_enabled(
+    *,
+    start: Path | None = None,
+    env: Mapping[str, str] | None = None,
+    stderr: IO[str] | None = None,
+) -> bool:
+    """Resolve the restatement boost flag. Precedence: env > TOML > False."""
+    override = _restatement_env_override(env)
+    if override is not None:
+        return override
+    serr = stderr if stderr is not None else sys.stderr
+    from_toml = _read_restatement_toml(start, serr)
+    return from_toml if from_toml is not None else False
 # v2.x #263. Marker for the one-shot migration that synthesizes a
 # `source_kind=legacy_unknown` ingest_log row for every pre-v2.0 belief
 # (i.e. beliefs with no log row pointing at them when the migration
@@ -6923,6 +6992,15 @@ class MemoryStore:
             return 0
         return int(row["n"])
 
+    def has_feedback_with_source(self, belief_id: str, source: str) -> bool:
+        """Return True when ``feedback_history`` holds ``(belief_id, source)``."""
+        row = self._conn.execute(
+            "SELECT 1 FROM feedback_history "
+            "WHERE belief_id = ? AND source = ? LIMIT 1",
+            (belief_id, source),
+        ).fetchone()
+        return row is not None
+
     def count_orphan_feedback_events(self) -> int:
         """Count `feedback_history` rows whose belief_id no longer
         exists in `beliefs` (issue #223).
@@ -7050,6 +7128,7 @@ class MemoryStore:
         existing = self.get_belief_by_content_hash(
             b.content_hash, include_retired=True
         )
+        was_revived = False
         if existing is not None and existing.valid_to is not None:
             # #1215: re-assertion of retired content. Only a person
             # revives it; background capture leaves it retired and
@@ -7057,6 +7136,7 @@ class MemoryStore:
             if source_type not in CORROBORATION_SOURCES_USER_EXPLICIT:
                 return (existing.id, False)
             self.restore_belief(existing.id)
+            was_revived = True
             self.insert_feedback_event(
                 belief_id=existing.id,
                 valence=0.0,
@@ -7080,6 +7160,14 @@ class MemoryStore:
                 ts=ts,
                 speaker=speaker,
             )
+            if not was_revived:
+                self.apply_restatement_boost(
+                    existing,
+                    source_type=source_type,
+                    session_id=session_id,
+                    speaker=speaker,
+                    ts=ts,
+                )
             return (existing.id, False)
         # Race / migration guard (#264): same id may already exist under
         # a different content_hash — e.g. legacy migration backfilled
@@ -7105,9 +7193,88 @@ class MemoryStore:
                 ts=ts,
                 speaker=speaker,
             )
+            if existing_by_id.valid_to is None:
+                self.apply_restatement_boost(
+                    existing_by_id,
+                    source_type=source_type,
+                    session_id=session_id,
+                    speaker=speaker,
+                    ts=ts,
+                )
             return (existing_by_id.id, False)
         self.insert_belief(b)
         return (b.id, True)
+
+    def apply_restatement_boost(
+        self,
+        belief: Belief,
+        *,
+        source_type: str,
+        session_id: str | None,
+        speaker: str | None,
+        ts: str | None = None,
+        start: Path | None = None,
+        env: Mapping[str, str] | None = None,
+    ) -> tuple[int, float, float, float, float, str] | None:
+        """Apply opt-in once-per-new-session restatement confidence boost.
+
+        Returns ``(event_id, prior_alpha, prior_beta, new_alpha, new_beta, source)``
+        when a boost lands, or ``None`` when disabled, ineligible, foreign, or
+        already credited for ``(belief.id, session_id)``. Runs directly on the
+        store so ``store.py`` never imports ``feedback.py`` (#1631).
+        """
+        if belief.valid_to is not None or belief.lock_level == LOCK_USER:
+            return None
+        if not session_id or not session_id.strip():
+            return None
+        if belief.session_id is not None and session_id == belief.session_id:
+            return None
+        is_user_restatement = (
+            source_type in CORROBORATION_SOURCES_USER_EXPLICIT
+            or (
+                source_type == CORROBORATION_SOURCE_TRANSCRIPT_INGEST
+                and speaker == CORROBORATION_SPEAKER_USER
+            )
+        )
+        if not is_user_restatement:
+            return None
+        if not is_restatement_boost_enabled(start=start, env=env):
+            return None
+        try:
+            self.assert_local_ownership(belief.id)
+        except ValueError:
+            return None
+        boost_source = f"{RESTATEMENT_SOURCE_PREFIX}{session_id}"
+        if self.has_feedback_with_source(belief.id, boost_source):
+            return None
+        timestamp = (
+            ts
+            if ts is not None
+            else datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        )
+        with self.transaction(immediate=True):
+            if self.has_feedback_with_source(belief.id, boost_source):
+                return None
+            current = self.get_belief(belief.id)
+            if (
+                current is None
+                or current.valid_to is not None
+                or current.lock_level == LOCK_USER
+            ):
+                return None
+            bumped = self.bump_posterior(belief.id, RESTATEMENT_BOOST_VALENCE, 0.0)
+            if bumped is None:
+                return None
+            new_alpha, new_beta = bumped
+            prior_alpha = new_alpha - RESTATEMENT_BOOST_VALENCE
+            prior_beta = new_beta
+            event_id = self.insert_feedback_event(
+                belief_id=belief.id,
+                valence=RESTATEMENT_BOOST_VALENCE,
+                source=boost_source,
+                created_at=timestamp,
+            )
+        return (event_id, prior_alpha, prior_beta, new_alpha, new_beta, boost_source)
 
     def record_corroboration(
         self,

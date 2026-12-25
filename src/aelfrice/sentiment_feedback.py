@@ -81,11 +81,16 @@ from __future__ import annotations
 
 import os
 import re
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Final, Iterable, Mapping, Sequence
+from typing import Final
 
-from aelfrice.feedback import FeedbackResult, apply_feedback
-from aelfrice.models import LOCK_USER
+from aelfrice.feedback import (
+    PROPAGATION_SOURCE_PREFIX,
+    FeedbackResult,
+    apply_feedback,
+)
+from aelfrice.models import EDGE_VALENCE, LOCK_USER, Belief
 from aelfrice.store import MemoryStore
 
 # --- Public constants ---------------------------------------------------
@@ -101,6 +106,12 @@ CONFIG_SENTIMENT_KEY: Final[str] = "sentiment_from_prose"
 ENV_SENTIMENT: Final[str] = "AELFRICE_FEEDBACK_SENTIMENT_FROM_PROSE"
 CONFIG_SENTIMENT_NEGATIVE_KEY: Final[str] = "sentiment_negative"
 ENV_SENTIMENT_NEGATIVE: Final[str] = "AELFRICE_FEEDBACK_SENTIMENT_NEGATIVE"
+CONFIG_SENTIMENT_SPREAD_KEY: Final[str] = "sentiment_spread"
+ENV_SENTIMENT_SPREAD: Final[str] = "AELFRICE_FEEDBACK_SENTIMENT_SPREAD"
+
+# Minimum attenuated neighbor weight for 1-hop sentiment spread (matches
+# propagate_valence's min_threshold so negligible links are skipped).
+_SPREAD_MIN_WEIGHT: Final[float] = 0.05
 
 # Openings of the harness records a prompt hook can receive (#1647).
 # Relay blocks (`<teammate-message>`, `<agent-message>`,
@@ -433,6 +444,64 @@ def count_relay_sentiment_audit_events(
 # --- Application --------------------------------------------------------
 
 
+def _collect_spread_neighbors(
+    store: MemoryStore,
+    receivers: Sequence[Belief],
+    live_ids: frozenset[str],
+) -> dict[str, float]:
+    """Collect 1-hop outbound neighbor net weights for unlocked shown receivers.
+
+    Uses ``store.edges_from`` (which skips ``writer='onboard'`` edges per #2064)
+    and accumulates signed ``EDGE_VALENCE[edge.type] * broker_conf`` across all
+    qualifying outbound edges to each eligible neighbor ``dst``. Each neighbor's
+    net weight is clamped to ``[-1.0, 1.0]`` so no neighbor outweighs a directly
+    shown memory, and neighbors with ``abs(net_weight) < _SPREAD_MIN_WEIGHT``
+    (including opposite-sign cancellations such as ``+0.5`` + ``-0.5``) are
+    dropped.
+    """
+    net_weights: dict[str, float] = {}
+    eligible_cache: dict[str, bool] = {}
+    for broker in receivers:
+        denom = broker.alpha + broker.beta
+        if denom <= 0.0:
+            continue
+        broker_conf = broker.alpha / denom
+        for edge in store.edges_from(broker.id):
+            dst = edge.dst
+            if dst in live_ids:
+                continue
+            edge_valence = EDGE_VALENCE.get(edge.type, 0.0)
+            if edge_valence == 0.0:
+                continue
+            eligible = eligible_cache.get(dst)
+            if eligible is None:
+                dst_belief = store.get_belief(dst)
+                if (
+                    dst_belief is None
+                    or dst_belief.valid_to is not None
+                    or dst_belief.lock_level == LOCK_USER
+                ):
+                    eligible = False
+                else:
+                    try:
+                        store.assert_local_ownership(dst)
+                        eligible = True
+                    except ValueError:
+                        eligible = False
+                eligible_cache[dst] = eligible
+            if not eligible:
+                continue
+            raw_w = edge_valence * broker_conf
+            net_weights[dst] = net_weights.get(dst, 0.0) + raw_w
+
+    clamped: dict[str, float] = {}
+    for dst, total_w in net_weights.items():
+        w = max(-1.0, min(1.0, total_w))
+        if abs(w) >= _SPREAD_MIN_WEIGHT:
+            clamped[dst] = w
+    return clamped
+
+
 def apply_sentiment_to_pending(
     store: MemoryStore,
     signal: SentimentSignal,
@@ -440,13 +509,16 @@ def apply_sentiment_to_pending(
     *,
     now: str | None = None,
     escalated: bool = False,
+    spread: bool = False,
 ) -> list[FeedbackResult]:
     """Split one sentiment signal across the pending belief set. Calls
     `apply_feedback` once per belief id that still exists.
 
     Returns the list of FeedbackResults. Beliefs that no longer exist
     in the store are skipped silently (not an error: the previous turn
-    may have surfaced a belief that has since been deleted).
+    may have surfaced a belief that has since been deleted). Duplicate
+    ids in `pending_belief_ids` are deduplicated preserving first-seen
+    order so a belief cannot be credited twice.
 
     `escalated` upgrades a negative signal's magnitude to
     `ESCALATED_NEGATIVE_VALENCE`. Has no effect on positive signals;
@@ -474,70 +546,99 @@ def apply_sentiment_to_pending(
     split still puts evidence on beliefs the utterance was not about,
     merely without inflating the total.
 
-    **Does not propagate** (#1291). One prose signal already credits
-    every belief on the prior turn, which is not a set of exchangeable
-    Bernoulli trials about any one of them; letting that walk the edge
-    graph as well multiplies an attribution the signal never had. The
-    direct application is the part with a defensible — if coarse — link
-    to the user's words, so it is the part that is kept. Explicit
-    sources (`aelf feedback`) still propagate; this restriction is
-    specific to the inferred lane.
+    **Does not propagate by default** (#1291). When `spread=True` (opt-in
+    behind `[feedback] sentiment_spread`), direct unlocked receivers also
+    share the same single unit of evidence (`abs(valence)`) across their
+    1-hop outbound non-onboard neighbors using signed net `EDGE_VALENCE`
+    weights attenuated by broker confidence (clamped to `[-1.0, 1.0]`).
+    Total absolute applied magnitude across direct and 1-hop neighbors
+    remains capped at `abs(valence)`, and propagation never reaches 2+ hops.
     """
-    if not pending_belief_ids:
+    unique_ids = list(dict.fromkeys(pending_belief_ids))
+    if not unique_ids:
         return []
 
     valence = signal.valence
     if escalated and signal.sentiment == NEGATIVE:
         valence = -ESCALATED_NEGATIVE_VALENCE
 
-    # Resolve liveness first: the divisor has to be the number of beliefs
-    # that actually receive evidence, or the applied total drifts below
-    # one unit whenever the prior turn surfaced a since-deleted belief.
-    live = [b for b in map(store.get_belief, pending_belief_ids) if b is not None]
-    if not live:
-        return []
+    with store.transaction(immediate=True):
+        # Resolve liveness first inside the write transaction so a concurrent
+        # delete cannot race between scanning live beliefs/neighbors and
+        # applying their normalized shares.
+        live = [b for b in map(store.get_belief, unique_ids) if b is not None]
+        if not live:
+            return []
 
-    # Liveness is necessary but not sufficient: `apply_feedback` refuses
-    # a posterior move on a LOCK_USER belief (the #1168 lock floor) and
-    # writes an audit-only row instead. Counting locks in the divisor
-    # therefore shrinks the delivered total by the locked fraction —
-    # measured against the lock-counting divisor, a 4-id pack with three
-    # LOCK_USER ids under a 1.5 signal moves 0.375, i.e. 0.25 of a unit.
-    # As written below that same pack moves the full 1.5 (1.0 unit) onto
-    # its one unlocked id, which is what github/main moves too; the divisor
-    # is what keeps that true. Locked packs are the ordinary shape rather
-    # than the corner case: L0 locks are injected on every prompt, which
-    # is the premise the lock floor itself argues from (feedback.py).
-    # Dividing by the ids that can take the evidence keeps
-    # the delivered total at one unit whatever the lock mix.
-    receivers = sum(1 for b in live if b.lock_level != LOCK_USER)
-    # An all-locked pack has no receiver; divide by the live count so the
-    # offered magnitudes still sum to the signal, and let the floor refuse
-    # every one of them. Nothing moves, which is what #1168 requires.
-    share = valence / (receivers or len(live))
+        unlocked_receivers = [b for b in live if b.lock_level != LOCK_USER]
+        if not spread or not unlocked_receivers:
+            # Non-spread path or all-locked pack (no receiver; divide by live
+            # count so offered magnitudes sum to the signal and the lock floor
+            # refuses every one of them — no neighbors credited when no direct
+            # receiver can accept evidence).
+            share = valence / (len(unlocked_receivers) or len(live))
+            results: list[FeedbackResult] = []
+            for b in live:
+                result = apply_feedback(
+                    store=store,
+                    belief_id=b.id,
+                    valence=share,
+                    source=SENTIMENT_INFERRED_SOURCE,
+                    now=now,
+                    propagate=False,
+                )
+                results.append(result)
+            return results
 
-    results: list[FeedbackResult] = []
-    for b in live:
-        result = apply_feedback(
-            store=store,
-            belief_id=b.id,
-            valence=share,
-            source=SENTIMENT_INFERRED_SOURCE,
-            now=now,
-            propagate=False,
+        neighbor_weights = _collect_spread_neighbors(
+            store,
+            unlocked_receivers,
+            frozenset(b.id for b in live),
         )
-        results.append(result)
-    return results
+        total_weight = float(len(unlocked_receivers)) + sum(
+            abs(w) for w in neighbor_weights.values()
+        )
+        direct_share = valence / total_weight
+
+        results = []
+        for b in live:
+            results.append(
+                apply_feedback(
+                    store=store,
+                    belief_id=b.id,
+                    valence=direct_share,
+                    source=SENTIMENT_INFERRED_SOURCE,
+                    now=now,
+                    propagate=False,
+                )
+            )
+        spread_source = f"{PROPAGATION_SOURCE_PREFIX}{SENTIMENT_INFERRED_SOURCE}"
+        for dst, weight in sorted(neighbor_weights.items()):
+            neighbor_delta = valence * (weight / total_weight)
+            if neighbor_delta == 0.0:
+                continue
+            results.append(
+                apply_feedback(
+                    store=store,
+                    belief_id=dst,
+                    valence=neighbor_delta,
+                    source=spread_source,
+                    now=now,
+                    propagate=False,
+                )
+            )
+        return results
 
 
 def sentiment_receivers(store: MemoryStore, pending_belief_ids: list[str]) -> list[str]:
     """The ids a signal on `pending_belief_ids` would move (#1677).
 
-    The same rule `apply_sentiment_to_pending` applies: deleted beliefs are
-    skipped, and the lock floor refuses any move on a LOCK_USER belief.
+    The same rule `apply_sentiment_to_pending` applies: duplicate ids are
+    deduplicated preserving first-seen order, deleted beliefs are skipped,
+    and the lock floor refuses any move on a LOCK_USER belief.
     """
     return [
-        b.id for b in map(store.get_belief, pending_belief_ids)
+        b.id for b in map(store.get_belief, dict.fromkeys(pending_belief_ids))
         if b is not None and b.lock_level != LOCK_USER
     ]
 
@@ -545,7 +646,7 @@ def sentiment_receivers(store: MemoryStore, pending_belief_ids: list[str]) -> li
 # --- Config -------------------------------------------------------------
 
 
-def is_enabled(config: dict[str, dict[str, object]] | None = None) -> bool:
+def is_enabled(config: Mapping[str, Mapping[str, object]] | None = None) -> bool:
     """Whether sentiment-from-prose runs at all.
 
     Resolution order:
@@ -561,7 +662,7 @@ def is_enabled(config: dict[str, dict[str, object]] | None = None) -> bool:
                          default=True)
 
 
-def is_negative_enabled(config: dict[str, dict[str, object]] | None = None) -> bool:
+def is_negative_enabled(config: Mapping[str, Mapping[str, object]] | None = None) -> bool:
     """Whether a negative signal may move a posterior (#1647).
 
     Resolution order: `AELFRICE_FEEDBACK_SENTIMENT_NEGATIVE`, then
@@ -573,10 +674,34 @@ def is_negative_enabled(config: dict[str, dict[str, object]] | None = None) -> b
                          CONFIG_SENTIMENT_NEGATIVE_KEY, default=False)
 
 
-def _resolve_flag(
-    config: dict[str, dict[str, object]] | None, env: str, key: str, *, default: bool,
+def is_spread_enabled(
+    config: Mapping[str, Mapping[str, object]] | None = None,
+    env: Mapping[str, str] | None = None,
 ) -> bool:
-    raw = os.environ.get(env)
+    """Whether sentiment feedback spreads 1 hop to direct outbound neighbors.
+
+    Resolution order: `AELFRICE_FEEDBACK_SENTIMENT_SPREAD`, then
+    `[feedback] sentiment_spread`, then False (opt-in until gated).
+    """
+    return _resolve_flag(
+        config,
+        ENV_SENTIMENT_SPREAD,
+        CONFIG_SENTIMENT_SPREAD_KEY,
+        default=False,
+        env_map=env,
+    )
+
+
+def _resolve_flag(
+    config: Mapping[str, Mapping[str, object]] | None,
+    env: str,
+    key: str,
+    *,
+    default: bool,
+    env_map: Mapping[str, str] | None = None,
+) -> bool:
+    source = env_map if env_map is not None else os.environ
+    raw = source.get(env)
     if raw is not None:
         token = raw.strip().lower()
         if token in _ENV_TRUTHY:
@@ -586,7 +711,7 @@ def _resolve_flag(
     if config is None:
         return default
     section = config.get(CONFIG_FEEDBACK_SECTION)
-    if not isinstance(section, dict):
+    if not isinstance(section, Mapping):
         return default
     value = section.get(key)
     return value if isinstance(value, bool) else default

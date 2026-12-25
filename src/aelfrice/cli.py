@@ -14301,8 +14301,8 @@ def _register_mutation_parsers(sub: Any) -> None:
             "Defaults to 'user_confirmed'. A confirmation under a label "
             "aelfrice writes on its own (hook, retrieval_driven_feedback, "
             "sentiment_inferred, clamp_ghosts, or one that starts with "
-            "propagation: or session_fade_reverted:) doesn't keep the "
-            "belief from doctor --retire-scheduled-prompts."
+            "propagation:, session_fade_reverted:, or restatement:) doesn't "
+            "keep the belief from doctor --retire-scheduled-prompts."
         ),
     )
     p_confirm.add_argument(
@@ -14722,8 +14722,8 @@ def _register_doctor_parser(sub: Any) -> None:
             "source corroborated. Feedback under a source aelfrice writes "
             "on its own keeps nothing, even from aelf confirm --source: "
             "hook, retrieval_driven_feedback, sentiment_inferred, "
-            "clamp_ghosts, or one that starts with propagation: or "
-            "session_fade_reverted:. Bypasses the "
+            "clamp_ghosts, or one that starts with propagation:, "
+            "session_fade_reverted:, or restatement:. Bypasses the "
             "hooks/graph checks. Combine with --apply to retire them, with "
             "one feedback_history row of valence 0 under "
             "scheduled_prompt:retire per belief (#2019); "

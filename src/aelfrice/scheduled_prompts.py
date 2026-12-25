@@ -64,10 +64,14 @@ AUTOMATIC_FEEDBACK_SOURCES: frozenset[str] = frozenset({
 })
 # A source that starts with one of these is automatic too. `propagation:`
 # marks the share of a feedback event that reaches a neighboring belief,
-# whatever the source of the event itself.
+# whatever the source of the event itself; `session_fade_reverted:` marks
+# an automatic same-session fade reversal; `restatement:` marks an opt-in
+# cross-session restatement boost, which must not protect a scheduled
+# prompt that replays identical text across sessions.
 AUTOMATIC_FEEDBACK_SOURCE_PREFIXES: tuple[str, ...] = (
     "propagation:",
     "session_fade_reverted:",
+    "restatement:",
 )
 
 

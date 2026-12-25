@@ -39,7 +39,7 @@ This document is the reference for power users. Reach for it when your project h
 - `[rebuilder]` (v1.4+) — the context rebuilder's keys: `turn_window_n` (default 50), `token_budget` (default 4000, in 4-character estimated tokens, i.e. 16,000 characters), `trigger_mode` (`manual`|`threshold`|`dynamic`, default `threshold`), `threshold_fraction` (default 0.6 — parsed and validated for tuning reference only; no code reads it because the host's own `PreCompact` firing is the gate), and `query_strategy` (v1.7+, default `legacy-bm25`). `stack-r1-r3` was the `query_strategy` default from v3.0 until #1501. `[rebuild_floor]` (v1.7+) sets the token-budget floors for the session-scoped belief lane and the L1 belief lane, through the keys `[rebuild_floor] session` and `[rebuild_floor] l1`. Note that the `aelf rebuild` CLI command reads `turn_window_n` and `token_budget` from `[rebuilder]` but calls `rebuild_v14()` without `query_strategy` or `[rebuild_floor]`, so those keys affect hook rebuilds (`PreCompact`, `SessionStart` `source == "compact"`, and cadence checkpoints) and not `aelf rebuild`. `[rebuild_log]` holds `enabled` (default `true`; `AELFRICE_REBUILD_LOG=0` disables per-turn `rebuild_logs/` writes).
 - `[onboard.llm]` is no longer read. It gated the API-key onboard classifier, which is removed; a file that still has the table works, and the table does nothing.
 - `[cadence]`, `[implicit_feedback]`, `[dedup]`, and `[hook_audit]` — four more recognized tables. They hold the `Stop`-hook checkpoint cadence, the deferred feedback for retrieval exposure, near-duplicate thresholds, and the per-turn hook audit log. The checkpoint cadence periodically fires the context rebuilder and is off by default. Their module docstrings (`src/aelfrice/cadence.py`, `src/aelfrice/deferred_feedback.py`, `src/aelfrice/dedup.py`, `src/aelfrice/hook_audit.py`) and the sections below document them.
-- `[feedback]` (v3.0+) — the feedback-lane keys. `sentiment_from_prose` (default `true` since #1647) connects the sentiment-feedback detector to `UserPromptSubmit` (#606); with it on, praise raises confidence. `sentiment_negative` (default `false`) lets complaints lower it too.
+- `[feedback]` (v3.0+) — the feedback-lane keys. `sentiment_from_prose` (default `true` since #1647) connects the sentiment-feedback detector to `UserPromptSubmit` (#606); with it on, praise raises confidence. `sentiment_negative` (default `false`) lets complaints lower it too. `sentiment_spread` (default `false`) shares the same 1-unit sentiment signal across direct 1-hop outbound neighbors. `restatement_boost` (default `false`) raises confidence once per new session when you restate an existing memory.
 - `[belief_categories]` (v4.x+) — the belief categories that a keyword triggers. `enabled` (default `false`) connects the category-injection lane to `UserPromptSubmit` (#1126). Manage the categories with `aelf category`.
 - `AELFRICE_TURN_DIFFERENTIAL` (v4.x+, #1382) — an environment variable with no TOML key. **The default is off.** To turn it on, export `AELFRICE_TURN_DIFFERENTIAL=1`. Once it is on, and once a belief has gone into this session's context **verbatim**, a later turn writes a one-line `seen <id>: "<topic>"` reference in the locks manifest instead of repeating the block. The text is already above in the same window, so the reference points at it.
 
@@ -491,6 +491,15 @@ sentiment_from_prose = true
 # it would have demoted listed as `target_ids` (#1677).
 # AELFRICE_FEEDBACK_SENTIMENT_NEGATIVE=1 overrides.
 sentiment_negative = false
+# Opt-in, default `false`. When true, restating an existing active, unlocked
+# memory in a new session raises its confidence (+0.5) once per new session.
+# AELFRICE_FEEDBACK_RESTATEMENT_BOOST=1 overrides.
+restatement_boost = false
+# Opt-in, default `false`. When true, sentiment feedback splits its 1-unit
+# budget across shown unlocked beliefs and their direct 1-hop outbound
+# non-onboard neighbors (never 2+ hops).
+# AELFRICE_FEEDBACK_SENTIMENT_SPREAD=1 overrides.
+sentiment_spread = false
 
 [belief_categories]
 # v4.x+ (#1126). Default `false`, opt-in. When true, the
@@ -1409,6 +1418,24 @@ takes effect only when it's in the environment Codex starts the hook with. The
 hook looks for this file from the session's working directory up. A value of
 the wrong type counts as off, and the hook never fails on it.
 
+## `[feedback]`
+
+### `restatement_boost`
+
+Boolean, default `false` (`AELFRICE_FEEDBACK_RESTATEMENT_BOOST=1` overrides).
+
+When `true`, restating an existing active, unlocked memory in a new session raises its confidence by `+0.5` once per new session. Only user-originated restatements qualify: explicit remember commands (`aelf remember`, `aelf lock`, or MCP remember) and user transcript turns. Assistant turns, commit scans, filesystem scans, wonder ingests, mirror re-ingests, same-session repeats, and retired-belief revivals never trigger a boost. Each boost writes an earned `feedback_history` row with `source = "restatement:<session_id>"`.
+
+Precedence (the first decisive tier applies): environment variable `AELFRICE_FEEDBACK_RESTATEMENT_BOOST` (`1`/`true`/`yes`/`on` or `0`/`false`/`no`/`off`) > TOML `[feedback] restatement_boost` > default `false`.
+
+### `sentiment_spread`
+
+Boolean, default `false` (`AELFRICE_FEEDBACK_SENTIMENT_SPREAD=1` overrides).
+
+When `true`, prose sentiment feedback from `UserPromptSubmit` shares its single 1-unit budget (`abs(valence)`) across the prior turn's unlocked shown memories and their direct 1-hop outbound non-onboard neighbors (`writer IS NOT 'onboard'`). Each neighbor accumulates the signed net weight `EDGE_VALENCE[edge.type] * (alpha / (alpha + beta))` across qualifying outbound edges, clamped to `[-1.0, 1.0]`, skipping net weights with magnitude below `0.05` (including opposite-sign cancellations), locked or retired neighbors, and beliefs already in the shown pack. `CONTRADICTS` edges invert the sign of the applied delta. Total absolute applied evidence across direct receivers and 1-hop neighbors remains capped at `abs(valence)`, and spread never walks past 1 hop. Applies to praise by default and to complaints when `sentiment_negative` is also `true`.
+
+Precedence (the first decisive tier applies): environment variable `AELFRICE_FEEDBACK_SENTIMENT_SPREAD` (`1`/`true`/`yes`/`on` or `0`/`false`/`no`/`off`) > TOML `[feedback] sentiment_spread` > default `false`.
+
 ## `[implicit_feedback]` (v1.6.0+)
 
 This table controls the feedback from retrieval exposure. The queue records
@@ -2129,6 +2156,8 @@ Every `AELFRICE_*`, `AELF_*`, and related environment variable read by `src/aelf
 | `AELFRICE_WRITE_LOG_AUTHORITATIVE` | `false` | Truthy gates direct `insert_belief()` calls outside the derivation worker. |
 | `AELFRICE_FEEDBACK_SENTIMENT_FROM_PROSE` | `true` | Overrides `[feedback] sentiment_from_prose`. |
 | `AELFRICE_FEEDBACK_SENTIMENT_NEGATIVE` | `false` | Overrides `[feedback] sentiment_negative`. |
+| `AELFRICE_FEEDBACK_RESTATEMENT_BOOST` | `false` | Overrides `[feedback] restatement_boost`. |
+| `AELFRICE_FEEDBACK_SENTIMENT_SPREAD` | `false` | Overrides `[feedback] sentiment_spread`. |
 | `AELFRICE_VALENCE_PROPAGATION` | `true` | `0` disables valence propagation across related beliefs. |
 | `AELFRICE_SESSION_FADE` | `true` | `0`/`false`/`no`/`off` disables per-session negative fade on unused retrieved beliefs. |
 | `AELFRICE_EXPOSURE_UPDATES_POSTERIOR` | `false` | `1` restores pre-#1086 `+0.1` posterior bump on retrieval exposure. |

@@ -1,0 +1,8 @@
+### Added
+
+- **Opt-in cross-session restatement boost and 1-hop unit-capped sentiment spread.** Adds two default-off feedback lanes under `[feedback]`: `restatement_boost` (`AELFRICE_FEEDBACK_RESTATEMENT_BOOST=1`) raises an active, unlocked belief's confidence by `+0.5` once per new session when you restate it through a user transcript turn or an explicit remember command (`source = "restatement:<session_id>"`), and `sentiment_spread` (`AELFRICE_FEEDBACK_SENTIMENT_SPREAD=1`) shares the `UserPromptSubmit` sentiment signal's 1-unit evidence budget (`abs(valence)`) across unlocked shown beliefs and their direct 1-hop outbound non-onboard neighbors using signed net `EDGE_VALENCE` weights attenuated by broker confidence and clamped to `[-1.0, 1.0]` (canceling opposite-sign links, flipping sign on `CONTRADICTS`, and never reaching 2+ hops).
+
+  On by default: No (`[feedback] restatement_boost = false` and `[feedback] sentiment_spread = false`; both require explicit opt-in until the v7 ranking gate passes).
+  Hook path: Yes (`restatement_boost` runs on corroboration in `MemoryStore.insert_or_corroborate` during transcript ingest and explicit remember; `sentiment_spread` runs in `UserPromptSubmit` via `apply_sentiment_feedback` and `apply_sentiment_to_pending`).
+  Measured on: Unit and hook integration test suite (`tests/test_core5_restatement_and_spread.py`) covering conservation, idempotency, source/speaker filtering, lock-floor enforcement, and 1-hop graph boundaries; production ranking impact awaits the v7 ranking gate.
+  Precision: Not yet measured on live prompts for the opt-in lanes (inherits existing `detect_sentiment` regex precision for sentiment triggers; restatement matching is exact content-hash corroboration on user-authored turns).
