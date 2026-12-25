@@ -7,10 +7,10 @@ and ADR 0006/0028. When enabled:
 1. ``UserPromptSubmit`` and ``SessionStart`` memory blocks include a concise
    instruction asking the model to end its response with one final line
    ``AELF-USED: <comma-separated ids>`` (or ``AELF-USED: none``).
-2. ``Stop`` extracts the trailing ``AELF-USED:`` line from the assistant reply,
-   records turn-level compliance metrics in ``used_memory_reports``, and stamps
-   ``referenced`` (``1``/``0``) on matching ``injection_events`` rows without
-   modifying any belief ``alpha``/``beta`` posteriors.
+2. ``Stop`` extracts the trailing ``AELF-USED:`` line from the assistant reply
+   and records turn-level compliance metrics in ``used_memory_reports`` without
+   updating legacy ``injection_events.referenced`` or modifying any belief
+   ``alpha``/``beta`` posteriors.
 """
 from __future__ import annotations
 

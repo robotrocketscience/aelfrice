@@ -10,7 +10,12 @@ from typing import cast
 
 import pytest
 
-from aelfrice.doctor import diagnose, format_report
+from aelfrice.doctor import (
+    DoctorReport,
+    UsedMemoryCaptureStats,
+    diagnose,
+    format_report,
+)
 from aelfrice.feedback import fade_unused_session_beliefs
 from aelfrice.hook import (
     _FRAMING_HEADER,  # pyright: ignore[reportPrivateUsage]
@@ -35,6 +40,7 @@ from aelfrice.models import (
 )
 from aelfrice.noise_filter import is_noise
 from aelfrice.store import MemoryStore
+from aelfrice.transcript_logger import last_assistant_text
 from aelfrice.used_memory_capture import (
     ENV_USED_MEMORY_CAPTURE,
     USED_MEMORY_INSTRUCTION,
@@ -299,8 +305,12 @@ def test_stop_capture_records_reports_without_modifying_posteriors(
                 ("sess-1", "prompt-1"),
             ).fetchall()
             fb_rows = conn.execute("SELECT COUNT(*) FROM feedback_history").fetchone()
-        assert [(r[0], r[1]) for r in ie_rows] == [(b_used.id, 1), (b_unused.id, 0)]
-        assert all(r[2] is not None for r in ie_rows)
+        # r13 Q1: record_used_memory_report writes only to used_memory_reports
+        # and leaves legacy injection_events.referenced / referenced_at NULL.
+        assert [(r[0], r[1], r[2]) for r in ie_rows] == [
+            (b_used.id, None, None),
+            (b_unused.id, None, None),
+        ]
 
         # Core #5 Q1/Q2: posteriors and feedback_history must remain untouched.
         got_used = store.get_belief(b_used.id)
@@ -391,14 +401,18 @@ def test_stop_capture_prompt_id_fallback_transcript_none_and_all_ids(
 
     with sqlite3.connect(str(db_file)) as conn:
         ie_t1 = conn.execute(
-            "SELECT referenced FROM injection_events WHERE turn_id = 'turn_minted_1'"
+            "SELECT referenced, referenced_at FROM injection_events "
+            "WHERE turn_id = 'turn_minted_1'"
         ).fetchone()
         ie_t2 = conn.execute(
-            "SELECT belief_id, referenced FROM injection_events "
+            "SELECT belief_id, referenced, referenced_at FROM injection_events "
             "WHERE turn_id = 'turn_minted_2' ORDER BY id ASC"
         ).fetchall()
-    assert ie_t1 is not None and ie_t1[0] is None
-    assert [(r[0], r[1]) for r in ie_t2] == [(b2.id, 1), (b3.id, 1)]
+    assert ie_t1 == (None, None)
+    assert [(r[0], r[1], r[2]) for r in ie_t2] == [
+        (b2.id, None, None),
+        (b3.id, None, None),
+    ]
 
     # Verify Stop reads Claude transcript_path when last_assistant_message is absent.
     transcript = tmp_path / "claude_transcript.jsonl"
@@ -444,9 +458,22 @@ def test_stop_capture_prompt_id_fallback_transcript_none_and_all_ids(
 
     with sqlite3.connect(str(db_file)) as conn:
         ref = conn.execute(
-            "SELECT referenced FROM injection_events WHERE turn_id = 'prompt-claude-3'"
+            "SELECT referenced, referenced_at FROM injection_events "
+            "WHERE turn_id = 'prompt-claude-3'"
         ).fetchone()
-    assert ref is not None and ref[0] == 0
+    assert ref == (None, None)
+
+    store = MemoryStore(str(db_file))
+    try:
+        reports_after = store.list_used_memory_reports("sess-fb")
+        assert len(reports_after) == 3
+        rep3 = reports_after[-1]
+        assert rep3["prompt_id"] == "prompt-claude-3"
+        assert rep3["marker_present"] is True
+        assert rep3["reported_ids"] == []
+        assert b1.id in cast(list[str], rep3["shown_ids"])
+    finally:
+        store.close()
 
 
 def test_doctor_reports_aelf_used_capture_metrics(
@@ -532,6 +559,7 @@ def test_doctor_reports_aelf_used_capture_metrics(
     assert "fabricated/never-injected: 1 of 4 (25.0%)" in text
     assert "all-ids turns:             1 of 2 (50.0%)" in text
     assert "distinct beliefs reported: 2" in text
+    assert "capture window:            2026-12-01 -> 2026-12-01 (0.0 / 14 days)" in text
 
 
 def test_hook_end_to_end_ups_and_session_start_respect_opt_in(
@@ -585,3 +613,497 @@ def test_hook_end_to_end_ups_and_session_start_respect_opt_in(
         stderr=io.StringIO(),
     ) == 0
     assert USED_MEMORY_INSTRUCTION in ups_out.getvalue()
+
+
+def _ag_record(
+    rec_type: str,
+    source: str,
+    **extra: object,
+) -> str:
+    row: dict[str, object] = {"type": rec_type, "source": source}
+    row.update(extra)
+    return json.dumps(row)
+
+
+def test_antigravity_transcript_last_assistant_text_and_turn_boundary(
+    tmp_path: Path,
+) -> None:
+    # Visible PLANNER_RESPONSE with content wins even when followed by
+    # tool-only PLANNER_RESPONSE, GENERIC tool outputs, SYSTEM_MESSAGE,
+    # CHECKPOINT, and ERROR_MESSAGE records.
+    transcript = tmp_path / "ag_transcript.jsonl"
+    transcript.write_text(
+        "\n".join([
+            _ag_record("USER_INPUT", "USER_EXPLICIT", content="First prompt"),
+            _ag_record(
+                "PLANNER_RESPONSE",
+                "MODEL",
+                content="Turn 1 reply.\nAELF-USED: aaaa000000000000",
+            ),
+            _ag_record("USER_INPUT", "USER_EXPLICIT", content="Second prompt"),
+            _ag_record(
+                "PLANNER_RESPONSE",
+                "MODEL",
+                thinking="Let me check the file.",
+                tool_calls=[{"name": "read_file", "args": {"Path": "/tmp/a"}}],
+            ),
+            _ag_record("GENERIC", "MODEL", content="tool output payload"),
+            _ag_record("SYSTEM_MESSAGE", "SYSTEM_SDK", content="hook context"),
+            _ag_record(
+                "PLANNER_RESPONSE",
+                "MODEL",
+                content="Turn 2 reply.\nAELF-USED: bbbb000000000000",
+            ),
+            _ag_record(
+                "PLANNER_RESPONSE",
+                "MODEL",
+                thinking="Trailing tool-only planner step without content.",
+                tool_calls=[{"name": "run_command", "args": {"CommandLine": "true"}}],
+            ),
+            _ag_record("GENERIC", "MODEL", content="trailing tool result"),
+            _ag_record("SYSTEM_MESSAGE", "SYSTEM", content="trailing system note"),
+            _ag_record("CHECKPOINT", "SYSTEM", content="checkpoint payload"),
+            _ag_record("ERROR_MESSAGE", "SYSTEM", content="non-fatal note"),
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    assert (
+        last_assistant_text(str(transcript))
+        == "Turn 2 reply.\nAELF-USED: bbbb000000000000"
+    )
+
+    # A new USER_INPUT/USER_EXPLICIT turn with only tool calls / system rows
+    # must stop at the turn boundary and return None rather than leaking the
+    # previous turn's reply.
+    bounded = tmp_path / "ag_bounded.jsonl"
+    bounded.write_text(
+        "\n".join([
+            _ag_record("USER_INPUT", "USER_EXPLICIT", content="First prompt"),
+            _ag_record(
+                "PLANNER_RESPONSE",
+                "MODEL",
+                content="Turn 1 reply.\nAELF-USED: aaaa000000000000",
+            ),
+            _ag_record("USER_INPUT", "USER_EXPLICIT", content="Interrupted turn"),
+            _ag_record(
+                "PLANNER_RESPONSE",
+                "MODEL",
+                thinking="Calling tool before interruption.",
+                tool_calls=[{"name": "read_file", "args": {"Path": "/tmp/b"}}],
+            ),
+            _ag_record("GENERIC", "MODEL", content="tool result"),
+            _ag_record("ERROR_MESSAGE", "SYSTEM", content="USER_CANCELED"),
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    assert last_assistant_text(str(bounded)) is None
+
+    # Non-MODEL PLANNER_RESPONSE or whitespace-only content is skipped.
+    skipped = tmp_path / "ag_skipped.jsonl"
+    skipped.write_text(
+        "\n".join([
+            _ag_record("USER_INPUT", "USER_EXPLICIT", content="Prompt"),
+            _ag_record("PLANNER_RESPONSE", "MODEL", content="Real answer."),
+            _ag_record("PLANNER_RESPONSE", "MODEL", content="   \n  "),
+            _ag_record("PLANNER_RESPONSE", "SYSTEM", content="Not model output."),
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    assert last_assistant_text(str(skipped)) == "Real answer."
+
+
+def test_antigravity_truncated_content_resolves_sibling_full_transcript(
+    tmp_path: Path,
+) -> None:
+    logs_dir = tmp_path / "logs"
+    logs_dir.mkdir()
+    compact = logs_dir / "transcript.jsonl"
+    full = logs_dir / "transcript_full.jsonl"
+
+    full_reply = (
+        "Intro paragraph.\n"
+        + ("Detailed verification body. " * 20)
+        + "\nAELF-USED: aaaa000000000000, bbbb000000000000"
+    )
+    compact_reply = (
+        "Intro paragraph.\n... <truncated 512 bytes> ...\n"
+        "AELF-USED: aaaa000000000000, bbbb000000000000"
+    )
+
+    compact.write_text(
+        "\n".join([
+            _ag_record("USER_INPUT", "USER_EXPLICIT", step_index=1, content="Summarize."),
+            _ag_record(
+                "PLANNER_RESPONSE",
+                "MODEL",
+                step_index=2,
+                content=compact_reply,
+                truncated_fields=["content"],
+            ),
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    full.write_text(
+        "\n".join([
+            _ag_record("USER_INPUT", "USER_EXPLICIT", step_index=1, content="Summarize."),
+            _ag_record(
+                "PLANNER_RESPONSE",
+                "MODEL",
+                step_index=2,
+                content=full_reply,
+            ),
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    assert last_assistant_text(str(compact)) == full_reply
+
+    # Truncated mid-character UTF-8 bytes in sibling transcript_full.jsonl fall
+    # back cleanly to the compact content instead of raising UnicodeDecodeError.
+    full.write_bytes(b'{"step_index": 2, "type": "PLANNER_RESPONSE"}\n\xc3')
+    utf8_fallback = last_assistant_text(str(compact))
+    assert utf8_fallback == compact_reply
+    parsed_utf8 = parse_used_memory_report(utf8_fallback)
+    assert parsed_utf8.marker_present is True
+    assert parsed_utf8.reported_ids == ("aaaa000000000000", "bbbb000000000000")
+
+    # When sibling transcript_full.jsonl is missing, gracefully fall back to compact text.
+    full.unlink()
+    fallback_text = last_assistant_text(str(compact))
+    assert fallback_text == compact_reply
+    parsed = parse_used_memory_report(fallback_text)
+    assert parsed.marker_present is True
+    assert parsed.reported_ids == ("aaaa000000000000", "bbbb000000000000")
+
+
+def test_antigravity_stop_captures_aelf_used_from_transcript_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    proj = _init_git_project(
+        tmp_path / "ag_proj",
+        "[hook]\nused_memory_capture = true\n",
+    )
+    aelf_dir = proj / ".git" / "aelfrice"
+    aelf_dir.mkdir(parents=True)
+    db_file = aelf_dir / "memory.db"
+    monkeypatch.setenv("AELFRICE_USER_DB", str(tmp_path / "missing_user.db"))
+    monkeypatch.setenv("AELFRICE_DB", str(db_file))
+    monkeypatch.delenv(ENV_USED_MEMORY_CAPTURE, raising=False)
+
+    b_used = _make_belief("a1" + "0" * 14, "Verify remote builds cleanly.", alpha=2.5, beta=1.5)
+    b_unused = _make_belief("a2" + "0" * 14, "Keep hooks non-blocking.", alpha=3.0, beta=1.0)
+    store = MemoryStore(str(db_file))
+    try:
+        store.insert_belief(b_used)
+        store.insert_belief(b_unused)
+        store.record_injection_event(
+            session_id="ag-conv-99",
+            turn_id="ag-prompt-1",
+            belief_id=b_used.id,
+            injected_at="2026-12-01T10:00:00+00:00",
+            source="ups",
+            active_consumers=[],
+        )
+        store.record_injection_event(
+            session_id="ag-conv-99",
+            turn_id="ag-prompt-1",
+            belief_id=b_unused.id,
+            injected_at="2026-12-01T10:00:00+00:00",
+            source="ups",
+            active_consumers=[],
+        )
+    finally:
+        store.close()
+
+    transcript = tmp_path / "ag_stop_transcript.jsonl"
+    transcript.write_text(
+        "\n".join([
+            _ag_record("SYSTEM_MESSAGE", "SYSTEM_SDK", content="<aelfrice-baseline/>"),
+            _ag_record("USER_INPUT", "USER_EXPLICIT", content="Check the build."),
+            _ag_record(
+                "PLANNER_RESPONSE",
+                "MODEL",
+                tool_calls=[{"name": "run_command", "args": {"CommandLine": "true"}}],
+            ),
+            _ag_record("GENERIC", "MODEL", content="Command exited with code 0"),
+            _ag_record(
+                "PLANNER_RESPONSE",
+                "MODEL",
+                content=f"Build verified.\nAELF-USED: {b_used.id}",
+            ),
+        ]) + "\n",
+        encoding="utf-8",
+    )
+
+    stop_payload = {
+        "conversationId": "ag-conv-99",
+        "promptId": "ag-prompt-1",
+        "workspacePaths": [str(proj)],
+        "transcriptPath": str(transcript),
+        "hookEventName": "Stop",
+        "terminationReason": "NO_TOOL_CALL",
+    }
+    sout = io.StringIO()
+    assert stop(
+        stdin=io.StringIO(json.dumps(stop_payload)),
+        stdout=sout,
+        stderr=io.StringIO(),
+        env={"AELFRICE_SESSION_FADE": "0"},
+        host="antigravity",
+    ) == 0
+    assert json.loads(sout.getvalue()) == {}
+
+    store = MemoryStore(str(db_file))
+    try:
+        reports = store.list_used_memory_reports("ag-conv-99")
+        assert len(reports) == 1
+        rep = reports[0]
+        assert rep["prompt_id"] == "ag-prompt-1"
+        assert rep["marker_present"] is True
+        assert rep["reported_ids"] == [b_used.id]
+        assert rep["fabricated_ids"] == []
+        assert rep["all_injected_reported"] is False
+        shown_ids = cast(list[str], rep["shown_ids"])
+        assert b_used.id in shown_ids
+        assert b_unused.id in shown_ids
+
+        # Legacy injection_events.referenced and belief posteriors remain untouched.
+        with sqlite3.connect(str(db_file)) as conn:
+            ie_rows = conn.execute(
+                "SELECT belief_id, referenced, referenced_at FROM injection_events "
+                "WHERE session_id = ? AND turn_id = ? ORDER BY id ASC",
+                ("ag-conv-99", "ag-prompt-1"),
+            ).fetchall()
+        assert [(r[0], r[1], r[2]) for r in ie_rows] == [
+            (b_used.id, None, None),
+            (b_unused.id, None, None),
+        ]
+        got_used = store.get_belief(b_used.id)
+        got_unused = store.get_belief(b_unused.id)
+        assert got_used is not None and (got_used.alpha, got_used.beta) == (2.5, 1.5)
+        assert got_unused is not None and (got_unused.alpha, got_unused.beta) == (3.0, 1.0)
+    finally:
+        store.close()
+
+
+def test_doctor_capture_window_single_day_and_multi_day(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv(ENV_USED_MEMORY_CAPTURE, raising=False)
+    monkeypatch.setenv("AELFRICE_USER_DB", str(tmp_path / "missing_user.db"))
+    proj = _init_git_project(tmp_path / "winproj")
+    db_file = proj / ".git" / "aelfrice" / "memory.db"
+    db_file.parent.mkdir(parents=True)
+
+    b1 = _make_belief("w1" + "0" * 14, "Window belief one.")
+    store = MemoryStore(str(db_file))
+    try:
+        store.insert_belief(b1)
+        store.record_used_memory_report(
+            session_id="s-win",
+            prompt_id="p-day1",
+            marker_present=True,
+            reported_ids=(b1.id,),
+            baseline_shown_ids=(b1.id,),
+            now="2026-12-01T10:00:00+00:00",
+        )
+    finally:
+        store.close()
+
+    # Single-day / single-report span renders 0.0 / 14 days.
+    rep_single = diagnose(
+        user_settings=tmp_path / "missing_user.json",
+        project_root=proj,
+        store_path=str(db_file),
+    )
+    assert rep_single.used_memory_capture is not None
+    assert rep_single.used_memory_capture.first_captured_at == "2026-12-01T10:00:00+00:00"
+    assert rep_single.used_memory_capture.last_captured_at == "2026-12-01T10:00:00+00:00"
+    assert rep_single.used_memory_capture.capture_days == 0.0
+    text_single = format_report(rep_single)
+    assert (
+        "capture window:            2026-12-01 -> 2026-12-01 (0.0 / 14 days)"
+        in text_single
+    )
+
+    # Multi-day span (7.5 days) renders exact elapsed days.
+    store = MemoryStore(str(db_file))
+    try:
+        store.record_used_memory_report(
+            session_id="s-win",
+            prompt_id="p-day8",
+            marker_present=True,
+            reported_ids=(b1.id,),
+            baseline_shown_ids=(b1.id,),
+            now="2026-12-08T22:00:00+00:00",
+        )
+    finally:
+        store.close()
+
+    rep_multi = diagnose(
+        user_settings=tmp_path / "missing_user.json",
+        project_root=proj,
+        store_path=str(db_file),
+    )
+    assert rep_multi.used_memory_capture is not None
+    assert rep_multi.used_memory_capture.capture_days == pytest.approx(7.5)
+    text_multi = format_report(rep_multi)
+    assert (
+        "capture window:            2026-12-01 -> 2026-12-08 (7.5 / 14 days)"
+        in text_multi
+    )
+
+    # Missing or unparseable timestamps degrade safely to 0.0.
+    empty_stats = UsedMemoryCaptureStats(0, 0, 0, 0, 0, 0)
+    assert empty_stats.capture_days == 0.0
+    bad_stats = UsedMemoryCaptureStats(
+        2, 2, 2, 0, 0, 1,
+        first_captured_at="not-a-timestamp",
+        last_captured_at="2026-12-08T22:00:00+00:00",
+    )
+    assert bad_stats.capture_days == 0.0
+
+
+def test_doctor_capture_window_utc_normalization_and_edge_formatting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv(ENV_USED_MEMORY_CAPTURE, raising=False)
+    monkeypatch.setenv("AELFRICE_USER_DB", str(tmp_path / "missing_user.db"))
+    proj = _init_git_project(tmp_path / "tzproj")
+    db_file = proj / ".git" / "aelfrice" / "memory.db"
+    db_file.parent.mkdir(parents=True)
+
+    b1 = _make_belief("z1" + "0" * 14, "Timezone belief one.")
+    store = MemoryStore(str(db_file))
+    try:
+        store.insert_belief(b1)
+        # Mixed offsets + an unparseable row:
+        # - 2026-12-01T23:30:00-08:00 == 2026-12-02T07:30:00Z (later instant,
+        #   even though lexicographically smaller than "2026-12-02T01:00:00Z")
+        # - 2026-12-02T01:00:00Z == 2026-12-02T01:00:00Z (earliest instant)
+        # - 2026-12-05T19:00:00+06:00 == 2026-12-05T13:00:00Z (latest instant: +3.5 days)
+        store.record_used_memory_report(
+            session_id="s-tz",
+            prompt_id="p-offset-mid",
+            marker_present=True,
+            reported_ids=(b1.id,),
+            baseline_shown_ids=(b1.id,),
+            now="2026-12-01T23:30:00-08:00",
+        )
+        store.record_used_memory_report(
+            session_id="s-tz",
+            prompt_id="p-z-first",
+            marker_present=True,
+            reported_ids=(b1.id,),
+            baseline_shown_ids=(b1.id,),
+            now="2026-12-02T01:00:00Z",
+        )
+        store.record_used_memory_report(
+            session_id="s-tz",
+            prompt_id="p-offset-last",
+            marker_present=True,
+            reported_ids=(b1.id,),
+            baseline_shown_ids=(b1.id,),
+            now="2026-12-05T19:00:00+06:00",
+        )
+        store.record_used_memory_report(
+            session_id="s-tz",
+            prompt_id="p-garbage",
+            marker_present=True,
+            reported_ids=(b1.id,),
+            baseline_shown_ids=(b1.id,),
+            now="zzzz-not-a-timestamp",
+        )
+    finally:
+        store.close()
+
+    rep_tz = diagnose(
+        user_settings=tmp_path / "missing_user.json",
+        project_root=proj,
+        store_path=str(db_file),
+    )
+    assert rep_tz.used_memory_capture is not None
+    assert rep_tz.used_memory_capture.first_captured_at == "2026-12-02T01:00:00+00:00"
+    assert rep_tz.used_memory_capture.last_captured_at == "2026-12-05T13:00:00+00:00"
+    assert rep_tz.used_memory_capture.capture_days == pytest.approx(3.5)
+    text_tz = format_report(rep_tz)
+    assert (
+        "capture window:            2026-12-02 -> 2026-12-05 (3.5 / 14 days)"
+        in text_tz
+    )
+
+    def _render(first: str | None, last: str | None) -> tuple[UsedMemoryCaptureStats, str]:
+        stats = UsedMemoryCaptureStats(
+            captured_turns=2,
+            reported_turns=2,
+            total_reported_ids=2,
+            fabricated_ids=0,
+            all_injected_turns=0,
+            distinct_reported_beliefs=1,
+            first_captured_at=first,
+            last_captured_at=last,
+        )
+        report = DoctorReport(used_memory_capture=stats)
+        return stats, format_report(report)
+
+    # Malformed timestamps omit the capture window line cleanly (no garbage dates).
+    st_bad, out_bad = _render("not-a-timestamp", "2026-12-05T00:00:00Z")
+    assert st_bad.capture_days == 0.0
+    assert "capture window:" not in out_bad
+
+    # Reversed timestamps report 0.0 days and omit the capture window line.
+    st_rev, out_rev = _render("2026-12-08T10:00:00+00:00", "2026-12-01T10:00:00+00:00")
+    assert st_rev.capture_days == 0.0
+    assert "capture window:" not in out_rev
+
+    # Naive timestamps are interpreted as UTC.
+    st_naive, out_naive = _render("2026-12-01T10:00:00", "2026-12-03T22:00:00")
+    assert st_naive.capture_days == pytest.approx(2.5)
+    assert (
+        "capture window:            2026-12-01 -> 2026-12-03 (2.5 / 14 days)"
+        in out_naive
+    )
+
+    # Z-suffix timestamps render UTC dates and exact span.
+    st_z, out_z = _render("2026-12-01T00:00:00Z", "2026-12-05T00:00:00Z")
+    assert st_z.capture_days == pytest.approx(4.0)
+    assert (
+        "capture window:            2026-12-01 -> 2026-12-05 (4.0 / 14 days)"
+        in out_z
+    )
+
+    # Non-UTC offset timestamps shift to UTC dates matching capture_days.
+    # 2026-12-01T23:30:00-08:00 == 2026-12-02T07:30:00Z
+    # 2026-12-03T19:30:00+04:00 == 2026-12-03T15:30:00Z (+32h = 1.333... days)
+    st_off, out_off = _render("2026-12-01T23:30:00-08:00", "2026-12-03T19:30:00+04:00")
+    assert st_off.capture_days == pytest.approx(32.0 / 24.0)
+    assert (
+        "capture window:            2026-12-02 -> 2026-12-03 (1.3 / 14 days)"
+        in out_off
+    )
+
+    # DB where every created_at is unparseable leaves span None and omits line.
+    bad_proj = _init_git_project(tmp_path / "badtzproj")
+    bad_db = bad_proj / ".git" / "aelfrice" / "memory.db"
+    bad_db.parent.mkdir(parents=True)
+    store = MemoryStore(str(bad_db))
+    try:
+        store.insert_belief(b1)
+        store.record_used_memory_report(
+            session_id="s-bad",
+            prompt_id="p-bad-1",
+            marker_present=True,
+            reported_ids=(b1.id,),
+            baseline_shown_ids=(b1.id,),
+            now="not-a-timestamp",
+        )
+    finally:
+        store.close()
+    rep_all_bad = diagnose(
+        user_settings=tmp_path / "missing_user.json",
+        project_root=bad_proj,
+        store_path=str(bad_db),
+    )
+    assert rep_all_bad.used_memory_capture is not None
+    assert rep_all_bad.used_memory_capture.first_captured_at is None
+    assert rep_all_bad.used_memory_capture.last_captured_at is None
+    assert "capture window:" not in format_report(rep_all_bad)

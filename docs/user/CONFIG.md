@@ -398,8 +398,9 @@ summary_line = false
 # #1236. Default `false`. Opt-in capture of agent-reported `AELF-USED:`
 # belief IDs. When enabled, injected blocks ask the model to end its reply
 # with `AELF-USED: <ids|none>`, which is user-visible because Stop runs
-# post-stream. Capture-only: records telemetry and `injection_events.referenced`
-# without modifying belief posteriors (`alpha`/`beta`). Override via
+# post-stream. Capture-only: records telemetry in `used_memory_reports`
+# without updating legacy `injection_events.referenced` or modifying
+# belief posteriors (`alpha`/`beta`). Override via
 # `AELFRICE_USED_MEMORY_CAPTURE=1`.
 used_memory_capture = false
 
@@ -1319,7 +1320,7 @@ Opt-in capture-only instrumentation for agent-reported used belief IDs (#1236, C
 
 - `UserPromptSubmit` (`<aelfrice-memory>`) and `SessionStart` (`<aelfrice-baseline>`) blocks include a concise instruction asking the model to end its reply with `AELF-USED: <comma-separated ids>` (or `AELF-USED: none`). Subagent PreToolUse blocks (`<aelfrice-worker-context>`) do not carry this instruction.
 - Because the `Stop` hook runs after the assistant response has streamed, the trailing `AELF-USED:` line is user-visible while this flag is enabled. `AELF-USED:` lines are filtered out of belief ingestion.
-- On `Stop`, aelfrice extracts the trailing `AELF-USED:` line from `last_assistant_message` or the transcript, stamps `injection_events.referenced` (`1`/`0`), and logs turn compliance metrics (`marker_present`, `reported_ids_json`, `shown_ids_json`, `fabricated_ids_json`, `all_injected_reported`) to `used_memory_reports`. Belief posteriors (`alpha`/`beta`) are not modified.
+- On `Stop`, aelfrice extracts the trailing `AELF-USED:` line from `last_assistant_message` or the host transcript and logs turn compliance metrics (`marker_present`, `reported_ids_json`, `shown_ids_json`, `fabricated_ids_json`, and `all_injected_reported`) to `used_memory_reports`. It leaves legacy `injection_events.referenced` and belief posteriors (`alpha`/`beta`) untouched.
 
 `AELFRICE_USED_MEMORY_CAPTURE` (`1`/`true`/`yes`/`on` vs `0`/`false`/`no`/`off`) overrides the TOML setting.
 

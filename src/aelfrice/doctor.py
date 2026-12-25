@@ -39,7 +39,7 @@ import time
 from collections import Counter
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import IO, TYPE_CHECKING, Any, Callable, Final, Literal, TypeVar, cast
 
@@ -246,6 +246,20 @@ def _read_active_lock_pairs(
 # ---------------------------------------------------------------------------
 
 
+def _parse_utc_iso(value: object) -> datetime | None:
+    """Parse an ISO-8601 timestamp into an aware UTC ``datetime``, or ``None``."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    raw = value.strip()
+    if raw.endswith(("Z", "z")):
+        raw = raw[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(raw)
+        return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
 @dataclass(frozen=True)
 class UsedMemoryCaptureStats:
     """Capture-only compliance metrics from ``used_memory_reports`` (#1236)."""
@@ -256,6 +270,18 @@ class UsedMemoryCaptureStats:
     fabricated_ids: int
     all_injected_turns: int
     distinct_reported_beliefs: int
+    first_captured_at: str | None = None
+    last_captured_at: str | None = None
+
+    @property
+    def capture_days(self) -> float:
+        """Elapsed days between first and last captured reports (0.0 if unavailable)."""
+        start = _parse_utc_iso(self.first_captured_at)
+        end = _parse_utc_iso(self.last_captured_at)
+        if start is None or end is None:
+            return 0.0
+        elapsed = (end - start).total_seconds() / 86400.0
+        return max(0.0, elapsed)
 
     @property
     def report_rate(self) -> float:
@@ -329,7 +355,7 @@ def diagnose_used_memory_capture(
             )
         rows = conn.execute(
             "SELECT marker_present, reported_ids_json, fabricated_ids_json, "
-            "all_injected_reported FROM used_memory_reports"
+            "all_injected_reported, created_at FROM used_memory_reports"
         ).fetchall()
     except sqlite3.Error:
         return None
@@ -343,7 +369,9 @@ def diagnose_used_memory_capture(
     fabricated_ids = 0
     all_injected_turns = 0
     distinct_valid: set[str] = set()
-    for marker_present, rep_raw, fab_raw, all_rep in rows:
+    first_dt: datetime | None = None
+    last_dt: datetime | None = None
+    for marker_present, rep_raw, fab_raw, all_rep, created_at in rows:
         if marker_present:
             reported_turns += 1
         if all_rep:
@@ -356,6 +384,15 @@ def diagnose_used_memory_capture(
         for bid in rep:
             if bid not in fab_set:
                 distinct_valid.add(bid)
+        parsed_dt = _parse_utc_iso(created_at)
+        if parsed_dt is not None:
+            if first_dt is None or parsed_dt < first_dt:
+                first_dt = parsed_dt
+            if last_dt is None or parsed_dt > last_dt:
+                last_dt = parsed_dt
+
+    first_captured_at = first_dt.isoformat() if first_dt is not None else None
+    last_captured_at = last_dt.isoformat() if last_dt is not None else None
 
     return UsedMemoryCaptureStats(
         captured_turns=captured_turns,
@@ -364,6 +401,8 @@ def diagnose_used_memory_capture(
         fabricated_ids=fabricated_ids,
         all_injected_turns=all_injected_turns,
         distinct_reported_beliefs=len(distinct_valid),
+        first_captured_at=first_captured_at,
+        last_captured_at=last_captured_at,
     )
 
 
@@ -3785,6 +3824,14 @@ def _format_used_memory_capture_section(
     lines.append(
         f"  distinct beliefs reported: {st.distinct_reported_beliefs}"
     )
+    start_dt = _parse_utc_iso(st.first_captured_at)
+    end_dt = _parse_utc_iso(st.last_captured_at)
+    if start_dt is not None and end_dt is not None and end_dt >= start_dt:
+        lines.append(
+            f"  capture window:            "
+            f"{start_dt.strftime('%Y-%m-%d')} -> {end_dt.strftime('%Y-%m-%d')} "
+            f"({st.capture_days:.1f} / 14 days)"
+        )
 
 
 def _format_reworded_support_section(

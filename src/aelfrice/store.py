@@ -8595,12 +8595,12 @@ class MemoryStore:
         baseline_shown_ids: Iterable[str] = (),
         now: str | None = None,
     ) -> int | None:
-        """Record an ``AELF-USED:`` capture row and stamp ``injection_events``.
+        """Record an ``AELF-USED:`` capture row in ``used_memory_reports``.
 
-        Capture-only (#1236, Core #5 Q1/Q2): records compliance telemetry in
-        ``used_memory_reports`` and updates ``injection_events.referenced`` /
-        ``referenced_at`` when ``marker_present`` is True, without ever
-        modifying ``beliefs.alpha``, ``beliefs.beta``, or ``feedback_history``.
+        Capture-only (#1236, Core #5 Q1/Q2, r13 Q1): records compliance
+        telemetry in ``used_memory_reports`` only, without updating legacy
+        ``injection_events.referenced`` / ``referenced_at`` or modifying
+        ``beliefs.alpha``, ``beliefs.beta``, or ``feedback_history``.
 
         Returns the inserted ``used_memory_reports`` rowid, or ``None`` when
         skipped (empty ``session_id``, already captured for ``(session_id,
@@ -8679,16 +8679,6 @@ class MemoryStore:
                 all_injected_reported = shown_set.issubset(seen_reported)
             else:
                 all_injected_reported = False
-
-            if marker_present and matched_rows:
-                for eid, bid, _tid in matched_rows:
-                    ref_val = 1 if bid in seen_reported else 0
-                    self._conn.execute(
-                        "UPDATE injection_events "
-                        "SET referenced = ?, referenced_at = ? "
-                        "WHERE id = ?",
-                        (ref_val, timestamp, eid),
-                    )
 
             matched_turn_id: str | None = (
                 prompt_id

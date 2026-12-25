@@ -9420,9 +9420,9 @@ def _capture_used_memory_on_stop(
 
     Capture-only behind ``[hook] used_memory_capture`` /
     ``AELFRICE_USED_MEMORY_CAPTURE`` (default False): extracts the trailing
-    ``AELF-USED:`` line from the Stop payload or transcript, stamps
-    ``injection_events.referenced``, and records compliance telemetry in
-    ``used_memory_reports`` without modifying belief posteriors.
+    ``AELF-USED:`` line from the Stop payload or transcript and records
+    compliance telemetry in ``used_memory_reports`` only, without updating
+    legacy ``injection_events.referenced`` or modifying belief posteriors.
     """
     cwd = payload.get(_CWD_KEY)
     start_dir = Path(cwd) if isinstance(cwd, str) and cwd else None
@@ -9572,8 +9572,8 @@ def _stop_impl(
                         file=serr,
                     )
                 # #1236: opt-in capture-only used-memory ID reporting on Stop.
-                # Records compliance telemetry and stamps injection_events.referenced
-                # without modifying belief alpha/beta posteriors.
+                # Records compliance telemetry in used_memory_reports only,
+                # leaving injection_events.referenced and posteriors untouched.
                 try:
                     _capture_used_memory_on_stop(
                         store,

@@ -679,10 +679,10 @@ def _last_assistant_text(transcript_path: str | None) -> str | None:
     if anything goes wrong rather than raising.
 
     The transcript is a JSONL file whose per-line shape depends on
-    the host (the Claude session transcript or the Codex CLI
-    rollout log) and varies across host versions. We scan from the
-    tail and try each known shape per line, so schema selection is
-    per-record rather than per-file.
+    the host (session transcript, Codex CLI rollout log, or
+    Antigravity transcript) and varies across host versions. We scan
+    from the tail and try each known shape per line, so schema
+    selection is per-record rather than per-file.
 
     The scan stops at the user prompt that opened the current turn
     (#1439). Without that bound a turn ending in a tool call or an
@@ -700,7 +700,7 @@ def _last_assistant_text(transcript_path: str | None) -> str | None:
     try:
         with p.open("r", encoding="utf-8") as f:
             lines = f.readlines()
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         return None
     for raw_line in reversed(lines):
         if not raw_line.strip():
@@ -716,6 +716,19 @@ def _last_assistant_text(transcript_path: str | None) -> str | None:
         text = _assistant_text_claude(obj_typed)
         if text is None:
             text = _assistant_text_codex(obj_typed)
+        if text is None:
+            text = _assistant_text_antigravity(obj_typed)
+            if text is not None:
+                truncated = obj_typed.get("truncated_fields")
+                if (
+                    isinstance(truncated, list)
+                    and "content" in cast(list[object], truncated)
+                ):
+                    full_text = _resolve_antigravity_full_content(
+                        p, obj_typed.get("step_index"),
+                    )
+                    if full_text is not None:
+                        text = full_text
         if text is not None:
             return text
         if _is_turn_start_user_record(obj_typed):
@@ -728,10 +741,14 @@ def _is_turn_start_user_record(obj: dict[str, object]) -> bool:
     """True when this record is the user prompt that opens a turn.
 
     Host-agnostic (#1439): it recognises the Claude-host shape
-    (top-level `role`/`type` == "user") and the Codex rollout shape
-    (`payload.role` == "user" on a `message` item), mirroring the
-    two assistant extractors, and routes both hosts' content through
-    the same exclusions.
+    (top-level `role`/`type` == "user"), the Codex rollout shape
+    (`payload.role` == "user" on a `message` item), and the
+    Antigravity shape (`type` == "USER_INPUT" and `source` ==
+    "USER_EXPLICIT"), mirroring the three assistant extractors. On
+    Antigravity, `SYSTEM_MESSAGE`, `GENERIC` (tool results),
+    `CHECKPOINT`, and `ERROR_MESSAGE` records are not turn starts.
+    Both Claude-host and Codex content flow through the same
+    exclusions below.
 
     Four kinds of user-role record are *not* turn starts, because
     stopping the scan at one discards assistant text the current turn
@@ -764,6 +781,8 @@ def _is_turn_start_user_record(obj: dict[str, object]) -> bool:
     commands (`<command-name>`), `<task-notification>` records and
     local command output. Excluding those would suppress real answers.
     """
+    if obj.get("type") == "USER_INPUT" and obj.get("source") == "USER_EXPLICIT":
+        return True
     if obj.get("type") == "response_item":
         payload = obj.get("payload")
         if not isinstance(payload, dict):
@@ -889,6 +908,65 @@ def _assistant_text_codex(obj: dict[str, object]) -> str | None:
             parts.append(t)
     if parts:
         return "".join(parts)
+    return None
+
+
+def _assistant_text_antigravity(obj: dict[str, object]) -> str | None:
+    """Extract assistant text from one Antigravity transcript record.
+
+    Shape: ``{"type": "PLANNER_RESPONSE", "source": "MODEL", "content": "..."}``.
+    Tool-only planner steps omit ``content`` (carrying only ``tool_calls`` or
+    ``thinking``) and return ``None`` so the backward scan skips them.
+    """
+    if obj.get("type") != "PLANNER_RESPONSE":
+        return None
+    if obj.get("source") != "MODEL":
+        return None
+    content = obj.get("content")
+    if not isinstance(content, str) or not content.strip():
+        return None
+    return content
+
+
+def _resolve_antigravity_full_content(
+    transcript_path: Path, step_index: object,
+) -> str | None:
+    """Resolve untruncated ``content`` from sibling ``transcript_full.jsonl``.
+
+    When compact ``transcript.jsonl`` lists ``"content"`` in ``truncated_fields``,
+    scan sibling ``transcript_full.jsonl`` from the tail for the matching
+    ``step_index`` and return its full model ``PLANNER_RESPONSE`` text. Fail-soft:
+    returns ``None`` on missing file, I/O or JSON error, or missing entry so the
+    caller keeps the compact ``content``.
+    """
+    if not isinstance(step_index, int) or isinstance(step_index, bool):
+        return None
+    if transcript_path.name == "transcript_full.jsonl":
+        return None
+    full_path = transcript_path.parent / "transcript_full.jsonl"
+    if not full_path.is_file():
+        return None
+    try:
+        with full_path.open("r", encoding="utf-8") as f:
+            lines = f.readlines()
+    except (OSError, UnicodeDecodeError):
+        return None
+    for raw_line in reversed(lines):
+        if not raw_line.strip():
+            continue
+        try:
+            obj = json.loads(raw_line)  # pyright: ignore[reportAny]
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        obj_typed = cast(dict[str, object], obj)
+        rec_step = obj_typed.get("step_index")
+        if isinstance(rec_step, bool) or rec_step != step_index:
+            continue
+        full_text = _assistant_text_antigravity(obj_typed)
+        if full_text is not None:
+            return full_text
     return None
 
 
