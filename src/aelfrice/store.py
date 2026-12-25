@@ -4902,6 +4902,46 @@ class MemoryStore:
         self._commit_mutation()
         return (float(row["alpha"]), float(row["beta"]))
 
+    def latest_feedback_timestamps(self, belief_ids: Sequence[str]) -> dict[str, str]:
+        """Return latest earned ``feedback_history.created_at`` per belief id (#1942).
+
+        Excludes passive hook exposure (``source = 'hook'``) and session fade rows
+        (``source GLOB 'session_fade:*'``) so only real feedback refreshes a belief's
+        read-time posterior decay anchor. Parses timestamps to UTC instants in Python
+        so mixed timezone offsets and malformed strings cannot shadow valid instants.
+        Uses ``idx_feedback_belief`` in batches of 500.
+        """
+        ids = list(dict.fromkeys(belief_ids))
+        if not ids:
+            return {}
+        best_ts: dict[str, float] = {}
+        best_iso: dict[str, str] = {}
+        for start in range(0, len(ids), 500):
+            chunk = ids[start : start + 500]
+            placeholders = ",".join("?" for _ in chunk)
+            rows = self._conn.execute(
+                f"SELECT belief_id, created_at FROM feedback_history "
+                f"WHERE belief_id IN ({placeholders}) "
+                f"AND source != 'hook' AND source NOT GLOB 'session_fade:*'",
+                chunk,
+            ).fetchall()
+            for bid, raw_ts in rows:
+                if not raw_ts:
+                    continue
+                try:
+                    dt = datetime.fromisoformat(str(raw_ts).replace("Z", "+00:00"))
+                    if dt.tzinfo is None:
+                        dt = dt.replace(tzinfo=timezone.utc)
+                    dt_utc = dt.astimezone(timezone.utc)
+                    epoch = dt_utc.timestamp()
+                except (ValueError, OverflowError, OSError):
+                    continue
+                key = str(bid)
+                if key not in best_ts or epoch > best_ts[key]:
+                    best_ts[key] = epoch
+                    best_iso[key] = dt_utc.isoformat()
+        return best_iso
+
     def _set_secure_delete(self, enabled: bool) -> int | None:
         """Enable or disable SQLite `PRAGMA secure_delete`; return prior setting."""
         row = self._conn.execute("PRAGMA secure_delete").fetchone()

@@ -129,10 +129,12 @@ from aelfrice.render_cost import (
 from aelfrice.scoring import (
     DEFAULT_DIRICHLET_MU,
     DEFAULT_DIRICHLET_QL_CANDIDATES,
+    DEFAULT_POSTERIOR_DECAY_HALF_LIFE_DAYS,
     DEFAULT_POSTERIOR_WEIGHT,
     ZETA_ALPHA_DEFAULT,
     ZETA_BETA_DEFAULT,
     ZETA_SCALE_DEFAULT,
+    decayed_posterior,
     dirichlet_ql_bayesian_score,
     gamma_posterior_score,
     partial_bayesian_score,
@@ -471,6 +473,12 @@ ENV_DIRICHLET_QL_RERANK: Final[str] = "AELFRICE_DIRICHLET_QL"
 # layer (kwarg → TOML → DEFAULT_POSTERIOR_WEIGHT) and trace to
 # stderr. Same shape as `_read_toml_flag_for` tolerance.
 ENV_POSTERIOR_WEIGHT: Final[str] = "AELFRICE_POSTERIOR_WEIGHT"
+# #1942 read-time Jeffreys posterior-decay half-life (days). Float >= 0;
+# 0.0 disables decay. Negative clamps to 0.0 (disabled).
+POSTERIOR_DECAY_HALF_LIFE_DAYS_FLAG: Final[str] = "posterior_decay_half_life_days"
+ENV_POSTERIOR_DECAY_HALF_LIFE_DAYS: Final[str] = (
+    "AELFRICE_POSTERIOR_DECAY_HALF_LIFE_DAYS"
+)
 # #1166 BM25F query-term-frequency saturation. Float >= 0; 0.0 keeps
 # qf discarded (the shipped default). Empty / non-numeric values fall
 # through to the next precedence layer and trace to stderr. A *negative*
@@ -1735,6 +1743,64 @@ def resolve_posterior_weight(
     return weight
 
 
+def _env_posterior_decay_half_life_days() -> float | None:
+    """Return `AELFRICE_POSTERIOR_DECAY_HALF_LIFE_DAYS` as a float, or None when
+    unset / non-numeric. Same fail-soft contract as `_env_posterior_weight`."""
+    raw = os.environ.get(ENV_POSTERIOR_DECAY_HALF_LIFE_DAYS)
+    if raw is None:
+        return None
+    stripped = raw.strip()
+    if not stripped:
+        return None
+    try:
+        val = float(stripped)
+    except ValueError:
+        print(
+            f"aelfrice retrieval: ignoring {ENV_POSTERIOR_DECAY_HALF_LIFE_DAYS}={raw!r} "
+            "(expected float days)",
+            file=sys.stderr,
+        )
+        return None
+    if not math.isfinite(val):
+        print(
+            f"aelfrice retrieval: ignoring {ENV_POSTERIOR_DECAY_HALF_LIFE_DAYS}={raw!r} "
+            "(expected finite float days)",
+            file=sys.stderr,
+        )
+        return None
+    return val
+
+
+def resolve_posterior_decay_half_life_days(
+    explicit: float | None = None,
+    *,
+    start: Path | None = None,
+) -> float:
+    """Resolve the #1942 read-time posterior decay half-life (in days):
+
+      1. ``AELFRICE_POSTERIOR_DECAY_HALF_LIFE_DAYS`` env var (finite float; <= 0 disables).
+      2. Explicit ``explicit`` kwarg from the caller (finite float; <= 0 disables).
+      3. ``[retrieval] posterior_decay_half_life_days`` in ``.aelfrice.toml``.
+      4. Default: ``DEFAULT_POSTERIOR_DECAY_HALF_LIFE_DAYS`` (0.0, opt-in; set 30.0 to enable).
+
+    Non-finite values at any layer are ignored and fall through to the next layer.
+    """
+    env = _env_posterior_decay_half_life_days()
+    if env is not None:
+        days = env
+    elif explicit is not None and math.isfinite(float(explicit)):
+        days = float(explicit)
+    else:
+        toml_value = _read_toml_float_for(POSTERIOR_DECAY_HALF_LIFE_DAYS_FLAG, start)
+        if toml_value is not None and math.isfinite(float(toml_value)):
+            days = float(toml_value)
+        else:
+            days = DEFAULT_POSTERIOR_DECAY_HALF_LIFE_DAYS
+    if days <= 0.0:
+        return 0.0
+    return days
+
+
 def _env_bm25_k3() -> float | None:
     """Return `AELFRICE_BM25_K3` as a float, or None when unset /
     non-numeric. Same fail-soft contract as `_env_posterior_weight`.
@@ -2464,6 +2530,38 @@ def _belief_age_seconds(b: Belief, now: datetime) -> float:
         ts = ts.replace(tzinfo=timezone.utc)
     delta = (now - ts).total_seconds()
     return delta if delta > 0.0 else 0.0
+
+
+def _belief_activity_age_days(
+    b: Belief,
+    now_ts: int,
+    latest_feedback_ts: str | None = None,
+) -> float:
+    """Days between `now_ts` and the latest valid evidence timestamp on `b`.
+
+    Considers ``created_at``, ``last_confirmed_at``, and any non-exposure
+    ``feedback_history.created_at`` timestamp. Deliberately excludes
+    ``last_retrieved_at`` so passive retrieval exposure never resets the
+    decay clock. Returns 0.0 when no valid timestamp is present or when the
+    latest timestamp is at or after ``now_ts`` (fail-soft).
+    """
+    latest: float | None = None
+    for raw in (b.created_at, b.last_confirmed_at, latest_feedback_ts):
+        if not raw:
+            continue
+        try:
+            dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            ts = dt.astimezone(timezone.utc).timestamp()
+        except (ValueError, OverflowError, OSError):
+            continue
+        if latest is None or ts > latest:
+            latest = ts
+    if latest is None:
+        return 0.0
+    age_s = float(now_ts) - latest
+    return (age_s / 86400.0) if age_s > 0.0 else 0.0
 
 
 def _apply_temporal_decay(
@@ -4052,6 +4150,8 @@ class _L1RerankConfig:
     up_penalty_fn: Callable[[Any, str, float], float] | None
     hash_n_literals: frozenset[str]
     use_dirichlet_ql: bool = False
+    posterior_decay_half_life_days: float = 0.0
+    now_ts: int = 0
 
 
 @dataclass(frozen=True)
@@ -4133,6 +4233,24 @@ def _should_short_circuit_l1(
     )
 
 
+def _effective_posterior_ab(
+    b: Belief,
+    cfg: _L1RerankConfig,
+    latest_feedback_ts: str | None = None,
+) -> tuple[float, float]:
+    """Return ``(alpha, beta)`` for L1 reranking, applying read-time decay (#1942).
+
+    Locked beliefs (``lock_level != LOCK_NONE``) never decay, and stored SQLite
+    values are never mutated.
+    """
+    if cfg.posterior_decay_half_life_days <= 0.0 or b.lock_level != LOCK_NONE:
+        return (b.alpha, b.beta)
+    age_days = _belief_activity_age_days(b, cfg.now_ts, latest_feedback_ts)
+    return decayed_posterior(
+        b.alpha, b.beta, age_days, cfg.posterior_decay_half_life_days,
+    )
+
+
 def _base_l1_rerank_score(
     b: Belief,
     raw: float,
@@ -4141,17 +4259,19 @@ def _base_l1_rerank_score(
     bm25_is_positive: bool,
     heat_map: dict[str, float] | None,
     ql_scores: dict[str, float] | None,
+    latest_feedback_ts: str | None = None,
 ) -> float:
     """Compute the base log-space relevance + posterior score for one candidate."""
     pos_bm25 = max(float(raw), 1e-9) if bm25_is_positive else max(-raw, 1e-9)
     neg_bm25 = -raw if bm25_is_positive else raw
+    eff_alpha, eff_beta = _effective_posterior_ab(b, cfg, latest_feedback_ts)
     if heat_map is not None:
         from aelfrice import graph_spectral as _gs  # noqa: PLC0415
 
         return _gs.combine_log_scores(
             bm25f=pos_bm25,
             heat=heat_map.get(b.id, _gs.HEAT_SCORE_FLOOR),
-            posterior=posterior_mean(b.alpha, b.beta),
+            posterior=posterior_mean(eff_alpha, eff_beta),
             heat_weight=_gs.DEFAULT_HEAT_KERNEL_WEIGHT,
             posterior_weight=(
                 cfg.posterior_weight if cfg.posterior_weight > 0.0
@@ -4166,10 +4286,10 @@ def _base_l1_rerank_score(
             # bm25_raw=-1.0 gives log(1.0)=0.0 so gamma_posterior_score
             # returns the exact posterior temperature term.
             return ql_log + gamma_posterior_score(
-                -1.0, b.alpha, b.beta, cfg.gamma_temperature,
+                -1.0, eff_alpha, eff_beta, cfg.gamma_temperature,
             )
         return gamma_posterior_score(
-            neg_bm25, b.alpha, b.beta, cfg.gamma_temperature,
+            neg_bm25, eff_alpha, eff_beta, cfg.gamma_temperature,
         )
     if cfg.zeta_params is not None:
         _record_lane_fired("zeta_rerank_scored")
@@ -4178,18 +4298,18 @@ def _base_l1_rerank_score(
         if ql_log is not None:
             return ql_log + zeta_posterior_score(
                 -1.0, ζα, ζβ, ζscale,
-                posterior_mean(b.alpha, b.beta),
+                posterior_mean(eff_alpha, eff_beta),
             )
         return zeta_posterior_score(
             neg_bm25, ζα, ζβ, ζscale,
-            posterior_mean(b.alpha, b.beta),
+            posterior_mean(eff_alpha, eff_beta),
         )
     if ql_log is not None:
         return dirichlet_ql_bayesian_score(
-            ql_log, b.alpha, b.beta, cfg.posterior_weight,
+            ql_log, eff_alpha, eff_beta, cfg.posterior_weight,
         )
     return partial_bayesian_score(
-        neg_bm25, b.alpha, b.beta, cfg.posterior_weight,
+        neg_bm25, eff_alpha, eff_beta, cfg.posterior_weight,
     )
 
 
@@ -4249,6 +4369,13 @@ def _rerank_l1_candidates(
         _store_scoped_utterance_prior(store)
         if cfg.utterance_prior_weight != 0.0 else None
     )
+    fb_ts_by_id = (
+        store.latest_feedback_timestamps(
+            [b.id for b, _ in merged if b.lock_level == LOCK_NONE]
+        )
+        if cfg.posterior_decay_half_life_days > 0.0 and merged
+        else {}
+    )
 
     keyed: list[tuple[float, str, Belief]] = []
     for b, raw in merged:
@@ -4259,6 +4386,7 @@ def _rerank_l1_candidates(
             bm25_is_positive=bm25_is_positive,
             heat_map=heat_map,
             ql_scores=ql_scores,
+            latest_feedback_ts=fb_ts_by_id.get(b.id),
         )
         s = _hash_n_boosted(s, b.content, cfg.hash_n_literals)
         s += _entity_persist_penalty(ep, b.id)
@@ -4435,6 +4563,7 @@ def _l1_hits(  # noqa: PLR0913 -- lane entry point; callers and tests pass keywo
     excluded_out: set[str] | None = None,
     unpinned_user_locks: Sequence[Belief] = (),
     use_dirichlet_ql_rerank: bool | None = None,
+    posterior_decay_half_life_days: float = 0.0,
 ) -> list[Belief]:
     """Run L1: FTS5 BM25 search (default) or BM25F sparse-matvec
     (v1.5.0 opt-in), optionally reranked by partial-Bayesian score.
@@ -4526,6 +4655,12 @@ def _l1_hits(  # noqa: PLR0913 -- lane entry point; callers and tests pass keywo
         use_bm25f_anchors
         and resolve_use_dirichlet_ql_rerank(use_dirichlet_ql_rerank)
     )
+    decay_half_life_days = (
+        float(posterior_decay_half_life_days)
+        if math.isfinite(float(posterior_decay_half_life_days))
+        and float(posterior_decay_half_life_days) > 0.0
+        else 0.0
+    )
     cfg = _L1RerankConfig(
         l1_limit=l1_limit,
         posterior_weight=posterior_weight,
@@ -4542,6 +4677,8 @@ def _l1_hits(  # noqa: PLR0913 -- lane entry point; callers and tests pass keywo
         up_penalty_fn=up_penalty_fn,
         hash_n_literals=hash_n_literals,
         use_dirichlet_ql=use_dirichlet_ql,
+        posterior_decay_half_life_days=decay_half_life_days,
+        now_ts=effective_now_ts,
     )
     fetch_ctx = _L1FetchContext(
         exclude_ids=exclude_ids,
@@ -4576,6 +4713,7 @@ def retrieve(  # noqa: PLR0913 -- public retrieval API; callers pass keyword arg
     bfs_total_budget_nodes: int = BFS_DEFAULT_TOTAL_BUDGET_NODES,
     bfs_min_path_score: float = BFS_DEFAULT_MIN_PATH_SCORE,
     posterior_weight: float | None = None,
+    posterior_decay_half_life_days: float | None = None,
     use_bm25f_anchors: bool | None = None,
     use_dirichlet_ql_rerank: bool | None = None,
     bm25f_cache: BM25IndexCache | None = None,
@@ -4692,6 +4830,7 @@ def retrieve(  # noqa: PLR0913 -- public retrieval API; callers pass keyword arg
         bfs_total_budget_nodes=bfs_total_budget_nodes,
         bfs_min_path_score=bfs_min_path_score,
         posterior_weight=posterior_weight,
+        posterior_decay_half_life_days=posterior_decay_half_life_days,
         use_bm25f=use_bm25f_anchors,
         use_dirichlet_ql_rerank=use_dirichlet_ql_rerank,
         bm25f_cache=bm25f_cache,
@@ -4766,6 +4905,7 @@ class _TierFlagOverrides:
     use_bm25f_anchors: bool | None
     use_dirichlet_ql_rerank: bool | None
     posterior_weight: float | None
+    posterior_decay_half_life_days: float | None
     l1_limit: int | None
     token_budget: int | None
     budget_defaulted: bool | None
@@ -4784,6 +4924,7 @@ class _TierRunConfig:
     bm25f_on: bool
     dirichlet_ql_on: bool
     weight: float
+    posterior_decay_half_life_days: float
     l1_limit: int
     token_budget: int
     budget_defaulted: bool
@@ -4812,6 +4953,9 @@ def _resolve_tier_run_config(
     if bm25f_on:
         _fsites.step_ran("L02")
     weight = resolve_posterior_weight(ov.posterior_weight)
+    decay_half_life_days = resolve_posterior_decay_half_life_days(
+        ov.posterior_decay_half_life_days,
+    )
     l1_limit = resolve_l1_limit(ov.l1_limit)
     token_budget, self_defaulted = resolve_token_budget_with_provenance(
         ov.token_budget,
@@ -4867,6 +5011,7 @@ def _resolve_tier_run_config(
         bm25f_on=bm25f_on,
         dirichlet_ql_on=dirichlet_ql_on,
         weight=weight,
+        posterior_decay_half_life_days=decay_half_life_days,
         l1_limit=l1_limit,
         token_budget=token_budget,
         budget_defaulted=budget_defaulted,
@@ -5172,6 +5317,7 @@ def retrieve_with_tiers(  # noqa: PLR0913 -- public retrieval API; callers pass 
     bfs_total_budget_nodes: int = BFS_DEFAULT_TOTAL_BUDGET_NODES,
     bfs_min_path_score: float = BFS_DEFAULT_MIN_PATH_SCORE,
     posterior_weight: float | None = None,
+    posterior_decay_half_life_days: float | None = None,
     use_bm25f_anchors: bool | None = None,
     use_dirichlet_ql_rerank: bool | None = None,
     bm25f_cache: BM25IndexCache | None = None,
@@ -5252,6 +5398,7 @@ def retrieve_with_tiers(  # noqa: PLR0913 -- public retrieval API; callers pass 
             use_bm25f_anchors=use_bm25f_anchors,
             use_dirichlet_ql_rerank=use_dirichlet_ql_rerank,
             posterior_weight=posterior_weight,
+            posterior_decay_half_life_days=posterior_decay_half_life_days,
             l1_limit=l1_limit,
             token_budget=token_budget,
             budget_defaulted=budget_defaulted,
@@ -5375,6 +5522,7 @@ def retrieve_with_tiers(  # noqa: PLR0913 -- public retrieval API; callers pass 
         raw_l1: list[Belief] = _l1_hits(
             store, query,
             l1_limit=rc.l1_limit, posterior_weight=rc.weight,
+            posterior_decay_half_life_days=rc.posterior_decay_half_life_days,
             use_bm25f_anchors=rc.bm25f_on,
             use_dirichlet_ql_rerank=rc.dirichlet_ql_on,
             bm25f_cache=bm25f_cache,
@@ -5496,6 +5644,7 @@ def retrieve_v2(  # noqa: PLR0913 -- public retrieval API; callers pass keyword 
     bfs_total_budget_nodes: int = BFS_DEFAULT_TOTAL_BUDGET_NODES,
     bfs_min_path_score: float = BFS_DEFAULT_MIN_PATH_SCORE,
     posterior_weight: float | None = None,
+    posterior_decay_half_life_days: float | None = None,
     use_bm25f: bool | None = None,
     use_dirichlet_ql_rerank: bool | None = None,
     bm25f_cache: BM25IndexCache | None = None,
@@ -5736,6 +5885,7 @@ def retrieve_v2(  # noqa: PLR0913 -- public retrieval API; callers pass keyword 
         bfs_total_budget_nodes=bfs_total_budget_nodes,
         bfs_min_path_score=bfs_min_path_score,
         posterior_weight=posterior_weight,
+        posterior_decay_half_life_days=posterior_decay_half_life_days,
         use_bm25f_anchors=use_bm25f,
         use_dirichlet_ql_rerank=use_dirichlet_ql_rerank,
         bm25f_cache=bm25f_cache,

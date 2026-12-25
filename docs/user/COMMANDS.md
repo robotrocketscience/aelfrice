@@ -234,7 +234,7 @@ section says so and leaves out the different-digest count.
 | Constant | Value |
 |---|---|
 | Lock initial prior | `(α, β) = (9.0, 0.5)` |
-| Posterior decay | None. Nothing ages a stored `(α, β)`. The decay target and the type half-lives this table used to list were never wired, and [#1369](https://github.com/robotrocketscience/aelfrice/issues/1369) deleted them. |
+| Posterior decay | Opt-in read-time exponential half-life decay toward Jeffreys `(0.5, 0.5)`, default `0.0` (off; set `30.0` days via `AELFRICE_POSTERIOR_DECAY_HALF_LIFE_DAYS` or `[retrieval] posterior_decay_half_life_days` to enable). Applies to unlocked L1 beliefs during retrieval without mutating stored `(α, β)` in SQLite; locks are exempt ([#1942](https://github.com/robotrocketscience/aelfrice/issues/1942)). |
 | Retrieval token budget | 2,400 (`DEFAULT_TOKEN_BUDGET` in `aelfrice.retrieval`; it was 2,000 before v1.3) |
 | Valence propagation | BFS, maximum 3 hops, threshold 0.05; fires on every feedback event. To turn it off, set `AELFRICE_VALENCE_PROPAGATION=0`. |
 | Benchmark hit-depth | top-5 |

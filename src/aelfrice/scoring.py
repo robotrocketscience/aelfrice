@@ -1,16 +1,18 @@
-"""Scoring primitives: Beta-Bernoulli posterior and relevance.
+"""Scoring primitives: Beta-Bernoulli posterior, read-time decay, and relevance.
 
-This module has no posterior decay. The half-life table, the type
-half-life lookup and the Jeffreys-targeted ager were removed in #1369
-(under #1162): nothing under `src/` had ever called them, so nothing
-has ever moved a stored `(alpha, beta)` toward the prior, and the lock
-short-circuit inside the ager exempted locks from a mechanism that did
-not run. Two live mechanisms keep the word *decay*, and neither touches
-a stored posterior: `retrieval._apply_temporal_decay` discounts a
-*ranking* score by age (reachable only through `retrieve_v2` behind
-`temporal_sort`, which defaults to off), and
-`meta_beliefs.decay_toward_default` ages a *meta-belief* toward its
-static default.
+Read-time posterior decay (#1942)
+---------------------------------
+
+`decayed_posterior(alpha, beta, age_days, half_life_days)` ages an unlocked
+belief's `(alpha, beta)` exponentially toward the Jeffreys `(0.5, 0.5)` prior
+at read time during L1 retrieval ranking. Stored `(alpha, beta)` values in
+SQLite are never mutated by decay, and locked beliefs (`lock_level != LOCK_NONE`)
+are exempt. The old unwired stored-mutation surface (`decay`, `type_half_life`,
+`TYPE_HALF_LIFE_SECONDS`) remains removed (#1369). Two other mechanisms keep
+the word *decay* and remain separate: `retrieval._apply_temporal_decay`
+discounts a ranking score by age behind opt-in `temporal_sort`, and
+`meta_beliefs.decay_toward_default` ages a meta-belief toward its static
+default.
 
 v1.3.0 partial Bayesian-weighted ranking
 -----------------------------------------
@@ -59,6 +61,16 @@ PARTIAL_BAYESIAN_BM25_FLOOR: Final[float] = 1e-12
 # λ=0.5; collapses to 0.91 at λ=1.0; minimal effect at λ=0.0).
 DEFAULT_POSTERIOR_WEIGHT: Final[float] = 0.5
 
+# #1942 read-time Jeffreys-targeted exponential posterior decay.
+# Opt-in by default (0.0 disables) until a dedicated retrieval-quality gate
+# clears a default flip; 30.0 days is the opt-in half-life from the #1942
+# R7 sweep (stored SQLite (alpha, beta) is never mutated and locked beliefs
+# are exempt).
+JEFFREYS_PRIOR_ALPHA: Final[float] = 0.5
+JEFFREYS_PRIOR_BETA: Final[float] = 0.5
+DEFAULT_POSTERIOR_DECAY_HALF_LIFE_DAYS: Final[float] = 0.0
+RECOMMENDED_POSTERIOR_DECAY_HALF_LIFE_DAYS: Final[float] = 30.0
+
 # #796 γ rerank — minimum temperature accepted by
 # `gamma_posterior_score`. T must be strictly positive (division);
 # values below this floor clamp upward so a misconfigured meta-belief
@@ -95,6 +107,34 @@ def posterior_mean(alpha: float, beta: float) -> float:
         # since alpha,beta start at 0.5,0.5 and only grow.
         return 0.5
     return alpha / total
+
+
+def decayed_posterior(
+    alpha: float,
+    beta: float,
+    age_days: float,
+    half_life_days: float,
+    *,
+    prior_alpha: float = JEFFREYS_PRIOR_ALPHA,
+    prior_beta: float = JEFFREYS_PRIOR_BETA,
+) -> tuple[float, float]:
+    """Read-time exponential decay of ``(alpha, beta)`` toward Jeffreys ``(0.5, 0.5)``.
+
+    Returns ``(alpha, beta)`` unchanged when ``half_life_days <= 0`` (disabled),
+    ``age_days <= 0`` (fresh or clock-skewed), or either input is non-finite.
+    """
+    if (
+        half_life_days <= 0.0
+        or age_days <= 0.0
+        or not math.isfinite(half_life_days)
+        or not math.isfinite(age_days)
+    ):
+        return (alpha, beta)
+    factor = 0.5 ** (age_days / half_life_days)
+    return (
+        prior_alpha + (alpha - prior_alpha) * factor,
+        prior_beta + (beta - prior_beta) * factor,
+    )
 
 
 def relevance(belief: Belief, query_overlap_score: float) -> float:

@@ -13,6 +13,7 @@ This document is the reference for power users. Reach for it when your project h
   - `entity_index_enabled` — the L2.5 tier.
   - `bfs_enabled` — the L3 tier, gated by `expansion_gate_enabled` (default on), which skips BFS on broad prompts unless bypassed via `expansion_gate_enabled = false`, `AELFRICE_NO_EXPANSION_GATE=1`, or `AELFRICE_FORCE_EXPANSION=1`.
   - `posterior_weight` — partial Bayesian-weighted L1 ranking. On a real store this ranks by belief type and source rather than by observed confidence; see [`posterior_weight`](#posterior_weight).
+  - `posterior_decay_half_life_days` — opt-in read-time Jeffreys `(0.5, 0.5)` exponential posterior decay half-life in days for unlocked L1 beliefs (default `0.0` off; set `30.0` to enable; [#1942](https://github.com/robotrocketscience/aelfrice/issues/1942)).
   - `l1_limit` and `token_budget` — the #1045 keys for wide retrieval. `l1_limit` caps the Best Matching 25 (BM25) candidate set, and `token_budget` caps the tokens. The defaults are 50 and 2400. Raise both together for multi-hop recall. **`token_budget` reaches only a caller that passes no budget of its own.** The resolver's precedence is environment variable, then explicit argument, then TOML, then the default, so any caller that passes a budget explicitly shadows this key. Two shipped callers that do: the `UserPromptSubmit` hook, which passes `DEFAULT_HOOK_TOKEN_BUDGET = 1500` and caps the assembled `<aelfrice-memory>` envelope at `HOOK_BLOCK_TOKEN_CEILING = 6000` (overridable via `AELFRICE_HOOK_BLOCK_CEILING`, with `0` disabling trimming; overall hook stdout is also bounded at `HOOK_PAYLOAD_CHAR_LIMIT = 9500` characters), and `aelf search`, whose `--budget` has a default of 2400 and is therefore always passed. To move the hook's retrieval budget, set `AELFRICE_RETRIEVAL_TOKEN_BUDGET`, which outranks the explicit argument. The `SessionStart` hook passes no retrieval budget since [#1546](https://github.com/robotrocketscience/aelfrice/issues/1546), so this key does reach it — and changes nothing on non-compact starts, because that block is all locks and locks are never trimmed (on compaction, `source == "compact"` also appends `<core>` beliefs capped by `AELFRICE_SESSION_START_CORE_BUDGET`, default `1500`). Note that [#1526](https://github.com/robotrocketscience/aelfrice/issues/1526) did not change this number but did change what it buys: a belief now costs the whole rendered line rather than its content, so a value you wrote before that change admits fewer beliefs than it used to.
   - `use_bm25f_anchors` — the BM25F path with incoming-edge anchor text, since v1.7.
   - `bm25_k3` — query-term-frequency saturation for BM25F (default `0.0`; `AELFRICE_BM25_K3` overrides). At `0.0`, repeated terms in the query get weight `1.0`.
@@ -862,6 +863,10 @@ BM25F-only L1 shipped default-on at v1.7.0 (see `use_bm25f_anchors`). The heat-k
 ### `use_dirichlet_ql_rerank`
 
 Boolean, default `true` ([#1933](https://github.com/robotrocketscience/aelfrice/issues/1933)). Reranks the BM25F top-200 L1 candidates by Dirichlet-smoothed query likelihood (`mu = 25.0`, `log1p`-saturated term frequencies) using stored collection term counts (`cf`, `total_tokens`, `vocab_size`) and per-document `log1p` lengths persisted in the `.bm25f` sidecar. Precedence: `AELFRICE_DIRICHLET_QL` env var > explicit `use_dirichlet_ql_rerank` kwarg > `[retrieval] use_dirichlet_ql_rerank` in `.aelfrice.toml` > `true`.
+
+### `posterior_decay_half_life_days`
+
+Float, default `0.0` (off; `30.0` recommended when opting in, [#1942](https://github.com/robotrocketscience/aelfrice/issues/1942)). When positive, applies read-time exponential half-life decay toward the Jeffreys `(0.5, 0.5)` prior when scoring unlocked L1 beliefs during retrieval. Stored `(α, β)` values in SQLite are never modified, and locked beliefs are exempt. Age is measured from the latest of `created_at`, `last_confirmed_at`, and non-exposure `feedback_history.created_at` (passive retrieval exposure `last_retrieved_at` does not reset the decay clock). Values `<= 0` disable decay; non-finite values fall through to the next precedence layer. Precedence: `AELFRICE_POSTERIOR_DECAY_HALF_LIFE_DAYS` env var > explicit `posterior_decay_half_life_days` kwarg > `[retrieval] posterior_decay_half_life_days` in `.aelfrice.toml` > `0.0`.
 
 ### `use_fan_effect`
 
@@ -2037,6 +2042,7 @@ Every `AELFRICE_*`, `AELF_*`, and related environment variable read by `src/aelf
 | `AELFRICE_FORCE_EXPANSION` | `false` | `1`/truthy forces BFS expansion regardless of expansion gate heuristics or TOML. |
 | `AELFRICE_NO_EXPANSION_GATE` | `false` | `1`/truthy disables the expansion gate (`[retrieval] expansion_gate_enabled`). |
 | `AELFRICE_POSTERIOR_WEIGHT` | `0.5` | Overrides `[retrieval] posterior_weight`. |
+| `AELFRICE_POSTERIOR_DECAY_HALF_LIFE_DAYS` | `0.0` | Overrides `[retrieval] posterior_decay_half_life_days` (`30.0` enables 30-day read-time decay). |
 | `AELFRICE_L1_LIMIT` | `50` | Overrides `[retrieval] l1_limit`. |
 | `AELFRICE_RETRIEVAL_TOKEN_BUDGET` | `2400` (`1500` in UPS hook) | Overrides `[retrieval] token_budget` and explicit caller budgets. |
 | `AELFRICE_BM25F` | `true` | Overrides `[retrieval] use_bm25f_anchors`. |
