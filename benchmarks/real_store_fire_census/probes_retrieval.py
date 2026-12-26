@@ -66,7 +66,7 @@ BM25_SIDECAR_NAME = "memory.db.bm25f"          # db_path + bm25._SIDECAR_SUFFIX
 SIDECAR_MAGIC = b"AELFB25S"                    # bm25._SIDECAR_MAGIC
 SIDECAR_VERSION = 1                            # bm25._SIDECAR_VERSION
 SERIALIZE_MAGIC = b"AELFBM25"                  # bm25._SERIALIZE_MAGIC
-SERIALIZE_VERSION = 7                          # bm25._SERIALIZE_VERSION
+SERIALIZE_VERSION = 8                          # bm25._SERIALIZE_VERSION
 K3_MIN_INNER_VERSION = 3                       # first serialize version with k3
 HRR_DIRNAME = ".hrr_struct_index"              # hrr_index._PERSIST_DIRNAME
 HRR_STRUCT = "struct.npy"
@@ -682,7 +682,7 @@ def p_a252(ctx: cc.Ctx) -> Result:
         return cc.silent(0, {"sidecar": 0})
     v6 = 1 if int(h["inner_version"]) == SERIALIZE_VERSION else 0
     return cc.from_count(v6, {"sidecar": 1, "tokenizer_v6": v6},
-                         "same sidecar evidence as A224; v7 carries stemmed tokenisation + QL stats")
+                         "same sidecar evidence as A224; v8 carries stemmed tokenisation + QL stats + CSC postings")
 
 
 def p_a254(ctx: cc.Ctx) -> Result:

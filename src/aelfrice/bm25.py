@@ -38,7 +38,9 @@ release promotes both to runtime deps; see CHANGELOG and
 """
 from __future__ import annotations
 
+import bisect
 import hashlib
+import heapq
 import io
 import math
 import os
@@ -47,6 +49,7 @@ import struct
 import sys
 import tempfile
 import unicodedata
+import zlib
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from functools import lru_cache
@@ -307,7 +310,30 @@ _SERIALIZE_MAGIC: Final[bytes] = b"AELFBM25"
 # reload supplies O(1) collection frequencies and log1p-saturated doc
 # lengths without rescanning the corpus. Older v6 blobs are rejected on
 # load and cleanly rebuilt.
-_SERIALIZE_VERSION: Final[int] = 7
+# v8: appends canonical CSC (column-compressed, term -> postings) blocks
+# for `tf` (and `tf_anchor` when `per_field=True`) plus a fixed-size
+# trailing offset table so `BM25ColdReader` can score queries directly
+# from a fresh sidecar using only the Python standard library (zero
+# numpy/scipy imports, zero CSR scan). Older v7 blobs are rejected on
+# load and cleanly rebuilt once into v8.
+_SERIALIZE_VERSION: Final[int] = 8
+_V8_HEADER_STRUCT: Final[struct.Struct] = struct.Struct("=8sIi4d2Q")
+_V8_PER_FIELD_STRUCT: Final[struct.Struct] = struct.Struct("=B2d")
+_V8_QL_HEADER_STRUCT: Final[struct.Struct] = struct.Struct("=2Q")
+_V8_FOOTER_MAGIC: Final[bytes] = b"AELFCSC8"
+_V8_FOOTER_STRUCT: Final[struct.Struct] = struct.Struct("=9QI8s")
+_F32_STRUCT: Final[struct.Struct] = struct.Struct("=f")
+
+
+def _f32(x: float) -> float:
+    """Round a Python float to IEEE-754 binary32 (matches numpy float32)."""
+    return float(_F32_STRUCT.unpack(_F32_STRUCT.pack(x))[0])
+
+
+def _quantize_bm25_score(score: float) -> float:
+    """Round float64 BM25 score to 12 decimals so cross-arch FMA 1-ULP noise cannot break ties."""
+    rounded = round(score, 12)
+    return rounded if rounded > 0.0 else score
 
 
 def tokenize(text: str) -> list[str]:
@@ -1472,13 +1498,14 @@ class BM25Index:
             qf = non_stop_qf
         if not qf:
             return []
-        q_vec = np.zeros(self.tf.shape[1], dtype=np.float32)
+        q_vec = np.zeros(self.tf.shape[1], dtype=np.float64)
         for j, count in qf.items():
             # Robertson & Walker (1994) query saturation. At k3 = 0
             # this is idf * 1.0 for every count >= 1, i.e. bit-identical
             # to the pre-#1166 assignment; as k3 -> inf it approaches
-            # raw idf * qf.
-            q_vec[j] = self.idf[j] * (
+            # raw idf * qf. Kept float64 so `sat @ q_vec` accumulates in
+            # float64 without float32 FMA drift across x86_64 / ARM64.
+            q_vec[j] = float(self.idf[j]) * (
                 (self.k3 + 1.0) * count / (self.k3 + count)
             )
 
@@ -1510,15 +1537,20 @@ class BM25Index:
         if not nonzero_mask.any():
             return []
         nonzero_idx = np.flatnonzero(nonzero_mask)
+        # Quantize to 12 decimal places before sorting so 1-ULP float64 FMA
+        # differences on ARM64 vs x86_64 never flip a mathematical tie.
+        score_vals = [
+            _quantize_bm25_score(float(scores[int(i)])) for i in nonzero_idx
+        ]
         # argsort by (-score, belief_id) — numpy lexsort sorts on
         # the last key as primary. Negate score so descending.
         ids_arr = np.asarray(self.belief_ids, dtype=object)[nonzero_idx]
-        score_arr = scores[nonzero_idx]
+        score_arr = np.asarray(score_vals, dtype=np.float64)
         order = np.lexsort((ids_arr, -score_arr))
-        picked = nonzero_idx[order][:top_k]
+        picked_ord = order[:top_k]
         return [
-            (self.belief_ids[int(i)], float(scores[int(i)]))
-            for i in picked
+            (self.belief_ids[int(nonzero_idx[int(k)])], score_vals[int(k)])
+            for k in picked_ord
         ]
 
     def _ensure_ql_stats(self) -> tuple[np.ndarray, int, int, np.ndarray]:
@@ -1718,6 +1750,15 @@ class BM25Index:
                 out.append(b)
         return out
 
+    def term_df(self, term: str) -> int:
+        """Return document frequency of `term` in the primary `tf` stream."""
+        col = self.vocabulary.get(term)
+        if col is None:
+            return 0
+        import numpy as np  # noqa: PLC0415
+
+        return int(np.count_nonzero(self.tf.indices == col))
+
     # --- Serialisation ----------------------------------------------------
 
     def serialize(self) -> bytes:
@@ -1800,12 +1841,14 @@ class BM25Index:
         buf.write(np.uint64(n_docs).tobytes())
         buf.write(np.uint64(n_terms).tobytes())
 
+        belief_ids_off = buf.tell()
         for bid in self.belief_ids:
             data = bid.encode("utf-8")
             buf.write(np.uint32(len(data)).tobytes())
             buf.write(data)
 
         # Reverse-lookup vocab to write in column-index order.
+        vocab_off = buf.tell()
         terms_by_index: list[str] = ["" for _ in range(n_terms)]
         for term, idx in self.vocabulary.items():
             terms_by_index[idx] = term
@@ -1814,38 +1857,31 @@ class BM25Index:
             buf.write(np.uint32(len(data)).tobytes())
             buf.write(data)
 
+        dl_off = buf.tell()
         buf.write(np.asarray(self.dl, dtype=np.float32).tobytes())
+        idf_off = buf.tell()
         buf.write(np.asarray(self.idf, dtype=np.float32).tobytes())
 
         # CSR uses int32 for indptr/indices on small matrices. Coerce
         # to int64 for forward-compat with corpora past 2**31 cells.
-        indptr = np.asarray(self.tf.indptr, dtype=np.int64)
-        indices = np.asarray(self.tf.indices, dtype=np.int64)
-        data_arr = np.asarray(self.tf.data, dtype=np.float32)
-        buf.write(indptr.tobytes())
-        buf.write(np.uint64(data_arr.size).tobytes())
-        buf.write(indices.tobytes())
-        buf.write(data_arr.tobytes())
+        _write_csr_section(buf, self.tf)
 
         # v4 (#1180): per-field mode + the anchor stream.
+        per_field_off = buf.tell()
         buf.write(np.uint8(1 if self.per_field else 0).tobytes())
         buf.write(np.float64(self.b_anchor).tobytes())
         buf.write(np.float64(self.avgdl_anchor).tobytes())
+        dl_anchor_off = 0
         if self.per_field:
             if self.tf_anchor is None or self.dl_anchor is None:
                 raise ValueError(
                     "per_field index missing tf_anchor / dl_anchor"
                 )
+            dl_anchor_off = buf.tell()
             buf.write(
                 np.asarray(self.dl_anchor, dtype=np.float32).tobytes()
             )
-            a_indptr = np.asarray(self.tf_anchor.indptr, dtype=np.int64)
-            a_indices = np.asarray(self.tf_anchor.indices, dtype=np.int64)
-            a_data = np.asarray(self.tf_anchor.data, dtype=np.float32)
-            buf.write(a_indptr.tobytes())
-            buf.write(np.uint64(a_data.size).tobytes())
-            buf.write(a_indices.tobytes())
-            buf.write(a_data.tobytes())
+            _write_csr_section(buf, self.tf_anchor)
 
         # v5 (#1199): per-document source fingerprints. Flagged rather
         # than mandatory because an index constructed directly (tests,
@@ -1859,11 +1895,38 @@ class BM25Index:
             buf.write(np.asarray(self.anchor_fp, dtype=np.uint64).tobytes())
 
         # v7 (#1933): T0 Dirichlet QL collection counts and doc log1p lengths.
+        ql_off = buf.tell()
         cf, total_tokens, vocab_size, dl_log1p = self._ensure_ql_stats()
         buf.write(np.uint64(total_tokens).tobytes())
         buf.write(np.uint64(vocab_size).tobytes())
         buf.write(np.asarray(cf, dtype=np.int64).tobytes())
         buf.write(np.asarray(dl_log1p, dtype=np.float64).tobytes())
+
+        # v8: canonical CSC postings + CRC32 + fixed-size trailing offset table
+        # so `BM25ColdReader` can score queries directly with zero CSR scan.
+        csc_off = buf.tell()
+        _write_csc_section(buf, self.tf)
+        anchor_csc_off = 0
+        if self.per_field:
+            assert self.tf_anchor is not None
+            anchor_csc_off = buf.tell()
+            _write_csc_section(buf, self.tf_anchor)
+        payload_crc32 = zlib.crc32(buf.getbuffer()) & 0xFFFFFFFF
+        buf.write(
+            _V8_FOOTER_STRUCT.pack(
+                belief_ids_off,
+                vocab_off,
+                dl_off,
+                idf_off,
+                per_field_off,
+                dl_anchor_off,
+                ql_off,
+                csc_off,
+                anchor_csc_off,
+                payload_crc32,
+                _V8_FOOTER_MAGIC,
+            )
+        )
 
         return buf.getvalue()
 
@@ -1873,14 +1936,31 @@ class BM25Index:
         or version-mismatched payload.
         """
         import numpy as np  # noqa: PLC0415
-        import scipy.sparse as sp  # noqa: PLC0415
 
         view = memoryview(blob)
         if len(view) < len(_SERIALIZE_MAGIC) + 4:
             raise ValueError("BM25Index payload too short")
         if bytes(view[: len(_SERIALIZE_MAGIC)]) != _SERIALIZE_MAGIC:
             raise ValueError("BM25Index payload missing magic header")
-        offset = len(_SERIALIZE_MAGIC)
+        if len(view) < _V8_HEADER_STRUCT.size:
+            raise ValueError("BM25Index payload too short")
+        (
+            _magic,
+            version,
+            anchor_weight,
+            k1,
+            b,
+            avgdl,
+            k3,
+            n_docs,
+            n_terms,
+        ) = _V8_HEADER_STRUCT.unpack_from(view, 0)
+        if version != _SERIALIZE_VERSION:
+            raise ValueError(
+                f"BM25Index version mismatch: payload {version}, "
+                f"expected {_SERIALIZE_VERSION}"
+            )
+        offset = _V8_HEADER_STRUCT.size
 
         def _read(dtype: np.dtype, count: int) -> np.ndarray:
             nonlocal offset
@@ -1888,20 +1968,6 @@ class BM25Index:
             arr = np.frombuffer(view, dtype=dtype, count=count, offset=offset)
             offset += n_bytes
             return arr
-
-        version = int(_read(np.dtype(np.uint32), 1)[0])
-        if version != _SERIALIZE_VERSION:
-            raise ValueError(
-                f"BM25Index version mismatch: payload {version}, "
-                f"expected {_SERIALIZE_VERSION}"
-            )
-        anchor_weight = int(_read(np.dtype(np.int32), 1)[0])
-        k1 = float(_read(np.dtype(np.float64), 1)[0])
-        b = float(_read(np.dtype(np.float64), 1)[0])
-        avgdl = float(_read(np.dtype(np.float64), 1)[0])
-        k3 = float(_read(np.dtype(np.float64), 1)[0])
-        n_docs = int(_read(np.dtype(np.uint64), 1)[0])
-        n_terms = int(_read(np.dtype(np.uint64), 1)[0])
 
         _unpack_u32 = struct.Struct("=I").unpack_from
 
@@ -1913,55 +1979,41 @@ class BM25Index:
             offset += length
             return data.decode("utf-8")
 
+        belief_ids_off = offset
         belief_ids: list[str] = [_read_string() for _ in range(n_docs)]
+        vocab_off = offset
         terms: list[str] = [_read_string() for _ in range(n_terms)]
         vocab: dict[str, int] = {t: i for i, t in enumerate(terms)}
 
+        dl_off = offset
         dl = np.array(_read(np.dtype(np.float32), n_docs), copy=True)
+        idf_off = offset
         idf = np.array(_read(np.dtype(np.float32), n_terms), copy=True)
-        indptr = np.array(_read(np.dtype(np.int64), n_docs + 1), copy=True)
-        nnz = int(_read(np.dtype(np.uint64), 1)[0])
-        indices = np.array(_read(np.dtype(np.int64), nnz), copy=True)
-        data_arr = np.array(_read(np.dtype(np.float32), nnz), copy=True)
+        tf, offset = _read_csr_section(view, offset, n_docs, n_terms)
 
-        empty = n_docs == 0 or n_terms == 0
-        if empty:
-            tf = sp.csr_matrix(
-                (max(n_docs, 0), max(n_terms, 0)), dtype=np.float32,
-            )
-        else:
-            tf = sp.csr_matrix(
-                (data_arr, indices, indptr),
-                shape=(n_docs, n_terms),
-            )
-
-        per_field = bool(_read(np.dtype(np.uint8), 1)[0])
+        per_field_off = offset
+        per_field_u8 = int(_read(np.dtype(np.uint8), 1)[0])
+        if per_field_u8 not in (0, 1):
+            raise ValueError("BM25Index v8 invalid per_field flag")
+        per_field = bool(per_field_u8)
         b_anchor = float(_read(np.dtype(np.float64), 1)[0])
         avgdl_anchor = float(_read(np.dtype(np.float64), 1)[0])
         tf_anchor: sp.csr_matrix | None = None
         dl_anchor: np.ndarray | None = None
+        dl_anchor_off = 0
         if per_field:
+            dl_anchor_off = offset
             dl_anchor = np.array(_read(np.dtype(np.float32), n_docs), copy=True)
-            a_indptr = np.array(
-                _read(np.dtype(np.int64), n_docs + 1), copy=True,
-            )
-            a_nnz = int(_read(np.dtype(np.uint64), 1)[0])
-            a_indices = np.array(_read(np.dtype(np.int64), a_nnz), copy=True)
-            a_data = np.array(_read(np.dtype(np.float32), a_nnz), copy=True)
-            if empty:
-                tf_anchor = sp.csr_matrix(
-                    (max(n_docs, 0), max(n_terms, 0)), dtype=np.float32,
-                )
-            else:
-                tf_anchor = sp.csr_matrix(
-                    (a_data, a_indices, a_indptr), shape=(n_docs, n_terms),
-                )
+            tf_anchor, offset = _read_csr_section(view, offset, n_docs, n_terms)
 
         # v5 (#1199): per-document source fingerprints, if the writer
         # had them.
         content_fp: np.ndarray | None = None
         anchor_fp: np.ndarray | None = None
-        if bool(_read(np.dtype(np.uint8), 1)[0]):
+        have_fp_u8 = int(_read(np.dtype(np.uint8), 1)[0])
+        if have_fp_u8 not in (0, 1):
+            raise ValueError("BM25Index v8 invalid fingerprint flag")
+        if have_fp_u8:
             content_fp = np.array(
                 _read(np.dtype(np.uint64), n_docs), copy=True,
             )
@@ -1970,10 +2022,32 @@ class BM25Index:
             )
 
         # v7 (#1933): T0 Dirichlet QL collection & doc log1p stats.
+        ql_off = offset
         total_tokens = int(_read(np.dtype(np.uint64), 1)[0])
         vocab_size = int(_read(np.dtype(np.uint64), 1)[0])
         cf = np.array(_read(np.dtype(np.int64), n_terms), copy=True)
         dl_log1p = np.array(_read(np.dtype(np.float64), n_docs), copy=True)
+
+        # v8: validate trailing CSC section(s), CRC32, and every footer offset
+        # so corrupt, truncated, or aliased v8 blobs raise ValueError on both readers.
+        _validate_v8_trailer(
+            view,
+            _V8ExpectedLayout(
+                n_docs=n_docs,
+                n_terms=n_terms,
+                per_field=per_field,
+                belief_ids_off=belief_ids_off,
+                vocab_off=vocab_off,
+                dl_off=dl_off,
+                idf_off=idf_off,
+                per_field_off=per_field_off,
+                dl_anchor_off=dl_anchor_off,
+                ql_off=ql_off,
+                csc_off=offset,
+                csr_nnz=int(tf.nnz),
+                anchor_csr_nnz=int(tf_anchor.nnz) if tf_anchor is not None else 0,
+            ),
+        )
 
         return cls(
             belief_ids=belief_ids,
@@ -1998,6 +2072,882 @@ class BM25Index:
             vocab_size=vocab_size,
             dl_log1p=dl_log1p,
         )
+
+
+def _write_csr_section(buf: io.BytesIO, mat: sp.csr_matrix) -> None:
+    """Write a CSR matrix block (`indptr`, `nnz`, `indices`, `data`) to `buf`."""
+    import numpy as np  # noqa: PLC0415
+
+    indptr = np.asarray(mat.indptr, dtype=np.int64)
+    indices = np.asarray(mat.indices, dtype=np.int64)
+    data_arr = np.asarray(mat.data, dtype=np.float32)
+    buf.write(indptr.tobytes())
+    buf.write(np.uint64(data_arr.size).tobytes())
+    buf.write(indices.tobytes())
+    buf.write(data_arr.tobytes())
+
+
+def _read_csr_section(
+    view: memoryview,
+    offset: int,
+    n_docs: int,
+    n_terms: int,
+) -> tuple[sp.csr_matrix, int]:
+    """Read a CSR matrix block from `view` starting at `offset`."""
+    import numpy as np  # noqa: PLC0415
+    import scipy.sparse as sp  # noqa: PLC0415
+
+    indptr = np.array(
+        np.frombuffer(view, dtype=np.int64, count=n_docs + 1, offset=offset),
+        copy=True,
+    )
+    offset += 8 * (n_docs + 1)
+    nnz = int(np.frombuffer(view, dtype=np.uint64, count=1, offset=offset)[0])
+    offset += 8
+    indices = np.array(
+        np.frombuffer(view, dtype=np.int64, count=nnz, offset=offset),
+        copy=True,
+    )
+    offset += 8 * nnz
+    data_arr = np.array(
+        np.frombuffer(view, dtype=np.float32, count=nnz, offset=offset),
+        copy=True,
+    )
+    offset += 4 * nnz
+    if n_docs == 0 or n_terms == 0:
+        mat = sp.csr_matrix(
+            (max(n_docs, 0), max(n_terms, 0)), dtype=np.float32,
+        )
+    else:
+        mat = sp.csr_matrix((data_arr, indices, indptr), shape=(n_docs, n_terms))
+    return mat, offset
+
+
+def _write_csc_section(buf: io.BytesIO, mat: sp.csr_matrix) -> None:
+    """Write a canonical (deduplicated, sorted-row) CSC block to `buf`."""
+    import numpy as np  # noqa: PLC0415
+
+    csc = mat.tocsc()
+    csc.sum_duplicates()
+    csc.sort_indices()
+    csc_indptr = np.asarray(csc.indptr, dtype=np.int64)
+    csc_indices = np.asarray(csc.indices, dtype=np.int64)
+    csc_data = np.asarray(csc.data, dtype=np.float32)
+    buf.write(csc_indptr.tobytes())
+    buf.write(np.uint64(csc_data.size).tobytes())
+    buf.write(csc_indices.tobytes())
+    buf.write(csc_data.tobytes())
+
+
+def _slice_typed_view(
+    view: memoryview,
+    off: int,
+    count: int,
+    itemsize: int,
+    fmt: str,
+    limit: int,
+) -> memoryview:
+    """Return a bounds-checked zero-copy typed `memoryview` slice."""
+    end = off + count * itemsize
+    if off < 0 or end < off or end > limit:
+        raise ValueError("BM25Index v8 payload slice out of bounds")
+    return view[off:end].cast(fmt)
+
+
+@dataclass(frozen=True)
+class _V8ExpectedLayout:
+    n_docs: int
+    n_terms: int
+    per_field: bool
+    belief_ids_off: int
+    vocab_off: int
+    dl_off: int
+    idf_off: int
+    per_field_off: int
+    dl_anchor_off: int
+    ql_off: int
+    csc_off: int
+    csr_nnz: int
+    anchor_csr_nnz: int
+
+
+@dataclass(frozen=True)
+class _V8Footer:
+    belief_ids_off: int
+    vocab_off: int
+    dl_off: int
+    idf_off: int
+    per_field_off: int
+    dl_anchor_off: int
+    ql_off: int
+    csc_off: int
+    anchor_csc_off: int
+    payload_crc32: int
+
+
+def _unpack_and_verify_v8_footer(view: memoryview) -> tuple[_V8Footer, int]:
+    """Unpack the trailing v8 footer and verify magic + CRC32 over payload."""
+    total_len = len(view)
+    if total_len < _V8_HEADER_STRUCT.size + _V8_FOOTER_STRUCT.size:
+        raise ValueError("BM25Index v8 payload too short")
+    payload_end = total_len - _V8_FOOTER_STRUCT.size
+    (
+        belief_ids_off,
+        vocab_off,
+        dl_off,
+        idf_off,
+        per_field_off,
+        dl_anchor_off,
+        ql_off,
+        csc_off,
+        anchor_csc_off,
+        payload_crc32,
+        footer_magic,
+    ) = _V8_FOOTER_STRUCT.unpack_from(view, payload_end)
+    if footer_magic != _V8_FOOTER_MAGIC:
+        raise ValueError("BM25Index v8 footer magic mismatch")
+    actual_crc32 = zlib.crc32(view[:payload_end]) & 0xFFFFFFFF
+    if actual_crc32 != payload_crc32:
+        raise ValueError("BM25Index v8 payload CRC32 mismatch")
+    return (
+        _V8Footer(
+            belief_ids_off=belief_ids_off,
+            vocab_off=vocab_off,
+            dl_off=dl_off,
+            idf_off=idf_off,
+            per_field_off=per_field_off,
+            dl_anchor_off=dl_anchor_off,
+            ql_off=ql_off,
+            csc_off=csc_off,
+            anchor_csc_off=anchor_csc_off,
+            payload_crc32=payload_crc32,
+        ),
+        payload_end,
+    )
+
+
+def _validate_csc_structure(
+    indptr: memoryview,
+    indices: memoryview,
+    n_terms: int,
+    n_docs: int,
+    nnz: int,
+) -> None:
+    """Validate CSC `indptr` monotonicity and strict per-column row bounds."""
+    indptr_list: list[int] = indptr.tolist()
+    if indptr_list[0] != 0 or indptr_list[n_terms] != nnz:
+        raise ValueError("BM25Index v8 CSC indptr inconsistent with nnz")
+    indices_list: list[int] = indices.tolist()
+    prev_ptr = 0
+    for j in range(n_terms):
+        end = indptr_list[j + 1]
+        if end < prev_ptr:
+            raise ValueError("BM25Index v8 CSC indptr not monotonic")
+        prev_row = -1
+        for p in range(prev_ptr, end):
+            row = indices_list[p]
+            if row <= prev_row or row >= n_docs:
+                raise ValueError(
+                    "BM25Index v8 CSC row index out of range or unsorted"
+                )
+            prev_row = row
+        prev_ptr = end
+
+
+def _parse_csc_views(
+    view: memoryview,
+    off: int,
+    n_terms: int,
+    n_docs: int,
+    limit: int,
+    *,
+    expected_nnz: int | None = None,
+) -> tuple[memoryview, memoryview, memoryview, int]:
+    """Validate and slice a v8 CSC block into `(indptr, indices, data, end_off)`."""
+    indptr_end = off + (n_terms + 1) * 8
+    if off < 0 or indptr_end + 8 > limit:
+        raise ValueError("BM25Index v8 CSC header truncated")
+    indptr = view[off:indptr_end].cast("q")
+    nnz = int(struct.unpack_from("=Q", view, indptr_end)[0])
+    if expected_nnz is not None and nnz != expected_nnz:
+        raise ValueError("BM25Index v8 CSC nnz disagrees with CSR nnz")
+    indices_off = indptr_end + 8
+    indices_end = indices_off + nnz * 8
+    data_end = indices_end + nnz * 4
+    if data_end > limit:
+        raise ValueError("BM25Index v8 CSC postings truncated")
+    indices = view[indices_off:indices_end].cast("q")
+    data = view[indices_end:data_end].cast("f")
+    _validate_csc_structure(indptr, indices, n_terms, n_docs, nnz)
+    return indptr, indices, data, data_end
+
+
+def _validate_v8_trailer(
+    view: memoryview,
+    layout: _V8ExpectedLayout,
+) -> None:
+    """Validate the v8 CRC32, exact footer offsets, and CSC block(s)."""
+    footer, payload_end = _unpack_and_verify_v8_footer(view)
+    if (
+        footer.belief_ids_off != layout.belief_ids_off
+        or footer.vocab_off != layout.vocab_off
+        or footer.dl_off != layout.dl_off
+        or footer.idf_off != layout.idf_off
+        or footer.per_field_off != layout.per_field_off
+        or footer.dl_anchor_off != layout.dl_anchor_off
+        or footer.ql_off != layout.ql_off
+        or footer.csc_off != layout.csc_off
+    ):
+        raise ValueError("BM25Index v8 footer offsets do not match layout")
+    _, _, _, next_off = _parse_csc_views(
+        view,
+        footer.csc_off,
+        layout.n_terms,
+        layout.n_docs,
+        payload_end,
+        expected_nnz=layout.csr_nnz,
+    )
+    if layout.per_field:
+        if footer.anchor_csc_off != next_off:
+            raise ValueError("BM25Index v8 anchor CSC offset mismatch")
+        _, _, _, next_off = _parse_csc_views(
+            view,
+            footer.anchor_csc_off,
+            layout.n_terms,
+            layout.n_docs,
+            payload_end,
+            expected_nnz=layout.anchor_csr_nnz,
+        )
+    elif footer.anchor_csc_off != 0:
+        raise ValueError("BM25Index v8 unexpected anchor CSC offset")
+    if next_off != payload_end:
+        raise ValueError("BM25Index v8 trailing bytes before footer")
+
+
+def _verify_v8_cold_offsets(
+    view: memoryview,
+    footer: _V8Footer,
+    n_docs: int,
+    n_terms: int,
+    payload_end: int,
+) -> tuple[bool, float, float, int, int]:
+    """Verify exact contiguous v8 section boundaries in O(1) without scanning CSR."""
+    if footer.belief_ids_off != _V8_HEADER_STRUCT.size:
+        raise ValueError("BM25Index v8 belief_ids offset mismatch")
+    if not (footer.belief_ids_off <= footer.vocab_off <= footer.dl_off):
+        raise ValueError("BM25Index v8 string table offsets out of order")
+    if footer.idf_off != footer.dl_off + n_docs * 4:
+        raise ValueError("BM25Index v8 idf offset mismatch")
+    csr_off = footer.idf_off + n_terms * 4
+    csr_nnz_off = csr_off + (n_docs + 1) * 8
+    if csr_nnz_off + 8 > payload_end:
+        raise ValueError("BM25Index v8 CSR header truncated")
+    csr_nnz = int(struct.unpack_from("=Q", view, csr_nnz_off)[0])
+    if footer.per_field_off != csr_nnz_off + 8 + csr_nnz * 12:
+        raise ValueError("BM25Index v8 per_field offset mismatch")
+    if footer.per_field_off + _V8_PER_FIELD_STRUCT.size > payload_end:
+        raise ValueError("BM25Index v8 per_field header truncated")
+    per_field_u8, b_anchor, avgdl_anchor = _V8_PER_FIELD_STRUCT.unpack_from(
+        view, footer.per_field_off,
+    )
+    if per_field_u8 not in (0, 1):
+        raise ValueError("BM25Index v8 invalid per_field flag")
+    per_field = bool(per_field_u8)
+    a_csr_nnz = 0
+    if per_field:
+        expected_dl_anchor = footer.per_field_off + _V8_PER_FIELD_STRUCT.size
+        if footer.dl_anchor_off != expected_dl_anchor:
+            raise ValueError("BM25Index v8 dl_anchor offset mismatch")
+        a_csr_off = expected_dl_anchor + n_docs * 4
+        a_csr_nnz_off = a_csr_off + (n_docs + 1) * 8
+        if a_csr_nnz_off + 8 > payload_end:
+            raise ValueError("BM25Index v8 anchor CSR header truncated")
+        a_csr_nnz = int(struct.unpack_from("=Q", view, a_csr_nnz_off)[0])
+        fp_off = a_csr_nnz_off + 8 + a_csr_nnz * 12
+    else:
+        if footer.dl_anchor_off != 0 or footer.anchor_csc_off != 0:
+            raise ValueError("BM25Index v8 unexpected anchor offsets")
+        fp_off = footer.per_field_off + _V8_PER_FIELD_STRUCT.size
+    if fp_off + 1 > payload_end:
+        raise ValueError("BM25Index v8 fingerprint flag truncated")
+    have_fp_u8 = int(view[fp_off])
+    if have_fp_u8 not in (0, 1):
+        raise ValueError("BM25Index v8 invalid fingerprint flag")
+    expected_ql_off = fp_off + 1 + (n_docs * 16 if have_fp_u8 else 0)
+    if footer.ql_off != expected_ql_off:
+        raise ValueError("BM25Index v8 QL offset mismatch")
+    expected_csc_off = (
+        footer.ql_off + _V8_QL_HEADER_STRUCT.size + n_terms * 8 + n_docs * 8
+    )
+    if footer.csc_off != expected_csc_off:
+        raise ValueError("BM25Index v8 CSC offset mismatch")
+    return per_field, float(b_anchor), float(avgdl_anchor), csr_nnz, a_csr_nnz
+
+
+def _read_len_prefixed_strings(
+    raw: bytes | bytearray,
+    base_offset: int,
+    start: int,
+    end: int,
+    count: int,
+) -> list[str]:
+    """Decode `count` uint32-length-prefixed UTF-8 strings from `raw`."""
+    abs_pos = base_offset + start
+    abs_end = base_offset + end
+    if start < 0 or end < start or abs_end > len(raw):
+        raise ValueError("BM25Index v8 string table out of bounds")
+    unpack_u32 = struct.Struct("=I").unpack_from
+    out: list[str] = []
+    append = out.append
+    for _ in range(count):
+        if abs_pos + 4 > abs_end:
+            raise ValueError("BM25Index v8 string length truncated")
+        length = int(unpack_u32(raw, abs_pos)[0])
+        abs_pos += 4
+        next_pos = abs_pos + length
+        if next_pos > abs_end:
+            raise ValueError("BM25Index v8 string payload truncated")
+        append(raw[abs_pos:next_pos].decode("utf-8"))
+        abs_pos = next_pos
+    if abs_pos != abs_end:
+        raise ValueError("BM25Index v8 string table length mismatch")
+    return out
+
+
+def _cold_query_term_counts(
+    q_tokens: Sequence[str],
+    vocabulary: dict[str, int],
+    idf: Any,
+) -> dict[int, int]:
+    """Accumulate in-vocabulary query term counts with `#2042` stopword guard."""
+    stopword_stems = _high_df_stopword_stems()
+    qf: dict[int, int] = {}
+    non_stop_qf: dict[int, int] = {}
+    for t in q_tokens:
+        j = vocabulary.get(t)
+        if j is None:
+            continue
+        qf[j] = qf.get(j, 0) + 1
+        if not (
+            t in stopword_stems
+            and float(idf[j]) <= _HALF_CORPUS_IDF
+        ):
+            non_stop_qf[j] = non_stop_qf.get(j, 0) + 1
+    return non_stop_qf if non_stop_qf else qf
+
+
+def _cold_ql_query_counts(
+    q_tokens: Sequence[str],
+    vocabulary: dict[str, int],
+    idf: Any,
+) -> dict[str, int]:
+    """Accumulate query term counts (including OOV) with `#2042` stopword guard."""
+    stopword_stems = _high_df_stopword_stems()
+    q_counts: dict[str, int] = {}
+    non_stop_counts: dict[str, int] = {}
+    for t in q_tokens:
+        q_counts[t] = q_counts.get(t, 0) + 1
+        col = vocabulary.get(t)
+        if not (
+            col is not None
+            and t in stopword_stems
+            and float(idf[col]) <= _HALF_CORPUS_IDF
+        ):
+            non_stop_counts[t] = non_stop_counts.get(t, 0) + 1
+    return non_stop_counts if non_stop_counts else q_counts
+
+
+@dataclass
+class BM25ColdReader:
+    """Pure-stdlib cold query reader for v8 BM25F sidecar blobs.
+
+    Reads the fixed header, trailing offset table, `belief_ids`, `vocabulary`,
+    and zero-copy `memoryview` slices over 1D arrays and CSC term postings
+    without importing `numpy` or `scipy`. Scoring touches only the query
+    terms' CSC posting slices and matches `BM25Index.score`,
+    `BM25Index.score_dirichlet_ql`, and `BM25Index.score_dirichlet_ql_text`.
+    """
+
+    belief_ids: list[str]
+    vocabulary: dict[str, int]
+    dl: memoryview
+    idf: memoryview
+    avgdl: float
+    anchor_weight: int
+    k1: float
+    b: float
+    k3: float
+    per_field: bool
+    dl_anchor: memoryview | None
+    avgdl_anchor: float
+    b_anchor: float
+    cf: memoryview
+    total_tokens: int
+    vocab_size: int
+    dl_log1p: memoryview
+    _csc_indptr: memoryview = field(repr=False)
+    _csc_indices: memoryview = field(repr=False)
+    _csc_data: memoryview = field(repr=False)
+    _anchor_csc_indptr: memoryview | None = field(default=None, repr=False)
+    _anchor_csc_indices: memoryview | None = field(default=None, repr=False)
+    _anchor_csc_data: memoryview | None = field(default=None, repr=False)
+    _row_of_id_cache: dict[str, int] | None = field(
+        default=None, init=False, repr=False, compare=False,
+    )
+
+    @classmethod
+    def from_bytes(
+        cls,
+        blob: bytes | bytearray,
+        *,
+        offset: int = 0,
+    ) -> BM25ColdReader:
+        """Parse a v8 `BM25Index.serialize()` payload without numpy or scipy."""
+        if offset < 0 or offset > len(blob):
+            raise ValueError("BM25ColdReader offset out of bounds")
+        view = memoryview(blob)[offset:]
+        total_len = len(view)
+        min_len = _V8_HEADER_STRUCT.size + _V8_FOOTER_STRUCT.size
+        if total_len < min_len:
+            raise ValueError("BM25Index v8 payload too short")
+
+        (
+            magic,
+            version,
+            anchor_weight,
+            k1,
+            b,
+            avgdl,
+            k3,
+            n_docs,
+            n_terms,
+        ) = _V8_HEADER_STRUCT.unpack_from(view, 0)
+        if magic != _SERIALIZE_MAGIC:
+            raise ValueError("BM25Index payload missing magic header")
+        if version != _SERIALIZE_VERSION:
+            raise ValueError(
+                f"BM25Index version mismatch: payload {version}, "
+                f"expected {_SERIALIZE_VERSION}"
+            )
+
+        footer, payload_end = _unpack_and_verify_v8_footer(view)
+        per_field, b_anchor, avgdl_anchor, csr_nnz, a_csr_nnz = (
+            _verify_v8_cold_offsets(view, footer, n_docs, n_terms, payload_end)
+        )
+
+        belief_ids = _read_len_prefixed_strings(
+            blob, offset, footer.belief_ids_off, footer.vocab_off, n_docs,
+        )
+        terms = _read_len_prefixed_strings(
+            blob, offset, footer.vocab_off, footer.dl_off, n_terms,
+        )
+        vocabulary = {t: i for i, t in enumerate(terms)}
+
+        dl = _slice_typed_view(view, footer.dl_off, n_docs, 4, "f", payload_end)
+        idf = _slice_typed_view(view, footer.idf_off, n_terms, 4, "f", payload_end)
+        dl_anchor: memoryview | None = (
+            _slice_typed_view(
+                view, footer.dl_anchor_off, n_docs, 4, "f", payload_end,
+            )
+            if per_field
+            else None
+        )
+
+        total_tokens, vocab_size = _V8_QL_HEADER_STRUCT.unpack_from(
+            view, footer.ql_off,
+        )
+        cf_off = footer.ql_off + _V8_QL_HEADER_STRUCT.size
+        cf = _slice_typed_view(view, cf_off, n_terms, 8, "q", payload_end)
+        dl_log1p_off = cf_off + n_terms * 8
+        dl_log1p = _slice_typed_view(
+            view, dl_log1p_off, n_docs, 8, "d", payload_end,
+        )
+
+        csc_indptr, csc_indices, csc_data, next_off = _parse_csc_views(
+            view,
+            footer.csc_off,
+            n_terms,
+            n_docs,
+            payload_end,
+            expected_nnz=csr_nnz,
+        )
+        a_csc_indptr: memoryview | None = None
+        a_csc_indices: memoryview | None = None
+        a_csc_data: memoryview | None = None
+        if per_field:
+            if footer.anchor_csc_off != next_off:
+                raise ValueError("BM25Index v8 anchor CSC offset mismatch")
+            a_csc_indptr, a_csc_indices, a_csc_data, next_off = _parse_csc_views(
+                view,
+                footer.anchor_csc_off,
+                n_terms,
+                n_docs,
+                payload_end,
+                expected_nnz=a_csr_nnz,
+            )
+        if next_off != payload_end:
+            raise ValueError("BM25Index v8 trailing bytes before footer")
+
+        return cls(
+            belief_ids=belief_ids,
+            vocabulary=vocabulary,
+            dl=dl,
+            idf=idf,
+            avgdl=float(avgdl),
+            anchor_weight=int(anchor_weight),
+            k1=float(k1),
+            b=float(b),
+            k3=float(k3),
+            per_field=per_field,
+            dl_anchor=dl_anchor,
+            avgdl_anchor=float(avgdl_anchor),
+            b_anchor=float(b_anchor),
+            cf=cf,
+            total_tokens=int(total_tokens),
+            vocab_size=int(vocab_size),
+            dl_log1p=dl_log1p,
+            _csc_indptr=csc_indptr,
+            _csc_indices=csc_indices,
+            _csc_data=csc_data,
+            _anchor_csc_indptr=a_csc_indptr,
+            _anchor_csc_indices=a_csc_indices,
+            _anchor_csc_data=a_csc_data,
+        )
+
+    def _row_of_id(self) -> dict[str, int]:
+        """Cached mapping from belief_id to row index."""
+        if self._row_of_id_cache is None:
+            self._row_of_id_cache = {
+                bid: i for i, bid in enumerate(self.belief_ids)
+            }
+        return self._row_of_id_cache
+
+    def term_df(self, term: str) -> int:
+        """Return document frequency of `term` in the content stream in O(1)."""
+        col = self.vocabulary.get(term)
+        if col is None:
+            return 0
+        return int(self._csc_indptr[col + 1]) - int(self._csc_indptr[col])
+
+    def _score_single_field(self, qf: dict[int, int]) -> dict[int, float]:
+        """Accumulate legacy single-field BM25F scores over CSC postings.
+
+        Computes per-cell float32 TF saturation matching `BM25Index.score` and
+        accumulates the dot product in float64 in ascending `term_id` (CSR
+        column) order.
+        """
+        f32 = _f32
+        k1_f32 = f32(self.k1)
+        k1_plus_1_f32 = f32(self.k1 + 1.0)
+        b_f32 = f32(self.b)
+        one_minus_b_f32 = f32(1.0 - self.b)
+        use_len_norm = self.avgdl > 0.0
+        avgdl_f32 = f32(self.avgdl) if use_len_norm else 1.0
+        k3 = self.k3
+        k3_plus_1 = k3 + 1.0
+
+        dl = self.dl
+        idf = self.idf
+        indptr = self._csc_indptr
+        indices = self._csc_indices
+        data = self._csc_data
+
+        doc_scores: dict[int, float] = {}
+        for j, count in sorted(qf.items()):
+            q_weight = float(idf[j]) * (k3_plus_1 * count / (k3 + count))
+            if q_weight == 0.0:
+                continue
+            start = int(indptr[j])
+            end = int(indptr[j + 1])
+            for p in range(start, end):
+                doc = int(indices[p])
+                tf_val = float(data[p])
+                ln = (
+                    f32(one_minus_b_f32 + f32(b_f32 * f32(float(dl[doc]) / avgdl_f32)))
+                    if use_len_norm
+                    else 1.0
+                )
+                per_cell_norm = f32(k1_f32 * ln)
+                sat = f32(f32(tf_val * k1_plus_1_f32) / f32(tf_val + per_cell_norm))
+                doc_scores[doc] = doc_scores.get(doc, 0.0) + sat * q_weight
+        return doc_scores
+
+    def _score_per_field(self, qf: dict[int, int]) -> dict[int, float]:
+        """Accumulate `#1180` per-field BM25F scores over content + anchor CSC.
+
+        Computes per-cell float32 saturated weights matching
+        `BM25Index._saturated_per_field` and accumulates the dot product in
+        float64 in ascending `term_id` order.
+        """
+        f32 = _f32
+        k1_f32 = f32(self.k1)
+        k1_plus_1_f32 = f32(self.k1 + 1.0)
+        b_f32 = f32(self.b)
+        one_minus_b_f32 = f32(1.0 - self.b)
+        use_c_norm = self.avgdl > 0.0
+        avgdl_f32 = f32(self.avgdl) if use_c_norm else 1.0
+
+        ba_f32 = f32(self.b_anchor)
+        one_minus_ba_f32 = f32(1.0 - self.b_anchor)
+        use_a_norm = self.avgdl_anchor > 0.0
+        avgdla_f32 = f32(self.avgdl_anchor) if use_a_norm else 1.0
+        aw_f32 = f32(float(self.anchor_weight))
+        k3 = self.k3
+        k3_plus_1 = k3 + 1.0
+
+        dl = self.dl
+        dl_anchor = self.dl_anchor
+        idf = self.idf
+        c_indptr = self._csc_indptr
+        c_indices = self._csc_indices
+        c_data = self._csc_data
+
+        a_indptr = self._anchor_csc_indptr
+        a_indices = self._anchor_csc_indices
+        a_data = self._anchor_csc_data
+        use_anchor = (
+            self.anchor_weight > 0
+            and dl_anchor is not None
+            and a_indptr is not None
+            and a_indices is not None
+            and a_data is not None
+            and len(a_indices) > 0
+        )
+
+        doc_scores: dict[int, float] = {}
+        for j, count in sorted(qf.items()):
+            q_weight = float(idf[j]) * (k3_plus_1 * count / (k3 + count))
+            if q_weight == 0.0:
+                continue
+            term_wt: dict[int, float] = {}
+            for p in range(int(c_indptr[j]), int(c_indptr[j + 1])):
+                doc = int(c_indices[p])
+                ln = (
+                    f32(one_minus_b_f32 + f32(b_f32 * f32(float(dl[doc]) / avgdl_f32)))
+                    if use_c_norm
+                    else 1.0
+                )
+                term_wt[doc] = f32(float(c_data[p]) / ln)
+
+            if use_anchor:
+                assert dl_anchor is not None
+                assert a_indptr is not None
+                assert a_indices is not None
+                assert a_data is not None
+                for p in range(int(a_indptr[j]), int(a_indptr[j + 1])):
+                    doc = int(a_indices[p])
+                    aln = (
+                        f32(
+                            one_minus_ba_f32
+                            + f32(ba_f32 * f32(float(dl_anchor[doc]) / avgdla_f32))
+                        )
+                        if use_a_norm
+                        else 1.0
+                    )
+                    a_val = f32(f32(aw_f32 * float(a_data[p])) / aln)
+                    prev_wt = term_wt.get(doc)
+                    term_wt[doc] = a_val if prev_wt is None else f32(prev_wt + a_val)
+
+            for doc, wt in term_wt.items():
+                if wt > 0.0:
+                    sat = f32(f32(k1_plus_1_f32 * wt) / f32(k1_f32 + wt))
+                    doc_scores[doc] = doc_scores.get(doc, 0.0) + sat * q_weight
+        return doc_scores
+
+    def score(
+        self,
+        query: str,
+        top_k: int = DEFAULT_TOP_K,
+    ) -> list[tuple[str, float]]:
+        """Return the top-K ``(belief_id, score)`` pairs for `query`."""
+        if not query or not query.strip():
+            return []
+        if not self.belief_ids or not self.vocabulary:
+            return []
+        q_tokens = tokenize_stemmed(query)
+        if not q_tokens:
+            return []
+        qf = _cold_query_term_counts(q_tokens, self.vocabulary, self.idf)
+        if not qf:
+            return []
+
+        doc_scores = (
+            self._score_per_field(qf)
+            if self.per_field
+            else self._score_single_field(qf)
+        )
+        if not doc_scores:
+            return []
+
+        belief_ids = self.belief_ids
+        items = [
+            (belief_ids[doc], _quantize_bm25_score(sc))
+            for doc, sc in doc_scores.items()
+            if sc > 0.0
+        ]
+        if not items:
+            return []
+        if 0 <= top_k < len(items) // 4:
+            return heapq.nsmallest(
+                top_k, items, key=lambda pair: (-pair[1], pair[0]),
+            )
+        items.sort(key=lambda pair: (-pair[1], pair[0]))
+        return items[:top_k]
+
+    def _lookup_term_tfs_for_candidates(
+        self,
+        col: int,
+        cand_rows: dict[int, str],
+    ) -> dict[int, float]:
+        """Extract `tf[row, col]` for candidate rows using CSC column `col`."""
+        start = int(self._csc_indptr[col])
+        end = int(self._csc_indptr[col + 1])
+        indices = self._csc_indices
+        data = self._csc_data
+        df = end - start
+        out: dict[int, float] = {}
+        if df <= len(cand_rows) * 4:
+            for p in range(start, end):
+                r = int(indices[p])
+                if r in cand_rows:
+                    out[r] = float(data[p])
+            return out
+        for r in cand_rows:
+            pos = bisect.bisect_left(indices, r, start, end)
+            if pos < end and int(indices[pos]) == r:
+                out[r] = float(data[pos])
+        return out
+
+    def score_dirichlet_ql(
+        self,
+        query: str,
+        candidate_ids: Sequence[str],
+        *,
+        mu: float = DEFAULT_DIRICHLET_MU,
+        saturate_log1p: bool = True,
+    ) -> dict[str, float]:
+        """Score `candidate_ids` using Dirichlet-smoothed query likelihood (#1933)."""
+        if not query or not query.strip() or not candidate_ids:
+            return {}
+        q_tokens = tokenize_stemmed(query)
+        if not q_tokens:
+            return {}
+
+        row_of_id = self._row_of_id()
+        cand_rows: dict[int, str] = {}
+        for bid in candidate_ids:
+            r = row_of_id.get(bid)
+            if r is not None:
+                cand_rows[r] = bid
+        if not cand_rows:
+            return {}
+
+        q_counts = _cold_ql_query_counts(q_tokens, self.vocabulary, self.idf)
+        mu_safe = float(mu) if mu > DIRICHLET_MU_FLOOR else DIRICHLET_MU_FLOOR
+        denom_c = float(self.total_tokens + self.vocab_size)
+        if denom_c <= 0.0:
+            denom_c = 1.0
+        oov_mu_p = mu_safe * (1.0 / denom_c)
+
+        in_terms: list[tuple[int, float, float]] = []
+        oov_qf_total = 0.0
+        k3 = self.k3
+        k3_plus_1 = k3 + 1.0
+        for term, qf_count in q_counts.items():
+            q_weight = k3_plus_1 * qf_count / (k3 + qf_count)
+            col = self.vocabulary.get(term)
+            if col is None:
+                oov_qf_total += q_weight
+            else:
+                mu_p = mu_safe * ((float(self.cf[col]) + 1.0) / denom_c)
+                in_terms.append((col, q_weight, mu_p))
+
+        len_arr = self.dl_log1p if saturate_log1p else self.dl
+        denom_by_row: dict[int, float] = {
+            r: float(len_arr[r]) + mu_safe for r in cand_rows
+        }
+        scores_by_row: dict[int, float] = dict.fromkeys(cand_rows, 0.0)
+
+        for col, q_weight, mu_p in in_terms:
+            term_tfs = self._lookup_term_tfs_for_candidates(col, cand_rows)
+            for r, denom_d in denom_by_row.items():
+                tf_val = term_tfs.get(r, 0.0)
+                tf_eff = (
+                    math.log1p(tf_val)
+                    if (saturate_log1p and tf_val > 0.0)
+                    else tf_val
+                )
+                prob = (tf_eff + mu_p) / denom_d
+                if prob < PARTIAL_BAYESIAN_BM25_FLOOR:
+                    prob = PARTIAL_BAYESIAN_BM25_FLOOR
+                scores_by_row[r] += q_weight * math.log(prob)
+
+        if oov_qf_total > 0.0:
+            for r, denom_d in denom_by_row.items():
+                prob = oov_mu_p / denom_d
+                if prob < PARTIAL_BAYESIAN_BM25_FLOOR:
+                    prob = PARTIAL_BAYESIAN_BM25_FLOOR
+                scores_by_row[r] += oov_qf_total * math.log(prob)
+
+        return {bid: scores_by_row[r] for r, bid in cand_rows.items()}
+
+    def score_dirichlet_ql_text(
+        self,
+        query: str,
+        text: str,
+        *,
+        mu: float = DEFAULT_DIRICHLET_MU,
+        saturate_log1p: bool = True,
+    ) -> float:
+        """Score raw `text` (e.g. an external user lock) against index stats."""
+        if not query or not query.strip():
+            return 0.0
+        q_tokens = tokenize_stemmed(query)
+        if not q_tokens:
+            return 0.0
+        from aelfrice.scoring import dirichlet_ql_term_score  # noqa: PLC0415
+
+        doc_tokens = tokenize_stemmed(text)
+        doc_tfs: dict[str, int] = {}
+        for t in doc_tokens:
+            doc_tfs[t] = doc_tfs.get(t, 0) + 1
+        doc_eff_len = (
+            sum(math.log1p(c) for c in doc_tfs.values())
+            if saturate_log1p
+            else float(len(doc_tokens))
+        )
+        q_counts = _cold_ql_query_counts(q_tokens, self.vocabulary, self.idf)
+        total = 0.0
+        k3 = self.k3
+        k3_plus_1 = k3 + 1.0
+        for term, qf_count in q_counts.items():
+            q_weight = k3_plus_1 * qf_count / (k3 + qf_count)
+            col = self.vocabulary.get(term)
+            cf_term = int(self.cf[col]) if col is not None else 0
+            total += q_weight * dirichlet_ql_term_score(
+                float(doc_tfs.get(term, 0)),
+                doc_eff_len,
+                cf_term,
+                self.total_tokens,
+                self.vocab_size,
+                mu=mu,
+                saturate_log1p=saturate_log1p,
+            )
+        return total
+
+    def score_beliefs(
+        self,
+        store: MemoryStore,
+        query: str,
+        top_k: int = DEFAULT_TOP_K,
+    ) -> list[Belief]:
+        """Return the top-K Belief objects for `query`, materialised from `store`."""
+        out: list[Belief] = []
+        for bid, _ in self.score(query, top_k=top_k):
+            b = store.get_belief(bid)
+            if b is not None:
+                out.append(b)
+        return out
 
 
 # Sidecar file framing (#1135). The payload after the header is the
@@ -2137,6 +3087,7 @@ class BM25IndexCache:
     per_field: bool = False
     b_anchor: float = DEFAULT_B_ANCHOR
     _index: BM25Index | None = field(default=None, init=False, repr=False)
+    _cold_reader: BM25ColdReader | None = field(default=None, init=False, repr=False)
     _generation: int | None = field(default=None, init=False, repr=False)
     _subscribed: bool = field(default=False, init=False, repr=False)
 
@@ -2154,8 +3105,12 @@ class BM25IndexCache:
             # never see a sibling process's writes (the default-on
             # ingest hooks). One indexed point-read per get(); the
             # pre-#1135 behavior was a full rebuild per query.
-            if self.store.store_generation() != self._generation:
+            if (
+                self.store.store_generation() != self._generation
+                or not self._matches_sidecar_config(self._index)
+            ):
                 self._index = None
+                self._cold_reader = None
         if self._index is None:
             self._index = self._load_sidecar()
         if self._index is not None:
@@ -2207,6 +3162,49 @@ class BM25IndexCache:
             self._generation = generation
         return self._index
 
+    def get_reader(self) -> BM25ColdReader | BM25Index:
+        """Return a query-ready reader without importing numpy/scipy on a fresh v8 hit.
+
+        If an in-process `BM25Index` or `BM25ColdReader` matches the store's
+        current durable generation, returns it immediately. Otherwise tries to
+        open the on-disk v8 sidecar through the pure-stdlib `BM25ColdReader`.
+        On any miss, stale generation, pre-v8 format, corrupt payload, or
+        config mismatch, falls back cleanly to `self.get()`, which rebuilds or
+        updates the index and persists a fresh v8 sidecar for subsequent cold
+        reads.
+        """
+        if self._index is not None and self._generation is not None:
+            if (
+                self.store.store_generation() == self._generation
+                and self._matches_sidecar_config(self._index)
+            ):
+                _record_sidecar_outcome(SIDECAR_FRESH)
+                return self._index
+            self._index = None
+            self._cold_reader = None
+        if self._cold_reader is not None and self._generation is not None:
+            if (
+                self.store.store_generation() == self._generation
+                and self._matches_sidecar_config(self._cold_reader)
+            ):
+                _record_sidecar_outcome(SIDECAR_FRESH)
+                return self._cold_reader
+            self._cold_reader = None
+        reader = self._load_sidecar_cold()
+        if reader is not None:
+            self._cold_reader = reader
+            _record_sidecar_outcome(SIDECAR_FRESH)
+            return reader
+        return self.get()
+
+    def score_query(
+        self,
+        query: str,
+        top_k: int = DEFAULT_TOP_K,
+    ) -> list[tuple[str, float]]:
+        """Score `query` using the cold stdlib fast path when a fresh v8 sidecar exists."""
+        return self.get_reader().score(query, top_k=top_k)
+
     def invalidate(self) -> None:
         """Drop the cached index. Wired to the store mutation hook.
 
@@ -2215,11 +3213,15 @@ class BM25IndexCache:
         as stale; the next `get()` rebuild overwrites it.
         """
         self._index = None
+        self._cold_reader = None
         self._generation = None
 
     # --- Sidecar persistence (#1135) ----------------------------------
 
-    def _matches_sidecar_config(self, index: BM25Index) -> bool:
+    def _matches_sidecar_config(
+        self,
+        index: BM25Index | BM25ColdReader,
+    ) -> bool:
         """Return True iff `index` matches every scoring/tokenisation parameter."""
         # v2 stores k1/b as float64, so the round-trip is exact;
         # compare at full precision so a nearly-equal config never
@@ -2285,6 +3287,61 @@ class BM25IndexCache:
                 self._generation = generation
             return index
         except Exception:  # noqa: BLE001 — any bad sidecar => rebuild
+            return None
+
+    def _read_fresh_sidecar_payload(self) -> tuple[bytes, int, int] | None:
+        """Read sidecar bytes and verify outer header + fresh generation."""
+        path = sidecar_path_for(self.store)
+        if path is None:
+            return None
+        blob = path.read_bytes()
+        header_len = len(_SIDECAR_MAGIC) + 4 + 8 + 4
+        if (
+            len(blob) < header_len
+            or blob[: len(_SIDECAR_MAGIC)] != _SIDECAR_MAGIC
+        ):
+            return None
+        off = len(_SIDECAR_MAGIC)
+        version, generation, scope_len = struct.unpack_from("=IQI", blob, off)
+        off += 16
+        if version != _SIDECAR_VERSION or off + scope_len > len(blob):
+            return None
+        scope = blob[off:off + scope_len].decode("utf-8")
+        off += scope_len
+        if (
+            scope != self.store.local_scope_id
+            or generation != self.store.store_generation()
+        ):
+            return None
+        return blob, off, generation
+
+    def _load_sidecar_cold(self) -> BM25ColdReader | None:
+        """Open a fresh v8 sidecar through the pure-stdlib reader, or None."""
+        try:
+            loaded = self._read_fresh_sidecar_payload()
+            if loaded is None:
+                return None
+            blob, off, generation = loaded
+            if len(blob) - off < _V8_HEADER_STRUCT.size:
+                return None
+            magic, payload_version, aw, k1, b, _avgdl, k3, _, _ = (
+                _V8_HEADER_STRUCT.unpack_from(blob, off)
+            )
+            if (
+                magic != _SERIALIZE_MAGIC
+                or payload_version != _SERIALIZE_VERSION
+                or aw != self.anchor_weight
+                or k1 != self.k1
+                or b != self.b
+                or k3 != self.k3
+            ):
+                return None
+            reader = BM25ColdReader.from_bytes(blob, offset=off)
+            if not self._matches_sidecar_config(reader):
+                return None
+            self._generation = generation
+            return reader
+        except Exception:  # noqa: BLE001 — any bad/stale sidecar => fallback
             return None
 
     def _write_sidecar(self, index: BM25Index, generation: int) -> None:
@@ -2457,6 +3514,7 @@ __all__ = [
     "DEFAULT_B_ANCHOR",
     "DEFAULT_K3",
     "DEFAULT_TOP_K",
+    "BM25ColdReader",
     "BM25Index",
     "BM25IndexCache",
     "CollectionTermStats",

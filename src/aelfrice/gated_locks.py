@@ -85,27 +85,19 @@ def _rare_prompt_stems(
             return prompt_stems
         from aelfrice.bm25 import BM25IndexCache as _BM25IndexCache  # noqa: PLC0415
 
-        index = _BM25IndexCache(store).get()
+        index = _BM25IndexCache(store).get_reader()
     else:
-        index = bm25f_cache.get()
+        get_reader = getattr(bm25f_cache, "get_reader", bm25f_cache.get)
+        index = get_reader()
 
     n_docs = len(index.belief_ids)
     if n_docs < KEYWORD_SMALL_STORE_FLOOR:
         return prompt_stems
 
-    import numpy as np  # noqa: PLC0415
-
     max_df = int(KEYWORD_MAX_DF_FRACTION * n_docs)
-    tf_any: Any = index.tf
-    indices: Any = np.asarray(tf_any.indices)
     rare: set[str] = set()
     for stem in prompt_stems:
-        col = index.vocabulary.get(stem)
-        if col is None:
-            rare.add(stem)
-            continue
-        df = int(np.count_nonzero(indices == col))
-        if df <= max_df:
+        if index.term_df(stem) <= max_df:
             rare.add(stem)
     return rare
 

@@ -3183,7 +3183,8 @@ def _coverage_inputs(
     weights: dict[str, float] = {t: 1.0 for t in q_stems}
     if bm25f_cache is not None:
         try:
-            index = bm25f_cache.get()
+            get_reader = getattr(bm25f_cache, "get_reader", bm25f_cache.get)
+            index = get_reader()
             for t in q_stems:
                 j = index.vocabulary.get(t)
                 if j is not None:
@@ -4422,7 +4423,7 @@ def _run_bm25f_l1(
         if bm25f_cache is None
         else bm25f_cache
     )
-    index = cache.get()
+    index = cache.get_reader()
     candidate_k = (
         max(cfg.l1_limit, DEFAULT_DIRICHLET_QL_CANDIDATES)
         if cfg.use_dirichlet_ql
