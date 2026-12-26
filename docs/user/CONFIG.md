@@ -1981,6 +1981,10 @@ Boolean, default `true` (#1964). Captures dispatched subagents' final reports on
 
 Boolean, default `true` (#1966). When enabled, the `Stop` hook proposes locking repeated earlier-session user-origin directives/corrections that have appeared in at least 2 distinct user sessions, naming the session count in the prompt. Precedence: `AELFRICE_REPEAT_LOCK_PROPOSAL` > `[stop_hook] repeat_lock_proposal` > `true`.
 
+### `suggest_lock_triggers`
+
+Boolean, default `true` (#2043). When enabled and the repository holds at least 5 unconditional user locks (or at least 2,000 characters of unconditional locks), the `Stop` hook deterministically proposes candidate `word:`/`action:` triggers for up to 2 locks per turn in `lock_trigger_proposals` and prints a concise stderr reminder. Proposals are never auto-applied, and rejected or already-pending suggestions are never re-proposed. Precedence: `AELFRICE_SUGGEST_LOCK_TRIGGERS` > `[stop_hook] suggest_lock_triggers` > `true`.
+
 ## `[dedup]`
 
 Thresholds for near-duplicate belief detection (`src/aelfrice/dedup.py`). Distinct from `[relationship_detector]` (`jaccard_min = 0.4`, `max_candidate_pairs = 5000`); `[dedup]` has no environment overrides. Malformed or out-of-range values fall back to defaults with a stderr trace.
@@ -2156,6 +2160,7 @@ Every `AELFRICE_*`, `AELF_*`, and related environment variable read by `src/aelf
 | `AELFRICE_LOG_REWORDED_SUPPORT` | `false` | Overrides `[ingest] log_reworded_support`. |
 | `AELFRICE_LOG_USER_REWORDED_SUPPORT` | `false` | Overrides `[ingest] log_user_reworded_support` (`#1966`). |
 | `AELFRICE_REPEAT_LOCK_PROPOSAL` | `true` | Overrides `[stop_hook] repeat_lock_proposal` (`#1966`). |
+| `AELFRICE_SUGGEST_LOCK_TRIGGERS` | `true` | Overrides `[stop_hook] suggest_lock_triggers` (`#2043`). |
 | `AELFRICE_AUTO_RELATIONSHIPS` | `false` | Overrides `[relationship_detector] auto_detect`. |
 | `AELFRICE_MIRROR_CLAUDE_MEMORY` | `true` | Overrides `[memory] mirror_claude_memory`. |
 | `AELFRICE_WRITE_LOG_AUTHORITATIVE` | `false` | Truthy gates direct `insert_belief()` calls outside the derivation worker. |

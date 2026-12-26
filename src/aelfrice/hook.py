@@ -8608,6 +8608,152 @@ _STOP_PROMPT_AGENT_ORIGINS: Final[frozenset[str]] = frozenset({
 ENV_REPEAT_LOCK_PROPOSAL: Final[str] = "AELFRICE_REPEAT_LOCK_PROPOSAL"
 STOP_HOOK_CONFIG_SECTION: Final[str] = "stop_hook"
 REPEAT_LOCK_PROPOSAL_KEY: Final[str] = "repeat_lock_proposal"
+ENV_SUGGEST_LOCK_TRIGGERS: Final[str] = "AELFRICE_SUGGEST_LOCK_TRIGGERS"
+SUGGEST_LOCK_TRIGGERS_KEY: Final[str] = "suggest_lock_triggers"
+_STOP_TRIGGER_PROPOSAL_MIN_LOCKS: Final[int] = 5
+_STOP_TRIGGER_PROPOSAL_MIN_VOLUME: Final[int] = 2_000
+_STOP_TRIGGER_PROPOSAL_MAX_PER_TURN: Final[int] = 2
+
+
+def is_suggest_lock_triggers_enabled(
+    *,
+    start: Path | None = None,
+    env: Mapping[str, str] | None = None,
+    stderr: IO[str] | None = None,
+) -> bool:
+    """Whether Stop proposes candidate triggers for noisy unconditional locks (#2043).
+
+    Precedence: AELFRICE_SUGGEST_LOCK_TRIGGERS env > [stop_hook] suggest_lock_triggers > True.
+    """
+    src = env if env is not None else os.environ
+    raw = src.get(ENV_SUGGEST_LOCK_TRIGGERS)
+    if raw is not None:
+        norm = raw.strip().lower()
+        if norm in {"1", "true", "yes", "on"}:
+            return True
+        if norm in {"0", "false", "no", "off"}:
+            return False
+    serr = stderr if stderr is not None else sys.stderr
+    parsed = _load_aelfrice_toml(start, stderr=serr)
+    section: Any = parsed.get(STOP_HOOK_CONFIG_SECTION, {})
+    if isinstance(section, dict):
+        val: Any = cast(dict[str, Any], section).get(SUGGEST_LOCK_TRIGGERS_KEY)
+        if isinstance(val, bool):
+            return val
+    return True
+
+
+def _maybe_suggest_lock_triggers_on_stop(
+    store: Any,
+    session_id: str,
+    *,
+    env: Mapping[str, str] | None = None,
+    start: Path | None = None,
+    stderr: IO[str] | None = None,
+) -> int:
+    """Propose candidate triggers when unconditional locks create prompt pressure.
+
+    Strictly propose-only (never modifies any lock or activates a trigger).
+    Emits a concise stderr reminder only when at least one new proposal is
+    recorded, so repeated Stop fires never spam the user. Fail-soft on errors.
+    """
+    serr = stderr if stderr is not None else sys.stderr
+    try:
+        # Check the lock-volume gate BEFORE reading `.aelfrice.toml` so
+        # non-noisy repos do zero extra config I/O on Stop (#1638).
+        unconditional = [
+            b
+            for b in store.list_locked_beliefs()
+            if not getattr(b, "lock_trigger", None)
+        ]
+        total_len = sum(len(b.content) for b in unconditional)
+        if (
+            len(unconditional) < _STOP_TRIGGER_PROPOSAL_MIN_LOCKS
+            and total_len < _STOP_TRIGGER_PROPOSAL_MIN_VOLUME
+        ):
+            return 0
+        if not is_suggest_lock_triggers_enabled(start=start, env=env, stderr=serr):
+            return 0
+        from aelfrice.lock_triggers import format_trigger, suggest_lock_trigger  # noqa: PLC0415
+        from aelfrice.models import TRIGGER_PROPOSAL_PENDING  # noqa: PLC0415
+
+        # Batch-read existing proposals once so already-pending or previously
+        # decided candidates skip write transactions completely.
+        existing = store.list_trigger_proposals(status=None)
+        pending_belief_ids = {
+            p.belief_id
+            for p in existing
+            if p.status == TRIGGER_PROPOSAL_PENDING and p.belief_id is not None
+        }
+        pending_statements = {
+            p.statement
+            for p in existing
+            if p.status == TRIGGER_PROPOSAL_PENDING and p.belief_id is None
+        }
+        decided_by_belief = {
+            (p.belief_id, p.trigger_json)
+            for p in existing
+            if p.belief_id is not None
+        }
+        decided_by_stmt = {
+            (p.statement, p.trigger_json)
+            for p in existing
+            if p.belief_id is None
+        }
+
+        created: list[Any] = []
+        for b in unconditional:
+            if b.id in pending_belief_ids or b.content in pending_statements:
+                continue
+            trig = suggest_lock_trigger(b.content)
+            if trig is None:
+                continue
+            trig_json = trig.to_json()
+            if trig_json is None:
+                continue
+            if (b.id, trig_json) in decided_by_belief or (
+                b.content, trig_json
+            ) in decided_by_stmt:
+                continue
+            prop = store.create_trigger_proposal_if_new(
+                statement=b.content,
+                trigger_json=trig_json,
+                belief_id=b.id,
+                proposed_by="stop_hook",
+                session_id=session_id,
+            )
+            if prop is not None:
+                created.append(prop)
+                pending_belief_ids.add(b.id)
+                decided_by_belief.add((b.id, trig_json))
+                if len(created) >= _STOP_TRIGGER_PROPOSAL_MAX_PER_TURN:
+                    break
+        if not created:
+            return 0
+        lines = [
+            "aelfrice: suggested lock trigger(s) to reduce prompt lock noise "
+            "(propose-only; not active until approved):"
+        ]
+        for prop in created:
+            rendered = format_trigger(prop.trigger_json) or prop.trigger_json
+            if len(rendered) > 96:
+                rendered = rendered[:93] + "..."
+            snippet = prop.statement.replace("\n", " ")
+            if len(snippet) > 96:
+                snippet = snippet[:93] + "..."
+            lines.append(f"  {prop.id} [{rendered}]: {snippet}")
+        lines.append(
+            "  approve with `aelf lock --approve-trigger <id>`, dismiss with "
+            "`aelf lock --reject-trigger <id>`, or list all via `aelf lock --proposals`."
+        )
+        serr.write("\n".join(lines) + "\n")
+        return len(created)
+    except Exception as exc:
+        print(
+            f"aelfrice: lock trigger suggestion failed (non-fatal): {exc}",
+            file=serr,
+        )
+        return 0
 
 
 def is_repeat_lock_proposal_enabled(
@@ -9566,6 +9712,16 @@ def _stop_impl(
                     )
                     if block:
                         serr.write(block)
+                # #2043 / Feature 40: propose candidate triggers when
+                # unconditional locks grow large enough to pressure prompt
+                # budget (propose-only, never auto-applied, stderr only).
+                _ = _maybe_suggest_lock_triggers_on_stop(
+                    store,
+                    session_id,
+                    env=env,
+                    start=start_dir,
+                    stderr=serr,
+                )
                 # #1638: the session-end core-gate batch. Its own guard,
                 # so a failure here costs only the batch, never the lock
                 # listing above or the cadence checkpoint below.

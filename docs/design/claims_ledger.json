@@ -2061,6 +2061,17 @@
         "old": "        report = repair_edge_declarations(str(path), apply=apply)",
         "new": "        report = repair_edge_declarations(str(path), apply=False)"
       }
+    },
+    {
+      "id": "L105-feat-lock-trigger-proposals-2026",
+      "source": "CHANGELOG/unreleased/track3-trigger-proposals.md",
+      "claim": "Adds deterministic lock-trigger suggestion (suggest_lock_trigger), aelf lock --suggest-triggers, pending proposal reminders in aelf locked, and propose-only Stop-hook trigger suggestions behind [stop_hook] suggest_lock_triggers.",
+      "test": "tests/test_lock_trigger_proposals.py::test_cli_suggest_triggers_propose_only_and_locked_surfaces_pending_note",
+      "mutant": {
+        "file": "src/aelfrice/lock_triggers.py",
+        "old": "    if not actions and not keywords:\n        return None",
+        "new": "    if True:\n        return None"
+      }
     }
   ],
   "non_claims": [

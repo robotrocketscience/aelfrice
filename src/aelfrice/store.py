@@ -9766,7 +9766,7 @@ class MemoryStore:
         """Record a proposed lock trigger awaiting user approval (#2043)."""
         self._ensure_lock_trigger_proposals_table()
         ts = created_at or datetime.now(timezone.utc).isoformat()
-        pid = ulid().lower()[:16]
+        pid = ulid().lower()
         self._conn.execute(
             """
             INSERT INTO lock_trigger_proposals (
@@ -9791,6 +9791,85 @@ class MemoryStore:
             status=TRIGGER_PROPOSAL_PENDING,
             resolved_at=None,
         )
+
+    def create_trigger_proposal_if_new(
+        self,
+        *,
+        statement: str,
+        trigger_json: str,
+        belief_id: str | None = None,
+        proposed_by: str = "auto",
+        session_id: str | None = None,
+        created_at: str | None = None,
+    ) -> LockTriggerProposal | None:
+        """Record a proposed lock trigger unless already pending or previously decided.
+
+        Returns ``None`` (without writing) when:
+        - a ``pending`` proposal already exists for ``belief_id`` (or for
+          ``statement`` when ``belief_id`` is None), or
+        - an identical ``(belief_id, trigger_json)`` (or
+          ``(statement, trigger_json)``) proposal was already recorded in any
+          status (``pending``, ``approved``, or ``rejected``), so rejected
+          suggestions are never re-proposed.
+        """
+        self._ensure_lock_trigger_proposals_table()
+        ts = created_at or datetime.now(timezone.utc).isoformat()
+        pid = ulid().lower()
+        with self.transaction(immediate=True):
+            if belief_id is not None:
+                existing = self._conn.execute(
+                    "SELECT 1 FROM lock_trigger_proposals "
+                    "WHERE (belief_id = ? OR (belief_id IS NULL AND statement = ?)) "
+                    "AND (status = ? OR trigger_json = ?) "
+                    "LIMIT 1",
+                    (belief_id, statement, TRIGGER_PROPOSAL_PENDING, trigger_json),
+                ).fetchone()
+            else:
+                existing = self._conn.execute(
+                    "SELECT 1 FROM lock_trigger_proposals "
+                    "WHERE belief_id IS NULL AND statement = ? "
+                    "AND (status = ? OR trigger_json = ?) "
+                    "LIMIT 1",
+                    (statement, TRIGGER_PROPOSAL_PENDING, trigger_json),
+                ).fetchone()
+            if existing is not None:
+                return None
+            self._conn.execute(
+                """
+                INSERT INTO lock_trigger_proposals (
+                    id, belief_id, statement, trigger_json,
+                    proposed_by, session_id, created_at, status, resolved_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)
+                """,
+                (
+                    pid, belief_id, statement, trigger_json,
+                    proposed_by, session_id, ts, TRIGGER_PROPOSAL_PENDING,
+                ),
+            )
+        return LockTriggerProposal(
+            id=pid,
+            belief_id=belief_id,
+            statement=statement,
+            trigger_json=trigger_json,
+            proposed_by=proposed_by,
+            session_id=session_id,
+            created_at=ts,
+            status=TRIGGER_PROPOSAL_PENDING,
+            resolved_at=None,
+        )
+
+    def count_pending_trigger_proposals(self) -> int:
+        """Count pending trigger proposals without creating the table if absent."""
+        try:
+            row = self._conn.execute(
+                "SELECT COUNT(*) FROM lock_trigger_proposals WHERE status = ?",
+                (TRIGGER_PROPOSAL_PENDING,),
+            ).fetchone()
+        except sqlite3.OperationalError as exc:
+            if "no such table" in str(exc).lower():
+                return 0
+            raise
+        return int(row[0]) if row is not None else 0
 
     def get_trigger_proposal(
         self, proposal_id: str,

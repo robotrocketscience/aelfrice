@@ -97,6 +97,9 @@ CONFIG_RESOLVERS: dict[tuple[str, str], tuple[str, tuple[object, ...]]] = {
     ("stop_hook", "repeat_lock_proposal"): (
         "hook:is_repeat_lock_proposal_enabled", (),
     ),
+    ("stop_hook", "suggest_lock_triggers"): (
+        "hook:is_suggest_lock_triggers_enabled", (),
+    ),
     ("ingest", "log_user_reworded_support"): (
         "supports_log:is_user_reworded_support_log_enabled", (),
     ),

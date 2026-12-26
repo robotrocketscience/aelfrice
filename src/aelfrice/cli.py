@@ -2728,6 +2728,10 @@ _PROMOTE_USER_REJECTED_LOCK_FLAGS: Final[tuple[tuple[str, str, str], ...]] = (
         "cannot list proposals during --promote-user",
     ),
     (
+        "suggest_triggers", "--suggest-triggers",
+        "cannot suggest triggers during --promote-user",
+    ),
+    (
         "lock_projects", "--project",
         "cannot set a project filter during --promote-user",
     ),
@@ -3243,6 +3247,116 @@ def _list_trigger_proposals_cmd(
     return 0
 
 
+def _open_suggest_triggers_store(
+    *, user_scope: bool, out: object,
+) -> tuple[MemoryStore | None, int]:
+    """Open the target store for `--suggest-triggers` without creating an empty DB."""
+    import sqlite3
+
+    from aelfrice.db_paths import check_database_header, store_file_size
+
+    label = "the user lock store" if user_scope else "store"
+    path = user_db_path() if user_scope else db_path()
+    try:
+        if user_scope:
+            if _user_store_is_repo_store():
+                print(_user_scope_conflict_message("lock"), file=sys.stderr)
+                return None, 1
+            # `open_user_store_if_present()` opens an existing store `mode=rw`
+            # with `create=False`, so a deleted file is never recreated.
+            user_store = open_user_store_if_present()
+            if user_store is None:
+                print("no unconditional locks to suggest triggers for", file=out)  # type: ignore[arg-type]
+                return None, 0
+            return user_store, 0
+        if str(path) == ":memory:":
+            return _open_store(), 0
+        if not store_file_size(path):
+            print("no unconditional locks to suggest triggers for", file=out)  # type: ignore[arg-type]
+            return None, 0
+        check_database_header(path)
+        return MemoryStore(str(path), create=False), 0
+    except (sqlite3.Error, OSError, ReadOnlyStoreUnavailable) as exc:
+        print(
+            f"aelf lock --suggest-triggers: cannot open {label} at {path}: {exc}",
+            file=sys.stderr,
+        )
+        return None, 1
+
+
+def _suggest_triggers_cmd(
+    *, user_scope: bool, out: object,
+) -> int:
+    """Scan active unconditional locks and propose triggers awaiting user approval."""
+    import sqlite3
+
+    from aelfrice.lock_triggers import format_trigger, suggest_lock_trigger
+
+    store, rc = _open_suggest_triggers_store(user_scope=user_scope, out=out)
+    if store is None:
+        return rc
+    created = []
+    skipped_existing = 0
+    scope_flag = " --user" if user_scope else ""
+    try:
+        unconditional = [
+            b for b in store.list_locked_beliefs()
+            if not getattr(b, "lock_trigger", None)
+        ]
+        for b in unconditional:
+            trig = suggest_lock_trigger(b.content)
+            if trig is None:
+                continue
+            trig_json = trig.to_json()
+            if trig_json is None:
+                continue
+            prop = store.create_trigger_proposal_if_new(
+                statement=b.content,
+                trigger_json=trig_json,
+                belief_id=b.id,
+                proposed_by="cli",
+            )
+            if prop is None:
+                skipped_existing += 1
+            else:
+                created.append(prop)
+        pending_total = store.count_pending_trigger_proposals()
+    except (sqlite3.Error, OSError) as exc:
+        print(
+            f"aelf lock --suggest-triggers: failed to write trigger proposals: {exc}",
+            file=sys.stderr,
+        )
+        return 1
+    finally:
+        store.close()
+    if not created:
+        if pending_total > 0:
+            print(
+                f"no new trigger proposals ({pending_total} already pending — "
+                f"run `aelf lock{scope_flag} --proposals`)",
+                file=out,  # type: ignore[arg-type]
+            )
+        elif skipped_existing > 0:
+            print(
+                "no new trigger proposals (all candidates were already proposed or dismissed)",
+                file=out,  # type: ignore[arg-type]
+            )
+        else:
+            print("no trigger suggestions found for current unconditional locks", file=out)  # type: ignore[arg-type]
+        return 0
+    for prop in created:
+        rendered = format_trigger(prop.trigger_json) or prop.trigger_json
+        target = f" belief={prop.belief_id}" if prop.belief_id else ""
+        print(f"proposed: {prop.id}{target} [{rendered}]: {prop.statement}", file=out)  # type: ignore[arg-type]
+    print(
+        f"created {len(created)} pending trigger proposal(s); approve with "
+        f"`aelf lock{scope_flag} --approve-trigger <id>` or dismiss with "
+        f"`aelf lock{scope_flag} --reject-trigger <id>`.",
+        file=out,  # type: ignore[arg-type]
+    )
+    return 0
+
+
 def _resolve_proposal_target(
     store: MemoryStore, target: str, verb: str,
 ) -> tuple["LockTriggerProposal | None", int]:
@@ -3573,7 +3687,7 @@ def _apply_lock_metadata_in_txn(
             if req.expires_at is None
             else f"  window: expires {req.expires_at}"
         )
-    elif meta_belief.lock_expires_at is not None:
+    elif meta_belief.lock_expires_at is not None and not req.approve_trigger:
         meta_belief.lock_expires_at = None
         meta_dirty = True
         messages.append(
@@ -3707,6 +3821,27 @@ def _lock_entry_dispatch(args: argparse.Namespace, out: object) -> str | int:
                 return 1
         return _list_trigger_proposals_cmd(user_scope=user_scope, out=out)
 
+    if bool(getattr(args, "suggest_triggers", False)):
+        if getattr(args, "statement", None):
+            print(
+                "aelf lock: --suggest-triggers does not take a statement.",
+                file=sys.stderr,
+            )
+            return 1
+        for attr, flag in (
+            *_PROPOSAL_NON_LOCK_REJECTED_FLAGS,
+            ("lock_projects", "--project"),
+            ("clear_project", "--clear-project"),
+            ("promote_user", "--promote-user"),
+        ):
+            if getattr(args, attr, None):
+                print(
+                    f"aelf lock: {flag} cannot be used with --suggest-triggers.",
+                    file=sys.stderr,
+                )
+                return 1
+        return _suggest_triggers_cmd(user_scope=user_scope, out=out)
+
     raw_statement: object = getattr(args, "statement", None)
     if not isinstance(raw_statement, str) or not raw_statement:
         print(
@@ -3744,13 +3879,76 @@ def _lock_outcome_messages(
     return messages, feed_kind
 
 
-def _cmd_lock(args: argparse.Namespace, out: object) -> int:
+def _approve_existing_lock_suggestion(
+    store: MemoryStore,
+    approved_proposal: Any,
+    req: _LockRequest,
+    args: argparse.Namespace,
+    now: str,
+    out: object,
+) -> int:
+    """Atomically apply an auto-suggested trigger to an existing active lock."""
     from aelfrice.models import TRIGGER_PROPOSAL_APPROVED
 
+    class _Abort(Exception):
+        pass
+
+    messages_out: list[str] = []
+    try:
+        with store.transaction(immediate=True):
+            target = store.get_belief(approved_proposal.belief_id)
+            if target is None or target.lock_level != LOCK_USER:
+                print(
+                    f"aelf lock --approve-trigger: belief "
+                    f"{approved_proposal.belief_id} is no longer locked.",
+                    file=sys.stderr,
+                )
+                raise _Abort
+            actual_id = target.id
+            messages_out.append(f"updated lock trigger: {actual_id}")
+            if req.user_scope:
+                messages_out.append(f"  scope: user ({user_db_path()})")
+            meta_msgs, _ = _apply_lock_metadata_in_txn(
+                store,
+                actual_id,
+                req,
+                approved_proposal.trigger_json,
+                getattr(args, "lock_tier", None),
+            )
+            messages_out.extend(meta_msgs)
+            resolved = store.resolve_trigger_proposal(
+                approved_proposal.id,
+                status=TRIGGER_PROPOSAL_APPROVED,
+                resolved_at=now,
+                belief_id=actual_id,
+            )
+            if not resolved:
+                print(
+                    f"aelf lock --approve-trigger: proposal "
+                    f"{approved_proposal.id} is no longer pending.",
+                    file=sys.stderr,
+                )
+                raise _Abort
+            messages_out.append(f"  approved proposal: {approved_proposal.id}")
+    except _Abort:
+        return 1
+    for msg in messages_out:
+        print(msg, file=out)  # type: ignore[arg-type]
+    return 0
+
+
+def _resolve_lock_request(args: argparse.Namespace, out: object) -> _LockRequest | int:
+    """Dispatch early lock modes and parse/validate the remaining lock request."""
     entry_res = _lock_entry_dispatch(args, out)
     if isinstance(entry_res, int):
         return entry_res
-    parsed_req = _parse_lock_request(args, entry_res)
+    return _parse_lock_request(args, entry_res)
+
+
+def _cmd_lock(args: argparse.Namespace, out: object) -> int:
+    from aelfrice.models import TRIGGER_PROPOSAL_APPROVED
+
+    parsed_req = _resolve_lock_request(args, out)
     if isinstance(parsed_req, int):
         return parsed_req
     req = parsed_req
@@ -3781,6 +3979,13 @@ def _cmd_lock(args: argparse.Namespace, out: object) -> int:
             )
             if approved_proposal is None:
                 return rc
+            if (
+                approved_proposal.belief_id is not None
+                and approved_proposal.proposed_by in ("cli", "stop_hook")
+            ):
+                return _approve_existing_lock_suggestion(
+                    store, approved_proposal, req, args, now, out,
+                )
             statement_to_lock = approved_proposal.statement
             parsed_trigger_json = approved_proposal.trigger_json
 
@@ -3840,12 +4045,19 @@ def _cmd_lock(args: argparse.Namespace, out: object) -> int:
                 messages_out.extend(meta_msgs)
 
                 if approved_proposal is not None:
-                    store.resolve_trigger_proposal(
+                    resolved = store.resolve_trigger_proposal(
                         approved_proposal.id,
                         status=TRIGGER_PROPOSAL_APPROVED,
                         resolved_at=now,
                         belief_id=actual_id,
                     )
+                    if not resolved:
+                        print(
+                            f"aelf lock --approve-trigger: proposal "
+                            f"{approved_proposal.id} is no longer pending.",
+                            file=sys.stderr,
+                        )
+                        raise _LockTxnAbort
                     messages_out.append(f"  approved proposal: {approved_proposal.id}")
         except _LockTxnAbort:
             return 1
@@ -3900,6 +4112,38 @@ def _list_user_locks() -> list[Belief]:
         return []
 
 
+def _report_pending_trigger_proposals(
+    *, user_only: bool, repo_pending: int,
+) -> None:
+    """Emit concise stderr reminders when lock-trigger proposals await approval."""
+    if not user_only and repo_pending > 0:
+        print(
+            f"note: {repo_pending} pending lock trigger proposal(s) — "
+            "run `aelf lock --proposals` to review.",
+            file=sys.stderr,
+        )
+    if _user_store_is_repo_store():
+        return
+    try:
+        user_store = open_user_store_if_present()
+    except Exception:
+        return
+    if user_store is None:
+        return
+    try:
+        user_pending = user_store.count_pending_trigger_proposals()
+    except Exception:
+        user_pending = 0
+    finally:
+        user_store.close()
+    if user_pending > 0:
+        print(
+            f"note: {user_pending} pending user lock trigger proposal(s) — "
+            "run `aelf lock --user --proposals` to review.",
+            file=sys.stderr,
+        )
+
+
 def _cmd_locked(args: argparse.Namespace, out: object) -> int:
     from aelfrice.lock_expiry import format_remaining
     from aelfrice.lock_project import (
@@ -3909,12 +4153,14 @@ def _cmd_locked(args: argparse.Namespace, out: object) -> int:
     )
 
     user_only = bool(getattr(args, "user_scope", False))
+    repo_pending = 0
     if user_only:
         locked: list[Belief] = []
     else:
         store = _open_store_for_report("locked")
         try:
             locked = store.list_locked_beliefs()
+            repo_pending = store.count_pending_trigger_proposals()
         finally:
             store.close()
     # #1681: both scopes, repository locks first, then user locks, each
@@ -3987,6 +4233,9 @@ def _cmd_locked(args: argparse.Namespace, out: object) -> int:
         return 0
     if not scoped:
         print("no locked beliefs", file=out)  # type: ignore[arg-type]
+        _report_pending_trigger_proposals(
+            user_only=user_only, repo_pending=repo_pending,
+        )
         return 0
     from aelfrice.lock_triggers import format_trigger
 
@@ -4030,6 +4279,9 @@ def _cmd_locked(args: argparse.Namespace, out: object) -> int:
             f"`aelf unlock --user {uid}`.",
             file=sys.stderr,
         )
+    _report_pending_trigger_proposals(
+        user_only=user_only, repo_pending=repo_pending,
+    )
     return 0
 
 
@@ -13701,6 +13953,14 @@ def _register_lock_parsers(sub: Any) -> None:
         "--proposals", dest="list_proposals", action="store_true",
         default=False,
         help="list pending trigger proposals (#2043, IB-29).",
+    )
+    lock_trigger_group.add_argument(
+        "--suggest-triggers", dest="suggest_triggers", action="store_true",
+        default=False,
+        help=(
+            "scan unconditional locks and propose candidate triggers for "
+            "user approval without activating them (#2043, Feature 40)."
+        ),
     )
     p_lock.set_defaults(func=_cmd_lock)
 

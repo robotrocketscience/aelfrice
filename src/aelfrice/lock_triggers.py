@@ -46,6 +46,7 @@ __all__ = [
     "parse_trigger_specs",
     "prompt_matches",
     "prompt_override_scope",
+    "suggest_lock_trigger",
 ]
 
 _GLOB_CHARS: Final[frozenset[str]] = frozenset({"*", "?", "["})
@@ -490,3 +491,184 @@ def dedup_rules_once(beliefs: Iterable[_BeliefT]) -> list[_BeliefT]:
                 seen_locked_content.add(content)
         out.append(item)
     return out
+
+
+# ---------------------------------------------------------------------------
+# Deterministic lock-trigger suggestion (#2043, Feature 40)
+# ---------------------------------------------------------------------------
+
+_SUGGEST_MAX_ACTIONS: Final[int] = 3
+_SUGGEST_MAX_KEYWORDS: Final[int] = 2
+_SUGGEST_MAX_FILENAME_LEN: Final[int] = 80
+
+# Rules that explicitly govern every reply/response/turn are global instructions
+# and must stay unconditional rather than getting a narrow file/keyword trigger.
+_UNIVERSAL_SCOPE_RE: Final[re.Pattern[str]] = re.compile(
+    r"\b(?:every|all|any)\s+(?:[A-Za-z]+\s+){0,2}"
+    r"(?:repl(?:y|ies)|response(?:s)?|message(?:s)?|turn(?:s)?|"
+    r"prompt(?:s)?|conversation(?:s)?|output(?:s)?)\b",
+    re.IGNORECASE,
+)
+
+_FILE_REF_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?<![A-Za-z0-9_/:.-])"
+    r"((?:\*\.[A-Za-z0-9]{1,8})"
+    r"|(?:[A-Za-z0-9_.-]{1,64}/){0,8}[A-Za-z0-9_.-]{1,80}\."
+    r"(?:py|ts|tsx|js|jsx|sql|toml|json|yaml|yml|md|sh|rs|go|env|lock|cfg|ini|conf|proto|tf|txt|csv)"
+    r"|\.(?:env|gitignore|aelfrice\.toml|pre-commit-config\.yaml))"
+    r"(?![A-Za-z0-9_.-])",
+    re.IGNORECASE,
+)
+
+# Command action patterns intentionally omit a trailing `*` so `action_matches`
+# evaluates them with word-boundary search anywhere in the command line
+# (matching both `pytest` and `uv run pytest`, `git push` and `cd repo && git push`).
+_COMMAND_PATTERNS: Final[tuple[tuple[re.Pattern[str], str], ...]] = (
+    (re.compile(r"(?<!\w)git\s+(?:-[A-Za-z](?:\s+\S{1,64})?\s+){0,2}push(?!\w)", re.IGNORECASE), "git push"),
+    (re.compile(r"(?<!\w)git\s+(?:-[A-Za-z](?:\s+\S{1,64})?\s+){0,2}commit(?!\w)", re.IGNORECASE), "git commit"),
+    (re.compile(r"(?<!\w)git\s+(?:-[A-Za-z](?:\s+\S{1,64})?\s+){0,2}rebase(?!\w)", re.IGNORECASE), "git rebase"),
+    (re.compile(r"(?<!\w)git\s+(?:-[A-Za-z](?:\s+\S{1,64})?\s+){0,2}reset(?!\w)", re.IGNORECASE), "git reset"),
+    (re.compile(r"(?<!\w)git\s+(?:-[A-Za-z](?:\s+\S{1,64})?\s+){0,2}merge(?!\w)", re.IGNORECASE), "git merge"),
+    (re.compile(r"(?<!\w)git\s+(?:-[A-Za-z](?:\s+\S{1,64})?\s+){0,2}tag(?!\w)", re.IGNORECASE), "git tag"),
+    (re.compile(r"(?<!\w)git\s+(?:-[A-Za-z](?:\s+\S{1,64})?\s+){0,2}clean(?!\w)", re.IGNORECASE), "git clean"),
+    (re.compile(r"(?<!\w)pip3\s+install(?!\w)", re.IGNORECASE), "pip3 install"),
+    (re.compile(r"(?<!\w)pip\s+install(?!\w)", re.IGNORECASE), "pip install"),
+    (re.compile(r"(?<!\w)uv\s+tool\s+install(?!\w)", re.IGNORECASE), "uv tool install"),
+    (re.compile(r"(?<!\w)npm\s+install(?!\w)", re.IGNORECASE), "npm install"),
+    (re.compile(r"(?<!\w)pnpm\s+install(?!\w)", re.IGNORECASE), "pnpm install"),
+    (re.compile(r"(?<!\w)yarn\s+install(?!\w)", re.IGNORECASE), "yarn install"),
+    (re.compile(r"(?<!\w)rm\s+-[a-z]{0,4}r[a-z]{0,4}f(?!\w)", re.IGNORECASE), "rm -rf"),
+    (re.compile(r"(?<!\w)rm\s+-[a-z]{0,4}f[a-z]{0,4}r(?!\w)", re.IGNORECASE), "rm -fr"),
+    (re.compile(r"(?<!\w)gh\s+pr(?!\w)", re.IGNORECASE), "gh pr"),
+    (re.compile(r"(?<!\w)gh\s+issue(?!\w)", re.IGNORECASE), "gh issue"),
+    (re.compile(r"(?<!\w)docker(?!\w)", re.IGNORECASE), "docker"),
+    (re.compile(r"(?<!\w)kubectl(?!\w)", re.IGNORECASE), "kubectl"),
+    (re.compile(r"(?<!\w)terraform(?!\w)", re.IGNORECASE), "terraform"),
+    (re.compile(r"(?<!\w)pytest(?!\w)", re.IGNORECASE), "pytest"),
+    (re.compile(r"(?<!\w)pyright(?!\w)", re.IGNORECASE), "pyright"),
+    (re.compile(r"(?<!\w)alembic(?!\w)", re.IGNORECASE), "alembic"),
+)
+
+_IMPLICIT_GIT_PUSH_RE: Final[re.Pattern[str]] = re.compile(
+    r"\b(?:force[\s-]?push|push(?:ing)?(?:\s+\S{1,40}){0,3}\s+(?:to\s+)?"
+    r"(?:main|master|origin|github|gitlab|gitea|remote|branches?|tags?))\b",
+    re.IGNORECASE,
+)
+_IMPLICIT_GIT_COMMIT_RE: Final[re.Pattern[str]] = re.compile(
+    r"\b(?:sign(?:ed)?\s+commits?|co-?author(?:ship)?|amend\s+commits?|squash\s+(?:the\s+)?(?:whole\s+)?pr|atomic\s+commits?)\b",
+    re.IGNORECASE,
+)
+
+_DOMAIN_KEYWORD_PATTERNS: Final[tuple[tuple[re.Pattern[str], str], ...]] = (
+    (re.compile(r"\bdeployments?\b|\bdeploy(?:ing|s)?\b", re.IGNORECASE), "deploy"),
+    (re.compile(r"\brelease(?:s|d|ing)?\b", re.IGNORECASE), "release"),
+    (re.compile(r"\bpublish(?:ing|ed)?\b", re.IGNORECASE), "publish"),
+    (re.compile(r"\bmigration(?:s)?\b", re.IGNORECASE), "migration"),
+    (re.compile(r"\bschema(?:s)?\b", re.IGNORECASE), "schema"),
+    (re.compile(r"\bbilling\b", re.IGNORECASE), "billing"),
+    (re.compile(r"\bproduction\b", re.IGNORECASE), "production"),
+    (re.compile(r"\bstaging\b", re.IGNORECASE), "staging"),
+    (re.compile(r"\bchangelog\b", re.IGNORECASE), "changelog"),
+    (re.compile(r"\bterraform\b", re.IGNORECASE), "terraform"),
+    (re.compile(r"\bkubernetes\b", re.IGNORECASE), "kubernetes"),
+    (re.compile(r"\bk8s\b", re.IGNORECASE), "k8s"),
+    (re.compile(r"\bdocker\b", re.IGNORECASE), "docker"),
+    (re.compile(r"\bcredential(?:s)?\b", re.IGNORECASE), "credentials"),
+    (re.compile(r"\bsecret(?:s)?\b", re.IGNORECASE), "secrets"),
+    (re.compile(r"\bbackup(?:s)?\b", re.IGNORECASE), "backup"),
+    (re.compile(r"\brestore\b", re.IGNORECASE), "restore"),
+    (re.compile(r"\bonboard(?:ing)?\b", re.IGNORECASE), "onboard"),
+    (re.compile(r"\bbenchmark(?:s|ing)?\b", re.IGNORECASE), "benchmark"),
+    (re.compile(r"\bupgrade(?:s|ing)?\b", re.IGNORECASE), "upgrade"),
+    (re.compile(r"\buninstall(?:ing)?\b", re.IGNORECASE), "uninstall"),
+)
+
+
+def _strip_urls(text: str) -> str:
+    return re.sub(r"https?://\S+", " ", text, flags=re.IGNORECASE)
+
+
+def _escape_glob_literal(text: str) -> str:
+    """Wrap a literal command containing glob metacharacters for `fnmatchcase`."""
+    escaped = "".join(
+        f"[{ch}]" if ch in _GLOB_CHARS else ch for ch in text
+    )
+    return f"*{escaped}*"
+
+
+def _extract_suggested_actions(cleaned: str) -> list[str]:
+    actions: list[str] = []
+    for m in _FILE_REF_RE.finditer(cleaned):
+        raw = m.group(1).strip()
+        if not raw:
+            continue
+        pat = raw if raw.startswith("*.") else Path(raw).name
+        if not pat or len(pat) > _SUGGEST_MAX_FILENAME_LEN:
+            continue
+        if pat not in actions:
+            actions.append(pat)
+        if len(actions) >= _SUGGEST_MAX_ACTIONS:
+            return actions
+    for regex, default_pat in _COMMAND_PATTERNS:
+        for m in regex.finditer(cleaned):
+            matched_cmd = re.sub(r"\s+", " ", m.group(0).strip())
+            matched_lower = matched_cmd.lower()
+            if _command_matches_action_pattern(
+                matched_cmd, matched_lower, default_pat, default_pat.lower(),
+            ):
+                pat = default_pat
+            else:
+                pat = (
+                    _escape_glob_literal(matched_lower)
+                    if _has_glob(matched_lower)
+                    else matched_lower
+                )
+                if not _command_matches_action_pattern(
+                    matched_cmd, matched_lower, pat, pat.lower(),
+                ):
+                    continue
+            if pat not in actions:
+                actions.append(pat)
+                if len(actions) >= _SUGGEST_MAX_ACTIONS:
+                    return actions
+    if not any("git" in a and "push" in a for a in actions) and _IMPLICIT_GIT_PUSH_RE.search(cleaned):
+        actions.append("git push")
+    if (
+        len(actions) < _SUGGEST_MAX_ACTIONS
+        and not any("git" in a and "commit" in a for a in actions)
+        and _IMPLICIT_GIT_COMMIT_RE.search(cleaned)
+    ):
+        actions.append("git commit")
+    return actions[:_SUGGEST_MAX_ACTIONS]
+
+
+def _extract_suggested_keywords(cleaned: str) -> list[str]:
+    keywords: list[str] = []
+    for regex, kw in _DOMAIN_KEYWORD_PATTERNS:
+        if regex.search(cleaned) and kw not in keywords:
+            keywords.append(kw)
+            if len(keywords) >= _SUGGEST_MAX_KEYWORDS:
+                break
+    return keywords
+
+
+def suggest_lock_trigger(content: str) -> LockTrigger | None:
+    """Heuristically suggest a ``LockTrigger`` for an unconditional lock.
+
+    Deterministic and stdlib-only. Returns ``None`` for general/global rules
+    (including rules scoped to every reply/response/turn) that do not target a
+    specific file, command, or workflow domain so global rules stay
+    unconditional.
+    """
+    text = content.strip()
+    if not text or _UNIVERSAL_SCOPE_RE.search(text):
+        return None
+    cleaned = _strip_urls(text)
+    actions = _extract_suggested_actions(cleaned)
+    keywords = _extract_suggested_keywords(cleaned)
+    if not actions and not keywords:
+        return None
+    return LockTrigger(
+        keywords=tuple(keywords),
+        actions=tuple(actions),
+    )
