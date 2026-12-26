@@ -10928,6 +10928,7 @@ def _print_replay_report(
 def _dispatch_doctor_pass(args: argparse.Namespace, out: object) -> int | None:
     """Dispatch single-pass `aelf doctor` flags, returning exit code or None."""
     pass_dispatch: tuple[tuple[str, Callable[[argparse.Namespace, object], int]], ...] = (
+        ("repair_edges", _cmd_doctor_repair_edges),
         ("repair_utc_created_at", lambda a, o: _cmd_doctor_repair_utc_created_at(a, o)),
         ("retire_scheduled_prompts", lambda a, o: _cmd_doctor_retire_scheduled_prompts(a, o)),
         ("retire_relay_rows", lambda a, o: _cmd_doctor_relay_rows(a, o, restore=False)),
@@ -11002,6 +11003,7 @@ def _cmd_doctor(args: argparse.Namespace, out: object) -> int:
         flag for flag, dest in (
             ("--gc-orphan-feedback", "gc_orphan_feedback"),
             ("--gc-filesystem-corroboration", "gc_filesystem_corroboration"),
+            ("--repair-edges", "repair_edges"),
             ("--repair-utc-created-at", "repair_utc_created_at"),
             ("--retire-scheduled-prompts", "retire_scheduled_prompts"),
             ("--retire-relay-rows", "retire_relay_rows"),
@@ -11603,6 +11605,52 @@ def _cmd_doctor_gc_orphan_feedback(
     finally:
         store.close()
     print(_format_orphan_feedback_report(report), file=out)  # type: ignore[arg-type]
+    return 0
+
+
+def _cmd_doctor_repair_edges(
+    args: argparse.Namespace, out: object,
+) -> int:
+    """Repair schema-violating edges and delete undeclared edge types (#2026).
+
+    Default is dry-run (read-only). With `--apply`, executes all repairs in one
+    `BEGIN IMMEDIATE` transaction. Supports `--json`. Bypasses the hooks/graph
+    checks.
+    """
+    import sqlite3
+    from dataclasses import asdict
+
+    from aelfrice.doctor import (
+        format_edge_repair_report,
+        repair_edge_declarations,
+    )
+
+    apply = bool(getattr(args, "apply", False))
+    path = db_path()
+    if not path.exists():
+        print(
+            f"aelf doctor --repair-edges: store not found: {path}",
+            file=sys.stderr,
+        )
+        return 1
+    try:
+        report = repair_edge_declarations(str(path), apply=apply)
+    except sqlite3.Error as exc:
+        print(
+            f"aelf doctor --repair-edges: database error: {exc}",
+            file=sys.stderr,
+        )
+        return 1
+    if getattr(args, "json_output", False):
+        print(
+            json.dumps(asdict(report), indent=2, sort_keys=True),
+            file=out,  # type: ignore[arg-type]
+        )
+    else:
+        print(
+            format_edge_repair_report(report),
+            file=out,  # type: ignore[arg-type]
+        )
     return 0
 
 
@@ -14694,6 +14742,22 @@ def _register_doctor_parser(sub: Any) -> None:
         ),
     )
     p_doctor.add_argument(
+        "--repair-edges",
+        dest="repair_edges",
+        action="store_true",
+        default=False,
+        help=(
+            "repair edge-level schema violations flagged by edge-declaration "
+            "checks (undeclared legacy edge types such as IMPLEMENTS, TESTS, "
+            "or pre-migration POTENTIALLY_STALE; self-loops; non-canonical "
+            "CONTRADICTS order; reverse pairs; directed cycles; and "
+            "multi-outgoing functional edges) and report any remaining "
+            "endpoint belief-type violations (#2026). Dry-run by default "
+            "(read-only); combine with --apply to commit atomically, and add "
+            "--json for JSON output. Bypasses the hooks/graph checks."
+        ),
+    )
+    p_doctor.add_argument(
         "--repair-utc-created-at",
         dest="repair_utc_created_at",
         action="store_true",
@@ -14818,7 +14882,7 @@ def _register_doctor_parser(sub: Any) -> None:
         default=False,
         help=(
             "with --gc-orphan-feedback, --gc-filesystem-corroboration, "
-            "--repair-utc-created-at, --retire-scheduled-prompts, "
+            "--repair-edges, --repair-utc-created-at, --retire-scheduled-prompts, "
             "--retire-relay-rows, --restore-relay-rows, "
             "--retire-mirror-versions, --clean-commit-triples, "
             "--restore-commit-triples, --purge-commit-triples, "
@@ -15160,9 +15224,9 @@ def _register_doctor_parser(sub: Any) -> None:
         action="store_true",
         default=False,
         help=(
-            "with --meta-beliefs or core-gate: emit JSON instead of "
-            "human-readable output. No effect on other doctor sub-modes "
-            "today."
+            "with --meta-beliefs, core-gate, or --repair-edges: emit JSON "
+            "instead of human-readable output. No effect on other doctor "
+            "sub-modes today."
         ),
     )
     p_doctor.add_argument(

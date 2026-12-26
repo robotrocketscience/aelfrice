@@ -13467,3 +13467,135 @@ class MemoryStore:
             )
             self._commit()
         return (edges_n, beliefs_n)
+
+
+_EdgeRepairTuple = tuple[str, str, str, float, str | None, str | None]
+
+
+def _execute_edge_repair_update(
+    conn: sqlite3.Connection,
+    row: _EdgeRepairTuple,
+    *,
+    has_anchor: bool,
+    has_writer: bool,
+) -> None:
+    """Execute one schema-compatible UPDATE on `edges`."""
+    src, dst, etype, weight, anchor_text, writer = row
+    if has_anchor and has_writer:
+        conn.execute(
+            "UPDATE edges SET weight = ?, anchor_text = ?, writer = ? "
+            "WHERE src = ? AND dst = ? AND type = ?",
+            (weight, anchor_text, writer, src, dst, etype),
+        )
+    elif has_anchor:
+        conn.execute(
+            "UPDATE edges SET weight = ?, anchor_text = ? "
+            "WHERE src = ? AND dst = ? AND type = ?",
+            (weight, anchor_text, src, dst, etype),
+        )
+    elif has_writer:
+        conn.execute(
+            "UPDATE edges SET weight = ?, writer = ? "
+            "WHERE src = ? AND dst = ? AND type = ?",
+            (weight, writer, src, dst, etype),
+        )
+    else:
+        conn.execute(
+            "UPDATE edges SET weight = ? WHERE src = ? AND dst = ? AND type = ?",
+            (weight, src, dst, etype),
+        )
+
+
+def _execute_edge_repair_insert(
+    conn: sqlite3.Connection,
+    row: _EdgeRepairTuple,
+    *,
+    has_anchor: bool,
+    has_writer: bool,
+) -> None:
+    """Execute one schema-compatible INSERT on `edges`."""
+    src, dst, etype, weight, anchor_text, writer = row
+    if has_anchor and has_writer:
+        conn.execute(
+            "INSERT INTO edges (src, dst, type, weight, anchor_text, writer) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (src, dst, etype, weight, anchor_text, writer),
+        )
+    elif has_anchor:
+        conn.execute(
+            "INSERT INTO edges (src, dst, type, weight, anchor_text) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (src, dst, etype, weight, anchor_text),
+        )
+    elif has_writer:
+        conn.execute(
+            "INSERT INTO edges (src, dst, type, weight, writer) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (src, dst, etype, weight, writer),
+        )
+    else:
+        conn.execute(
+            "INSERT INTO edges (src, dst, type, weight) VALUES (?, ?, ?, ?)",
+            (src, dst, etype, weight),
+        )
+
+
+def _bump_edge_repair_generation_meta(conn: sqlite3.Connection) -> None:
+    """Increment `store_generation` and `struct_generation` if `schema_meta` exists."""
+    has_schema_meta = (
+        conn.execute(
+            "SELECT 1 FROM sqlite_master "
+            "WHERE type = 'table' AND name = 'schema_meta'"
+        ).fetchone()
+        is not None
+    )
+    if not has_schema_meta:
+        return
+    conn.execute(
+        "UPDATE schema_meta "
+        "SET value = CAST(value AS INTEGER) + 1 "
+        "WHERE key = ?",
+        (SCHEMA_META_STORE_GENERATION,),
+    )
+    conn.execute(
+        "INSERT INTO schema_meta (key, value) "
+        "VALUES (?, '1') "
+        "ON CONFLICT(key) DO UPDATE "
+        "SET value = CAST(value AS INTEGER) + 1",
+        (SCHEMA_META_STRUCT_GENERATION,),
+    )
+
+
+def apply_edge_repair_mutations(
+    conn: sqlite3.Connection,
+    *,
+    deletes: Sequence[tuple[str, str, str]],
+    updates: Sequence[_EdgeRepairTuple],
+    inserts: Sequence[_EdgeRepairTuple],
+) -> None:
+    """Apply planned edge-declaration repairs inside the caller's transaction (#2026).
+
+    All direct writes to the `edges` table live in `aelfrice.store` so the
+    store-only edges-writer invariant holds. Caller owns the enclosing
+    `BEGIN IMMEDIATE` transaction and rollback handling.
+    """
+    edge_cols = {
+        str(row[1])
+        for row in conn.execute("PRAGMA table_info(edges)").fetchall()
+    }
+    has_anchor = "anchor_text" in edge_cols
+    has_writer = "writer" in edge_cols
+    for src, dst, etype in deletes:
+        conn.execute(
+            "DELETE FROM edges WHERE src = ? AND dst = ? AND type = ?",
+            (src, dst, etype),
+        )
+    for row in updates:
+        _execute_edge_repair_update(
+            conn, row, has_anchor=has_anchor, has_writer=has_writer,
+        )
+    for row in inserts:
+        _execute_edge_repair_insert(
+            conn, row, has_anchor=has_anchor, has_writer=has_writer,
+        )
+    _bump_edge_repair_generation_meta(conn)

@@ -978,6 +978,730 @@ def diagnose_edge_declarations(store_path: str) -> EdgeDeclarationStats | None:
     return find_edge_declaration_violations(belief_types, edges)
 
 
+# Chronological direction used when breaking cycles and trimming functional
+# fanout:
+#   - TEMPORAL_NEXT: verified natural direction is newer -> older
+#     (src = successor, dst = predecessor; temporal_spine.py).
+#   - DERIVED_FROM: verified natural direction is newer -> older
+#     (src = later/derived belief, dst = earlier/prior belief;
+#      derivation.py, ingest.py).
+#   - SUPERSEDES, RESOLVES, SUPPORTS: newer -> older is used as a
+#     deterministic chronological tie-break heuristic when breaking cycles
+#     (not a universal semantic invariant for all valid edges of those types).
+_EdgeDirection = Literal["newer_to_older", "older_to_newer"]
+
+_ACYCLIC_EDGE_DIRECTION: Final[dict[str, _EdgeDirection]] = {
+    "TEMPORAL_NEXT": "newer_to_older",
+    "DERIVED_FROM": "newer_to_older",
+    "SUPERSEDES": "newer_to_older",
+    "RESOLVES": "newer_to_older",
+    "SUPPORTS": "newer_to_older",
+}
+
+
+@dataclass(frozen=True)
+class EdgeRepairReport:
+    """Summary of an `aelf doctor --repair-edges` run (#2026).
+
+    `legacy_types_deleted` counts every edge whose `type` is outside
+    `EDGE_TYPE_DECLARATIONS` (including legacy `IMPLEMENTS`, `TESTS`,
+    pre-migration `POTENTIALLY_STALE`, and any unknown undeclared type).
+    `unrepaired_endpoint_type_violations` counts edges remaining after
+    repair only because an endpoint belief carries a `beliefs.type`
+    outside `BELIEF_TYPES`; `--repair-edges` never deletes beliefs.
+    """
+
+    applied: bool
+    total_edges_before: int
+    total_edges_after: int
+    violations_before: int
+    violations_after: int
+    self_loops_deleted: int
+    legacy_types_deleted: int
+    contradicts_canonicalized: int
+    contradicts_duplicates_deleted: int
+    cycle_edges_deleted: int
+    by_type_deleted: dict[str, int]
+    functional_edges_deleted: int = 0
+    unrepaired_endpoint_type_violations: int = 0
+
+
+@dataclass
+class _StoredEdge:
+    src: str
+    dst: str
+    edge_type: str
+    weight: float
+    anchor_text: str | None
+    writer: str | None
+
+
+@dataclass
+class _RepairState:
+    working: dict[tuple[str, str, str], _StoredEdge]
+    deletes: list[tuple[str, str, str]] = field(
+        default_factory=list[tuple[str, str, str]]
+    )
+    updates_by_key: dict[tuple[str, str, str], _StoredEdge] = field(
+        default_factory=dict[tuple[str, str, str], _StoredEdge]
+    )
+    inserts_by_key: dict[tuple[str, str, str], _StoredEdge] = field(
+        default_factory=dict[tuple[str, str, str], _StoredEdge]
+    )
+    by_type_deleted: dict[str, int] = field(default_factory=dict[str, int])
+
+    def delete_key(self, key: tuple[str, str, str]) -> None:
+        self.working.pop(key)
+        self.deletes.append(key)
+        etype = key[2]
+        self.by_type_deleted[etype] = self.by_type_deleted.get(etype, 0) + 1
+
+
+@dataclass
+class _EdgeRepairPlan:
+    deletes: list[tuple[str, str, str]]
+    updates: list[_StoredEdge]
+    inserts: list[_StoredEdge]
+    report: EdgeRepairReport
+
+
+def _parse_created_at_epoch(raw: str | None) -> float | None:
+    """Parse an ISO-8601 `created_at` string to UTC POSIX seconds, or None."""
+    if not raw:
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    return dt.timestamp()
+
+
+def _pop_scc_component(
+    tarjan_stack: list[str],
+    on_stack: set[str],
+    root: str,
+) -> set[str]:
+    """Pop one strongly connected component rooted at `root` from Tarjan stack."""
+    comp: set[str] = set()
+    for _ in range(len(tarjan_stack)):
+        member = tarjan_stack.pop()
+        on_stack.remove(member)
+        comp.add(member)
+        if member == root:
+            break
+    return comp
+
+
+def _tarjan_nontrivial_sccs(
+    pairs: Sequence[tuple[str, str]],
+) -> list[set[str]]:
+    """Return strongly connected components of size >= 2 in O(V + E) via iterative Tarjan."""
+    adj: dict[str, list[str]] = {}
+    vertices: dict[str, None] = {}
+    edge_count = 0
+    for src, dst in pairs:
+        if src == dst:
+            continue
+        vertices[src] = None
+        vertices[dst] = None
+        adj.setdefault(src, []).append(dst)
+        edge_count += 1
+
+    index_counter = 0
+    indices: dict[str, int] = {}
+    lowlink: dict[str, int] = {}
+    on_stack: set[str] = set()
+    tarjan_stack: list[str] = []
+    sccs: list[set[str]] = []
+    max_dfs_steps = 2 * (len(vertices) + edge_count) + 1
+
+    for root in vertices:
+        if root in indices:
+            continue
+        indices[root] = index_counter
+        lowlink[root] = index_counter
+        index_counter += 1
+        tarjan_stack.append(root)
+        on_stack.add(root)
+        call_stack: list[tuple[str, int]] = [(root, 0)]
+
+        for _ in range(max_dfs_steps):
+            if not call_stack:
+                break
+            node, next_idx = call_stack[-1]
+            neighbors = adj.get(node, ())
+            if next_idx < len(neighbors):
+                call_stack[-1] = (node, next_idx + 1)
+                nxt = neighbors[next_idx]
+                if nxt not in indices:
+                    indices[nxt] = index_counter
+                    lowlink[nxt] = index_counter
+                    index_counter += 1
+                    tarjan_stack.append(nxt)
+                    on_stack.add(nxt)
+                    call_stack.append((nxt, 0))
+                elif nxt in on_stack:
+                    lowlink[node] = min(lowlink[node], indices[nxt])
+                continue
+
+            call_stack.pop()
+            if call_stack:
+                parent = call_stack[-1][0]
+                lowlink[parent] = min(lowlink[parent], lowlink[node])
+            if lowlink[node] == indices[node]:
+                comp = _pop_scc_component(tarjan_stack, on_stack, node)
+                if len(comp) >= 2:
+                    sccs.append(comp)
+
+    return sccs
+
+
+def _cycle_deletion_key(
+    src: str,
+    dst: str,
+    direction: _EdgeDirection,
+    created_epochs: Mapping[str, float | None],
+) -> tuple[int, float, str, str]:
+    """Return a deterministic priority key where larger means delete first.
+
+    Bucket 2: chronologically inverted edge (sorted by inversion magnitude).
+    Bucket 1: one or both endpoints missing a parseable `created_at`.
+    Bucket 0: identical timestamps.
+    Bucket -1: chronologically valid edge.
+    Ties break deterministically on `(src, dst)`.
+    """
+    src_ts = created_epochs.get(src)
+    dst_ts = created_epochs.get(dst)
+    if src_ts is None or dst_ts is None:
+        return (1, 0.0, src, dst)
+    delta = (
+        (dst_ts - src_ts) if direction == "newer_to_older" else (src_ts - dst_ts)
+    )
+    if delta > 0.0:
+        return (2, delta, src, dst)
+    if delta == 0.0:
+        return (0, 0.0, src, dst)
+    return (-1, delta, src, dst)
+
+
+def _functional_keep_key(
+    edge: _StoredEdge,
+    direction: _EdgeDirection,
+    created_epochs: Mapping[str, float | None],
+) -> tuple[int, float, float, int, str]:
+    """Return a deterministic sort key where smaller means keep this edge."""
+    src_ts = created_epochs.get(edge.src)
+    dst_ts = created_epochs.get(edge.dst)
+    if src_ts is not None and dst_ts is not None:
+        forward_gap = (
+            (src_ts - dst_ts)
+            if direction == "newer_to_older"
+            else (dst_ts - src_ts)
+        )
+        if forward_gap >= 0.0:
+            tier = 0
+            gap_score = forward_gap
+        else:
+            tier = 2
+            gap_score = -forward_gap
+    else:
+        tier = 1
+        gap_score = 0.0
+    writer_rank = 0 if edge.writer is None else 1
+    return (tier, gap_score, -edge.weight, writer_rank, edge.dst)
+
+
+def _count_endpoint_type_violations(stats: EdgeDeclarationStats) -> int:
+    """Count violations caused by an endpoint's disallowed `beliefs.type`."""
+    return sum(
+        1
+        for v in stats.violations
+        if any(
+            r.startswith(("disallowed src type", "disallowed dst type"))
+            for r in v.reasons
+        )
+    )
+
+
+def _plan_undeclared_and_self_loops(
+    state: _RepairState,
+    decls: Mapping[str, EdgeTypeDeclaration],
+) -> tuple[int, int]:
+    """Delete undeclared edge types and self-loops on irreflexive edge types."""
+    undeclared_deleted = 0
+    self_loops_deleted = 0
+    for key in sorted(state.working):
+        src, dst, etype = key
+        decl = decls.get(etype)
+        if decl is None:
+            state.delete_key(key)
+            undeclared_deleted += 1
+        elif decl.irreflexive and src == dst:
+            state.delete_key(key)
+            self_loops_deleted += 1
+    return undeclared_deleted, self_loops_deleted
+
+
+def _plan_contradicts_repairs(
+    state: _RepairState,
+    decls: Mapping[str, EdgeTypeDeclaration],
+) -> tuple[int, int]:
+    """Flip or merge non-canonical symmetric edges (`src > dst`)."""
+    canonicalized = 0
+    duplicates_deleted = 0
+    for key in sorted(state.working):
+        src, dst, etype = key
+        decl = decls.get(etype)
+        if decl is None or not decl.symmetric or src <= dst:
+            continue
+        dup = state.working.pop(key)
+        state.deletes.append(key)
+        canon_key = (dst, src, etype)
+        existing = state.working.get(canon_key)
+        if existing is None:
+            flipped = _StoredEdge(
+                src=dst,
+                dst=src,
+                edge_type=etype,
+                weight=dup.weight,
+                anchor_text=dup.anchor_text,
+                writer=dup.writer,
+            )
+            state.working[canon_key] = flipped
+            state.inserts_by_key[canon_key] = flipped
+            canonicalized += 1
+            continue
+        new_weight = max(existing.weight, dup.weight)
+        new_anchor = (
+            existing.anchor_text if existing.anchor_text else dup.anchor_text
+        )
+        new_writer = (
+            None
+            if (existing.writer is None or dup.writer is None)
+            else existing.writer
+        )
+        if (
+            new_weight != existing.weight
+            or new_anchor != existing.anchor_text
+            or new_writer != existing.writer
+        ):
+            existing.weight = new_weight
+            existing.anchor_text = new_anchor
+            existing.writer = new_writer
+            state.updates_by_key[canon_key] = existing
+        duplicates_deleted += 1
+        state.by_type_deleted[etype] = state.by_type_deleted.get(etype, 0) + 1
+    return canonicalized, duplicates_deleted
+
+
+def _break_cycles_for_type(
+    state: _RepairState,
+    etype: str,
+    direction: _EdgeDirection,
+    created_epochs: Mapping[str, float | None],
+) -> int:
+    """Iteratively remove the worst edge per non-trivial SCC in O(V + E) per pass."""
+    deleted = 0
+    pairs = sorted(
+        (src, dst) for src, dst, t in state.working if t == etype
+    )
+    for _ in range(len(pairs) + 1):
+        if not pairs:
+            break
+        sccs = _tarjan_nontrivial_sccs(pairs)
+        if not sccs:
+            break
+        node_to_comp: dict[str, int] = {}
+        for comp_idx, scc in enumerate(sccs):
+            for node in scc:
+                node_to_comp[node] = comp_idx
+        best_victim: dict[
+            int, tuple[tuple[int, float, str, str], tuple[str, str]]
+        ] = {}
+        for src, dst in pairs:
+            comp_idx = node_to_comp.get(src)
+            if comp_idx is None or node_to_comp.get(dst) != comp_idx:
+                continue
+            score = _cycle_deletion_key(src, dst, direction, created_epochs)
+            prev = best_victim.get(comp_idx)
+            if prev is None or score > prev[0]:
+                best_victim[comp_idx] = (score, (src, dst))
+        victims: set[tuple[str, str]] = set()
+        for victim in sorted(entry[1] for entry in best_victim.values()):
+            victims.add(victim)
+            state.delete_key((victim[0], victim[1], etype))
+            deleted += 1
+        pairs = [pair for pair in pairs if pair not in victims]
+    return deleted
+
+
+def _plan_cycle_repairs(
+    state: _RepairState,
+    decls: Mapping[str, EdgeTypeDeclaration],
+    created_epochs: Mapping[str, float | None],
+) -> int:
+    """Break directed cycles and reverse pairs on acyclic edge types."""
+    deleted = 0
+    for etype in sorted({t for _, _, t in state.working}):
+        decl = decls.get(etype)
+        if decl is None or not decl.acyclic:
+            continue
+        direction: _EdgeDirection = (
+            _ACYCLIC_EDGE_DIRECTION.get(etype) or "newer_to_older"
+        )
+        deleted += _break_cycles_for_type(
+            state, etype, direction, created_epochs,
+        )
+    return deleted
+
+
+def _plan_functional_repairs(
+    state: _RepairState,
+    decls: Mapping[str, EdgeTypeDeclaration],
+    created_epochs: Mapping[str, float | None],
+) -> int:
+    """Trim extra outgoing edges on functional edge types (e.g. TEMPORAL_NEXT)."""
+    deleted = 0
+    for etype in sorted({t for _, _, t in state.working}):
+        decl = decls.get(etype)
+        if decl is None or not decl.functional:
+            continue
+        direction: _EdgeDirection = (
+            _ACYCLIC_EDGE_DIRECTION.get(etype) or "newer_to_older"
+        )
+        outgoing: dict[str, list[_StoredEdge]] = {}
+        for (src, _, t), edge in state.working.items():
+            if t == etype:
+                outgoing.setdefault(src, []).append(edge)
+        for src in sorted(outgoing):
+            edges_for_src = outgoing[src]
+            if len(edges_for_src) <= 1:
+                continue
+            keeper = min(
+                edges_for_src,
+                key=lambda e: _functional_keep_key(e, direction, created_epochs),
+            )
+            for edge in sorted(edges_for_src, key=lambda e: e.dst):
+                if edge.dst != keeper.dst:
+                    state.delete_key((edge.src, edge.dst, etype))
+                    deleted += 1
+    return deleted
+
+
+def _plan_edge_repairs(
+    belief_types: Mapping[str, str],
+    created_epochs: Mapping[str, float | None],
+    stored_edges: Sequence[_StoredEdge],
+    declarations: Mapping[str, EdgeTypeDeclaration] | None = None,
+) -> _EdgeRepairPlan:
+    """Compute a deterministic edge repair plan without touching SQLite."""
+    if declarations is None:
+        from aelfrice.models import EDGE_TYPE_DECLARATIONS
+
+        decls: Mapping[str, EdgeTypeDeclaration] = EDGE_TYPE_DECLARATIONS
+    else:
+        decls = declarations
+
+    edges_before = [(e.src, e.dst, e.edge_type) for e in stored_edges]
+    violations_before = find_edge_declaration_violations(
+        belief_types, edges_before, declarations=decls,
+    ).total
+
+    state = _RepairState(
+        working={
+            (e.src, e.dst, e.edge_type): _StoredEdge(
+                src=e.src,
+                dst=e.dst,
+                edge_type=e.edge_type,
+                weight=e.weight,
+                anchor_text=e.anchor_text,
+                writer=e.writer,
+            )
+            for e in stored_edges
+        }
+    )
+
+    legacy_types_deleted, self_loops_deleted = _plan_undeclared_and_self_loops(
+        state, decls,
+    )
+    contradicts_canonicalized, contradicts_duplicates_deleted = (
+        _plan_contradicts_repairs(state, decls)
+    )
+    cycle_edges_deleted = _plan_cycle_repairs(state, decls, created_epochs)
+    functional_edges_deleted = _plan_functional_repairs(
+        state, decls, created_epochs,
+    )
+
+    post_stats = find_edge_declaration_violations(
+        belief_types, sorted(state.working.keys()), declarations=decls,
+    )
+    report = EdgeRepairReport(
+        applied=False,
+        total_edges_before=len(stored_edges),
+        total_edges_after=len(state.working),
+        violations_before=violations_before,
+        violations_after=post_stats.total,
+        self_loops_deleted=self_loops_deleted,
+        legacy_types_deleted=legacy_types_deleted,
+        contradicts_canonicalized=contradicts_canonicalized,
+        contradicts_duplicates_deleted=contradicts_duplicates_deleted,
+        cycle_edges_deleted=cycle_edges_deleted,
+        by_type_deleted=dict(sorted(state.by_type_deleted.items())),
+        functional_edges_deleted=functional_edges_deleted,
+        unrepaired_endpoint_type_violations=_count_endpoint_type_violations(
+            post_stats,
+        ),
+    )
+    return _EdgeRepairPlan(
+        deletes=state.deletes,
+        updates=[state.updates_by_key[k] for k in sorted(state.updates_by_key)],
+        inserts=[state.inserts_by_key[k] for k in sorted(state.inserts_by_key)],
+        report=report,
+    )
+
+
+def _load_edges_and_beliefs(
+    conn: sqlite3.Connection,
+) -> tuple[
+    dict[str, str],
+    dict[str, float | None],
+    list[_StoredEdge],
+]:
+    """Read beliefs, created_at timestamps, and edges from an open connection."""
+    belief_cols = {
+        str(row[1])
+        for row in conn.execute("PRAGMA table_info(beliefs)").fetchall()
+    }
+    if "created_at" in belief_cols:
+        belief_rows = conn.execute(
+            "SELECT id, type, created_at FROM beliefs"
+        ).fetchall()
+        belief_types = {str(bid): str(btype) for bid, btype, _ in belief_rows}
+        created_epochs = {
+            str(bid): _parse_created_at_epoch(
+                str(ts) if ts is not None else None
+            )
+            for bid, _, ts in belief_rows
+        }
+    else:
+        belief_rows = conn.execute("SELECT id, type FROM beliefs").fetchall()
+        belief_types = {str(bid): str(btype) for bid, btype in belief_rows}
+        created_epochs = {}
+
+    edge_cols = {
+        str(row[1])
+        for row in conn.execute("PRAGMA table_info(edges)").fetchall()
+    }
+    has_anchor = "anchor_text" in edge_cols
+    has_writer = "writer" in edge_cols
+    select_cols = ["src", "dst", "type", "weight"]
+    if has_anchor:
+        select_cols.append("anchor_text")
+    if has_writer:
+        select_cols.append("writer")
+    col_sql = ", ".join(select_cols)
+    edge_rows = conn.execute(
+        f"SELECT {col_sql} FROM edges"  # noqa: S608 fixed column names from schema
+    ).fetchall()
+    stored_edges: list[_StoredEdge] = []
+    for row in edge_rows:
+        idx = 4
+        anchor: str | None = None
+        if has_anchor:
+            raw_anchor = row[idx]
+            anchor = str(raw_anchor) if raw_anchor is not None else None
+            idx += 1
+        writer: str | None = None
+        if has_writer:
+            raw_writer = row[idx]
+            writer = str(raw_writer) if raw_writer is not None else None
+        stored_edges.append(
+            _StoredEdge(
+                src=str(row[0]),
+                dst=str(row[1]),
+                edge_type=str(row[2]),
+                weight=float(row[3]),
+                anchor_text=anchor,
+                writer=writer,
+            )
+        )
+    return belief_types, created_epochs, stored_edges
+
+
+def repair_edge_declarations(
+    store_path: str,
+    *,
+    apply: bool = False,
+) -> EdgeRepairReport:
+    """Repair edge-level declaration violations and delete undeclared edge types (#2026).
+
+    When ``apply=False`` (default), opens the store read-only via
+    ``read_only_uri``, never mutates the database, and returns the exact
+    deterministic repair plan and counts.
+
+    When ``apply=True``, reads and applies all deletes, updates, and
+    canonicalizing inserts atomically inside a single ``BEGIN IMMEDIATE``
+    transaction and bumps store/struct generations in ``schema_meta`` if
+    present. Beliefs with unrecognized ``beliefs.type`` values are left
+    untouched and their endpoint-type violations remain reported in
+    ``unrepaired_endpoint_type_violations``, while independent edge-level
+    violations (such as self-loops or non-canonical ``CONTRADICTS`` order)
+    on edges touching those beliefs are still repaired.
+    """
+    if store_path == ":memory:" or not Path(store_path).exists():
+        raise FileNotFoundError(f"store not found: {store_path}")
+
+    if not apply:
+        from aelfrice.store import read_only_uri
+
+        conn = sqlite3.connect(read_only_uri(store_path), uri=True)
+        try:
+            belief_types, created_epochs, stored_edges = (
+                _load_edges_and_beliefs(conn)
+            )
+        finally:
+            conn.close()
+        return _plan_edge_repairs(
+            belief_types, created_epochs, stored_edges,
+        ).report
+
+    from aelfrice.store import apply_edge_repair_mutations
+
+    conn = sqlite3.connect(store_path, isolation_level=None, timeout=30.0)
+    try:
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            belief_types, created_epochs, stored_edges = (
+                _load_edges_and_beliefs(conn)
+            )
+            plan = _plan_edge_repairs(
+                belief_types, created_epochs, stored_edges,
+            )
+            if plan.deletes or plan.updates or plan.inserts:
+                apply_edge_repair_mutations(
+                    conn,
+                    deletes=plan.deletes,
+                    updates=[
+                        (
+                            e.src,
+                            e.dst,
+                            e.edge_type,
+                            e.weight,
+                            e.anchor_text,
+                            e.writer,
+                        )
+                        for e in plan.updates
+                    ],
+                    inserts=[
+                        (
+                            e.src,
+                            e.dst,
+                            e.edge_type,
+                            e.weight,
+                            e.anchor_text,
+                            e.writer,
+                        )
+                        for e in plan.inserts
+                    ],
+                )
+                conn.execute("COMMIT")
+            else:
+                conn.execute("ROLLBACK")
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+    finally:
+        conn.close()
+
+    post_stats = diagnose_edge_declarations(store_path)
+    violations_after = (
+        post_stats.total if post_stats is not None else plan.report.violations_after
+    )
+    total_edges_after = (
+        post_stats.total_edges
+        if post_stats is not None
+        else plan.report.total_edges_after
+    )
+    endpoint_violations = (
+        _count_endpoint_type_violations(post_stats)
+        if post_stats is not None
+        else plan.report.unrepaired_endpoint_type_violations
+    )
+    return EdgeRepairReport(
+        applied=True,
+        total_edges_before=plan.report.total_edges_before,
+        total_edges_after=total_edges_after,
+        violations_before=plan.report.violations_before,
+        violations_after=violations_after,
+        self_loops_deleted=plan.report.self_loops_deleted,
+        legacy_types_deleted=plan.report.legacy_types_deleted,
+        contradicts_canonicalized=plan.report.contradicts_canonicalized,
+        contradicts_duplicates_deleted=plan.report.contradicts_duplicates_deleted,
+        cycle_edges_deleted=plan.report.cycle_edges_deleted,
+        by_type_deleted=plan.report.by_type_deleted,
+        functional_edges_deleted=plan.report.functional_edges_deleted,
+        unrepaired_endpoint_type_violations=endpoint_violations,
+    )
+
+
+def format_edge_repair_report(report: EdgeRepairReport) -> str:
+    """Human-readable rendering of `repair_edge_declarations` output."""
+    mode = "applied" if report.applied else "dry-run"
+    lines: list[str] = [
+        f"edge declaration repair ({mode}):",
+        f"  edges: {report.total_edges_before} -> {report.total_edges_after}",
+        f"  violations: {report.violations_before} -> {report.violations_after}",
+        f"  self-loops deleted: {report.self_loops_deleted}",
+        f"  undeclared / legacy types deleted: {report.legacy_types_deleted}",
+        f"  CONTRADICTS canonicalized: {report.contradicts_canonicalized}",
+        f"  CONTRADICTS duplicates deleted: {report.contradicts_duplicates_deleted}",
+        f"  cycle / reverse-pair edges deleted: {report.cycle_edges_deleted}",
+    ]
+    if report.functional_edges_deleted:
+        lines.append(
+            f"  functional excess edges deleted: {report.functional_edges_deleted}"
+        )
+    if report.unrepaired_endpoint_type_violations:
+        lines.append(
+            "  unrepaired endpoint belief-type violations: "
+            f"{report.unrepaired_endpoint_type_violations}"
+        )
+    if report.by_type_deleted:
+        lines.append("  deleted by type:")
+        for etype, count in sorted(report.by_type_deleted.items()):
+            lines.append(f"    {etype}: {count}")
+    total_changes = (
+        report.self_loops_deleted
+        + report.legacy_types_deleted
+        + report.contradicts_canonicalized
+        + report.contradicts_duplicates_deleted
+        + report.cycle_edges_deleted
+        + report.functional_edges_deleted
+    )
+    if not report.applied:
+        if total_changes > 0:
+            lines.append("dry-run; re-run with --apply to repair these edges.")
+        elif report.violations_after == 0:
+            lines.append("nothing to do.")
+        else:
+            lines.append("no repairable edge-level violations found.")
+    elif total_changes == 0 and report.violations_after == 0:
+        lines.append("nothing to do.")
+    if report.violations_after > 0:
+        lines.append(
+            "note: remaining violation(s) involve disallowed endpoint "
+            "beliefs.type values and require retyping those beliefs directly."
+        )
+    return "\n".join(lines)
+
+
 @dataclass(frozen=True)
 class IngestRuleSetStats:
     """How many `ingest_log` rows carry the current rule-set digest (#1658).

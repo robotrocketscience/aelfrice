@@ -2050,6 +2050,17 @@
         "old": "DEFAULT_HOOK_TOKEN_BUDGET: Final[int] = 1500",
         "new": "DEFAULT_HOOK_TOKEN_BUDGET: Final[int] = 2400"
       }
+    },
+    {
+      "id": "L104-feat-doctor-repair-edges-2026",
+      "source": "CHANGELOG/unreleased/doctor-repair-edges.md",
+      "claim": "Adds EdgeRepairReport, repair_edge_declarations(), and format_edge_repair_report() in aelfrice.doctor, wired into aelf doctor --repair-edges.",
+      "test": "tests/test_doctor_repair_edges.py::test_cli_doctor_repair_edges_dry_run_apply_json_and_errors",
+      "mutant": {
+        "file": "src/aelfrice/cli.py",
+        "old": "        report = repair_edge_declarations(str(path), apply=apply)",
+        "new": "        report = repair_edge_declarations(str(path), apply=False)"
+      }
     }
   ],
   "non_claims": [
