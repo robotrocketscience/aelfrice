@@ -52,6 +52,41 @@ _GLOB_CHARS: Final[frozenset[str]] = frozenset({"*", "?", "["})
 _ANY_ACTION_TOKENS: Final[frozenset[str]] = frozenset({"*", "next", "next-action"})
 _NEXT_ACTION_CANONICAL: Final[str] = "next"
 
+# Cross-host tool equivalence groups so `action:Bash` also matches Antigravity
+# `run_command` and Codex `shell`, `action:Edit` matches `edit_file` /
+# `replace_file_content` / `apply_patch`, `action:Write` matches `write_file` /
+# `write_to_file`, etc. Each tool name maps to its canonical group of
+# lowercase aliases.
+_CROSS_HOST_TOOL_GROUPS: Final[tuple[frozenset[str], ...]] = (
+    frozenset({"bash", "shell", "run_command"}),
+    frozenset({
+        "edit",
+        "multiedit",
+        "notebookedit",
+        "edit_file",
+        "replace_file_content",
+        "multi_replace_file_content",
+        "apply_patch",
+    }),
+    frozenset({"write", "write_file", "write_to_file", "apply_patch"}),
+    frozenset({"read", "read_file", "view_file"}),
+    frozenset({"grep", "grep_search"}),
+    frozenset({"glob", "find_by_name"}),
+    frozenset({"websearch", "search_web"}),
+    frozenset({"agent", "task", "invoke_subagent", "spawn_agent"}),
+)
+
+
+def _build_tool_alias_map() -> dict[str, frozenset[str]]:
+    merged: dict[str, set[str]] = {}
+    for group in _CROSS_HOST_TOOL_GROUPS:
+        for alias in group:
+            merged.setdefault(alias, set()).update(group)
+    return {alias: frozenset(names) for alias, names in merged.items()}
+
+
+_TOOL_ALIASES_LOWER: Final[dict[str, frozenset[str]]] = _build_tool_alias_map()
+
 _PROMPT_OVERRIDE: contextvars.ContextVar[str | None] = contextvars.ContextVar(
     "aelfrice_lock_trigger_prompt_override",
     default=None,
@@ -263,20 +298,67 @@ def _has_glob(pattern: str) -> bool:
 def _extract_action_fields(
     payload: Mapping[str, object],
 ) -> tuple[str, str, list[str]]:
-    """Extract ``(tool_name, command, file_paths)`` from a PreToolUse payload."""
+    """Extract ``(tool_name, command, file_paths)`` from a PreToolUse payload.
+
+    Handles both normalized snake_case inputs and raw Antigravity camelCase /
+    Codex ``apply_patch`` inputs so callers do not have to pre-normalize.
+    """
     tool_obj = payload.get("tool_name")
+    if not isinstance(tool_obj, str) or not tool_obj.strip():
+        tc = payload.get("toolCall")
+        if isinstance(tc, dict):
+            tool_obj = cast("dict[str, object]", tc).get("name")
     tool_name = tool_obj.strip() if isinstance(tool_obj, str) else ""
     tool_input = payload.get("tool_input")
     if not isinstance(tool_input, dict):
+        tc = payload.get("toolCall")
+        if isinstance(tc, dict):
+            tc_dict = cast("dict[str, object]", tc)
+            tool_input = next(
+                (
+                    tc_dict[k]
+                    for k in ("args", "arguments", "input")
+                    if isinstance(tc_dict.get(k), dict)
+                ),
+                None,
+            )
+    if not isinstance(tool_input, dict):
         return tool_name, "", []
     ti = cast("dict[str, object]", tool_input)
-    cmd_obj = ti.get("command")
-    command = cmd_obj.strip() if isinstance(cmd_obj, str) else ""
+    command = ""
+    for cmd_key in ("command", "CommandLine"):
+        cmd_obj = ti.get(cmd_key)
+        if isinstance(cmd_obj, str) and cmd_obj.strip():
+            command = cmd_obj.strip()
+            break
     paths: list[str] = []
-    for key in ("file_path", "path"):
+    seen_paths: set[str] = set()
+    for key in (
+        "file_path",
+        "path",
+        "notebook_path",
+        "target_file",
+        "TargetFile",
+        "Path",
+        "AbsolutePath",
+        "SearchPath",
+        "SearchDirectory",
+    ):
         val = ti.get(key)
-        if isinstance(val, str) and val.strip():
-            paths.append(val.strip())
+        if isinstance(val, str):
+            stripped = val.strip()
+            if stripped and stripped not in seen_paths:
+                seen_paths.add(stripped)
+                paths.append(stripped)
+    if tool_name.lower() == "apply_patch":
+        patch_val = ti.get("patch") or ti.get("input")
+        if isinstance(patch_val, str):
+            for line in patch_val.splitlines():
+                if line.startswith("*** ") and "File:" in line:
+                    candidate = line.split("File:", 1)[1].strip()
+                    if candidate and candidate not in seen_paths:
+                        seen_paths.add(candidate)
+                        paths.append(candidate)
     return tool_name, command, paths
 
 
@@ -303,6 +385,16 @@ def _paths_match_action_pattern(
     return False
 
 
+def _tool_matches_action_pattern(tool_lower: str, pat_lower: str) -> bool:
+    """True when ``tool_lower`` or any cross-host alias matches ``pat_lower``."""
+    if fnmatch.fnmatchcase(tool_lower, pat_lower):
+        return True
+    aliases = _TOOL_ALIASES_LOWER.get(tool_lower)
+    if aliases is None:
+        return False
+    return pat_lower in aliases
+
+
 def action_matches(trigger: LockTrigger, payload: Mapping[str, object]) -> bool:
     """True when a PreToolUse ``payload`` matches any action trigger pattern."""
     if not trigger.actions:
@@ -316,7 +408,7 @@ def action_matches(trigger: LockTrigger, payload: Mapping[str, object]) -> bool:
         pat_lower = pat.lower()
         if (
             pat_lower in _ANY_ACTION_TOKENS
-            or fnmatch.fnmatchcase(tool_lower, pat_lower)
+            or _tool_matches_action_pattern(tool_lower, pat_lower)
             or _command_matches_action_pattern(command, cmd_lower, pat, pat_lower)
             or _paths_match_action_pattern(paths, pat, pat_lower)
         ):

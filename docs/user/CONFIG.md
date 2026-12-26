@@ -1965,6 +1965,10 @@ Boolean, default `true` (#1966). When enabled, `PreToolUse` on file-editing tool
 
 Integer (`>= 0`), default `300` (#1966). Token cap applied to unconditional L0 locks reinjected on file-editing tools and non-search `Bash` calls when `[search_tool_hook] reinject_locks` is enabled. Precedence: `AELFRICE_REINJECT_LOCK_TOKEN_CAP` > `[search_tool_hook] reinject_lock_token_cap` > `300`.
 
+### `lock_guard`
+
+String (`"block"`, `"warn"`, or `"off"`), default `"block"` (#2041). Controls pre-action prohibitive user-lock enforcement on `PreToolUse` across Claude, Codex, and Antigravity: `"block"` denies a matching tool call (exit 2 / Antigravity `decision: "deny"`), `"warn"` emits an `<aelfrice-lock-warning>` context block and stderr notice without blocking, and `"off"` skips pre-action violation checks entirely. Triggered locks (`lock_trigger`) are only checked when their action trigger matches the tool call. Precedence: `AELFRICE_LOCK_GUARD` (`block`/`1`/`true`/`on`, `warn`, `off`/`0`/`false`) > `[search_tool_hook] lock_guard` > `"block"`.
+
 ## `[hooks]`
 
 ### `capture_subagent_reports`
@@ -2126,6 +2130,7 @@ Every `AELFRICE_*`, `AELF_*`, and related environment variable read by `src/aelf
 | `AELFRICE_SEARCH_FIRST` | `true` | Overrides `[search_tool_hook] search_first`. |
 | `AELFRICE_REINJECT_LOCKS` | `true` | Overrides `[search_tool_hook] reinject_locks` (`#1966`). |
 | `AELFRICE_REINJECT_LOCK_TOKEN_CAP` | `300` | Overrides `[search_tool_hook] reinject_lock_token_cap` (`#1966`). |
+| `AELFRICE_LOCK_GUARD` | `"block"` | Overrides `[search_tool_hook] lock_guard` (`"block"`, `"warn"`, or `"off"`). |
 | `AELFRICE_AGENT_CONTEXT` | `true` | `0`/`false`/`no`/`off` disables the subagent PreToolUse context hook. |
 | `AELFRICE_CAPTURE_SUBAGENT_REPORTS` | `true` | Overrides `[hooks] capture_subagent_reports` (`#1964`). |
 | `AELFRICE_NO_PRE_ISSUE_GUARD` | `false` | `1` disables `aelf-pre-issue-hook` on `gh issue create`. |

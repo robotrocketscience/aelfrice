@@ -56,6 +56,7 @@ import tempfile
 import time
 import traceback
 from collections.abc import Callable, Mapping, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -1338,6 +1339,50 @@ _REINJECT_LOCK_TOKEN_CAP_KEY: Final[str] = "reinject_lock_token_cap"  # noqa: S1
 DEFAULT_REINJECT_LOCK_TOKEN_CAP: Final[int] = 300
 _REINJECT_QUERY_CHAR_CAP: Final[int] = 2000
 
+ENV_LOCK_GUARD: Final[str] = "AELFRICE_LOCK_GUARD"
+_LOCK_GUARD_KEY: Final[str] = "lock_guard"
+LOCK_GUARD_BLOCK: Final[str] = "block"
+LOCK_GUARD_WARN: Final[str] = "warn"
+LOCK_GUARD_OFF: Final[str] = "off"
+DEFAULT_LOCK_GUARD: Final[str] = LOCK_GUARD_BLOCK
+_LOCK_GUARD_MODES: Final[dict[str, str]] = {
+    "block": LOCK_GUARD_BLOCK,
+    "1": LOCK_GUARD_BLOCK,
+    "true": LOCK_GUARD_BLOCK,
+    "yes": LOCK_GUARD_BLOCK,
+    "on": LOCK_GUARD_BLOCK,
+    "warn": LOCK_GUARD_WARN,
+    "off": LOCK_GUARD_OFF,
+    "0": LOCK_GUARD_OFF,
+    "false": LOCK_GUARD_OFF,
+    "no": LOCK_GUARD_OFF,
+}
+
+
+def resolve_lock_guard_mode(
+    *,
+    start: Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> str:
+    """Resolve pre-action prohibitive lock guard mode: ``block``, ``warn``, or ``off``.
+
+    Precedence: ``AELFRICE_LOCK_GUARD`` > ``[search_tool_hook] lock_guard`` > ``"block"``.
+    """
+    env_map = env if env is not None else os.environ
+    raw = env_map.get(ENV_LOCK_GUARD)
+    if raw is not None:
+        mapped = _LOCK_GUARD_MODES.get(raw.strip().lower())
+        if mapped is not None:
+            return mapped
+    val = _read_search_tool_section(start).get(_LOCK_GUARD_KEY)
+    if isinstance(val, bool):
+        return LOCK_GUARD_BLOCK if val else LOCK_GUARD_OFF
+    if isinstance(val, str):
+        mapped = _LOCK_GUARD_MODES.get(val.strip().lower())
+        if mapped is not None:
+            return mapped
+    return DEFAULT_LOCK_GUARD
+
 
 def _log_ignored_exc(context: str, exc: BaseException) -> None:
     """Log a swallowed fail-soft exception at DEBUG without eager logging import."""
@@ -1931,6 +1976,85 @@ def _do_search(
         ))
 
 
+def _filter_active_locks_for_action(
+    active_locked: Sequence[Belief],
+    payload: Mapping[str, object],
+) -> list[Belief]:
+    """Keep unconditional locks and triggered locks whose action trigger matches.
+
+    Lazily imports ``lock_triggers`` only when at least one lock carries a
+    trigger so stores without triggered locks keep the light import graph.
+    """
+    if not any(getattr(b, "lock_trigger", None) for b in active_locked):
+        return list(active_locked)
+    from aelfrice.lock_triggers import lock_fires_on_action  # noqa: PLC0415
+
+    return [
+        b
+        for b in active_locked
+        if lock_fires_on_action(getattr(b, "lock_trigger", None), payload)
+    ]
+
+
+def _load_active_locks_for_action(
+    payload: Mapping[str, object],
+    payload_cwd: Path | None,
+    stderr: IO[str],
+) -> list[Belief]:
+    """Load unexpired, action-active repo and user locks (filter before merge)."""
+    try:
+        from aelfrice.db_paths import db_path  # noqa: PLC0415
+        from aelfrice.store import MemoryStore  # noqa: PLC0415
+        from aelfrice.user_locks import (  # noqa: PLC0415
+            merge_lock_sets,
+            read_user_locks,
+        )
+    except ImportError:
+        return []
+    try:
+        p = db_path()
+    except Exception:
+        return []
+    repo_locks: list[Belief] = []
+    if str(p) != ":memory:" and p.exists():
+        try:
+            store = MemoryStore(str(p), read_only=True)
+            try:
+                repo_locks = store.list_locked_beliefs()
+            finally:
+                store.close()
+        except Exception as exc:
+            stderr.write(
+                f"aelfrice: repo lock read failed (checking user locks): {exc}\n"
+            )
+    try:
+        user_locks = (
+            read_user_locks(str(p), stderr=stderr, project_dir=payload_cwd)
+            if str(p) != ":memory:"
+            else []
+        )
+    except Exception:
+        user_locks = []
+    if not repo_locks and not user_locks:
+        return []
+    now_iso = datetime.now(timezone.utc).isoformat()
+    active_repo = _filter_active_locks_for_action(
+        [
+            b for b in repo_locks
+            if b.lock_expires_at is None or b.lock_expires_at > now_iso
+        ],
+        payload,
+    )
+    active_user = _filter_active_locks_for_action(
+        [
+            b for b in user_locks
+            if b.lock_expires_at is None or b.lock_expires_at > now_iso
+        ],
+        payload,
+    )
+    return merge_lock_sets(active_repo, active_user)
+
+
 def _check_action_lock_violation_reason(
     payload: dict[str, object],
     stderr: IO[str],
@@ -1954,53 +2078,12 @@ def _check_action_lock_violation_reason(
         tool_name=tool_name, tool_input=ti, shell_tool_name=shell_name,
     ):
         return None
-    try:
-        from aelfrice.db_paths import db_path  # noqa: PLC0415
-        from aelfrice.store import MemoryStore  # noqa: PLC0415
-        from aelfrice.user_locks import (  # noqa: PLC0415
-            merge_lock_sets,
-            read_user_locks,
-        )
-    except ImportError:
-        return None
-    try:
-        p = db_path()
-    except Exception:
-        return None
-    repo_locks: list[Belief] = []
-    if str(p) != ":memory:" and p.exists():
-        try:
-            store = MemoryStore(str(p), read_only=True)
-            try:
-                repo_locks = store.list_locked_beliefs()
-            finally:
-                store.close()
-        except Exception as exc:
-            stderr.write(
-                f"aelfrice: repo lock read failed (checking user locks): {exc}\n"
-            )
     cwd_obj = payload.get("cwd")
-    payload_cwd = Path(cwd_obj) if isinstance(cwd_obj, str) and cwd_obj else None
-    try:
-        user_locks = (
-            read_user_locks(str(p), stderr=stderr, project_dir=payload_cwd)
-            if str(p) != ":memory:"
-            else []
-        )
-    except Exception:
-        user_locks = []
-    if not repo_locks and not user_locks:
+    cwd_str = cwd_obj if isinstance(cwd_obj, str) and cwd_obj.strip() else None
+    payload_cwd = Path(cwd_str) if cwd_str is not None else None
+    if resolve_lock_guard_mode(start=payload_cwd) == LOCK_GUARD_OFF:
         return None
-    now_iso = datetime.now(timezone.utc).isoformat()
-    active_repo = [
-        b for b in repo_locks
-        if b.lock_expires_at is None or b.lock_expires_at > now_iso
-    ]
-    active_user = [
-        b for b in user_locks
-        if b.lock_expires_at is None or b.lock_expires_at > now_iso
-    ]
-    active_locked = merge_lock_sets(active_repo, active_user)
+    active_locked = _load_active_locks_for_action(payload, payload_cwd, stderr)
     if not active_locked:
         return None
     hit = check_lock_violation(
@@ -2008,11 +2091,49 @@ def _check_action_lock_violation_reason(
         tool_name=tool_name,
         tool_input=ti,
         shell_tool_name=shell_name,
+        cwd=cwd_str,
     )
     if hit is None:
         return None
     bid, content = hit
     return f"aelfrice: blocked {tool_name} call; breaks user lock {bid}: {content}"
+
+
+def _format_lock_warning_context(reason: str) -> str:
+    warn_text = reason.replace("aelfrice: blocked ", "aelfrice: warning for ", 1)
+    return (
+        f"<aelfrice-lock-warning>{escape_for_hook_block(warn_text)}"
+        "</aelfrice-lock-warning>"
+    )
+
+
+def _merge_pre_tool_warning(raw_output: str, warning_block: str) -> str:
+    """Merge a warn-mode lock warning into one valid Claude/Codex PreToolUse JSON object."""
+    if not raw_output.strip():
+        buf = io.StringIO()
+        _emit(buf, warning_block)
+        return buf.getvalue()
+    try:
+        parsed = json.loads(raw_output)
+    except json.JSONDecodeError:
+        return raw_output
+    if isinstance(parsed, dict):
+        parsed_dict = cast(dict[str, object], parsed)
+        hs = parsed_dict.get("hookSpecificOutput")
+        if isinstance(hs, dict):
+            hs_dict = cast(dict[str, object], hs)
+            existing = hs_dict.get("additionalContext")
+            if isinstance(existing, str) and existing.strip():
+                hs_dict["additionalContext"] = f"{warning_block}\n{existing}"
+            else:
+                hs_dict["additionalContext"] = warning_block
+            return json.dumps(parsed_dict)
+    return raw_output
+
+
+_LAST_LOCK_WARNING: Final[ContextVar[str | None]] = ContextVar(
+    "aelfrice_last_lock_warning", default=None,
+)
 
 
 def _check_action_lock_violation(
@@ -2022,8 +2143,20 @@ def _check_action_lock_violation(
     host: str = DEFAULT_HOST,
 ) -> int:
     """Exit 2 when a PreToolUse tool call breaks an active user lock (#2041)."""
+    _LAST_LOCK_WARNING.set(None)
+    cwd_obj = payload.get("cwd")
+    start_dir = Path(cwd_obj) if isinstance(cwd_obj, str) and cwd_obj.strip() else None
+    mode = resolve_lock_guard_mode(start=start_dir)
+    if mode == LOCK_GUARD_OFF:
+        return 0
     reason = _check_action_lock_violation_reason(payload, stderr, host=host)
     if reason is None:
+        return 0
+    if mode == LOCK_GUARD_WARN:
+        stderr.write(
+            f"{reason.replace('aelfrice: blocked ', 'aelfrice: warning for ', 1)}\n"
+        )
+        _LAST_LOCK_WARNING.set(_format_lock_warning_context(reason))
         return 0
     stderr.write(f"{reason}\n")
     return 2
@@ -2053,18 +2186,32 @@ def _run_antigravity_pre_tool_use(
     stdout: IO[str],
     stderr: IO[str],
 ) -> int:
-    reason = _check_action_lock_violation_reason(
-        payload, stderr, host=ANTIGRAVITY_HOST,
-    )
-    if reason is not None:
-        stderr.write(f"{reason}\n")
-        stdout.write(
-            json.dumps(format_antigravity_pre_tool_use("deny", reason)) + "\n"
+    cwd_obj = payload.get("cwd")
+    start_dir = Path(cwd_obj) if isinstance(cwd_obj, str) and cwd_obj.strip() else None
+    mode = resolve_lock_guard_mode(start=start_dir)
+    warning_block = ""
+    if mode != LOCK_GUARD_OFF:
+        reason = _check_action_lock_violation_reason(
+            payload, stderr, host=ANTIGRAVITY_HOST,
         )
-        return 0
+        if reason is not None:
+            if mode == LOCK_GUARD_WARN:
+                warn_text = reason.replace(
+                    "aelfrice: blocked ", "aelfrice: warning for ", 1,
+                )
+                stderr.write(f"{warn_text}\n")
+                warning_block = _format_lock_warning_context(reason)
+            else:
+                stderr.write(f"{reason}\n")
+                stdout.write(
+                    json.dumps(format_antigravity_pre_tool_use("deny", reason)) + "\n"
+                )
+                return 0
     buf = io.StringIO()
     _do_search(payload, buf, stderr=stderr, host=ANTIGRAVITY_HOST)
     decision, context = _extract_pre_tool_result(buf.getvalue())
+    if warning_block:
+        context = f"{warning_block}\n{context}" if context else warning_block
     stdout.write(
         json.dumps(format_antigravity_pre_tool_use(decision, context)) + "\n"
     )
@@ -2112,7 +2259,13 @@ def main(
         rc = _check_action_lock_violation(payload, serr, host=host)
         if rc != 0:
             return rc
-        _do_search(payload, sout, stderr=serr, host=host)
+        warning_block = _LAST_LOCK_WARNING.get()
+        if warning_block:
+            buf = io.StringIO()
+            _do_search(payload, buf, stderr=serr, host=host)
+            sout.write(_merge_pre_tool_warning(buf.getvalue(), warning_block))
+        else:
+            _do_search(payload, sout, stderr=serr, host=host)
     except Exception:  # non-blocking: surface but never raise
         traceback.print_exc(file=serr)
         if host == ANTIGRAVITY_HOST:
@@ -2120,6 +2273,7 @@ def main(
                 json.dumps(format_antigravity_pre_tool_use("allow")) + "\n"
             )
     finally:
+        _LAST_LOCK_WARNING.set(None)
         feature_sites.finish()
         if workspace_token is not None:
             hook_workspace.reset(workspace_token)

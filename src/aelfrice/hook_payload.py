@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import json
 import math
+import posixpath
 import re
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
@@ -377,6 +378,37 @@ _GENERIC_TARGET_WORDS: Final[frozenset[str]] = frozenset({
     "branch", "file", "files", "directory", "directories", "folder", "folders",
     "path", "paths",
 })
+# Git object nouns that, when 2+ appear together in a git-push/remote rule
+# (e.g. "Never push internalrepo branches, commits, or tags to GitHub"), act as an
+# enumerated catch-all rather than restricting the rule to one object kind.
+# Kept distinct from `_GENERIC_TARGET_WORDS` so single-noun rules like
+# "Never push tags to origin" or "Never run repo sync" keep their exact targets.
+_GIT_ENUM_OBJECT_NOUNS: Final[frozenset[str]] = frozenset({
+    "branch", "branches", "commit", "commits", "tag", "tags",
+    "change", "changes",
+})
+_GIT_REMOTE_ACTIONS: Final[frozenset[str]] = frozenset({
+    "push", "pull", "fetch",
+})
+# Generic git/branch/remote names that must never be inferred from a directory
+# basename (e.g. a checkout folder named `main`, `tags`, or `github`).
+_NON_REPO_IDENTITY_TOKENS: Final[frozenset[str]] = _GIT_ENUM_OBJECT_NOUNS | frozenset({
+    "main", "master", "origin", "upstream", "github", "gitlab", "gitea",
+})
+# Conversational / non-tool verbs that appear in prose notes ("don't ask",
+# "never claim", "never flag bonus payout") and must not synthesize a shell
+# execution prohibition when no explicit tool/edit/delete/git verb is present.
+_PROSE_NON_EXEC_VERBS: Final[frozenset[str]] = frozenset({
+    "ask", "asking", "assume", "assuming", "bury", "claim", "claiming",
+    "discuss", "discussing", "expect", "expecting", "explain", "explaining",
+    "fabricate", "fabricating", "flag", "flagging", "frame", "framing",
+    "guess", "guessing", "hallucinate", "hallucinating", "invent",
+    "inventing", "mention", "mentioning", "pretend", "pretending",
+    "promise", "promising", "recommend", "recommending", "reply",
+    "replying", "route", "routing", "say", "saying", "speculate",
+    "speculating", "suggest", "suggesting", "surface", "surfacing",
+    "tell", "telling",
+})
 _GIT_GLOBAL_FLAGS_WITH_ARG: Final[frozenset[str]] = frozenset({
     "-C", "-c", "--git-dir", "--work-tree", "--namespace",
 })
@@ -657,7 +689,9 @@ def _collect_nested_bash_stages(
     args: list[str],
     invoked: set[str],
     depth: int,
-) -> list[tuple[set[str], set[str], set[str]]]:
+    *,
+    cwd: str | None = None,
+) -> list[tuple[set[str], set[str], set[str], set[str]]]:
     """Record invoked subcommands/runners and expand `sh -c ...` stages."""
     if (cmd == "git" or cmd in ("python", "python3")) and subcmd:
         invoked.add(subcmd)
@@ -681,7 +715,7 @@ def _collect_nested_bash_stages(
                 invoked.add(arg.rsplit("/", 1)[-1].lower())
                 break
         if nested_cmd and depth < 3:
-            return _classify_bash_stages(nested_cmd, _depth=depth + 1)
+            return _classify_bash_stages(nested_cmd, _depth=depth + 1, cwd=cwd)
     return []
 
 
@@ -726,52 +760,131 @@ def _classify_bash_stage_actions(
     return actions
 
 
+def _git_targets_explicit_dir(args: list[str]) -> bool:
+    """True when ``git`` points ``-C``, ``--git-dir``, or ``--work-tree`` outside ``cwd``."""
+    n = len(args)
+    for idx, arg in enumerate(args):
+        target: str | None = None
+        if arg in ("-C", "--git-dir", "--work-tree"):
+            target = args[idx + 1] if idx + 1 < n else ""
+        elif arg.startswith("-C") and len(arg) > 2:
+            target = arg[2:]
+        elif arg.startswith("--git-dir="):
+            target = arg.split("=", 1)[1]
+        elif arg.startswith("--work-tree="):
+            target = arg.split("=", 1)[1]
+        if target is None:
+            continue
+        norm = posixpath.normpath(target.replace("\\", "/")) if target else ""
+        if norm not in (".", ".git"):
+            return True
+    return False
+
+
+def _advance_cwd_for_cd(cur_cwd: str | None, args: list[str]) -> str | None:
+    """Update tracked ``cwd`` after a ``cd`` stage without touching the filesystem."""
+    target = ""
+    for arg in args:
+        if arg == "--":
+            continue
+        if arg.startswith("-") and arg != "-":
+            continue
+        target = arg
+        break
+    if not target or target == "-" or target.startswith("~"):
+        return None
+    norm_target = target.replace("\\", "/")
+    if norm_target.startswith("/"):
+        return posixpath.normpath(norm_target)
+    if not cur_cwd:
+        return posixpath.normpath(norm_target)
+    base = cur_cwd.replace("\\", "/").rstrip("/")
+    joined = f"{base}/{norm_target}" if base else norm_target
+    return posixpath.normpath(joined)
+
+
+def _cwd_repo_basename(cwd: str | None) -> str:
+    """Return the final path segment of ``cwd`` (without touching the filesystem)."""
+    if not cwd or not cwd.strip():
+        return ""
+    trimmed = cwd.strip().rstrip("/\\")
+    if not trimmed:
+        return ""
+    return trimmed.rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
+
+
 def _classify_bash_stages(
     command: str,
     *,
     _depth: int = 0,
-) -> list[tuple[set[str], set[str], set[str]]]:
-    """Return per-stage `(actions, invoked_commands, target_tokens)`."""
+    cwd: str | None = None,
+) -> list[tuple[set[str], set[str], set[str], set[str]]]:
+    """Return per-stage `(actions, invoked_commands, target_tokens, repo_tokens)`."""
     parsed_stages = _split_shell_stages_with_redirects(command)
     if not parsed_stages:
         return []
 
-    out: list[tuple[set[str], set[str], set[str]]] = []
+    cur_cwd = cwd
+    out: list[tuple[set[str], set[str], set[str], set[str]]] = []
     for raw_tokens, redirects in parsed_stages:
         stage = _strip_shell_stage_prefix(raw_tokens)
         if not stage and not redirects:
             continue
         if not stage:
-            out.append((set(_EDIT_ACTIONS), set(), set(relevance_tokens(" ".join(redirects)))))
+            out.append((set(_EDIT_ACTIONS), set(), set(relevance_tokens(" ".join(redirects))), set()))
             continue
 
         cmd = stage[0].rsplit("/", 1)[-1].lower()
         args = stage[1:]
+        if cmd == "cd":
+            cur_cwd = _advance_cwd_for_cd(cur_cwd, args)
         subcmd, sub_args = _resolve_bash_subcmd(cmd, args)
         if _is_readonly_bash_stage(cmd, subcmd, args):
             if redirects:
                 # Only the redirect destination is being written; read inputs stay safe.
-                out.append((set(_EDIT_ACTIONS), set(), set(relevance_tokens(" ".join(redirects)))))
+                out.append((set(_EDIT_ACTIONS), set(), set(relevance_tokens(" ".join(redirects))), set()))
             else:
-                out.append(({"read", "search"}, set(), set(relevance_tokens(" ".join(raw_tokens)))))
+                out.append(({"read", "search"}, set(), set(relevance_tokens(" ".join(raw_tokens))), set()))
             continue
 
         invoked: set[str] = {cmd}
-        out.extend(_collect_nested_bash_stages(cmd, subcmd, args, invoked, _depth))
+        out.extend(
+            _collect_nested_bash_stages(cmd, subcmd, args, invoked, _depth, cwd=cur_cwd)
+        )
         actions = _classify_bash_stage_actions(cmd, subcmd, args, sub_args, redirects)
         token_parts: list[str] = list(redirects)
         if cmd == "git" and subcmd == "commit":
             token_parts.extend(_strip_git_commit_messages(raw_tokens))
         else:
             token_parts.extend(raw_tokens)
-        out.append((actions, invoked, set(relevance_tokens(" ".join(token_parts)))))
+        # For git remote commands (`push`/`pull`/`fetch`) without an explicit
+        # `-C`/`--git-dir`/`--work-tree`, track the repo directory name
+        # separately so multi-token remote rules naming the repo (e.g. "Never
+        # push internalrepo to GitHub") match without polluting edit/commit/
+        # exception matching or triggering on generic folder names like `main`,
+        # `tags`, or `github`.
+        repo_tokens: set[str] = set()
+        if (
+            cur_cwd
+            and cmd == "git"
+            and subcmd in _GIT_REMOTE_ACTIONS
+            and not _git_targets_explicit_dir(args)
+        ):
+            repo_name = _cwd_repo_basename(cur_cwd)
+            if repo_name:
+                repo_tokens = {
+                    tok
+                    for tok in relevance_tokens(repo_name)
+                    if tok not in _NON_REPO_IDENTITY_TOKENS
+                }
+        out.append((actions, invoked, set(relevance_tokens(" ".join(token_parts))), repo_tokens))
     return out
 
 
 def _classify_edit_tool_stage(
     tool_name: str,
     tool_input: Mapping[str, object],
-) -> list[tuple[set[str], set[str], set[str]]]:
+) -> list[tuple[set[str], set[str], set[str], set[str]]]:
     """Classify a file-editing tool call into a single stage."""
     parts: list[str] = []
     for key in (
@@ -797,13 +910,13 @@ def _classify_edit_tool_stage(
         and "*** Delete File:" in patch_val
     ):
         actions.update(_DELETE_ACTIONS)
-    return [(actions, set(), set(relevance_tokens(" ".join(parts))))]
+    return [(actions, set(), set(relevance_tokens(" ".join(parts))), set())]
 
 
 def _classify_read_search_stage(
     tool_name: str,
     tool_input: Mapping[str, object],
-) -> list[tuple[set[str], set[str], set[str]]]:
+) -> list[tuple[set[str], set[str], set[str], set[str]]]:
     """Classify a read/search/fetch tool call into a single stage."""
     parts: list[str] = []
     for key in (
@@ -822,7 +935,7 @@ def _classify_read_search_stage(
         actions = {"fetch", "read"}
     else:
         actions = {"search"}
-    return [(actions, set(), set(relevance_tokens(" ".join(parts))))]
+    return [(actions, set(), set(relevance_tokens(" ".join(parts))), set())]
 
 
 def _classify_tool_stages(
@@ -830,13 +943,14 @@ def _classify_tool_stages(
     tool_name: str,
     tool_input: Mapping[str, object],
     shell_tool_name: str,
-) -> list[tuple[set[str], set[str], set[str]]]:
-    """Return per-stage `(actions, invoked_commands, target_tokens)`."""
+    cwd: str | None = None,
+) -> list[tuple[set[str], set[str], set[str], set[str]]]:
+    """Return per-stage `(actions, invoked_commands, target_tokens, repo_tokens)`."""
     if tool_name == shell_tool_name or tool_name in ("Bash", "shell", "run_command"):
         cmd = tool_input.get("command") or tool_input.get("CommandLine")
         if not isinstance(cmd, str) or not cmd.strip():
             return []
-        return _classify_bash_stages(cmd)
+        return _classify_bash_stages(cmd, cwd=cwd)
     if tool_name in _FILE_EDIT_TOOLS:
         return _classify_edit_tool_stage(tool_name, tool_input)
     if tool_name in _READ_SEARCH_TOOLS:
@@ -879,11 +993,30 @@ def _extract_clause_actions_and_targets(
     return actions, required_actions, target_tokens
 
 
+def _is_prose_non_exec_prohibition(
+    main_part: str, prohib_match: re.Match[str], effective_targets: list[str],
+) -> bool:
+    """True when an actionless prohibitive clause is conversational prose, not a command rule."""
+    tail_tokens = [
+        tok
+        for tok in relevance_tokens(main_part[prohib_match.end() :])
+        if tok not in _PROHIBITION_META_WORDS
+    ]
+    if tail_tokens:
+        first = tail_tokens[0]
+        if first in _PROSE_NON_EXEC_VERBS:
+            return True
+        if first == "re" and len(tail_tokens) >= 2 and tail_tokens[1] in _PROSE_NON_EXEC_VERBS:
+            return True
+    return bool(effective_targets and effective_targets[0] in _PROSE_NON_EXEC_VERBS)
+
+
 def _parse_single_prohibitive_clause(
     clause: str,
 ) -> tuple[set[str], set[str], list[str], list[str]] | None:
     """Parse one prohibitive clause, or return `None` if it is non-actionable."""
-    if _PROHIBITION_RE.search(clause) is None:
+    prohib_match = _PROHIBITION_RE.search(clause)
+    if prohib_match is None:
         return None
     parts = _EXCEPTION_SPLIT_RE.split(clause, maxsplit=1)
     main_part = parts[0]
@@ -904,10 +1037,20 @@ def _parse_single_prohibitive_clause(
     non_generic = [
         tok for tok in target_tokens if tok not in _GENERIC_TARGET_WORDS
     ]
+    if actions & _GIT_REMOTE_ACTIONS:
+        git_nouns = [tok for tok in non_generic if tok in _GIT_ENUM_OBJECT_NOUNS]
+        if len(git_nouns) >= 2:
+            stripped_enum = [
+                tok for tok in non_generic if tok not in _GIT_ENUM_OBJECT_NOUNS
+            ]
+            if stripped_enum:
+                non_generic = stripped_enum
     effective_targets = non_generic if non_generic else target_tokens
 
     if effective_targets:
         if not actions:
+            if _is_prose_non_exec_prohibition(main_part, prohib_match, effective_targets):
+                return None
             actions = set(_EXEC_ACTIONS)
         return (actions, set(), effective_targets, exc_tokens)
     if len(required_actions) >= 2 or (
@@ -958,7 +1101,7 @@ def is_actionable_tool_call(
     )
     return any(
         actions and tokens and not (actions <= _READ_ACTIONS)
-        for actions, _invoked, tokens in stages
+        for actions, _invoked, tokens, _repo_tokens in stages
     )
 
 
@@ -966,6 +1109,7 @@ def _clause_matches_stage(
     stage_actions: set[str],
     invoked: set[str],
     stage_tokens: set[str],
+    repo_tokens: set[str],
     clause: tuple[set[str], set[str], list[str], list[str]],
     actionable_stage_tokens: set[str],
 ) -> bool:
@@ -990,10 +1134,24 @@ def _clause_matches_stage(
         and not (invoked & set(target_tokens))
     ):
         return False
-    matched = sum(
+    cmd_matched = sum(
         1 for tok in target_tokens
         if _token_present_with_plural(tok, stage_tokens)
     )
+    use_repo = (
+        bool(repo_tokens)
+        and bool(prohibited_actions & _GIT_REMOTE_ACTIONS)
+        and len(target_tokens) >= 2
+        and cmd_matched >= 1
+    )
+    if use_repo:
+        match_tokens = stage_tokens | repo_tokens
+        matched = sum(
+            1 for tok in target_tokens
+            if _token_present_with_plural(tok, match_tokens)
+        )
+    else:
+        matched = cmd_matched
     n_target = len(target_tokens)
     target_hit = (
         matched == n_target
@@ -1009,6 +1167,7 @@ def check_lock_violation(
     tool_name: str,
     tool_input: Mapping[str, object],
     shell_tool_name: str = "Bash",
+    cwd: str | None = None,
 ) -> tuple[str, str] | None:
     """Return `(lock_id, lock_content)` if the tool call breaks a prohibitive lock.
 
@@ -1022,27 +1181,28 @@ def check_lock_violation(
         tool_name=tool_name,
         tool_input=tool_input,
         shell_tool_name=shell_tool_name,
+        cwd=cwd,
     )
     actionable = [
-        (actions, invoked, tokens)
-        for actions, invoked, tokens in stages
+        (actions, invoked, tokens, repo_tokens)
+        for actions, invoked, tokens, repo_tokens in stages
         if actions and tokens and not (actions <= _READ_ACTIONS)
     ]
     if not actionable:
         return None
 
     actionable_stage_tokens: set[str] = set()
-    for _actions, _invoked, tokens in actionable:
+    for _actions, _invoked, tokens, _repo_tokens in actionable:
         actionable_stage_tokens.update(tokens)
 
     for bid, content in locks:
         clauses = _parse_prohibitive_clauses(content)
         if not clauses:
             continue
-        for stage_actions, invoked, stage_tokens in actionable:
+        for stage_actions, invoked, stage_tokens, repo_tokens in actionable:
             if any(
                 _clause_matches_stage(
-                    stage_actions, invoked, stage_tokens, clause,
+                    stage_actions, invoked, stage_tokens, repo_tokens, clause,
                     actionable_stage_tokens,
                 )
                 for clause in clauses
