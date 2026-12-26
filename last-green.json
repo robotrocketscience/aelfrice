@@ -1,53 +1,53 @@
 {
  "canary": {
   "attempt": 1,
-  "date": "2026-12-25",
-  "path": "runs/2026-12-25-51759695143-a1",
-  "run_id": 51759695143,
-  "sha": "2c7b7c796a1924b9e4a3a2ada04e0ff02fa5eb29"
+  "date": "2026-12-26",
+  "path": "runs/2026-12-26-51923135335-a1",
+  "run_id": 51923135335,
+  "sha": "f2fb46fcefc04c86d57c53e1ad5c6e82b89d009b"
  },
  "legs": {
   "3.12": {
    "attempt": 1,
-   "date": "2026-12-25",
-   "path": "runs/2026-12-25-51759695143-a1",
-   "run_id": 51759695143,
-   "sha": "2c7b7c796a1924b9e4a3a2ada04e0ff02fa5eb29"
+   "date": "2026-12-26",
+   "path": "runs/2026-12-26-51923135335-a1",
+   "run_id": 51923135335,
+   "sha": "f2fb46fcefc04c86d57c53e1ad5c6e82b89d009b"
   },
   "3.13": {
    "attempt": 1,
-   "date": "2026-12-25",
-   "path": "runs/2026-12-25-51759695143-a1",
-   "run_id": 51759695143,
-   "sha": "2c7b7c796a1924b9e4a3a2ada04e0ff02fa5eb29"
+   "date": "2026-12-26",
+   "path": "runs/2026-12-26-51923135335-a1",
+   "run_id": 51923135335,
+   "sha": "f2fb46fcefc04c86d57c53e1ad5c6e82b89d009b"
   },
   "3.14": {
    "attempt": 1,
-   "date": "2026-12-25",
-   "path": "runs/2026-12-25-51759695143-a1",
-   "run_id": 51759695143,
-   "sha": "2c7b7c796a1924b9e4a3a2ada04e0ff02fa5eb29"
+   "date": "2026-12-26",
+   "path": "runs/2026-12-26-51923135335-a1",
+   "run_id": 51923135335,
+   "sha": "f2fb46fcefc04c86d57c53e1ad5c6e82b89d009b"
   },
   "macos-3.13": {
    "attempt": 1,
-   "date": "2026-12-25",
-   "path": "runs/2026-12-25-51759695143-a1",
-   "run_id": 51759695143,
-   "sha": "2c7b7c796a1924b9e4a3a2ada04e0ff02fa5eb29"
+   "date": "2026-12-26",
+   "path": "runs/2026-12-26-51923135335-a1",
+   "run_id": 51923135335,
+   "sha": "f2fb46fcefc04c86d57c53e1ad5c6e82b89d009b"
   },
   "stage0-3.14": {
    "attempt": 1,
-   "date": "2026-12-25",
-   "path": "runs/2026-12-25-51759695143-a1",
-   "run_id": 51759695143,
-   "sha": "2c7b7c796a1924b9e4a3a2ada04e0ff02fa5eb29"
+   "date": "2026-12-26",
+   "path": "runs/2026-12-26-51923135335-a1",
+   "run_id": 51923135335,
+   "sha": "f2fb46fcefc04c86d57c53e1ad5c6e82b89d009b"
   },
   "stage0-macos-3.13": {
    "attempt": 1,
-   "date": "2026-12-25",
-   "path": "runs/2026-12-25-51759695143-a1",
-   "run_id": 51759695143,
-   "sha": "2c7b7c796a1924b9e4a3a2ada04e0ff02fa5eb29"
+   "date": "2026-12-26",
+   "path": "runs/2026-12-26-51923135335-a1",
+   "run_id": 51923135335,
+   "sha": "f2fb46fcefc04c86d57c53e1ad5c6e82b89d009b"
   }
  }
 }
