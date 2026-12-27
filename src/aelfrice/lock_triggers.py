@@ -573,7 +573,14 @@ _DOMAIN_KEYWORD_PATTERNS: Final[tuple[tuple[re.Pattern[str], str], ...]] = (
     (re.compile(r"\bkubernetes\b", re.IGNORECASE), "kubernetes"),
     (re.compile(r"\bk8s\b", re.IGNORECASE), "k8s"),
     (re.compile(r"\bdocker\b", re.IGNORECASE), "docker"),
-    (re.compile(r"\bcredential(?:s)?\b", re.IGNORECASE), "credentials"),
+    (re.compile(r"\bcredentials\b", re.IGNORECASE), "credentials"),
+    (
+        re.compile(
+            r"\bcredential\s+(?:files?|stores?|helpers?|managers?|leaks?|rotations?)\b",
+            re.IGNORECASE,
+        ),
+        "credential",
+    ),
     (re.compile(r"\bsecret(?:s)?\b", re.IGNORECASE), "secrets"),
     (re.compile(r"\bbackup(?:s)?\b", re.IGNORECASE), "backup"),
     (re.compile(r"\brestore\b", re.IGNORECASE), "restore"),
@@ -583,9 +590,171 @@ _DOMAIN_KEYWORD_PATTERNS: Final[tuple[tuple[re.Pattern[str], str], ...]] = (
     (re.compile(r"\buninstall(?:ing)?\b", re.IGNORECASE), "uninstall"),
 )
 
+_SENTENCE_SPLIT_RE: Final[re.Pattern[str]] = re.compile(
+    r"""[?!;\n]+|\.(?:['")\]]*)(?:\s+|$)"""
+)
+
+# Imperative / normative cues indicating a sentence states an actionable rule
+# rather than a factual finding, status note, or historical record.
+_IMPERATIVE_VERBS: Final[str] = (
+    r"never|always|do\s+not|don't|avoid|stop|keep|use|run|check|verify|"
+    r"ensure|confirm|require|rotate|bump|update|edit|modify|delete|remove|drop|"
+    r"create|add|commit|push|merge|rebase|squash|tag|release|publish|deploy|"
+    r"backup|back\s+up|restore|migrate|format|lint|test|pin|lock|freeze|prefer|"
+    r"treat|include|exclude|skip|limit|cap|guard|scrub|redact|encrypt|sign|"
+    r"take|get|ask|obtain"
+)
+_NON_IMPERATIVE_FOLLOW_RE: Final[str] = (
+    r"(?!\s+(?:was|were|is|are|has|had|ended|failed|succeeded|started|"
+    r"completed|began|occurred|happened)\b)"
+)
+_DIRECTIVE_CUE_RE: Final[re.Pattern[str]] = re.compile(
+    rf"(?:^\s*(?:(?:{_IMPERATIVE_VERBS})\b{_NON_IMPERATIVE_FOLLOW_RE}|no\s+[A-Za-z])"
+    rf"|,\s*(?:first\s+)?(?:{_IMPERATIVE_VERBS})\b{_NON_IMPERATIVE_FOLLOW_RE}"
+    r"|\b(?:never|always|must|should|shall|do\s+not|don't|cannot|can't|"
+    r"avoid|prefers?|requires?|(?:is|are)\s+required|mandatory|forbidden|prohibited|"
+    r"only\s+(?:when|if|after|before|via|through|use))\b)",
+    re.IGNORECASE,
+)
+
+# Citation contexts where a filename points to reference docs or sources rather
+# than identifying a file to gate edits/actions on.
+_SOURCES_LIST_SENTENCE_RE: Final[re.Pattern[str]] = re.compile(
+    r"^\s*sources?\s*:", re.IGNORECASE,
+)
+_FILE_CITATION_PREFIX_RE: Final[re.Pattern[str]] = re.compile(
+    r"""(?:sources?\s*:|\b(?:per|from|see|refer(?:ring)?\s+to|consult(?:ing)?|"""
+    r"""re-?read(?:ing)?|described\s+in|documented\s+in|defined\s+in|recorded\s+in|"""
+    r"""noted\s+in|cited\s+in|mentioned\s+in|quoted\s+in|listed\s+in)\s+(?:the\s+)?)"""
+    r"""[`'"(\[]*$""",
+    re.IGNORECASE,
+)
+_FILE_CITATION_SUFFIX_RE: Final[re.Pattern[str]] = re.compile(
+    r"""^[`'")\]]*\s+(?:says|states|specifies|lists|documents|notes|describes|"""
+    r"""explains|out-of-scope|variance\s+log|seed\b)""",
+    re.IGNORECASE,
+)
+_FILE_ACTION_BEFORE_RE: Final[re.Pattern[str]] = re.compile(
+    r"\b(?:edits?|editing|modify|modifies|modifying|modifications?|"
+    r"changes?|changing|updates?|updating|writes?|writing|"
+    r"rewrites?|rewriting|touch(?:es|ing)?|deletes?|deleting|"
+    r"removes?|removing|commit|committing|stages?|staging|"
+    r"formats?|formatting|lints?|linting|regenerates?|regenerating|"
+    r"overwrites?|overwriting|patches?|patching|creates?|creating|"
+    r"bumps?|bumping|keeps?|keeping|exposes?|exposing|leaks?|leaking|"
+    r"tracks?|tracking|ignores?|ignoring|hand[\s-]?edits?|"
+    r"hand[\s-]?editing|(?:never|do\s+not|don't)\s+read(?:ing)?)\b",
+    re.IGNORECASE,
+)
+_FILE_ACTION_AFTER_RE: Final[re.Pattern[str]] = re.compile(
+    r"""^[`'")\]]*\s*(?:files?\s+)?(?:"""
+    r"""(?:must|should|cannot|can't|may)\s+(?:not\s+|never\s+)?(?:only\s+)?(?:be\s+)?"""
+    r"""(?:edited|modified|changed|updated|written|rewritten|touched|deleted|removed|"""
+    r"""committed|staged|formatted|linted|regenerated|overwritten|patched|read|exposed|tracked)"""
+    r"""|(?:edits?|changes?|modifications?|updates?)\s+(?:require|must|should|need)"""
+    r""")\b""",
+    re.IGNORECASE,
+)
+_PASSIVE_LIST_ITEM_RE: Final[re.Pattern[str]] = re.compile(
+    r"""^[`'")\]]*(?:\s*,\s*(?:(?:and|or|nor)\s+)?|\s+(?:and|or|nor)\s+)[`'"]*"""
+    r"""(?:[A-Za-z0-9_.*./-]+)[`'"]*""",
+    re.IGNORECASE,
+)
+_FILE_TARGET_GAP_WORDS: Final[frozenset[str]] = frozenset({
+    "the", "a", "an", "any", "all", "and", "or", "nor", "of", "in", "to", "on",
+    "for", "at", "files", "file", "paths", "path", "existing", "these", "those",
+    "this", "that", "our", "your", "new", "old", "local", "repo", "repository",
+    "shared", "directly", "manually", "by", "hand",
+})
+
+
+_URL_TOKEN_RE: Final[re.Pattern[str]] = re.compile(r"https?://\S+", re.IGNORECASE)
+_URL_TRAILING_PUNCT: Final[str] = ".,;:!?)]\"'"
+_FILE_ACTION_WINDOW: Final[int] = 512
+
 
 def _strip_urls(text: str) -> str:
-    return re.sub(r"https?://\S+", " ", text, flags=re.IGNORECASE)
+    """Replace URLs with whitespace while keeping trailing sentence punctuation."""
+
+    def _replace(m: re.Match[str]) -> str:
+        token = m.group(0)
+        stripped = token.rstrip(_URL_TRAILING_PUNCT)
+        return " " + token[len(stripped) :]
+
+    return _URL_TOKEN_RE.sub(_replace, text)
+
+
+def _split_sentences(text: str) -> list[str]:
+    return [seg.strip() for seg in _SENTENCE_SPLIT_RE.split(text) if seg.strip()]
+
+
+def _is_directive_sentence(sentence: str) -> bool:
+    return _DIRECTIVE_CUE_RE.search(sentence) is not None
+
+
+def _is_file_target_gap(gap: str) -> bool:
+    """True when text between an action verb and file match is only connectors/files."""
+    cleaned = (
+        gap.replace(",", " ")
+        .replace("`", " ")
+        .replace("'", " ")
+        .replace('"', " ")
+        .replace("(", " ")
+        .replace(")", " ")
+    )
+    for tok in cleaned.split():
+        lower = tok.lower()
+        if lower in _FILE_TARGET_GAP_WORDS:
+            continue
+        if "." in tok or "/" in tok or "*" in tok:
+            continue
+        return False
+    return True
+
+
+def _has_preceding_file_action(prefix: str) -> bool:
+    """True when ``prefix`` has a file-action verb directly governing the match."""
+    colon_pos = prefix.rfind(":")
+    if colon_pos != -1:
+        prefix = prefix[colon_pos + 1 :]
+    last_match: re.Match[str] | None = None
+    for m in _FILE_ACTION_BEFORE_RE.finditer(prefix):
+        last_match = m
+    if last_match is None:
+        return False
+    return _is_file_target_gap(prefix[last_match.end() :])
+
+
+def _has_following_file_action(suffix: str) -> bool:
+    """True when ``suffix`` (possibly after sibling coordinate files) has a passive action."""
+    remaining = suffix
+    for _ in range(4):
+        if _FILE_ACTION_AFTER_RE.search(remaining) is not None:
+            return True
+        item = _PASSIVE_LIST_ITEM_RE.match(remaining)
+        if item is None:
+            return False
+        remaining = remaining[item.end() :]
+    return _FILE_ACTION_AFTER_RE.search(remaining) is not None
+
+
+def _is_file_action_target(
+    sentence: str, start: int, end: int, raw: str, *, is_directive: bool,
+) -> bool:
+    """True when a matched file/glob is an edit/action target, not a doc citation."""
+    if _SOURCES_LIST_SENTENCE_RE.match(sentence) is not None:
+        return False
+    prefix = sentence[max(0, start - _FILE_ACTION_WINDOW) : start]
+    suffix = sentence[end : min(len(sentence), end + _FILE_ACTION_WINDOW)]
+    if _FILE_CITATION_PREFIX_RE.search(prefix) is not None:
+        return False
+    if _FILE_CITATION_SUFFIX_RE.search(suffix) is not None:
+        return False
+    if raw.startswith("*."):
+        return is_directive
+    if _has_following_file_action(suffix):
+        return True
+    return _has_preceding_file_action(prefix)
 
 
 def _escape_glob_literal(text: str) -> str:
@@ -596,21 +765,48 @@ def _escape_glob_literal(text: str) -> str:
     return f"*{escaped}*"
 
 
-def _extract_suggested_actions(cleaned: str) -> list[str]:
+def _extract_file_actions_and_mask_citations(
+    sentence_entries: list[tuple[str, bool]],
+) -> tuple[list[str], list[tuple[str, bool]]]:
+    """Extract file-action targets and mask rejected citation filenames from text."""
     actions: list[str] = []
-    for m in _FILE_REF_RE.finditer(cleaned):
-        raw = m.group(1).strip()
-        if not raw:
-            continue
-        pat = raw if raw.startswith("*.") else Path(raw).name
-        if not pat or len(pat) > _SUGGEST_MAX_FILENAME_LEN:
-            continue
-        if pat not in actions:
-            actions.append(pat)
-        if len(actions) >= _SUGGEST_MAX_ACTIONS:
-            return actions
+    masked_entries: list[tuple[str, bool]] = []
+    for sentence, is_directive in sentence_entries:
+        rejected_spans: list[tuple[int, int]] = []
+        for m in _FILE_REF_RE.finditer(sentence):
+            raw = m.group(1).strip()
+            if not raw or not _is_file_action_target(
+                sentence, m.start(1), m.end(1), raw, is_directive=is_directive,
+            ):
+                rejected_spans.append((m.start(1), m.end(1)))
+                continue
+            pat = raw if raw.startswith("*.") else Path(raw).name
+            if not pat or len(pat) > _SUGGEST_MAX_FILENAME_LEN:
+                continue
+            if pat not in actions and len(actions) < _SUGGEST_MAX_ACTIONS:
+                actions.append(pat)
+        if rejected_spans:
+            parts: list[str] = []
+            cursor = 0
+            for s, e in rejected_spans:
+                parts.append(sentence[cursor:s])
+                parts.append(" ")
+                cursor = e
+            parts.append(sentence[cursor:])
+            masked_entries.append(("".join(parts), is_directive))
+        else:
+            masked_entries.append((sentence, is_directive))
+    return actions, masked_entries
+
+
+def _extract_suggested_actions(
+    masked_text: str, file_actions: list[str],
+) -> list[str]:
+    actions = list(file_actions)
+    if len(actions) >= _SUGGEST_MAX_ACTIONS:
+        return actions[:_SUGGEST_MAX_ACTIONS]
     for regex, default_pat in _COMMAND_PATTERNS:
-        for m in regex.finditer(cleaned):
+        for m in regex.finditer(masked_text):
             matched_cmd = re.sub(r"\s+", " ", m.group(0).strip())
             matched_lower = matched_cmd.lower()
             if _command_matches_action_pattern(
@@ -631,24 +827,27 @@ def _extract_suggested_actions(cleaned: str) -> list[str]:
                 actions.append(pat)
                 if len(actions) >= _SUGGEST_MAX_ACTIONS:
                     return actions
-    if not any("git" in a and "push" in a for a in actions) and _IMPLICIT_GIT_PUSH_RE.search(cleaned):
+    if not any("git" in a and "push" in a for a in actions) and _IMPLICIT_GIT_PUSH_RE.search(masked_text):
         actions.append("git push")
     if (
         len(actions) < _SUGGEST_MAX_ACTIONS
         and not any("git" in a and "commit" in a for a in actions)
-        and _IMPLICIT_GIT_COMMIT_RE.search(cleaned)
+        and _IMPLICIT_GIT_COMMIT_RE.search(masked_text)
     ):
         actions.append("git commit")
     return actions[:_SUGGEST_MAX_ACTIONS]
 
 
-def _extract_suggested_keywords(cleaned: str) -> list[str]:
+def _extract_suggested_keywords(sentence_entries: list[tuple[str, bool]]) -> list[str]:
     keywords: list[str] = []
-    for regex, kw in _DOMAIN_KEYWORD_PATTERNS:
-        if regex.search(cleaned) and kw not in keywords:
-            keywords.append(kw)
-            if len(keywords) >= _SUGGEST_MAX_KEYWORDS:
-                break
+    for sentence, is_directive in sentence_entries:
+        if not is_directive:
+            continue
+        for regex, kw in _DOMAIN_KEYWORD_PATTERNS:
+            if regex.search(sentence) and kw not in keywords:
+                keywords.append(kw)
+                if len(keywords) >= _SUGGEST_MAX_KEYWORDS:
+                    return keywords
     return keywords
 
 
@@ -656,16 +855,19 @@ def suggest_lock_trigger(content: str) -> LockTrigger | None:
     """Heuristically suggest a ``LockTrigger`` for an unconditional lock.
 
     Deterministic and stdlib-only. Returns ``None`` for general/global rules
-    (including rules scoped to every reply/response/turn) that do not target a
-    specific file, command, or workflow domain so global rules stay
-    unconditional.
+    (including rules scoped to every reply/response/turn) and factual/reference
+    notes that do not target a specific file action, CLI command, or directive
+    workflow domain so global and factual locks stay unconditional.
     """
     text = content.strip()
     if not text or _UNIVERSAL_SCOPE_RE.search(text):
         return None
     cleaned = _strip_urls(text)
-    actions = _extract_suggested_actions(cleaned)
-    keywords = _extract_suggested_keywords(cleaned)
+    sentence_entries = [(s, _is_directive_sentence(s)) for s in _split_sentences(cleaned)]
+    file_actions, masked_entries = _extract_file_actions_and_mask_citations(sentence_entries)
+    masked_text = "\n".join(s for s, _ in masked_entries)
+    actions = _extract_suggested_actions(masked_text, file_actions)
+    keywords = _extract_suggested_keywords(masked_entries)
     if not actions and not keywords:
         return None
     return LockTrigger(

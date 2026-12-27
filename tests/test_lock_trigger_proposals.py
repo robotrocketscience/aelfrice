@@ -179,6 +179,219 @@ def test_suggest_lock_trigger_extracts_files_commands_and_domains() -> None:
     assert suggest_lock_trigger("Route all questions through the question tool.") is None
 
 
+def test_suggest_lock_trigger_ignores_citations_and_factual_prose() -> None:
+    # Source citations and prose doc references must NOT suggest action:<doc>.
+    assert suggest_lock_trigger("Refer to the two-repo-workflow.md file.") is None
+    assert (
+        suggest_lock_trigger(
+            "Baseline floor set to 25 units in REQUIREMENTS.md v0.13. "
+            "Sources: rounds/audit_2026/FINDINGS.md; REQUIREMENTS.md variance log."
+        )
+        is None
+    )
+    assert (
+        suggest_lock_trigger(
+            "Movement is pivoting to orbit-rail mechanics — locked numbers in "
+            "phase-7-combat-pivot.md seed."
+        )
+        is None
+    )
+    assert (
+        suggest_lock_trigger(
+            "Boarding minigame uses tactical tiles (per .planning/seeds/minigames.md). "
+            "The older design from PROJECT.md Out-of-Scope is retired."
+        )
+        is None
+    )
+
+    # Citation alongside an actual git-commit rule suggests ONLY git commit,
+    # not the cited CONTRIBUTING.md document (including parenthetical citations).
+    commit_with_cite = suggest_lock_trigger(
+        "Maintainers prefer atomic commits, not a single squashed commit. "
+        "CONTRIBUTING.md says each commit presents one logical change."
+    )
+    assert commit_with_cite is not None
+    assert commit_with_cite.actions == ("git commit",)
+    assert commit_with_cite.keywords == ()
+
+    paren_commit_cite = suggest_lock_trigger(
+        "The repo uses the Merge strategy which preserves atomic commits "
+        "(CONTRIBUTING.md; confirmed in issue #42)."
+    )
+    assert paren_commit_cite is not None
+    assert paren_commit_cite.actions == ("git commit",)
+    assert paren_commit_cite.keywords == ()
+
+    # Clause boundaries and Markdown backticks stop citations from leaking into actions.
+    clause_mix = suggest_lock_trigger("Before editing src/app.py, check style.md.")
+    assert clause_mix is not None
+    assert clause_mix.actions == ("app.py",)
+
+    backtick_cite = suggest_lock_trigger("Never edit app.py per `guide.md`.")
+    assert backtick_cite is not None
+    assert backtick_cite.actions == ("app.py",)
+
+    without_check = suggest_lock_trigger("Never edit app.py without checking style.md.")
+    assert without_check is not None
+    assert without_check.actions == ("app.py",)
+
+    # Multi-file coordinate lists (with/without Oxford comma, backticks, passive voice)
+    # retain ALL targets.
+    multi_file = suggest_lock_trigger("Never touch a.sql, b.sql, or c.sql directly.")
+    assert multi_file is not None
+    assert multi_file.actions == ("a.sql", "b.sql", "c.sql")
+
+    multi_no_oxford = suggest_lock_trigger("Never touch a.sql, b.sql and c.sql directly.")
+    assert multi_no_oxford is not None
+    assert multi_no_oxford.actions == ("a.sql", "b.sql", "c.sql")
+
+    multi_backtick = suggest_lock_trigger("Never edit `a.sql`, `b.sql`, or `c.sql`.")
+    assert multi_backtick is not None
+    assert multi_backtick.actions == ("a.sql", "b.sql", "c.sql")
+
+    passive_multi = suggest_lock_trigger("a.py and b.py must not be edited.")
+    assert passive_multi is not None
+    assert passive_multi.actions == ("a.py", "b.py")
+
+    grouped_parens = suggest_lock_trigger("Never edit (a.py or b.py).")
+    assert grouped_parens is not None
+    assert grouped_parens.actions == ("a.py", "b.py")
+
+    long_a = "src/" + "a" * 46 + ".py"
+    long_b = "src/" + "b" * 46 + ".py"
+    long_active = suggest_lock_trigger(f"Never edit {long_a}, {long_b} and c.py.")
+    assert long_active is not None
+    assert "c.py" in long_active.actions
+    assert len(long_active.actions) == 3
+
+    long_passive = suggest_lock_trigger(f"c.py, {long_a} and {long_b} must not be edited.")
+    assert long_passive is not None
+    assert "c.py" in long_passive.actions
+    assert len(long_passive.actions) == 3
+
+    passive_file = suggest_lock_trigger("CHANGELOG.md must not be edited directly.")
+    assert passive_file is not None
+    assert "CHANGELOG.md" in passive_file.actions
+    assert "changelog" in passive_file.keywords
+
+    glob_rule = suggest_lock_trigger("Always use parameterized queries in *.sql files.")
+    assert glob_rule is not None
+    assert glob_rule.actions == ("*.sql",)
+
+    # Non-directive historical glob/file mentions stay unconditional, and repeated
+    # globs remain linear-time (no quadratic per-glob directive rescan).
+    assert suggest_lock_trigger("The team edited *.sql yesterday.") is None
+    assert suggest_lock_trigger("The team edited app.py yesterday.") is None
+    assert suggest_lock_trigger("*.sql " * 2000) is None
+
+    prohibited_read = suggest_lock_trigger("Never read .env or secrets.json.")
+    assert prohibited_read is not None
+    assert ".env" in prohibited_read.actions
+    assert "secrets.json" in prohibited_read.actions
+
+    # Rejected citation filenames must not leak into keyword or command triggers.
+    assert suggest_lock_trigger("Always follow the instructions in release.md.") is None
+    assert suggest_lock_trigger("See pytest.md.") is None
+
+    # Factual/historical notes mentioning deploy/release/credential stay unconditional,
+    # even when a later separate sentence has an unrelated imperative or follows a URL/quote.
+    assert (
+        suggest_lock_trigger(
+            "Program Phase 2 has not been awarded as of May 2026. "
+            "Directive set Q1 FY2030 deployment intent; final release anticipated early 2026. "
+            "Treat any dependent architecture row as contingent on a Phase-2 award."
+        )
+        is None
+    )
+    assert (
+        suggest_lock_trigger(
+            "Bottoms-up decomposition (rendezvous 90% x deployment 95% x catch 80%) "
+            "gives ~46% joint success."
+        )
+        is None
+    )
+    assert (
+        suggest_lock_trigger(
+            "Three demo threads across three satellites deploying to LEO/MEO/GTO."
+        )
+        is None
+    )
+    assert (
+        suggest_lock_trigger(
+            "Mission deployment-planning ownership is the directly applicable credential here. "
+            "Surface this in the upcoming conversation when ops topics come up."
+        )
+        is None
+    )
+    assert (
+        suggest_lock_trigger(
+            "After the satellite deployed, telemetry arrived within two minutes."
+        )
+        is None
+    )
+    assert (
+        suggest_lock_trigger(
+            "Deployment ended at https://example.com/report. Always cite the source."
+        )
+        is None
+    )
+    assert (
+        suggest_lock_trigger(
+            'Deployment ended at "https://example.com/report." Always cite the source.'
+        )
+        is None
+    )
+    # Pathological dotted URL stays O(N) linear time (no lookahead rescan).
+    assert (
+        suggest_lock_trigger("See https://example.com/" + "." * 8000 + "x") is None
+    )
+    assert (
+        suggest_lock_trigger(
+            '"Deployment ended." Always cite the source.'
+        )
+        is None
+    )
+    assert (
+        suggest_lock_trigger("The satellite deployment required a second burn.") is None
+    )
+    assert suggest_lock_trigger("Release was delayed until 2027.") is None
+
+    # Genuine directive workflow rules STILL suggest their domain keywords.
+    deploy_rule = suggest_lock_trigger(
+        "Always run a dry-run before deploying to production."
+    )
+    assert deploy_rule is not None
+    assert "deploy" in deploy_rule.keywords
+    assert "production" in deploy_rule.keywords
+
+    no_deploy_rule = suggest_lock_trigger("No production deployments on Fridays.")
+    assert no_deploy_rule is not None
+    assert "deploy" in no_deploy_rule.keywords
+    assert "production" in no_deploy_rule.keywords
+
+    before_deploy_rule = suggest_lock_trigger("Before deploying, get approval.")
+    assert before_deploy_rule is not None
+    assert "deploy" in before_deploy_rule.keywords
+
+    release_rule = suggest_lock_trigger(
+        "When publishing a release, update the changelog first."
+    )
+    assert release_rule is not None
+    assert "release" in release_rule.keywords
+    assert "publish" in release_rule.keywords
+
+    creds_rule = suggest_lock_trigger(
+        "Never store credentials in plaintext config files."
+    )
+    assert creds_rule is not None
+    assert "credentials" in creds_rule.keywords
+
+    cred_file_rule = suggest_lock_trigger("Never share a credential file.")
+    assert cred_file_rule is not None
+    assert "credential" in cred_file_rule.keywords
+    assert prompt_matches(cred_file_rule, "Rotate the credential file")
+
+
 # ---------------------------------------------------------------------------
 # 2. Store dedup & rejection persistence
 # ---------------------------------------------------------------------------
