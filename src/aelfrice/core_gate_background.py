@@ -687,7 +687,8 @@ def settings_file() -> Generator[str, None, None]:
     `finally` removes it on every exit the child's completion path can
     take: a normal return, a timeout, or a failed start. `run_bounded`
     makes the timeout exit come at most `RUNNER_TIMEOUT_SECONDS` plus
-    twice `RUNNER_KILL_WAIT_SECONDS` after the start. Only a child killed
+    three times `RUNNER_KILL_WAIT_SECONDS` after the start (kill wait,
+    pipe wait, and bounded stdin-feeder join). Only a child killed
     outright leaves the file behind, as a 25-byte file whose name starts
     with `RUNNER_SETTINGS_PREFIX`.
     """
@@ -1004,7 +1005,8 @@ def run_bounded(
     of its own on POSIX), waits at most
     `RUNNER_KILL_WAIT_SECONDS` for the pipes, and raises `TimeoutExpired`
     whether or not they closed. The call returns or raises within
-    `timeout` plus twice `RUNNER_KILL_WAIT_SECONDS`.
+    `timeout` plus three times `RUNNER_KILL_WAIT_SECONDS` (kill wait,
+    pipe wait, and bounded stdin-feeder join).
 
     `input` goes to the run on a daemon thread (`_feed_stdin`), and
     `communicate` never sees stdin. On Windows, CPython 3.12's
@@ -1022,29 +1024,42 @@ def run_bounded(
         kwargs["stderr"] = subprocess.PIPE
     if not _is_win32():
         kwargs["start_new_session"] = True
-    with _signals_end_the_run() as arm:
-        proc: subprocess.Popen[str] = subprocess.Popen(  # noqa: S603 -- argv is caller-built CLI arg list without shell
-            argv, stdin=subprocess.PIPE, **kwargs,
-        )
-        try:
-            arm(lambda: _kill_tree(proc))
-            stdin, proc.stdin = proc.stdin, None
-            threading.Thread(target=_feed_stdin, args=(stdin, input), daemon=True).start()
-            out, err = proc.communicate(timeout=timeout)
-            arm.raise_if_signaled()
-        except subprocess.TimeoutExpired:
-            _kill_tree(proc)
+    feeder: threading.Thread | None = None
+    try:
+        with _signals_end_the_run() as arm:
+            proc: subprocess.Popen[str] = subprocess.Popen(  # noqa: S603 -- argv is caller-built CLI arg list without shell
+                argv, stdin=subprocess.PIPE, **kwargs,
+            )
             try:
-                proc.communicate(timeout=RUNNER_KILL_WAIT_SECONDS)
+                arm(lambda: _kill_tree(proc))
+                stdin, proc.stdin = proc.stdin, None
+                feeder = threading.Thread(
+                    target=_feed_stdin, args=(stdin, input), daemon=True,
+                )
+                feeder.start()
+                out, err = proc.communicate(timeout=timeout)
+                arm.raise_if_signaled()
             except subprocess.TimeoutExpired:
-                # A process the kill didn't reach still holds the pipes. The
-                # bound matters more than the output of a run that failed.
-                pass
-            raise
-        except BaseException:
-            _kill_tree(proc)
-            raise
-        _end_group(proc)
+                _kill_tree(proc)
+                try:
+                    proc.communicate(timeout=RUNNER_KILL_WAIT_SECONDS)
+                except subprocess.TimeoutExpired:
+                    # A process the kill didn't reach still holds the pipes. The
+                    # bound matters more than the output of a run that failed.
+                    pass
+                raise
+            except BaseException:
+                _kill_tree(proc)
+                raise
+            _end_group(proc)
+    finally:
+        # Join the stdin feeder before returning or unwinding so interpreter
+        # shutdown cannot SIGABRT on a live daemon thread (#2088). Bounded
+        # by RUNNER_KILL_WAIT_SECONDS if an escaped descendant keeps stdin
+        # open; runs after signal handlers are restored so a duplicate signal
+        # cannot re-enter the handler.
+        if feeder is not None:
+            feeder.join(timeout=RUNNER_KILL_WAIT_SECONDS)
     return subprocess.CompletedProcess(argv, proc.returncode, out, err)
 
 

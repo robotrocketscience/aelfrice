@@ -2801,3 +2801,54 @@ def test_signal_inside_finalizer_kills_child_and_returns_promptly(
     child_pid = int(pid_file.read_text(encoding="utf-8").strip())
     _wait_for(lambda: not _alive(child_pid), f"child {child_pid} to be killed")
 
+
+def test_run_bounded_joins_stdin_feeder_on_unwind(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#2088: `run_bounded` waits for its `_feed_stdin` daemon thread before
+    unwinding on `KeyboardInterrupt` (fails if the join is removed)."""
+    import threading
+
+    import aelfrice.core_gate_background as bg
+
+    feeder_entered = threading.Event()
+    release_feeder = threading.Event()
+    started: list[threading.Thread] = []
+    orig_thread = threading.Thread
+
+    def _slow_feed_stdin(stdin: Any, data: str) -> None:
+        _ = data
+        feeder_entered.set()
+        release_feeder.wait(timeout=0.5)
+        if stdin is not None:
+            stdin.close()
+
+    class _RecordingThread(orig_thread):
+        def start(self) -> None:
+            if getattr(self, "_target", None) is _slow_feed_stdin:
+                started.append(self)
+            super().start()
+
+    def _interrupt_comm(
+        self: subprocess.Popen[str], input: str | None = None, timeout: float | None = None,
+    ) -> tuple[str, str]:
+        _ = (input, timeout)
+        feeder_entered.wait(timeout=2.0)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(bg, "_feed_stdin", _slow_feed_stdin)
+    monkeypatch.setattr(threading, "Thread", _RecordingThread)
+    monkeypatch.setattr(subprocess.Popen, "communicate", _interrupt_comm)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            bg.run_bounded(
+                [sys.executable, "-c", "import time; time.sleep(60)"],
+                input="hello",
+                timeout=10.0,
+                text=True,
+            )
+        assert len(started) == 1
+        assert not started[0].is_alive()
+    finally:
+        release_feeder.set()
+
