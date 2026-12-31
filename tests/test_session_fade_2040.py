@@ -1,14 +1,18 @@
 """Tests for session-scoped fading of unused beliefs (#2040, IB-26)."""
 from __future__ import annotations
 
+import io
 import json
 import os
 import subprocess
 import sys
+from collections.abc import Mapping
 from pathlib import Path
+from typing import IO
 
 import pytest
 
+from aelfrice import hook
 from aelfrice.deferred_feedback import RETRIEVAL_DRIVEN_FEEDBACK_SOURCE
 from aelfrice.feedback import (
     ENV_SESSION_FADE,
@@ -18,6 +22,7 @@ from aelfrice.feedback import (
     SESSION_FADE_SOURCE_PREFIX,
     apply_feedback,
     fade_unused_session_beliefs,
+    is_session_fade_explicitly_enabled,
 )
 from aelfrice.models import (
     BELIEF_FACTUAL,
@@ -454,3 +459,214 @@ def test_interleaved_prompt_stop_sentiment_turn_cycle(tmp_path: Path) -> None:
         assert got.beta == 1.0
     finally:
         s2.close()
+
+
+def _seed_capture_fade_store(tmp_path: Path) -> tuple[Path, dict[str, str]]:
+    root = tmp_path / "capture_fade"
+    (root / "home").mkdir(parents=True, exist_ok=True)
+    env = dict(os.environ)
+    env.pop("ANTHROPIC_API_KEY", None)
+    env.pop(ENV_SESSION_FADE, None)
+    env.pop("AELFRICE_USED_MEMORY_CAPTURE", None)
+    env.update(
+        HOME=str(root / "home"),
+        AELFRICE_DB=str(root / "memory.db"),
+        AELFRICE_USER_DB=str(root / "user" / "memory.db"),
+        AELFRICE_TRANSCRIPTS_DIR=str(root / "transcripts"),
+        AELFRICE_CORE_GATE_BACKGROUND="0",
+    )
+    s = MemoryStore(env["AELFRICE_DB"])
+    try:
+        s.insert_belief(
+            _mk("c1", "The deploy pipeline cache is cleared nightly by cron.", alpha=1.6, beta=1.0)
+        )
+    finally:
+        s.close()
+    return root / "home", env
+
+
+def _used_memory_report_count(db_path: str) -> int:
+    s = MemoryStore(db_path)
+    try:
+        row = s._conn.execute(  # pyright: ignore[reportPrivateUsage]
+            "SELECT COUNT(*) FROM used_memory_reports"
+        ).fetchone()
+        return int(row[0]) if row is not None else 0
+    finally:
+        s.close()
+
+
+def test_stop_skips_session_fade_when_used_memory_capture_env_is_enabled(
+    tmp_path: Path,
+) -> None:
+    home, env = _seed_capture_fade_store(tmp_path)
+    env["AELFRICE_USED_MEMORY_CAPTURE"] = "1"
+    _run(env, "aelf-hook", stdin=json.dumps({
+        "hook_event_name": "UserPromptSubmit", "session_id": "cap-env-1",
+        "prompt": "deploy pipeline cache cleared nightly", "cwd": str(home),
+    }))
+    _run(env, "aelf-stop-hook", stdin=json.dumps({
+        "hook_event_name": "Stop", "session_id": "cap-env-1", "cwd": str(home),
+        "last_assistant_message": "Done.\nAELF-USED: none",
+    }))
+    assert _used_memory_report_count(env["AELFRICE_DB"]) == 1
+    s = MemoryStore(env["AELFRICE_DB"])
+    try:
+        got = s.get_belief("c1")
+        assert got is not None and got.beta == 1.0
+        fade_events = [
+            ev for ev in s.list_feedback_events(belief_id="c1")
+            if ev.source.startswith(SESSION_FADE_SOURCE_PREFIX)
+        ]
+        assert fade_events == []
+    finally:
+        s.close()
+
+
+def test_stop_skips_session_fade_when_used_memory_capture_toml_is_enabled(
+    tmp_path: Path,
+) -> None:
+    home, env = _seed_capture_fade_store(tmp_path)
+    proj = home / "proj"
+    proj.mkdir()
+    (proj / ".git").mkdir()
+    (proj / ".aelfrice.toml").write_text(
+        "[hook]\nused_memory_capture = true\n", encoding="utf-8",
+    )
+    _run(env, "aelf-hook", stdin=json.dumps({
+        "hook_event_name": "UserPromptSubmit", "session_id": "cap-toml-1",
+        "prompt": "deploy pipeline cache cleared nightly", "cwd": str(proj),
+    }))
+    _run(env, "aelf-stop-hook", stdin=json.dumps({
+        "hook_event_name": "Stop", "session_id": "cap-toml-1", "cwd": str(proj),
+        "last_assistant_message": "Done.\nAELF-USED: none",
+    }))
+    assert _used_memory_report_count(env["AELFRICE_DB"]) == 1
+    s = MemoryStore(env["AELFRICE_DB"])
+    try:
+        got = s.get_belief("c1")
+        assert got is not None and got.beta == 1.0
+    finally:
+        s.close()
+
+
+def test_stop_runs_session_fade_when_explicitly_enabled_with_used_memory_capture(
+    tmp_path: Path,
+) -> None:
+    home, env = _seed_capture_fade_store(tmp_path)
+    env["AELFRICE_USED_MEMORY_CAPTURE"] = "1"
+    env[ENV_SESSION_FADE] = "1"
+    _run(env, "aelf-hook", stdin=json.dumps({
+        "hook_event_name": "UserPromptSubmit", "session_id": "cap-optin-1",
+        "prompt": "deploy pipeline cache cleared nightly", "cwd": str(home),
+    }))
+    _run(env, "aelf-stop-hook", stdin=json.dumps({
+        "hook_event_name": "Stop", "session_id": "cap-optin-1", "cwd": str(home),
+        "last_assistant_message": "Done.\nAELF-USED: none",
+    }))
+    assert _used_memory_report_count(env["AELFRICE_DB"]) == 1
+    s = MemoryStore(env["AELFRICE_DB"])
+    try:
+        got = s.get_belief("c1")
+        assert got is not None and got.beta == 1.0 + SESSION_FADE_DELTA
+    finally:
+        s.close()
+
+
+def test_is_session_fade_explicitly_enabled_requires_explicit_truthy() -> None:
+    assert is_session_fade_explicitly_enabled({ENV_SESSION_FADE: "1"}) is True
+    assert is_session_fade_explicitly_enabled({ENV_SESSION_FADE: "true"}) is True
+    assert is_session_fade_explicitly_enabled({ENV_SESSION_FADE: "TRUE"}) is True
+    assert is_session_fade_explicitly_enabled({ENV_SESSION_FADE: " yes "}) is True
+    assert is_session_fade_explicitly_enabled({ENV_SESSION_FADE: "on"}) is True
+
+    assert is_session_fade_explicitly_enabled({}) is False
+    for raw in ("", "   ", "0", "false", "no", "off", "flase", "maybe"):
+        assert is_session_fade_explicitly_enabled({ENV_SESSION_FADE: raw}) is False
+
+
+def test_stop_skips_session_fade_on_unrecognized_env_value_with_capture(
+    tmp_path: Path,
+) -> None:
+    home, env = _seed_capture_fade_store(tmp_path)
+    env["AELFRICE_USED_MEMORY_CAPTURE"] = "1"
+    env[ENV_SESSION_FADE] = "flase"
+    _run(env, "aelf-hook", stdin=json.dumps({
+        "hook_event_name": "UserPromptSubmit", "session_id": "cap-typo-1",
+        "prompt": "deploy pipeline cache cleared nightly", "cwd": str(home),
+    }))
+    _run(env, "aelf-stop-hook", stdin=json.dumps({
+        "hook_event_name": "Stop", "session_id": "cap-typo-1", "cwd": str(home),
+        "last_assistant_message": "Done.\nAELF-USED: none",
+    }))
+    assert _used_memory_report_count(env["AELFRICE_DB"]) == 1
+    s = MemoryStore(env["AELFRICE_DB"])
+    try:
+        got = s.get_belief("c1")
+        assert got is not None and got.beta == 1.0
+        fade_events = [
+            ev for ev in s.list_feedback_events(belief_id="c1")
+            if ev.source.startswith(SESSION_FADE_SOURCE_PREFIX)
+        ]
+        assert fade_events == []
+    finally:
+        s.close()
+
+
+def test_stop_resolves_used_memory_capture_once_and_skips_fade(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    home, env = _seed_capture_fade_store(tmp_path)
+    proj = home / "proj"
+    proj.mkdir()
+    (proj / ".git").mkdir()
+    (proj / ".aelfrice.toml").write_text(
+        "[hook]\nused_memory_capture = true\n", encoding="utf-8",
+    )
+    _run(env, "aelf-hook", stdin=json.dumps({
+        "hook_event_name": "UserPromptSubmit", "session_id": "cap-once-1",
+        "prompt": "deploy pipeline cache cleared nightly", "cwd": str(proj),
+    }))
+    for key in (
+        "HOME",
+        "AELFRICE_DB",
+        "AELFRICE_USER_DB",
+        "AELFRICE_TRANSCRIPTS_DIR",
+        "AELFRICE_CORE_GATE_BACKGROUND",
+    ):
+        monkeypatch.setenv(key, env[key])
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.delenv(ENV_SESSION_FADE, raising=False)
+    monkeypatch.delenv("AELFRICE_USED_MEMORY_CAPTURE", raising=False)
+    orig_resolve = hook._resolve_used_memory_capture  # pyright: ignore[reportPrivateUsage]
+    calls: list[bool] = []
+
+    def _counting_resolve(
+        *,
+        start: Path | None = None,
+        env: Mapping[str, str] | None = None,
+        stderr: IO[str] | None = None,
+    ) -> bool:
+        result = orig_resolve(start=start, env=env, stderr=stderr)
+        calls.append(result)
+        return result
+
+    monkeypatch.setattr(hook, "_resolve_used_memory_capture", _counting_resolve)
+    hook.stop(
+        stdin=io.StringIO(json.dumps({
+            "hook_event_name": "Stop", "session_id": "cap-once-1", "cwd": str(proj),
+            "last_assistant_message": "Done.\nAELF-USED: none",
+        })),
+        stdout=io.StringIO(),
+        stderr=io.StringIO(),
+        env=env,
+    )
+    assert calls == [True]
+    assert _used_memory_report_count(env["AELFRICE_DB"]) == 1
+    s = MemoryStore(env["AELFRICE_DB"])
+    try:
+        got = s.get_belief("c1")
+        assert got is not None and got.beta == 1.0
+    finally:
+        s.close()

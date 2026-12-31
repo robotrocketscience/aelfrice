@@ -2072,6 +2072,28 @@
         "old": "    if not actions and not keywords:\n        return None",
         "new": "    if True:\n        return None"
       }
+    },
+    {
+      "id": "L106-fix-2040-capture-skips-fade",
+      "source": "CHANGELOG/unreleased/fix-2038-2040-correction-verbatim-capture-fade.md",
+      "claim": "When [hook] used_memory_capture or AELFRICE_USED_MEMORY_CAPTURE is enabled, aelf-stop-hook skips fade_unused_session_beliefs unless AELFRICE_SESSION_FADE is explicitly set to 1/true/yes/on.",
+      "test": "tests/test_session_fade_2040.py::test_stop_skips_session_fade_when_used_memory_capture_env_is_enabled",
+      "mutant": {
+        "file": "src/aelfrice/hook.py",
+        "old": "    if not used_memory_capture_enabled:\n        return True",
+        "new": "    return True"
+      }
+    },
+    {
+      "id": "L107-fix-2040-single-capture-resolve",
+      "source": "CHANGELOG/unreleased/fix-2038-2040-correction-verbatim-capture-fade.md",
+      "claim": "Reuses the resolved used_memory_capture flag so Stop resolves capture config once without an extra .aelfrice.toml read for the fade gate.",
+      "test": "tests/test_session_fade_2040.py::test_stop_resolves_used_memory_capture_once_and_skips_fade",
+      "mutant": {
+        "file": "src/aelfrice/hook.py",
+        "old": "    if resolved_capture is not None:\n        resolved_capture.append(True)",
+        "new": "    pass"
+      }
     }
   ],
   "non_claims": [

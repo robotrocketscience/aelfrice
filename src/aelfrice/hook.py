@@ -913,9 +913,9 @@ def _cap_belief_content(content: str, *, locked: bool = False) -> str:
 def _rendered_content(h: Belief) -> str:
     """The content one `<belief>` element carries, before escaping.
 
-    User locks, decisions (`requirement`), and preferences (`preference`)
-    keep their full text (with `_cap_belief_content` still bounding unlocked
-    rows). Unlocked looser kinds shrink to their first sentence when
+    User locks, decisions (`requirement`), preferences (`preference`), and
+    corrections (`correction`) keep their full text (with
+    `_cap_belief_content` still bounding unlocked rows). Unlocked looser kinds shrink to their first sentence when
     kind-compression is enabled (IB-24). The renderer, the pack-cost
     function, the injected-size sum, and the rendered-text dedup (#2023)
     all read it, so they can't disagree on what an element holds.
@@ -9571,6 +9571,7 @@ def _capture_used_memory_on_stop(
     *,
     env: Mapping[str, str] | None = None,
     stderr: IO[str] | None = None,
+    resolved_capture: list[bool] | None = None,
 ) -> int | None:
     """Capture agent-reported ``AELF-USED:`` belief IDs on Stop (#1236).
 
@@ -9586,6 +9587,8 @@ def _capture_used_memory_on_stop(
         start=start_dir, env=env, stderr=stderr,
     ):
         return None
+    if resolved_capture is not None:
+        resolved_capture.append(True)
     from aelfrice.transcript_logger import (  # noqa: PLC0415
         extract_stop_assistant_text,
     )
@@ -9609,6 +9612,48 @@ def _capture_used_memory_on_stop(
         reported_ids=parsed.reported_ids,
         baseline_shown_ids=baseline_shown_ids,
     )
+
+
+def _should_run_session_fade_on_stop(
+    *,
+    used_memory_capture_enabled: bool,
+    env: Mapping[str, str] | None = None,
+) -> bool:
+    """Suppress Stop session fade during capture-only runs unless opted in."""
+    if not used_memory_capture_enabled:
+        return True
+    from aelfrice.feedback import (  # noqa: PLC0415
+        is_session_fade_explicitly_enabled,
+    )
+
+    return is_session_fade_explicitly_enabled(env)
+
+
+def _maybe_fade_unused_session_beliefs_on_stop(
+    store: MemoryStore,
+    session_id: str,
+    *,
+    used_memory_capture_enabled: bool,
+    env: dict[str, str] | None = None,
+    stderr: IO[str],
+) -> None:
+    """Run ``fade_unused_session_beliefs`` on Stop unless suppressed."""
+    if not _should_run_session_fade_on_stop(
+        used_memory_capture_enabled=used_memory_capture_enabled,
+        env=env,
+    ):
+        return
+    try:
+        from aelfrice.feedback import (  # noqa: PLC0415
+            fade_unused_session_beliefs,
+        )
+
+        fade_unused_session_beliefs(store, session_id, env=env)
+    except Exception as exc:
+        print(
+            f"aelfrice: session fade failed (non-fatal): {exc}",
+            file=stderr,
+        )
 
 
 def _stop_impl(
@@ -9740,6 +9785,7 @@ def _stop_impl(
                 # #1236: opt-in capture-only used-memory ID reporting on Stop.
                 # Records compliance telemetry in used_memory_reports only,
                 # leaving injection_events.referenced and posteriors untouched.
+                resolved_capture: list[bool] = []
                 try:
                     _capture_used_memory_on_stop(
                         store,
@@ -9747,6 +9793,7 @@ def _stop_impl(
                         session_id,
                         env=env,
                         stderr=serr,
+                        resolved_capture=resolved_capture,
                     )
                 except Exception as exc:
                     print(
@@ -9756,19 +9803,15 @@ def _stop_impl(
                     )
                 # #2040: fade unlocked beliefs retrieved in this session
                 # that received no positive use feedback in this session.
-                try:
-                    from aelfrice.feedback import (  # noqa: PLC0415
-                        fade_unused_session_beliefs,
-                    )
-                    fade_unused_session_beliefs(
-                        store, session_id, env=env,
-                    )
-                except Exception as exc:
-                    print(
-                        "aelfrice: session fade failed "
-                        f"(non-fatal): {exc}",
-                        file=serr,
-                    )
+                # Suppressed while capture-only used_memory_capture is active
+                # unless AELFRICE_SESSION_FADE is explicitly set truthy.
+                _maybe_fade_unused_session_beliefs_on_stop(
+                    store,
+                    session_id,
+                    used_memory_capture_enabled=bool(resolved_capture),
+                    env=env,
+                    stderr=serr,
+                )
             finally:
                 store.close()
         if stop_delivered:
