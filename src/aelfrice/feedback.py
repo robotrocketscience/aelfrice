@@ -94,6 +94,9 @@ SESSION_FADE_MIN_BETA: Final[float] = 0.5
 SESSION_FADE_SOURCE_PREFIX: Final[str] = "session_fade:"
 SESSION_FADE_REVERT_SOURCE_PREFIX: Final[str] = "session_fade_reverted:"
 ENV_SESSION_FADE: Final[str] = "AELFRICE_SESSION_FADE"
+_SESSION_FADE_TRUTHY: Final[frozenset[str]] = frozenset(
+    {"1", "true", "yes", "on"},
+)
 _SESSION_FADE_FALSY: Final[frozenset[str]] = frozenset(
     {"0", "false", "no", "off"},
 )
@@ -115,6 +118,17 @@ def _propagation_enabled() -> bool:
 def _session_fade_enabled(env: dict[str, str] | None = None) -> bool:
     source = env if env is not None else os.environ
     return source.get(ENV_SESSION_FADE, "1").strip().lower() not in _SESSION_FADE_FALSY
+
+
+def is_session_fade_explicitly_enabled(
+    env: Mapping[str, str] | None = None,
+) -> bool:
+    """Return True only when ``AELFRICE_SESSION_FADE`` is explicitly truthy."""
+    source = env if env is not None else os.environ
+    raw = source.get(ENV_SESSION_FADE)
+    if raw is None:
+        return False
+    return raw.strip().lower() in _SESSION_FADE_TRUTHY
 
 
 def _count_line(row: str, event: str) -> None:

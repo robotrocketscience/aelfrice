@@ -92,7 +92,7 @@ This document is the reference for power users. Reach for it when your project h
   Flipping the switch *in the middle of a session* has one more consequence. `is_session_first_prompt` runs before aelfrice resolves the switch, so a suppressed fire consumes the session's first-prompt slot. That is deliberate, because `aelf scope-out` resolves against the `session_id` key of the same file. Flipping back to on part-way through a session therefore does not restore the #578 session-start sub-block for that session; start a new session to get it.
 - `[core_gate]` (#1638) — how the core admission gate labels the session's new core candidates. `background` (default `true`, #1741) labels them in a detached run of your `claude` CLI on its smallest model, with nothing added to your conversation; set it to `false`, or export `AELFRICE_CORE_GATE_BACKGROUND=0`, to turn it off. `max_session_usd` (default `0.50`), `max_daily_usd` (default `2.00`), `max_session_runs` (default `10`), and `max_daily_runs` (default `50`) cap background labeling spend and runs per session and per UTC day from `core_gate_background.jsonl` (#1912). `session_end` (default `false`, #1740) lets the Stop hook ask the agent to label the session's new core candidates once they're ingested, at most once per transcript ingest. Each batch adds a turn to your conversation. To turn the batch on, set it to `true` or export `AELFRICE_CORE_GATE_SESSION_END=1`. See [`[core_gate]`](#core_gate-1638) below.
 - `[store]` (#1796): the store for the folder that holds the file. `path` names a directory or `git:<name>`. Without it, every folder in a git repository shares the repository's store. See [`[store]`](#store-1796) below.
-- `[user_prompt_submit_hook]` (v3.0+) — the UPS hook's keys. `collapse_duplicate_hashes` (default `false`) collapses exact duplicate belief contents before formatting. `prompt_shape_gate_enabled` (default `true`) controls the short-circuits for a trivial prompt and for a system envelope, which run before BM25 retrieval (#674). `conversation_aware_query_enabled` (default `true`, v3.x #909) folds a small window of recent dialog turns into the retrieval query, so a follow-up that uses a paraphrase, a pronoun, or a numeric reference still surfaces the thread that carries the answer. Two keys tune this behavior: `conversation_aware_turn_window` (default `4`) and `conversation_aware_prompt_weight` (integer `1`–`8`, default `3`). At the shipped `bm25_k3 = 0.0`, L1 BM25F ignores query term repetition (raising `bm25_k3` or `AELFRICE_BM25_K3` activates L1 TF weighting), **but** on the hook path `conversation_aware_prompt_weight` still changes the retrieved set by changing how many slots of L2.5's 16-entity cap (`DEFAULT_QUERY_ENTITY_CAP = 16`, extracted without deduplication in pattern-bank order) are filled by repeated prompt entities before recent-turn and lower-priority entities are reached (and when `bfs_enabled = true`, by pushing token count past the 80-token expansion gate). `kind_compression` (default `true`, #2038) keeps decisions and preferences whole while shrinking looser kinds to their first sentence and belief ID so more memories fit within the hook's 1,500-token pack limit (`DEFAULT_HOOK_TOKEN_BUDGET`).
+- `[user_prompt_submit_hook]` (v3.0+) — the UPS hook's keys. `collapse_duplicate_hashes` (default `false`) collapses exact duplicate belief contents before formatting. `prompt_shape_gate_enabled` (default `true`) controls the short-circuits for a trivial prompt and for a system envelope, which run before BM25 retrieval (#674). `conversation_aware_query_enabled` (default `true`, v3.x #909) folds a small window of recent dialog turns into the retrieval query, so a follow-up that uses a paraphrase, a pronoun, or a numeric reference still surfaces the thread that carries the answer. Two keys tune this behavior: `conversation_aware_turn_window` (default `4`) and `conversation_aware_prompt_weight` (integer `1`–`8`, default `3`). At the shipped `bm25_k3 = 0.0`, L1 BM25F ignores query term repetition (raising `bm25_k3` or `AELFRICE_BM25_K3` activates L1 TF weighting), **but** on the hook path `conversation_aware_prompt_weight` still changes the retrieved set by changing how many slots of L2.5's 16-entity cap (`DEFAULT_QUERY_ENTITY_CAP = 16`, extracted without deduplication in pattern-bank order) are filled by repeated prompt entities before recent-turn and lower-priority entities are reached (and when `bfs_enabled = true`, by pushing token count past the 80-token expansion gate). `kind_compression` (default `true`, #2038) keeps decisions, preferences, and corrections whole (up to the 1,200-char unlocked belief cap; user locks are uncapped) while shrinking looser kinds (`factual`, `speculative`) to their first sentence and belief ID so more memories fit within the hook's 1,500-token pack limit (`DEFAULT_HOOK_TOKEN_BUDGET`).
 
 This file doesn't affect locks, apart from `[store]` choosing the store they live in, and it doesn't configure the mathematics of the Bayesian update. It DOES configure hook behavior, through `[user_prompt_submit_hook]`, `[feedback]`, `[cadence]`, `[hook_audit]`, and `[core_gate]`.
 
@@ -400,7 +400,9 @@ summary_line = false
 # with `AELF-USED: <ids|none>`, which is user-visible because Stop runs
 # post-stream. Capture-only: records telemetry in `used_memory_reports`
 # without updating legacy `injection_events.referenced` or modifying
-# belief posteriors (`alpha`/`beta`). Override via
+# belief posteriors (`alpha`/`beta`). While active, Stop also suppresses
+# `fade_unused_session_beliefs` (#2040) unless `AELFRICE_SESSION_FADE`
+# is explicitly set to `1`/`true`/`yes`/`on` in the environment. Override via
 # `AELFRICE_USED_MEMORY_CAPTURE=1`.
 used_memory_capture = false
 
@@ -607,11 +609,13 @@ conversation_aware_turn_window = 4
 # push out recent-turn and lower-priority entities.
 conversation_aware_prompt_weight = 3
 # #2038. Default `true`. Keeps decisions (`requirement`), preferences
-# (`preference`), and user locks whole while shrinking looser kinds to
-# their first sentence plus belief ID so freed room fills with more
-# memories up to `DEFAULT_HOOK_TOKEN_BUDGET` (1,500 tokens; room past that
-# limit stays empty). Override via `AELFRICE_HOOK_KIND_COMPRESSION=0` or
-# set `false` here to restore verbatim rendering for all kinds.
+# (`preference`), corrections (`correction`, up to the 1,200-char unlocked
+# belief cap), and user locks (uncapped) whole while shrinking looser kinds
+# (`factual`, `speculative`) to their first sentence plus belief ID so freed
+# room fills with more memories up to `DEFAULT_HOOK_TOKEN_BUDGET` (1,500
+# tokens; room past that limit stays empty). Override via
+# `AELFRICE_HOOK_KIND_COMPRESSION=0` or set `false` here to restore verbatim
+# rendering for all kinds.
 kind_compression = true
 # #1960. Default `true`. Skips non-locked beliefs already injected in
 # the current session's `UserPromptSubmit` hook and refills the pack
@@ -2018,7 +2022,7 @@ Controls the `UserPromptSubmit` hook (`src/aelfrice/hook.py`, loader in `src/ael
 | `conversation_aware_query_enabled` | bool | `true` | Compose the retrieval query from the live prompt plus recent turns (#909). |
 | `conversation_aware_turn_window` | int (`>= 0`) | `4` | Trailing turns appended once to the composed query. |
 | `conversation_aware_prompt_weight` | int (`1`–`8`) | `3` | Number of times the current prompt is repeated in the composed query. |
-| `kind_compression` | bool | `true` | Keep `requirement`, `preference`, and user locks verbatim while shrinking looser kinds to first sentence + ID (#2038; `AELFRICE_HOOK_KIND_COMPRESSION=0` disables). |
+| `kind_compression` | bool | `true` | Keep `requirement`, `preference`, `correction` (up to the 1,200-char unlocked belief cap), and user locks verbatim while shrinking looser kinds (`factual`, `speculative`) to first sentence + ID (#2038; `AELFRICE_HOOK_KIND_COMPRESSION=0` disables). |
 | `skip_seen_beliefs_enabled` | bool | `true` | Skip non-locked beliefs already injected earlier in the active session and refill with relevant, substantive unseen matches (#1960; `AELFRICE_SKIP_SEEN_BELIEFS=0` disables). |
 | `gated_locks` | bool | `false` | On prompt 2+ of a session, pin only prompt-matched unconditional locks and let unmatched ones compete in retrieval lanes (#1931; `AELFRICE_GATED_LOCKS=1` enables). |
 
@@ -2169,7 +2173,7 @@ Every `AELFRICE_*`, `AELF_*`, and related environment variable read by `src/aelf
 | `AELFRICE_FEEDBACK_RESTATEMENT_BOOST` | `false` | Overrides `[feedback] restatement_boost`. |
 | `AELFRICE_FEEDBACK_SENTIMENT_SPREAD` | `false` | Overrides `[feedback] sentiment_spread`. |
 | `AELFRICE_VALENCE_PROPAGATION` | `true` | `0` disables valence propagation across related beliefs. |
-| `AELFRICE_SESSION_FADE` | `true` | `0`/`false`/`no`/`off` disables per-session negative fade on unused retrieved beliefs. |
+| `AELFRICE_SESSION_FADE` | `true` | `0`/`false`/`no`/`off` disables per-session negative fade on unused retrieved beliefs. When `[hook] used_memory_capture` / `AELFRICE_USED_MEMORY_CAPTURE` is enabled, Stop skips session fade unless `AELFRICE_SESSION_FADE` is explicitly set to `1`/`true`/`yes`/`on`. |
 | `AELFRICE_EXPOSURE_UPDATES_POSTERIOR` | `false` | `1` restores pre-#1086 `+0.1` posterior bump on retrieval exposure. |
 | `AELFRICE_IMPLICIT_FEEDBACK_ENQUEUE` | `false` | Overrides `[implicit_feedback] enqueue_on_retrieve`. |
 | `AELFRICE_IMPLICIT_FEEDBACK_EPSILON` | `0.05` | Overrides `[implicit_feedback] epsilon`. |

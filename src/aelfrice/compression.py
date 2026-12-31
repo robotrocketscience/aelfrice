@@ -42,10 +42,10 @@ STRATEGY_STUB: Final[str] = "stub"
 WHOLE_BELIEF_KINDS: Final[frozenset[str]] = frozenset({
     BELIEF_REQUIREMENT,
     BELIEF_PREFERENCE,
+    BELIEF_CORRECTION,
 })
 LOOSER_BELIEF_KINDS: Final[frozenset[str]] = frozenset({
     BELIEF_FACTUAL,
-    BELIEF_CORRECTION,
     BELIEF_SPECULATIVE,
 })
 
@@ -293,11 +293,11 @@ def _first_sentence(content: str) -> str:
 def compress_by_kind(belief: Belief, *, locked: bool) -> CompressedBelief:
     """Compress a belief by kind for the prompt hook pack (IB-24).
 
-    Decisions (`requirement`) and preferences (`preference`), along with
-    user-locked beliefs, render verbatim. Looser kinds shrink to their first
-    sentence plus a trailing ellipsis when they hold more than one sentence;
-    single-sentence text and single code fences render verbatim. Pure and
-    deterministic.
+    Decisions (`requirement`), preferences (`preference`), corrections
+    (`correction`), and user-locked beliefs render verbatim. Looser kinds
+    (`factual`, `speculative`) shrink to their first sentence plus a
+    trailing ellipsis when they hold more than one sentence; single-sentence
+    text and single code fences render verbatim. Pure and deterministic.
 
     Invariant: `rendered_tokens <= _estimate_tokens(belief.content)`.
     """

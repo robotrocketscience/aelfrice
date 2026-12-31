@@ -1,10 +1,10 @@
 """Tests for kind-based prompt hook compression (#2038, IB-24).
 
-Decisions (`requirement`), preferences (`preference`), and user locks keep
-their full text in the prompt hook pack, while looser kinds (`factual`,
-`correction`, `speculative`) shrink to their first sentence plus ellipsis
-and the belief ID so the freed budget fits more memories up to the hook
-token limit.
+Decisions (`requirement`), preferences (`preference`), corrections
+(`correction`), and user locks keep their full text in the prompt hook
+pack, while looser kinds (`factual`, `speculative`) shrink to their first
+sentence plus ellipsis and the belief ID so the freed budget fits more
+memories up to the hook token limit.
 """
 from __future__ import annotations
 
@@ -120,7 +120,9 @@ def _rendered_ids(output: str) -> list[str]:
 # --- Unit tests for compress_by_kind ---------------------------------------
 
 
-@pytest.mark.parametrize("kind", [BELIEF_REQUIREMENT, BELIEF_PREFERENCE])
+@pytest.mark.parametrize(
+    "kind", [BELIEF_REQUIREMENT, BELIEF_PREFERENCE, BELIEF_CORRECTION]
+)
 def test_decisions_and_preferences_stay_whole(kind: str) -> None:
     content = (
         "We chose SQLite WAL mode for local persistence. "
@@ -133,7 +135,7 @@ def test_decisions_and_preferences_stay_whole(kind: str) -> None:
     assert cb.rendered_tokens == _estimate_tokens(content)
 
 
-@pytest.mark.parametrize("kind", [BELIEF_FACTUAL, BELIEF_CORRECTION, BELIEF_SPECULATIVE])
+@pytest.mark.parametrize("kind", [BELIEF_FACTUAL, BELIEF_SPECULATIVE])
 def test_looser_kinds_shrink_to_first_sentence_with_ellipsis(kind: str) -> None:
     first = "The billing worker retries failed charges three times."
     rest = "It also logs each retry attempt to the audit table."
@@ -361,3 +363,35 @@ def test_whole_and_looser_kinds_sharing_capped_prefix_are_not_deduplicated() -> 
     note = _mk("N_long", f"{prefix}Tail B.", belief_type=BELIEF_FACTUAL)
     deduped = _dedup_by_rendered_text([dec, note])
     assert [h.id for h in deduped] == ["D_long", "N_long"]
+
+
+def test_hook_pack_keeps_correction_whole_while_shrinking_factual(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = tmp_path / "memory.db"
+    monkeypatch.setenv("AELFRICE_DB", str(db))
+
+    corr_first = "Do not drop the billing retry lock before commit."
+    corr_second = "Releasing it early lets duplicate charges slip through under load."
+    fact_first = "The billing worker exports ledger shard 9 nightly."
+    fact_second = "It writes the billing archive summary to disk after rotation."
+
+    _seed(
+        db,
+        [
+            _mk("corr01", f"{corr_first} {corr_second}", belief_type=BELIEF_CORRECTION),
+            _mk("fact01", f"{fact_first} {fact_second}", belief_type=BELIEF_FACTUAL),
+        ],
+    )
+
+    out = _fire_ups(
+        db,
+        "What should I know about the billing retry lock and billing worker shard 9?",
+        cwd=tmp_path,
+        session_id="s-corr",
+        token_budget=800,
+    )
+    assert corr_first in out
+    assert corr_second in out
+    assert f"{fact_first}…" in out
+    assert fact_second not in out
